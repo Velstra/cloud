@@ -1437,6 +1437,12 @@ async function show(id) {
   if (view.watcher) { view.watcher.stop(); view.watcher = null; }
   stopRecheck();
   const opening = ++view.opening;
+  // Superseded by another board, or left for a page that is not a board: the
+  // overview, the map and a guest's screen clear `view.coll` without opening
+  // anything, so the counter alone does not see them. A list still in flight
+  // when somebody followed a guest off the map and went back to the map came
+  // home to a null collection and threw inside `renderBoard`.
+  const movedOn = () => opening !== view.opening || view.coll !== coll;
   // A filter belongs to the board it was typed on. Carrying it across would
   // show somebody a short list of volumes because of something they typed
   // about guests.
@@ -1466,7 +1472,7 @@ async function show(id) {
     // Somebody has moved on. These rows belong to a board nobody is looking at,
     // and writing them anywhere — items, the rail's count, a watcher handle —
     // is how the console came to report another collection's numbers.
-    if (opening !== view.opening) return;
+    if (movedOn()) return;
     view.items = r.items;
     view.revision = r.revision;
     view.complete = r.complete !== false;
@@ -1480,7 +1486,7 @@ async function show(id) {
         .classList.remove("hidden");
     }
   } catch (e) {
-    if (opening !== view.opening) return;
+    if (movedOn()) return;
     view.items = [];
     view.complete = true;
     // The empty state and the error are two different answers and only one of
@@ -1489,7 +1495,7 @@ async function show(id) {
     view.listFailed = true;
     fill($("listerr"), e.message).classList.remove("hidden");
   }
-  if (opening !== view.opening) return;
+  if (movedOn()) return;
   renderBoard();
   recount();
   view.watcher = watch(coll, view.revision, (ev) => applyEvent(coll, ev), setWatchState);
