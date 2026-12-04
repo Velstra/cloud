@@ -72,6 +72,14 @@ cargo build -p velstra-controller --manifest-path ../fabric/Cargo.toml
 
 or set `VELSTRA_FABRIC_OPTIONAL=1` to accept the gap on purpose.
 
+## Branches and releases
+
+There are no release branches: open pull requests against `main`; releases
+(`vA.B.C`) are tagged on `main`. See Sentinel's [branch policy](https://github.com/Velstra/sentinel/blob/main/docs/branches.md).
+Release pull requests may come from velstra[bot] ([what it does](https://github.com/Velstra/sentinel/blob/main/docs/bot.md)).
+Branches under `release/` are protected and reserved for the maintainer;
+name pull request branches `fix/...`, `feat/...`, `chore/...` or `prep/...`.
+
 ## What the code is like
 
 Two things are worth knowing before reading a diff:
