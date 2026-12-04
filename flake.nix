@@ -1827,7 +1827,6 @@
           };
           testScript = ''
             import json
-            import time
 
             cell.wait_for_unit("velstra-cloud-api.service")
             cell.wait_for_unit("velstra-cloud-poolagent.service")
@@ -1916,24 +1915,24 @@
                 )
 
             with subtest("a restore with no copy to read is refused, never made blank"):
-                cell.succeed(
-                    f"curl -fsS -X POST {auth} {ct}"
+                # Refused at the door: admission reads the backup to size the
+                # volume before quota, so a backup that does not exist is a 404
+                # and no volume object is written for anything to make blank.
+                code = cell.succeed(
+                    f"curl -sS -o /tmp/v3.json -w '%{{http_code}}' -X POST {auth} {ct}"
                     f" -d '{{\"id\": \"v3\", \"spec\": {{\"sizeGib\": 1,"
                     f" \"pool\": \"nvme\","
                     f" \"sourceBackup\": \"projects/p1/backups/never\"}}}}'"
                     f" {api}/projects/p1/volumes"
-                )
-                # Given several passes to get it wrong, then asked.
-                time.sleep(10)
-                v3 = json.loads(cell.succeed(
-                    f"curl -fsS {auth} {api}/projects/p1/volumes/v3"
-                ))
-                assert v3["status"].get("provisioned") is not True, (
-                    f"a volume asked to be a restore was made blank: {v3['status']}"
-                )
-                ready = [c for c in v3["status"]["conditions"] if c["kind"] == "Ready"]
-                assert ready and ready[0]["status"] == "False", v3["status"]
-                assert "nothing to restore from" in ready[0]["message"], ready[0]
+                ).strip()
+                said = json.loads(cell.succeed("cat /tmp/v3.json"))
+                assert code == "404", f"a restore from no backup answered {code}: {said}"
+                assert "backups/never" in said["error"]["message"], said
+                left = cell.succeed(
+                    f"curl -sS -o /dev/null -w '%{{http_code}}' {auth}"
+                    f" {api}/projects/p1/volumes/v3"
+                ).strip()
+                assert left == "404", f"a refused restore left a volume behind: {left}"
           '';
         };
         # What is actually in the .deb, asked of the .deb.
