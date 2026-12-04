@@ -693,6 +693,24 @@ jobs:
       - name: ${{ matrix.check }}
         run: nix build ".#checks.x86_64-linux.${{ matrix.check }}" --no-link --keep-failed -L
 
+      # The kept build directory belongs to the nixbld user that ran the build,
+      # and parts of it are not readable by the runner user: the upload stopped
+      # on `EACCES … scandir …/shared-xchg` and kept nothing. Copied out
+      # as root and handed to this user first — regular files only (the VMs'
+      # control sockets cannot be uploaded) and without the disk images, which
+      # are gigabytes of nothing anybody reads.
+      - name: Collect what the machines said
+        if: failure()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/nixos-test"
+          mkdir -p "$out"
+          for dir in /tmp/nix-build-* /nix/var/nix/builds/nix-*; do
+            [ -d "$dir" ] || continue
+            sudo rsync -a --no-specials --no-devices --exclude '*.qcow2' "$dir" "$out/"
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$out"
+
       # What the machines said, which on a failure is the whole diagnosis: the
       # test script's log, each VM's journal, and the screenshot taken when an
       # assertion tripped.
@@ -701,8 +719,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nixos-test-${{ matrix.check }}
-          path: |
-            /tmp/nix-build-*
-            /nix/var/nix/builds/nix-*
+          path: ${{ runner.temp }}/nixos-test
           retention-days: 7
           if-no-files-found: warn
