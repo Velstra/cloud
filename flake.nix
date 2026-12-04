@@ -349,6 +349,51 @@
         # not carry it.
         environment.systemPackages = [ pkgs.curl ];
       };
+
+      # Test-script helper: publish 8 MiB of zeroes as an image a guest may use.
+      #
+      # Instance admission refuses an image until the image verifier has read its
+      # bytes and matched them to the digest (`Ready=True/Verified`), and the
+      # verifier reads only http(s) from a public address — never `file://`, and
+      # never loopback or a private network. A check VM has no public address,
+      # so the bytes are served from TEST-NET-3 (RFC 5737), which is public as far
+      # as the verifier is concerned and routes nowhere, on a dummy link inside
+      # the VM. Returns the image's slug.
+      publishZeroImage = ''
+        def publish_zero_image(machine, project, auth, ct, api):
+            digest = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+            slug = f"sha256-{digest}"
+            machine.succeed(
+                "mkdir -p /srv/images && "
+                "dd if=/dev/zero of=/srv/images/guest.raw bs=1M count=8 status=none"
+            )
+            machine.succeed(
+                "ip link add image-src type dummy && "
+                "ip addr add 203.0.113.10/32 dev image-src && "
+                "ip link set image-src up"
+            )
+            machine.succeed(
+                "systemd-run --unit=image-src -p WorkingDirectory=/srv/images"
+                " ${pkgs.python3}/bin/python3 -m http.server 80 --bind 203.0.113.10"
+            )
+            machine.wait_until_succeeds(
+                "curl -fsS --noproxy '*' -o /dev/null http://203.0.113.10/guest.raw"
+            )
+            machine.succeed(
+                f"curl -fsS -X POST {auth} {ct}"
+                f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
+                f"\"digest\": \"sha256:{digest}\", \"format\": \"Raw\","
+                f" \"sizeBytes\": 8388608,"
+                f" \"sourceUrl\": \"http://203.0.113.10/guest.raw\"}}}}'"
+                f" {api}/projects/{project}/images"
+            )
+            machine.wait_until_succeeds(
+                f"curl -fsS {auth} {api}/projects/{project}/images/{slug}"
+                " | grep -q '\"reason\":\"Verified\"'",
+                timeout=120,
+            )
+            return slug
+      '';
     in
     {
       packages.${system} = {
@@ -918,6 +963,8 @@
           testScript = ''
             import json
 
+            ${publishZeroImage}
+
             auth = "-H 'Authorization: Bearer opstoken'"
             ct = "-H 'Content-Type: application/json'"
             api = "http://127.0.0.1:8443/api/v1"
@@ -984,15 +1031,7 @@
                 home.succeed("ls /var/lib/velstra/pool | grep -q qcow2")
 
             with subtest("a guest is placed on the only node there is"):
-                slug = "sha256-" + "ab" * 32
-                home.succeed(
-                    f"curl -fsS -X POST {auth} {ct}"
-                    f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
-                    f"\"digest\": \"sha256:{'ab' * 32}\", \"format\": \"Raw\","
-                    f" \"sizeBytes\": 8388608,"
-                    f" \"sourceUrl\": \"file:///dev/null\"}}}}'"
-                    f" {api}/projects/home/images"
-                )
+                slug = publish_zero_image(home, "home", auth, ct, api)
                 home.succeed(
                     f"curl -fsS -X POST {auth} {ct}"
                     f" -d '{{\"id\": \"g1\", \"spec\": {{\"vcpus\": 1,"
@@ -1420,6 +1459,8 @@
           testScript = ''
             import json
 
+            ${publishZeroImage}
+
             kernel = "${pkgs.linuxPackages.kernel}/bzImage"
 
             cell.wait_for_unit("velstra-cloud-api.service")
@@ -1496,19 +1537,7 @@
                     })}"
                     f" {api}/projects"
                 )
-                cell.succeed(
-                    f"curl -fsS -X POST {auth} {ct}"
-                    f" -d @${pkgs.writeText "image.json" (builtins.toJSON {
-                      id = "sha256-2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74";
-                      spec = {
-                        digest = "sha256:2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74";
-                        format = "Raw";
-                        sizeBytes = 8388608;
-                        sourceUrl = "file:///root/guest.raw";
-                      };
-                    })}"
-                    f" {api}/projects/p1/images"
-                )
+                publish_zero_image(cell, "p1", auth, ct, api)
                 cell.succeed(
                     f"curl -fsS -X POST {auth} {ct}"
                     f" -d @${pkgs.writeText "instance.json" (builtins.toJSON {
@@ -1618,6 +1647,8 @@
             import json
             import time
 
+            ${publishZeroImage}
+
             cell.wait_for_unit("velstra-cloud-api.service")
             cell.wait_for_unit("velstra-cloud-controller.service")
 
@@ -1653,16 +1684,7 @@
                     f"curl -fsS -X POST {auth} {ct} -d '{{\"id\": \"p1\","
                     f" \"spec\": {{\"quota\": {{}}}}}}' {api}/projects"
                 )
-                slug = "sha256-" + "ab" * 32
-                digest = "sha256:" + "ab" * 32
-                cell.succeed(
-                    f"curl -fsS -X POST {auth} {ct}"
-                    f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
-                    f"\"digest\": \"{digest}\", \"format\": \"Raw\","
-                    f" \"sizeBytes\": 8388608,"
-                    f" \"sourceUrl\": \"file:///dev/null\"}}}}'"
-                    f" {api}/projects/p1/images"
-                )
+                slug = publish_zero_image(cell, "p1", auth, ct, api)
 
             with subtest("the node is declared out of service for a minute"):
                 # The *cell's* clock, not the test driver's. They are two
@@ -1805,7 +1827,6 @@
           };
           testScript = ''
             import json
-            import time
 
             cell.wait_for_unit("velstra-cloud-api.service")
             cell.wait_for_unit("velstra-cloud-poolagent.service")
@@ -1894,24 +1915,24 @@
                 )
 
             with subtest("a restore with no copy to read is refused, never made blank"):
-                cell.succeed(
-                    f"curl -fsS -X POST {auth} {ct}"
+                # Refused at the door: admission reads the backup to size the
+                # volume before quota, so a backup that does not exist is a 404
+                # and no volume object is written for anything to make blank.
+                code = cell.succeed(
+                    f"curl -sS -o /tmp/v3.json -w '%{{http_code}}' -X POST {auth} {ct}"
                     f" -d '{{\"id\": \"v3\", \"spec\": {{\"sizeGib\": 1,"
                     f" \"pool\": \"nvme\","
                     f" \"sourceBackup\": \"projects/p1/backups/never\"}}}}'"
                     f" {api}/projects/p1/volumes"
-                )
-                # Given several passes to get it wrong, then asked.
-                time.sleep(10)
-                v3 = json.loads(cell.succeed(
-                    f"curl -fsS {auth} {api}/projects/p1/volumes/v3"
-                ))
-                assert v3["status"].get("provisioned") is not True, (
-                    f"a volume asked to be a restore was made blank: {v3['status']}"
-                )
-                ready = [c for c in v3["status"]["conditions"] if c["kind"] == "Ready"]
-                assert ready and ready[0]["status"] == "False", v3["status"]
-                assert "nothing to restore from" in ready[0]["message"], ready[0]
+                ).strip()
+                said = json.loads(cell.succeed("cat /tmp/v3.json"))
+                assert code == "404", f"a restore from no backup answered {code}: {said}"
+                assert "backups/never" in said["error"]["message"], said
+                left = cell.succeed(
+                    f"curl -sS -o /dev/null -w '%{{http_code}}' {auth}"
+                    f" {api}/projects/p1/volumes/v3"
+                ).strip()
+                assert left == "404", f"a refused restore left a volume behind: {left}"
           '';
         };
         # What is actually in the .deb, asked of the .deb.
