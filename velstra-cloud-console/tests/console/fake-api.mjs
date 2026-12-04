@@ -834,6 +834,13 @@ const MAX_PAGE_SIZE = 1000;
 /// client is most likely to get wrong because it believes its own number.
 let pageCeiling = MAX_PAGE_SIZE;
 
+/// How long every read waits before it is answered, set by `/__test/slowread`.
+///
+/// A page that has moved on while a read was in flight is a race the suite can
+/// otherwise only lose by luck: here the answer is always faster than a person,
+/// and on a hosted runner it sometimes is not.
+let readDelayMs = 0;
+
 /// Report each page's *own* revision instead of the walk's — a server getting
 /// the rule wrong, on purpose.
 ///
@@ -990,14 +997,25 @@ const server = createServer(async (req, res) => {
     pageCeiling = n > 0 ? n : MAX_PAGE_SIZE;
     return json(res, 200, { pageCeiling });
   }
+  if (path === "/__test/slowread") {
+    readDelayMs = Math.max(0, Number(url.searchParams.get("ms") || 0));
+    return json(res, 200, { readDelayMs });
+  }
   if (path === "/__test/reset") {
     pageCeiling = MAX_PAGE_SIZE;
     ownRevisionPerPage = false;
+    readDelayMs = 0;
     seed();
     return json(res, 200, { ok: true });
   }
 
   if (!path.startsWith("/api/v1/")) return fail(res, 404, "NOT_FOUND", "no such path");
+
+  // A watch is a stream, not an answer: holding it back would only delay the
+  // events, which is not the race being staged.
+  if (readDelayMs && req.method === "GET" && url.searchParams.get("watch") !== "true") {
+    await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+  }
 
   // Signing in is the one route that must answer without a token: it is what
   // issues one. Modelled here as the real API does it, including the single

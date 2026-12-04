@@ -1572,6 +1572,60 @@ await test("the map draws the project's network out of the objects it is made of
   await page.evaluate(`document.getElementById("railhome").click()`);
 });
 
+/// Leaving a board before its rows arrive.
+///
+/// `show` waits for the list and then draws. The overview, the map and a
+/// guest's screen take the board away without opening another one, so a board
+/// still waiting came back to a null collection and threw in `renderBoard`. It
+/// surfaced on hosted runners, when following a guest off the map and going
+/// back to the map took less time than the guest list did — and was reported by
+/// whichever later check next looked at `page.thrown`.
+await test("leaving a board before its rows arrive draws nothing over the next page", async () => {
+  if (!SCAFFOLDED) skip("only the in-memory contract server can be told to answer slowly");
+  const before = page.thrown.length;
+  await api("/__test/slowread?ms=1500");
+  let after;
+  try {
+    after = await page.evaluate(`(async () => {
+      let started = null;
+      const real = window.show;
+      window.show = (id) => (started = real(id));
+      try {
+        document.querySelector('[data-collection="instances"]').click();
+      } finally { window.show = real; }
+      if (!started) return { opened: false };
+      document.getElementById("railmap").click();
+      let threw = null;
+      try { await started; } catch (e) { threw = String((e && e.stack) || e); }
+      return {
+        opened: true,
+        threw,
+        map: view.map,
+        coll: view.coll ? view.coll.id : null,
+        board: !document.querySelector(".boardwrap").classList.contains("hidden"),
+      };
+    })()`);
+  } finally {
+    await api("/__test/slowread?ms=0");
+  }
+  check(after.opened, "the rail did not open the instances board");
+  check(after.threw === null, `a board left before its rows arrived threw: ${after.threw}`);
+  check(page.thrown.length === before,
+    "a board left before its rows arrived threw:\n  " + page.thrown.slice(before).join("\n  "));
+  check(after.map && after.coll === null && !after.board,
+    `the abandoned board was drawn over the map: ${JSON.stringify(after)}`);
+  // Let the map finish its own reads before the next check starts somewhere
+  // else, so nothing it draws lands on that check's page.
+  await page.evaluate(`(async () => {
+    for (let i = 0; i < 200; i++) {
+      const box = document.getElementById("topologybox");
+      if (box && !/Asking/.test(box.innerText)) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  })()`);
+  await page.evaluate(`document.getElementById("railhome").click()`);
+});
+
 /// Where a guest goes is asked once, and the control offers what the platform
 /// takes.
 ///
