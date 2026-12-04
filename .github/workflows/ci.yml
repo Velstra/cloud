@@ -370,7 +370,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -379,7 +379,7 @@ jobs:
       # Keeps the Rust build and the nixpkgs closure between runs. Without it
       # every job rebuilds the workspace from source under Nix, which is the
       # same work the `check` job above already did with a warm cargo cache.
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
       # There is deliberately no `nix flake check --no-build` step here, and the
       # reason is worth writing down because it looked like an obvious win.
@@ -446,12 +446,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = false
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
       - name: Build the package
         run: |
@@ -547,12 +547,12 @@ jobs:
       - name: Allow user namespaces for image construction
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = false
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
       - name: The installer ISO
         run: |
@@ -611,7 +611,7 @@ jobs:
           # One document for the workspace, named for what it describes.
           find . -name "*.cdx.json" -print
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: "**/*.cdx.json"
@@ -677,13 +677,13 @@ jobs:
         if: matrix.check == 'node-image-boots' || matrix.check == 'wizard'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             system-features = nixos-test benchmark big-parallel kvm
 
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
       # `--keep-failed` is the point of this step, not a flourish. A nixosTest
       # writes its machines' journals and its screenshots into the build
@@ -716,7 +716,7 @@ jobs:
       # assertion tripped.
       - name: Keep what the machines said
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nixos-test-${{ matrix.check }}
           path: ${{ runner.temp }}/nixos-test
