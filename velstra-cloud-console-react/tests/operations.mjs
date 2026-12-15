@@ -111,7 +111,10 @@ const activate = async (b, text) => {
   await b.click(x, y);
 };
 const fill = (b, selector, value) => b.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});const proto=e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));})()`);
-const login = async (b) => { await b.goto(url); await fill(b, '#u', 'operator'); await fill(b, '#p', 'a test operator passphrase'); await click(b, 'Sign in'); await wait(b, '!!document.querySelector("#rail")'); };
+// goto returns at load, before React has rendered the sign-in form: filling
+// it straight away races the first render and fails on a busy machine.
+const signInForm = (b) => wait(b, '!!document.querySelector("#u") && !!document.querySelector("#p")');
+const login = async (b) => { await b.goto(url); await signInForm(b); await fill(b, '#u', 'operator'); await fill(b, '#p', 'a test operator passphrase'); await click(b, 'Sign in'); await wait(b, '!!document.querySelector("#rail")'); };
 try {
   inventoryMode = 'loading';
   const inventory = await browser({width:1280,height:800}); pages.push(inventory); await login(inventory);
@@ -435,7 +438,7 @@ try {
   assert.deepEqual(volumeWriter.thrown, [], 'no volume-only browser exceptions');
   volumeWriter.close(); customOperator = false; volumeOnly = false; refuseSession = true;
   const retrySession = await browser({width: 1280, height: 800}); pages.push(retrySession);
-  await retrySession.goto(url); await fill(retrySession, '#u', 'operator'); await fill(retrySession, '#p', 'a test operator passphrase'); await click(retrySession, 'Sign in');
+  await retrySession.goto(url); await signInForm(retrySession); await fill(retrySession, '#u', 'operator'); await fill(retrySession, '#p', 'a test operator passphrase'); await click(retrySession, 'Sign in');
   await wait(retrySession, `document.body.innerText.includes('Session unavailable')`);
   assert.ok(await retrySession.evaluate(`!!localStorage.getItem('velstra-react-token')`), 'temporary session outage retains the token');
   assert.equal(await retrySession.evaluate('!!document.querySelector("#rail")'), false, 'unknown identity cannot enter the console');
