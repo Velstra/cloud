@@ -154,6 +154,9 @@ fn tls_config(
         // panics. The Cloud API and node agent already choose ring; do it here
         // as well so a controller's first Fabric reconcile cannot exit its
         // whole process when HTTPS is enabled.
+        // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange;
+        // ring stays until aws-lc-rs is decided on separately.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let Some(ca) = ca else {
