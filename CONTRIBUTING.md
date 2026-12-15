@@ -2,30 +2,33 @@
 
 Contributions are welcome — bug reports, fixes, features, docs.
 
-## Licence and CLA
+## Licence
 
 Velstra Cloud is **AGPL-3.0-or-later** ([`LICENSE`](LICENSE)). One file is not:
 `velstra-cloud-fabric/proto/vendor/velstra.proto` is vendored from the fabric
 repository under MIT OR Apache-2.0, and vendoring does not relicense it.
 
-To keep **dual-licensing** possible — so the project can fund itself by offering
-commercial terms to organisations that cannot accept the AGPL — contributors
-agree to a **Contributor License Agreement** before their first contribution is
-merged. The CLA:
+Your contribution is licensed under the license of the file it modifies:
+AGPL-3.0-or-later, or MIT OR Apache-2.0 for the vendored protocol file. These
+are the same terms you received the code under. You keep the copyright in your
+contribution.
 
-- lets you keep the copyright to your contribution, **and**
-- grants the maintainer the right to license it under the AGPL *and* under
-  separate commercial terms.
+## Developer Certificate of Origin
 
-Without it the project could never be relicensed: that would need every past
-contributor's permission, and one unreachable contributor is enough to make it
-impossible for ever. The same approach Qt and Grafana use.
+Contributions use the [Developer Certificate of Origin](DCO) (DCO 1.1)
+instead of a CLA. By signing off a commit you certify that you wrote it, or
+otherwise have the right to submit it under the project's license. There is
+nothing else to sign.
 
-This has to exist *before* the first outside pull request, not after. A CLA
-introduced later applies to nothing already merged.
+Sign off every commit with `git commit -s`. Git adds a trailer with the name
+and email of the commit author:
 
-> Enforced with [CLA Assistant](https://github.com/cla-assistant/cla-assistant).
-> Set it up on the repository before accepting external pull requests.
+    Signed-off-by: Your Name <you@example.org>
+
+The `DCO` check on your pull request fails if a commit lacks it. To fix the
+last commit, run `git commit --amend -s --no-edit`; to fix every commit on
+your branch, run `git rebase --signoff origin/main`. Then push with
+`git push --force-with-lease`.
 
 ## Working on it
 
