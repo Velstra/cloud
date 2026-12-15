@@ -2672,7 +2672,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64",
- "rand 0.8.7",
+ "rand 0.10.2",
  "ring",
  "serde",
  "serde_json",
