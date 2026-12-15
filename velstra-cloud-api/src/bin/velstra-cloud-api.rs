@@ -468,6 +468,9 @@ async fn main() -> anyhow::Result<()> {
             // handshake instead of picking, and the panic is at *use* — so an
             // API starts, says "serving https", and dies on the first
             // connection.
+            // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange;
+            // ring stays until aws-lc-rs is decided on separately.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
             let address = listener.local_addr()?;
             drop(listener);

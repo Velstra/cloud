@@ -430,6 +430,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // panics at first use — the same failure the API had, found the same way,
     // on a machine serving real traffic. This time it took the whole agent
     // down in a restart loop.
+    // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange;
+    // ring stays until aws-lc-rs is decided on separately.
+    #[allow(deprecated)]
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(

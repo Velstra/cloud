@@ -217,8 +217,8 @@ impl Verify for HttpVerifier {
                 ));
             }
             let actual = match expected.algorithm {
-                Algorithm::Sha256 => format!("{:x}", sha256.finalize()),
-                Algorithm::Sha512 => format!("{:x}", sha512.finalize()),
+                Algorithm::Sha256 => lower_hex(&sha256.finalize()),
+                Algorithm::Sha512 => lower_hex(&sha512.finalize()),
             };
             if actual != expected.hex {
                 return Err(format!(
@@ -231,6 +231,11 @@ impl Verify for HttpVerifier {
             Ok(bytes)
         }
     }
+}
+
+/// A digest as lowercase hex, the form an image's declared checksum takes.
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn public(address: std::net::IpAddr) -> bool {

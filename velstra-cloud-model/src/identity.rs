@@ -381,9 +381,13 @@ pub struct Rejected;
 pub fn hash_password(password: &str) -> Result<String, Rejected> {
     use argon2::{
         Argon2,
-        password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
+        password_hash::{PasswordHasher, Salt, SaltString},
     };
-    let salt = SaltString::generate(&mut OsRng);
+    // What SaltString::generate does, from the same source the tokens use:
+    // its OsRng sits behind a rand_core feature this crate only ever got by
+    // accident, through another crate's rand.
+    let salt = SaltString::encode_b64(&os_random::<{ Salt::RECOMMENDED_LENGTH }>())
+        .map_err(|_| Rejected)?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
@@ -442,10 +446,23 @@ pub fn check_password_strength(password: &str) -> Result<(), String> {
 /// a token is a token — 256 bits of uniform randomness, stored only as its
 /// digest. The two differ in what record the digest keys, not in the secret.
 pub fn new_bearer_token() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    os_random::<32>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `N` bytes straight from the operating system's random source.
+///
+/// A secret without real entropy must not be issued, so a failing source
+/// panics rather than returning something weaker.
+fn os_random<const N: usize>() -> [u8; N] {
+    use rand::TryRng;
+    let mut bytes = [0u8; N];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("the operating system's random source");
+    bytes
 }
 
 /// A fresh session token. See [`new_bearer_token`].

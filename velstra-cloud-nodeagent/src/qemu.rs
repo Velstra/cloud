@@ -1221,7 +1221,11 @@ fn block_node_name(volume: &str) -> String {
     if id.len() <= 31 {
         id
     } else {
-        format!("v{:x}", Sha256::digest(volume.as_bytes()))[..31].to_string()
+        let hex: String = Sha256::digest(volume.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("v{hex}")[..31].to_string()
     }
 }
 
@@ -2425,6 +2429,17 @@ mod what_query_block_really_answers {
             .iter()
             .filter_map(super::volume_from_block)
             .collect()
+    }
+
+    /// A block node name is state QEMU already holds for a running guest: a
+    /// different digest encoding after a dependency update would orphan every
+    /// long-named volume attached before it. Pin one known name.
+    #[test]
+    fn long_volume_block_node_names_are_pinned() {
+        assert_eq!(
+            super::block_node_name("projects/long-project-name/volumes/a-long-root-volume-name"),
+            "v1685ba57d2d08100adda4bade1cf70"
+        );
     }
 
     #[test]

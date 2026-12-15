@@ -155,7 +155,7 @@ pub fn record_id(subject: &str, parent: &str, kind: &str, key: &str) -> String {
         h.update(part.len().to_be_bytes());
         h.update(part.as_bytes());
     }
-    format!("{:x}", h.finalize())
+    lower_hex(&h.finalize())
 }
 
 /// A hash of the request, stable across two encodings of the same document.
@@ -167,7 +167,12 @@ pub fn record_id(subject: &str, parent: &str, kind: &str, key: &str) -> String {
 pub fn fingerprint(body: &serde_json::Value) -> String {
     let mut h = Sha256::new();
     absorb(&mut h, body);
-    format!("{:x}", h.finalize())
+    lower_hex(&h.finalize())
+}
+
+/// A digest as lowercase hex, two digits a byte.
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn absorb(h: &mut Sha256, value: &serde_json::Value) {
@@ -263,6 +268,20 @@ mod tests {
         let theirs = record_id("bob", "projects/p", "instances", "k");
         assert_ne!(mine, theirs);
         assert_eq!(mine.len(), 64, "a record name is a whole digest");
+    }
+
+    /// Record names and fingerprints are stored: a stored replay must still be
+    /// found, and still match, after the hash crate changes. Pin known values.
+    #[test]
+    fn record_names_and_fingerprints_are_pinned() {
+        assert_eq!(
+            record_id("alice", "projects/p", "instances", "k"),
+            "5a2085680b9a006c52bc200be453ee395e74955de4485cc70bd5cde93044c8b2"
+        );
+        assert_eq!(
+            fingerprint(&json!({"b": [1, "x"], "a": null})),
+            "a2df8c60778a5c37199d41a8495f5343149bbf15594ff0285868529754e6043e"
+        );
     }
 
     /// And a key cannot be moved from one field into the next to collide.
