@@ -265,6 +265,20 @@ mod tests {
         assert_eq!(mine.len(), 64, "a record name is a whole digest");
     }
 
+    /// Record names and fingerprints are stored: a stored replay must still be
+    /// found, and still match, after the hash crate changes. Pin known values.
+    #[test]
+    fn record_names_and_fingerprints_are_pinned() {
+        assert_eq!(
+            record_id("alice", "projects/p", "instances", "k"),
+            "5a2085680b9a006c52bc200be453ee395e74955de4485cc70bd5cde93044c8b2"
+        );
+        assert_eq!(
+            fingerprint(&json!({"b": [1, "x"], "a": null})),
+            "a2df8c60778a5c37199d41a8495f5343149bbf15594ff0285868529754e6043e"
+        );
+    }
+
     /// And a key cannot be moved from one field into the next to collide.
     #[test]
     fn the_fields_cannot_be_slid_into_each_other() {

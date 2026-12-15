@@ -2427,6 +2427,17 @@ mod what_query_block_really_answers {
             .collect()
     }
 
+    /// A block node name is state QEMU already holds for a running guest: a
+    /// different digest encoding after a dependency update would orphan every
+    /// long-named volume attached before it. Pin one known name.
+    #[test]
+    fn long_volume_block_node_names_are_pinned() {
+        assert_eq!(
+            super::block_node_name("projects/long-project-name/volumes/a-long-root-volume-name"),
+            "v1685ba57d2d08100adda4bade1cf70"
+        );
+    }
+
     #[test]
     fn long_volume_names_keep_their_identity_with_short_block_nodes() {
         let name = "projects/long-project-name/volumes/a-long-root-volume-name";
