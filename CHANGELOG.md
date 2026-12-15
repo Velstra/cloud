@@ -13,6 +13,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ## [Unreleased]
 
+### Changed
+
+- Contributions now use the Developer Certificate of Origin (DCO) instead of
+  a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
+  sign-offs on pull requests.
+
 ### Added
 
 - **A node says how it was installed.** `status.installed` on every node:
