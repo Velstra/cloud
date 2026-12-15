@@ -1221,7 +1221,11 @@ fn block_node_name(volume: &str) -> String {
     if id.len() <= 31 {
         id
     } else {
-        format!("v{:x}", Sha256::digest(volume.as_bytes()))[..31].to_string()
+        let hex: String = Sha256::digest(volume.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("v{hex}")[..31].to_string()
     }
 }
 

@@ -155,7 +155,7 @@ pub fn record_id(subject: &str, parent: &str, kind: &str, key: &str) -> String {
         h.update(part.len().to_be_bytes());
         h.update(part.as_bytes());
     }
-    format!("{:x}", h.finalize())
+    lower_hex(&h.finalize())
 }
 
 /// A hash of the request, stable across two encodings of the same document.
@@ -167,7 +167,12 @@ pub fn record_id(subject: &str, parent: &str, kind: &str, key: &str) -> String {
 pub fn fingerprint(body: &serde_json::Value) -> String {
     let mut h = Sha256::new();
     absorb(&mut h, body);
-    format!("{:x}", h.finalize())
+    lower_hex(&h.finalize())
+}
+
+/// A digest as lowercase hex, two digits a byte.
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn absorb(h: &mut Sha256, value: &serde_json::Value) {
