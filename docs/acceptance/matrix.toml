@@ -1,0 +1,749 @@
+# Velstra acceptance matrix: one row per verified (or not yet verified) workflow.
+#
+# Read docs/acceptance/matrix.md for what the fields mean and how to add a row.
+# velstra-cloud-e2e/tests/acceptance_matrix.rs lints this file in CI, so it is
+# written in a deliberately small subset of TOML that the lint parses itself:
+# top-level keys, `[[row]]` tables, "strings" and ["one-line", "string arrays"].
+# No inline comments after values, no multi-line values.
+#
+# Evidence is a public CI run URL, "not-tested", or "lab (private)". Never put a
+# host name, an address or a provider's name here: this repository is public.
+
+topology_version = "1"
+
+[[row]]
+id = "vm-request-to-running-guest"
+category = "vm"
+workflow = "A tenant asks for an instance and the API, scheduler and node agent run it"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-e2e/tests/cell.rs::an_instance_travels_from_a_request_to_a_running_guest"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "In-process cell; the hypervisor is a fake."
+
+[[row]]
+id = "vm-boots-under-qemu"
+category = "vm"
+workflow = "A stock cloud image boots under the QEMU backend"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/qemu_boots_a_guest.rs::a_stock_cloud_image_boots_and_says_so"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "Runs in the `a guest really boots` job, which fails if the test skips."
+
+[[row]]
+id = "vm-boots-under-cloud-hypervisor"
+category = "vm"
+workflow = "A directly booted kernel runs under the Cloud Hypervisor backend"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/cloud_hypervisor_boots_a_guest.rs::a_directly_booted_kernel_runs_and_says_so"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "Runs in the `a guest really boots` job, which fails if the test skips."
+
+[[row]]
+id = "vm-operator-path-real-guest"
+category = "vm"
+workflow = "API, scheduler and agent end in a real KVM guest printing a kernel banner"
+actor = "tenant"
+kind = "positive"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.guest"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+notes = "Nightly `nix — virtual machines` lane; nested KVM inside the test VM."
+
+[[row]]
+id = "vm-unplaceable-says-why"
+category = "vm"
+workflow = "An instance that cannot be placed says why on itself instead of staying pending"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-e2e/tests/cell.rs::an_instance_that_cannot_be_placed_says_why_on_itself"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "vm-on-reference-topology"
+category = "vm"
+workflow = "Create, use and delete an instance on the reference topology with Ceph-backed disks"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "sentinel", "fabric", "wren"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "No run of the full topology is recorded yet."
+
+[[row]]
+id = "network-reaches-fabric"
+category = "network"
+workflow = "A tenant network and its subnet reach the Fabric controller without anybody declaring them there"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud", "fabric"]
+test_path = "velstra-cloud-controller/tests/network_mirror.rs::a_tenant_network_reaches_the_fabric_without_anybody_declaring_it"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d", "fabric=aec888d837303a18ef9ffd76c8edaf1e927adfbe"]
+notes = "Against a real Fabric controller built from the pinned revision."
+
+[[row]]
+id = "network-port-rules-reach-fabric"
+category = "network"
+workflow = "A port with security-group rules is programmed into the Fabric"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud", "fabric"]
+test_path = "velstra-cloud-nodeagent/tests/fabric_datapath.rs::a_port_with_rules_reaches_the_fabric"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d", "fabric=aec888d837303a18ef9ffd76c8edaf1e927adfbe"]
+
+[[row]]
+id = "network-srv6-overlay"
+category = "network"
+workflow = "A node that states an SRv6 locator is served an SRv6 overlay"
+actor = "admin"
+kind = "positive"
+environment = "integration"
+components = ["cloud", "fabric"]
+test_path = "velstra-cloud-nodeagent/tests/fabric_datapath.rs::a_node_that_states_a_locator_is_served_an_srv6_overlay"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d", "fabric=aec888d837303a18ef9ffd76c8edaf1e927adfbe"]
+
+[[row]]
+id = "network-floating-ip-follows-port"
+category = "network"
+workflow = "A floating IP reaches a port and follows it when it is moved"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud", "fabric"]
+test_path = "velstra-cloud-controller/tests/floating_ip_mirror.rs::a_floating_ip_reaches_a_port_and_follows_when_it_is_moved"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d", "fabric=aec888d837303a18ef9ffd76c8edaf1e927adfbe"]
+
+[[row]]
+id = "network-guest-traffic-between-nodes"
+category = "network"
+workflow = "Two guests of one tenant on different compute nodes reach each other over the overlay"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+related = ["fabric: its own VM checks for the EVPN and SRv6 datapath"]
+notes = "Needs two compute nodes with a real Fabric datapath; nothing in CI loads the eBPF datapath under Cloud."
+
+[[row]]
+id = "volume-provisioned-on-a-pool"
+category = "volume"
+workflow = "A volume asked for through the API becomes a file on a pool agent's disk"
+actor = "tenant"
+kind = "positive"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.storage"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+
+[[row]]
+id = "volume-single-node"
+category = "volume"
+workflow = "On one machine that is the whole cell, the local pool provisions a volume and a guest is placed"
+actor = "admin"
+kind = "positive"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.single-node"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+
+[[row]]
+id = "volume-encrypted-refused-in-plaintext"
+category = "volume"
+workflow = "A volume that asks to be encrypted is refused rather than made in plaintext"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/directory_pool.rs::a_volume_that_asks_to_be_encrypted_is_refused_rather_than_made_in_plaintext"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Skips without qemu-img, which the CI test job does not install."
+
+[[row]]
+id = "volume-on-ceph"
+category = "volume"
+workflow = "A volume is provisioned on Ceph and attached to a running guest"
+actor = "tenant"
+kind = "positive"
+environment = "hardware"
+components = ["cloud"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+hardware = "#3"
+notes = "Ceph is exercised in CI only against recorded commands (ceph_pool.rs), never a cluster."
+
+[[row]]
+id = "snapshot-guard-before-copy"
+category = "snapshot"
+workflow = "A snapshot puts its guard on the volume before the copy is made"
+actor = "tenant"
+kind = "positive"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/src/snapshot.rs::the_guard_goes_on_before_the_copy_is_made"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "snapshot-schedule"
+category = "snapshot"
+workflow = "A snapshot schedule takes one snapshot an hour and leaves other volumes alone"
+actor = "tenant"
+kind = "positive"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/src/snapshot_schedule.rs::a_schedule_takes_one_snapshot_an_hour"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "snapshot-real-bytes"
+category = "snapshot"
+workflow = "A copy of a volume is real bytes and a volume can be made from it"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/directory_pool.rs::a_copy_is_a_copy_and_a_volume_can_be_made_from_it"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Skips without qemu-img, which the CI test job does not install."
+
+[[row]]
+id = "snapshot-cross-tenant-refused"
+category = "snapshot"
+workflow = "A tenant cannot make a volume from another tenant's snapshot"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/authz.rs::a_tenant_cannot_make_a_volume_from_another_tenants_snapshot"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "backup-and-restore-real-bytes"
+category = "backup-restore"
+workflow = "A backup of a volume is real bytes on a target, and a second volume is restored from it"
+actor = "tenant"
+kind = "positive"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.storage"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+
+[[row]]
+id = "restore-from-nothing-refused"
+category = "backup-restore"
+workflow = "A restore with no backup to read is refused and leaves no blank volume behind"
+actor = "tenant"
+kind = "negative"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.storage"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+notes = "The subtest `a restore with no copy to read is refused, never made blank`."
+
+[[row]]
+id = "store-backup-restore-rehearsal"
+category = "backup-restore"
+workflow = "An operator restores the control-plane store from an hourly snapshot"
+actor = "admin"
+kind = "positive"
+environment = "lab"
+components = ["cloud"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "docs/operations.md describes the rehearsal; no run of it is recorded. CI only checks that a snapshot is a whole etcd snapshot (velstra-cloud-store/tests/etcd.rs)."
+
+[[row]]
+id = "backup-restore-on-ceph"
+category = "backup-restore"
+workflow = "Backup and restore of Ceph-backed volumes"
+actor = "tenant"
+kind = "positive"
+environment = "hardware"
+components = ["cloud"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+hardware = "#3"
+notes = "Tracked with the Ceph hardware evidence in #3."
+
+[[row]]
+id = "cold-migration-agents"
+category = "cold-migration"
+workflow = "A cold move stops the guest on the source and starts it on the destination"
+actor = "admin"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/migration.rs::a_cold_move_stops_the_guest_here_and_starts_it_there"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "Two real agents and the real store; the hypervisor is a fake."
+
+[[row]]
+id = "cold-migration-no-second-copy"
+category = "cold-migration"
+workflow = "A cold move does not start a second copy while the source still has one"
+actor = "admin"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/migration.rs::a_cold_move_does_not_start_a_second_copy_while_the_source_still_has_one"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "cold-migration-two-machines"
+category = "cold-migration"
+workflow = "A guest is moved cold between two real compute nodes"
+actor = "admin"
+kind = "positive"
+environment = "hardware"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+hardware = "#3"
+notes = "Tracked with the migration hardware evidence in #3."
+
+[[row]]
+id = "live-migration-never-in-two-places"
+category = "live-migration"
+workflow = "A running guest moves to another node and is never in two places"
+actor = "admin"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-e2e/tests/cell.rs::a_running_guest_moves_to_another_node_and_nobody_is_ever_in_two_places"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "In-process cell; the hypervisor is a fake."
+
+[[row]]
+id = "live-migration-failed-send-stays"
+category = "live-migration"
+workflow = "A failed transfer leaves the guest running where it was"
+actor = "admin"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/migration.rs::a_failed_send_leaves_the_guest_running_where_it_was"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "live-migration-two-machines"
+category = "live-migration"
+workflow = "A running guest is moved live between two real compute nodes with shared storage"
+actor = "admin"
+kind = "positive"
+environment = "hardware"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+hardware = "#3"
+notes = "flake.nix explains why there is no two-machine VM check."
+
+[[row]]
+id = "rollout-plan-on-nodes"
+category = "rollout"
+workflow = "A rollout writes its plan on the nodes and reads progress back from them"
+actor = "admin"
+kind = "positive"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/src/rollout.rs::the_plan_is_written_on_the_nodes_and_read_back_from_them"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "rollout-failed-apply-stops"
+category = "rollout"
+workflow = "A failed apply on a node is read back and stops the rollout"
+actor = "admin"
+kind = "negative"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/src/rollout.rs::a_failed_apply_is_read_off_the_node_and_stops_the_rollout"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "maintenance-window-expires"
+category = "rollout"
+workflow = "A maintenance window closes a node to placement and service returns when it expires"
+actor = "admin"
+kind = "positive"
+environment = "nix-vm"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.maintenance"
+evidence = "https://github.com/Velstra/cloud/actions/runs/49837842162"
+last_verified_shas = ["cloud=21f007a94c5cbeccd4526525d9bbd86da679080d"]
+
+[[row]]
+id = "package-installed-and-upgraded"
+category = "rollout"
+workflow = "The Debian package installs and upgrades on a Debian-family machine"
+actor = "admin"
+kind = "positive"
+environment = "nix-sandbox"
+components = ["cloud"]
+test_path = "flake.nix#checks.x86_64-linux.deb"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "The `deb` sandbox check and the `deb — installed and upgraded` job."
+
+[[row]]
+id = "rollout-on-reference-topology"
+category = "rollout"
+workflow = "A release is rolled out across the compute nodes of the reference topology with guests running"
+actor = "admin"
+kind = "positive"
+environment = "lab"
+components = ["cloud"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "The rollout controller is unit-tested only; no rollout across real nodes is recorded."
+
+[[row]]
+id = "delete-stops-the-guest"
+category = "delete"
+workflow = "Deleting an instance stops its guest"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-e2e/tests/cell.rs::deleting_an_instance_stops_the_guest"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "delete-port-in-use-refused"
+category = "delete"
+workflow = "A port a guest is using is not deleted out from under it"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/delete_guards.rs::a_port_a_guest_is_using_is_not_deleted_out_from_under_it"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "delete-project-with-machines-refused"
+category = "delete"
+workflow = "A project with machines in it is not deleted"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/delete_guards.rs::a_project_with_machines_in_it_is_not_deleted"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "api-through-sentinel"
+category = "api-through-sentinel"
+workflow = "A tenant reaches the Cloud API only through the edge pair's published address"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "sentinel"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+related = ["sentinel: checks.x86_64-linux.reverseproxy", "sentinel: checks.x86_64-linux.portmap"]
+notes = "No test publishes the Cloud API through Sentinel."
+
+[[row]]
+id = "api-not-reachable-directly"
+category = "api-through-sentinel"
+workflow = "The Cloud API is not reachable from the upstream side except through the edge pair"
+actor = "tenant"
+kind = "negative"
+environment = "lab"
+components = ["cloud", "sentinel"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "The negative half of the row above; nothing tests it yet."
+
+[[row]]
+id = "api-survives-edge-failover"
+category = "api-through-sentinel"
+workflow = "API clients and node agents recover when the active edge member fails"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "sentinel"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+related = ["sentinel: checks.x86_64-linux.ha-witness-failover", "sentinel: checks.x86_64-linux.ha-pair"]
+notes = "Sentinel failover is tested on its own; never with Cloud behind it."
+
+[[row]]
+id = "bgp-floating-ips-advertised"
+category = "bgp-convergence"
+workflow = "The cell's floating-IP pool is advertised upstream by the edge pair and reaches a guest"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "sentinel", "wren", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+related = ["sentinel: checks.x86_64-linux.flowspec", "sentinel: checks.x86_64-linux.evpn"]
+notes = "BGP and EVPN are tested inside Sentinel; never with Cloud addresses."
+
+[[row]]
+id = "bgp-converges-after-edge-failover"
+category = "bgp-convergence"
+workflow = "Routes and dataplane converge after the active edge member fails"
+actor = "tenant"
+kind = "positive"
+environment = "lab"
+components = ["sentinel", "wren", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+related = ["sentinel: checks.x86_64-linux.ha-witness-failover"]
+notes = "Failover is tested inside Sentinel; convergence toward compute nodes is not."
+
+[[row]]
+id = "bgp-converges-after-session-loss"
+category = "bgp-convergence"
+workflow = "Routes and dataplane converge after one upstream BGP session drops"
+actor = "admin"
+kind = "positive"
+environment = "lab"
+components = ["sentinel", "wren"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Needs two upstream peers, which no check has."
+
+[[row]]
+id = "isolation-read-refused"
+category = "tenant-isolation"
+workflow = "A tenant cannot read another tenant's object"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/authz.rs::a_tenant_cannot_read_another_tenants_object"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "isolation-write-refused"
+category = "tenant-isolation"
+workflow = "A tenant cannot write or delete in another project"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/authz.rs::a_tenant_cannot_write_or_delete_in_another_project"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "isolation-watch-refused"
+category = "tenant-isolation"
+workflow = "A tenant cannot watch inside another project"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-api/tests/authz.rs::a_tenant_cannot_watch_inside_another_project"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "isolation-metadata"
+category = "tenant-isolation"
+workflow = "A guest can never read another instance's user data from the metadata service"
+actor = "tenant"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/metadata.rs::an_instance_can_never_read_another_instances_user_data"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "isolation-antispoof"
+category = "tenant-isolation"
+workflow = "A guest may claim its own address and nothing else"
+actor = "tenant"
+kind = "negative"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/src/antispoof.rs::a_guest_may_claim_its_own_address_and_nothing_else"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "Checks the generated rules, not traffic."
+
+[[row]]
+id = "isolation-local-datapath"
+category = "tenant-isolation"
+workflow = "Ports on the local datapath get their own taps against a real kernel"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/tests/tap_datapath.rs::two_ports_on_one_node_get_two_taps"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Skips without CAP_NET_ADMIN, which the CI test job does not have; run under `unshare -Urn`."
+
+[[row]]
+id = "isolation-cross-tenant-traffic-dropped"
+category = "tenant-isolation"
+workflow = "Traffic between two tenants' guests is dropped on the wire, on one node and across nodes"
+actor = "tenant"
+kind = "negative"
+environment = "lab"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "No test sends packets between two tenants' guests."
+
+[[row]]
+id = "interrupted-stalled-watch"
+category = "interrupted-connections"
+workflow = "A node agent's watch that stalls without a reset reconnects without a restart"
+actor = "admin"
+kind = "positive"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-nodeagent/src/api_cell.rs::a_stalled_watch_reconnects_without_an_agent_restart"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "interrupted-unreachable-etcd-endpoint"
+category = "interrupted-connections"
+workflow = "Reads survive an unreachable store endpoint"
+actor = "admin"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-store/tests/etcd.rs::reads_survive_an_unreachable_endpoint"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+notes = "Real single-node etcd; CI fails rather than skips without it."
+
+[[row]]
+id = "interrupted-controller-leader-replaced"
+category = "interrupted-connections"
+workflow = "A silent controller leader is replaced only after its lease stands still"
+actor = "admin"
+kind = "positive"
+environment = "unit"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/src/election.rs::a_silent_leader_is_replaced_only_after_the_lease_stands_still"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "interrupted-controller-dies-mid-write"
+category = "interrupted-connections"
+workflow = "A controller that dies between two writes needs no repair"
+actor = "admin"
+kind = "negative"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-controller/tests/cluster.rs::a_controller_that_dies_between_two_writes_needs_no_repair"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "interrupted-guest-dies"
+category = "interrupted-connections"
+workflow = "A guest that dies is brought back without anybody asking"
+actor = "tenant"
+kind = "positive"
+environment = "integration"
+components = ["cloud"]
+test_path = "velstra-cloud-e2e/tests/cell.rs::a_guest_that_dies_is_brought_back_without_anybody_asking"
+evidence = "https://github.com/Velstra/cloud/actions/runs/50109729731"
+last_verified_shas = ["cloud=8c08d9ebbdd593e3d25f772cd7914da0a44a332d"]
+
+[[row]]
+id = "interrupted-fabric-leader-failover"
+category = "interrupted-connections"
+workflow = "Cloud follows the new Fabric controller leader after a Fabric failover"
+actor = "admin"
+kind = "positive"
+environment = "integration"
+components = ["cloud", "fabric"]
+test_path = "velstra-cloud-fabric/tests/leader_failover.rs::cloud_selects_the_new_leader_after_fabric_failover"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Marked #[ignore]: it needs VELSTRA_FABRIC_CONTROLLER_BIN, and no CI job sets it."
+
+[[row]]
+id = "interrupted-control-plane-member-lost"
+category = "interrupted-connections"
+workflow = "Running guests and the API survive the loss of one control-plane machine"
+actor = "admin"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Leader election and store failover are tested in-process only."
+
+[[row]]
+id = "interrupted-compute-node-lost"
+category = "interrupted-connections"
+workflow = "Guests of a compute node that stops are restarted elsewhere or reported, and never run twice"
+actor = "admin"
+kind = "positive"
+environment = "lab"
+components = ["cloud", "fabric"]
+test_path = "none"
+evidence = "not-tested"
+last_verified_shas = []
+notes = "Fencing and recovery are tested in-process only."

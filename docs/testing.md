@@ -3,6 +3,9 @@
 Run commands from the Cloud repository root. Source tests, browser contract
 tests and actual guest-boot tests are separate gates.
 
+Which platform workflows these tests cover, and which are not tested at all,
+is recorded in the [acceptance matrix](acceptance/matrix.md).
+
 ## Model and workspace
 
 The model tests need only Rust:
