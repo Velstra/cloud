@@ -1235,6 +1235,157 @@
           '';
         };
 
+        # Two tenants' segments on one node do not route into each other.
+        #
+        # Every segment on the local datapath is a connected route on one host
+        # with forwarding on, and nothing in the firewall said otherwise: a
+        # guest that set a route to another project's range was forwarded
+        # there. This loads the node agent's own rulesets into a real kernel —
+        # the files are compared byte for byte with what the agent writes, by
+        # `segment_isolation::the_vm_check_loads_what_this_code_writes` — between
+        # two real bridges, with network namespaces as guests, and asserts what
+        # each can and cannot reach. No agent, no control plane and no nested
+        # guests: the question is what the kernel does with these rules.
+        #   nix build .#checks.x86_64-linux.local-isolation -L
+        local-isolation =
+          let
+            fixtures = ./velstra-cloud-nodeagent/tests/fixtures;
+            ip = "${pkgs.iproute2}/bin/ip";
+            python = "${pkgs.python3}/bin/python3";
+            # The node as `localnet` builds it: one bridge per segment, the
+            # gateway on it, each guest's tap enslaved — here a veth whose far
+            # end is a namespace. p1's `front` carries `a` and `a2`; p2's
+            # `back` carries `b`, which also holds a routed public address the
+            # node routes in.
+            setup = pkgs.writeShellScript "local-isolation-setup" ''
+              set -eux
+              echo 1 > /proc/sys/net/ipv4/ip_forward
+              bridge() {
+                ${ip} link add "$1" type bridge stp_state 0
+                ${ip} link set "$1" up
+                ${ip} addr add "$2" dev "$1"
+              }
+              guest() {
+                ${ip} netns add "$1"
+                ${ip} link add "$2" type veth peer name eth0 netns "$1"
+                ${ip} link set "$2" master "$3" up
+                ${ip} -n "$1" link set lo up
+                ${ip} -n "$1" link set eth0 up
+                ${ip} -n "$1" addr add "$4" dev eth0
+                ${ip} -n "$1" route add default via "$5"
+              }
+              bridge vbrfront5ddb 10.1.0.1/24
+              bridge vbrback8a3f 10.2.0.1/24
+              guest a vtporta vbrfront5ddb 10.1.0.10/24 10.1.0.1
+              guest a2 vtporta2 vbrfront5ddb 10.1.0.11/24 10.1.0.1
+              guest b vtportb vbrback8a3f 10.2.0.10/24 10.2.0.1
+              ${ip} -n b addr add 203.0.113.10/32 dev eth0
+              ${ip} route replace 203.0.113.10/32 dev vbrback8a3f
+            '';
+            # Records who the first datagram came from, then exits.
+            listen = pkgs.writeText "listen.py" ''
+              import socket
+              import sys
+
+              port, out = int(sys.argv[1]), sys.argv[2]
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.bind(("0.0.0.0", port))
+              _, peer = s.recvfrom(64)
+              with open(out, "w") as f:
+                  f.write(peer[0])
+            '';
+            send = pkgs.writeText "send.py" ''
+              import socket
+              import sys
+
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.sendto(b"x", (sys.argv[1], int(sys.argv[2])))
+            '';
+          in
+          pkgs.testers.runNixOSTest {
+            name = "velstra-local-isolation";
+            nodes.machine =
+              { pkgs, ... }:
+              {
+                # Nothing of the machine's own between the guests and the
+                # rules under test.
+                networking.firewall.enable = false;
+                environment.systemPackages = [
+                  pkgs.nftables
+                  pkgs.iproute2
+                  pkgs.iputils
+                  pkgs.python3
+                ];
+              };
+            testScript = ''
+              machine.wait_for_unit("multi-user.target")
+              machine.succeed("${setup}")
+              drops = "grep -E 'counter packets [1-9][0-9]* bytes [0-9]+ drop'"
+
+              with subtest("without the separation, one tenant reaches the other: the bug"):
+                  # The NAT table alone, which is all a node had in front of
+                  # the forward hook while no port carried a rule.
+                  machine.succeed("nft -f ${fixtures}/local-isolation-nat.nft")
+                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.2.0.10")
+
+              with subtest("the agent's firewall loads"):
+                  machine.succeed("nft -f ${fixtures}/local-isolation-filter.nft")
+
+              with subtest("a guest cannot reach another segment's private address"):
+                  # `b` admits ICMP from anywhere, so this drop is the
+                  # separation's and not `b`'s own rules'.
+                  machine.fail("ip netns exec a ping -c 2 -W 1 10.2.0.10")
+                  machine.fail("ip netns exec b ping -c 2 -W 1 10.1.0.10")
+                  machine.succeed(
+                      f"nft list chain inet velstra-filter cross-segment | {drops}"
+                  )
+
+              with subtest("its own segment and its own gateway are untouched"):
+                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.11")
+                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.1")
+
+              with subtest("a routed public address on another segment answers"):
+                  machine.succeed("ip netns exec a ping -c 1 -W 2 203.0.113.10")
+
+              with subtest("holding a public address opens no way into another segment"):
+                  machine.fail("ip netns exec b ping -c 2 -W 1 -I 203.0.113.10 10.1.0.10")
+
+              with subtest("the hairpin arrives untranslated, and b's own rules judge it"):
+                  for port in ("5353", "6000"):
+                      machine.succeed(
+                          f"systemd-run --unit=heard-{port} ${ip} netns exec b"
+                          f" ${python} ${listen} {port} /tmp/heard-{port}"
+                      )
+                      machine.wait_until_succeeds(
+                          f"ip netns exec b ss -uln | grep -q ':{port} '", timeout=30
+                      )
+                  # Allowed by b's ingress rules: arrives, from a's own address
+                  # rather than from b's gateway.
+                  machine.wait_until_succeeds(
+                      "ip netns exec a ${python} ${send} 203.0.113.10 5353"
+                      " && test -s /tmp/heard-5353",
+                      timeout=30,
+                  )
+                  heard = machine.succeed("cat /tmp/heard-5353").strip()
+                  assert heard == "10.1.0.10", f"b heard {heard}: the hairpin was translated"
+                  # Not allowed by b's ingress rules: the exception for the
+                  # public address does not step around them.
+                  for _ in range(5):
+                      machine.succeed("ip netns exec a ${python} ${send} 203.0.113.10 6000")
+                  machine.sleep(2)
+                  machine.fail("test -e /tmp/heard-6000")
+                  machine.succeed(f"nft list chain inet velstra-filter vtportb-in | {drops}")
+
+              with subtest("with br_netfilter loaded, as on a machine that also runs Docker"):
+                  # Switched frames now reach the forward hook too, with the
+                  # bridge as both ends; the separation must let them be.
+                  machine.succeed("modprobe br_netfilter")
+                  machine.succeed("sysctl -w net.bridge.bridge-nf-call-iptables=1")
+                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.11")
+                  machine.fail("ip netns exec a ping -c 2 -W 1 10.2.0.10")
+            '';
+          };
+
         # The installer ISO's first-boot wizard, driven prompt by prompt the
         # way an operator answers it, onto a blank disk — then the seed it
         # wrote is read back. The control plane is deliberately unreachable

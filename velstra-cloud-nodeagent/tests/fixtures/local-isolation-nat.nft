@@ -1,0 +1,9 @@
+add table ip velstra-localnet
+delete table ip velstra-localnet
+table ip velstra-localnet {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.1.0.0/24 oifname != "vbr*" masquerade
+    ip saddr 10.2.0.0/24 oifname != "vbr*" masquerade
+  }
+}

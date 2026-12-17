@@ -1,0 +1,30 @@
+add table inet velstra-filter
+delete table inet velstra-filter
+table inet velstra-filter {
+  set routed_public_v4 {
+    type ipv4_addr
+    elements = { 203.0.113.10 }
+  }
+  set routed_public_v6 {
+    type ipv6_addr
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    iifname "vbr*" oifname "vbr*" jump cross-segment
+    ct state established,related counter accept
+    ip daddr 10.2.0.10 jump vtportb-in
+    ip daddr 203.0.113.10 jump vtportb-in
+  }
+  chain cross-segment {
+    iifname "vbrfront5ddb" oifname "vbrfront5ddb" return
+    iifname "vbrback8a3f" oifname "vbrback8a3f" return
+    ct original ip daddr @routed_public_v4 return
+    ct original ip6 daddr @routed_public_v6 return
+    counter drop
+  }
+  chain vtportb-in {
+    meta l4proto { icmp, ipv6-icmp } counter accept
+    udp dport 5353 counter accept
+    counter drop
+  }
+}

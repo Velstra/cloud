@@ -90,6 +90,23 @@ is. A tag makes that revision a real one instead of `dirty`.
 - The OpenAPI document placed `enrollments` under a project; they are the
   cell's, and are served at `/api/v1/enrollments`.
 
+### Security
+
+- **Tenants on one node no longer route into each other.** On a node that is
+  its guests' first hop (`--local-network`), every subnet is a bridge with its
+  gateway on the host and forwarding on, and the firewall's `forward` chain
+  accepted anything no port had a rule about — so a guest that set a route to
+  another project's range was forwarded there, and masqueraded on the way.
+  The node agent now drops every packet routed from one of its bridges to
+  another, ahead of the established-connection accept, so flows that are
+  already open are cut too. The one way across is a routed floating IP held by
+  a guest on the node; that traffic is still judged by the target port's
+  ingress rules, and it is no longer masqueraded to the target segment's
+  gateway. **Upgrade note:** this adds a drop rule on live nodes. Anything that
+  relied on reaching another network's private addresses through the node —
+  across projects or between two networks of one project — stops working on
+  the first pass of the new agent, and needs a routed floating IP instead.
+
 ## [0.1.0] — 2026-09-10
 
 ### Added

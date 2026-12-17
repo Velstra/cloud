@@ -192,17 +192,23 @@ impl Reconciler for NetworkController {
             // wrong.
             //
             // So it is said. `True`, because nothing is outstanding and nothing
-            // is broken — and the message carries the fact that a green tick
-            // would otherwise hide: without a data plane this network separates
-            // no traffic from any other.
+            // is broken — and the message carries what a green tick would
+            // otherwise hide: what a node that is its own first hop does and
+            // does not do for this network. It used to say that nothing
+            // separated its traffic from any other network's, which read as a
+            // missing overlay and was in fact a node routing between every
+            // tenant on it; the node now drops that, and the sentence says
+            // where the separation stops instead.
             return self
                 .say(
                     network,
                     ConditionStatus::True,
                     "NoFabric",
-                    "this cell has no fabric, so there is nothing to mirror this network to — \
-                     and nothing separates its traffic from any other network's. The node \
-                     carries the segment itself; see --local-network.",
+                    "this cell has no fabric, so there is nothing to mirror this network to. \
+                     A node that is its guests' first hop (--local-network) carries the \
+                     segment itself and drops traffic between it and any other network on \
+                     that node, except to a routed floating IP; nothing carries it from one \
+                     node to another.",
                 )
                 .await;
         };
@@ -679,10 +685,25 @@ mod tests {
             .expect("a network with no fabric still says where it stands");
         assert_eq!(said.status, ConditionStatus::True);
         assert_eq!(said.reason, "NoFabric");
-        // And the sentence carries what a green tick would otherwise hide.
+        // And the sentence carries what a green tick would otherwise hide:
+        // where the node's separation stops. Not "nothing separates": a node
+        // that is its own first hop drops traffic between two networks, and
+        // the old sentence read as an admission that it routed it.
         assert!(
-            said.message.contains("separates"),
-            "the message has to say that nothing separates this traffic: {}",
+            said.message
+                .contains("drops traffic between it and any other network"),
+            "the message has to say what the node separates: {}",
+            said.message
+        );
+        assert!(
+            said.message
+                .contains("nothing carries it from one node to another"),
+            "the message has to say where the separation stops: {}",
+            said.message
+        );
+        assert!(
+            !said.message.contains("nothing separates"),
+            "{}",
             said.message
         );
     }

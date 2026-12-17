@@ -112,36 +112,122 @@ pub struct Guarded {
     pub rules: Vec<ResolvedRule>,
 }
 
-/// The whole ruleset, computed from nothing but the ports.
+/// The chain every frame between two of this node's bridges goes through.
+pub const CROSS_SEGMENT: &str = "cross-segment";
+
+/// The routed public addresses a frame between two segments may be for.
+const ROUTED_PUBLIC_V4: &str = "routed_public_v4";
+const ROUTED_PUBLIC_V6: &str = "routed_public_v6";
+
+/// What keeps this node's segments apart from one another.
+///
+/// **Every segment on a node is a connected route on one host with forwarding
+/// on.** A guest that set a route to another segment's range — another
+/// network, another project — was forwarded there, because nothing in this
+/// table said otherwise: the `forward` policy accepts, and the per-port chains
+/// exist only for ports that carry rules. Tenant separation on this datapath
+/// was a matter of nobody trying.
+///
+/// So a frame that enters on one of this node's bridges and leaves on a
+/// different one is dropped — first thing in the `forward` chain, before the
+/// established/related accept, so a flow that was already open is cut as well
+/// rather than living on for as long as it keeps talking.
+///
+/// **One exception: a routed public address.** That address is meant to be
+/// reached from anywhere, a guest on the same node included, so a frame whose
+/// connection was opened *to* such an address passes on to the ordinary
+/// rules — and is judged there by the target port's own ingress chain, like
+/// any other traffic to it. Keyed on the connection's original destination,
+/// not on the packet's, so the answer comes back and the guest holding the
+/// address still cannot use it as a source to open anything towards a private
+/// address on another segment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Isolation {
+    /// The prefix every bridge this node makes starts with — the same prefix
+    /// `localnet` keys all of its removals on.
+    pub prefix: String,
+    /// The bridges this node holds a segment on.
+    pub bridges: Vec<String>,
+    /// The routed public addresses held by guests on this node.
+    pub routed_public: Vec<std::net::IpAddr>,
+}
+
+impl Isolation {
+    /// Any bridge of this node's, as the right-hand side of an
+    /// `iifname`/`oifname` match — `None` when there is nothing to keep apart.
+    ///
+    /// The prefix as a wildcard where there is one that is safe to write. That
+    /// covers a bridge no segment names any more as well: a guest whose port
+    /// the control plane has forgotten is still running on it (see
+    /// `localnet::LocalNet::removals`), and it is not owed a route into
+    /// everybody else. Otherwise the named bridges. **Never a bare `*`**: that
+    /// is every interface on the machine, and the drop would take the uplink
+    /// with it.
+    pub fn any_bridge(&self) -> Option<String> {
+        let safe = !self.prefix.is_empty()
+            && self
+                .prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if safe {
+            return Some(format!("\"{}*\"", self.prefix));
+        }
+        if self.bridges.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = self.bridges.iter().map(|b| format!("\"{b}\"")).collect();
+        Some(format!("{{ {} }}", names.join(", ")))
+    }
+}
+
+/// The whole ruleset, computed from nothing but the ports and the segments.
 ///
 /// Written whole and replaced atomically — `add` then `delete` then the body,
 /// which is the idiom that leaves no window in which a guest is unfiltered.
 /// The same shape [`crate::localnet::LocalNet::ruleset`] uses, for the same
 /// reason: a ruleset assembled by adding and removing individual rules is one
 /// whose state depends on every pass that came before.
-pub fn ruleset(guarded: &[Guarded]) -> String {
+///
+/// The separation between segments ([`Isolation`]) is written whether or not
+/// any port carries a rule: it is not a security group somebody chose, it is
+/// what makes two tenants on one node two tenants.
+pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
     let filtered: Vec<&Guarded> = guarded
         .iter()
         .filter(|g| !g.rules.is_empty() && !g.addresses.is_empty())
         .collect();
+    let any_bridge = isolation.any_bridge();
     let mut out = String::new();
     out.push_str(&format!("add table inet {TABLE}\n"));
     out.push_str(&format!("delete table inet {TABLE}\n"));
     out.push_str(&format!("table inet {TABLE} {{\n"));
+    if any_bridge.is_some() {
+        let (v4, v6): (Vec<std::net::IpAddr>, Vec<std::net::IpAddr>) = isolation
+            .routed_public
+            .iter()
+            .copied()
+            .partition(|a| a.is_ipv4());
+        out.push_str(&address_set(ROUTED_PUBLIC_V4, "ipv4_addr", &v4));
+        out.push_str(&address_set(ROUTED_PUBLIC_V6, "ipv6_addr", &v6));
+    }
     // Priority just below the fabric's would-be place and above nothing else
     // on the machine: `filter` is where a forward decision belongs, and the
     // NAT table this node also writes is on a different hook entirely.
     out.push_str(
         "  chain forward {\n    type filter hook forward priority filter; policy accept;\n",
     );
-    if filtered.is_empty() {
-        out.push_str("  }\n}\n");
-        return out;
+    // First, and before the established/related accept: see [`Isolation`].
+    if let Some(any) = &any_bridge {
+        out.push_str(&format!(
+            "    iifname {any} oifname {any} jump {CROSS_SEGMENT}\n"
+        ));
     }
-    // The answer to something this node already allowed. Before the per-port
-    // chains, because a reply must not have to match an egress rule somebody
-    // did not think to write.
-    out.push_str("    ct state established,related counter accept\n");
+    if !filtered.is_empty() {
+        // The answer to something this node already allowed. Before the
+        // per-port chains, because a reply must not have to match an egress
+        // rule somebody did not think to write.
+        out.push_str("    ct state established,related counter accept\n");
+    }
     for g in &filtered {
         // Ingress is "towards the guest", so the guest is the destination.
         // Egress is the other way. Naming them from the guest's point of view
@@ -169,6 +255,30 @@ pub fn ruleset(guarded: &[Guarded]) -> String {
         }
     }
     out.push_str("  }\n");
+    if any_bridge.is_some() {
+        out.push_str(&format!("  chain {CROSS_SEGMENT} {{\n"));
+        // A frame that stays on its own segment is not this chain's business.
+        // Switched frames never reach the `forward` hook at all — unless
+        // `br_netfilter` is loaded, as it is on a machine that also runs
+        // Docker, and then they arrive here with the bridge as both ends.
+        for bridge in &isolation.bridges {
+            out.push_str(&format!(
+                "    iifname \"{bridge}\" oifname \"{bridge}\" return\n"
+            ));
+        }
+        // A connection opened to a routed public address: on to the ordinary
+        // rules, which judge it by the target port's ingress chain.
+        out.push_str(&format!(
+            "    ct original ip daddr @{ROUTED_PUBLIC_V4} return\n"
+        ));
+        out.push_str(&format!(
+            "    ct original ip6 daddr @{ROUTED_PUBLIC_V6} return\n"
+        ));
+        // Everything else between two segments. Counted, so "why can my guest
+        // not reach that" has a number to look at.
+        out.push_str("    counter drop\n");
+        out.push_str("  }\n");
+    }
     for g in &filtered {
         for direction in [Direction::Ingress, Direction::Egress] {
             if !has_rules(g, direction) {
@@ -188,6 +298,18 @@ pub fn ruleset(guarded: &[Guarded]) -> String {
         }
     }
     out.push_str("}\n");
+    out
+}
+
+/// A named set of addresses, empty or not — a named set may be empty where an
+/// anonymous one may not, which is what lets the chain refer to it always.
+fn address_set(name: &str, kind: &str, addresses: &[std::net::IpAddr]) -> String {
+    let elements: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+    let mut out = format!("  set {name} {{\n    type {kind}\n");
+    if !elements.is_empty() {
+        out.push_str(&format!("    elements = {{ {} }}\n", elements.join(", ")));
+    }
+    out.push_str("  }\n");
     out
 }
 
@@ -488,11 +610,179 @@ mod tests {
         }
     }
 
+    /// The per-port half alone: no segments on the node, so nothing to keep
+    /// apart, and the table reads exactly as it did before there was a
+    /// second half.
+    fn per_port(guarded: &[Guarded]) -> String {
+        ruleset(guarded, &Isolation::default())
+    }
+
+    /// Two segments, as `localnet` describes them: two tenants on one node.
+    fn two_segments(routed_public: &[&str]) -> Isolation {
+        Isolation {
+            prefix: "vbr".into(),
+            bridges: vec!["vbrfront5ddb".into(), "vbrback8a3f".into()],
+            routed_public: routed_public.iter().map(|a| a.parse().unwrap()).collect(),
+        }
+    }
+
+    /// **Two segments on one node do not route into each other.**
+    ///
+    /// Every segment is a connected route on one host with forwarding on, and
+    /// the `forward` chain was a bare `policy accept` unless some port carried
+    /// a rule — so a guest that set a route to another tenant's range was
+    /// forwarded there. With no rules anywhere, the frame between two bridges
+    /// is dropped all the same.
+    #[test]
+    fn two_segments_with_no_rules_anywhere_do_not_route_into_each_other() {
+        let text = ruleset(&[guarded(Vec::new())], &two_segments(&[]));
+        assert!(
+            text.contains("    iifname \"vbr*\" oifname \"vbr*\" jump cross-segment\n"),
+            "nothing sends a frame between two bridges to be judged: {text}"
+        );
+        let chain = text
+            .split("  chain cross-segment {\n")
+            .nth(1)
+            .and_then(|rest| rest.split("  }\n").next())
+            .unwrap_or_else(|| panic!("no cross-segment chain: {text}"));
+        assert!(
+            chain.ends_with("    counter drop\n"),
+            "the chain does not end in a drop: {chain}"
+        );
+        // Each bridge's own traffic is let back out: under `br_netfilter` a
+        // switched frame arrives here with the bridge as both ends.
+        assert!(
+            chain.contains("    iifname \"vbrfront5ddb\" oifname \"vbrfront5ddb\" return\n"),
+            "{chain}"
+        );
+        assert!(
+            chain.contains("    iifname \"vbrback8a3f\" oifname \"vbrback8a3f\" return\n"),
+            "{chain}"
+        );
+        // Still no per-port chain for a port with no rules.
+        assert!(!text.contains("vt0web1a2b"), "{text}");
+    }
+
+    /// **An open flow between two segments is cut too.** The jump comes
+    /// before the established/related accept, or a connection opened before
+    /// the drop existed would live on for as long as it kept talking.
+    #[test]
+    fn the_separation_comes_before_the_established_accept() {
+        let text = ruleset(
+            &[guarded(vec![rule(
+                Direction::Ingress,
+                Protocol::Tcp,
+                Some((443, 443)),
+                "0.0.0.0/0",
+            )])],
+            &two_segments(&[]),
+        );
+        let jump = text
+            .find("jump cross-segment")
+            .unwrap_or_else(|| panic!("{text}"));
+        let established = text
+            .find("ct state established,related")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(jump < established, "{text}");
+        // And it is the first rule of the chain: nothing ahead of it accepts.
+        assert!(
+            text.contains(
+                "policy accept;\n    iifname \"vbr*\" oifname \"vbr*\" jump cross-segment\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// **A routed public address is reachable from the guest next door —
+    /// through its own ingress rules — and nothing else across segments is.**
+    ///
+    /// The exception is keyed on where the connection was opened *to*, so
+    /// both halves of a conversation with the public address pass, and the
+    /// guest holding it cannot use it as a source to reach a private address
+    /// on another segment.
+    #[test]
+    fn a_routed_public_address_is_the_one_way_across() {
+        let text = ruleset(
+            &[guarded(Vec::new())],
+            &two_segments(&["203.0.113.10", "2001:db8::10"]),
+        );
+        assert!(
+            text.contains(
+                "  set routed_public_v4 {\n    type ipv4_addr\n    elements = { 203.0.113.10 }\n  }\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  set routed_public_v6 {\n    type ipv6_addr\n    elements = { 2001:db8::10 }\n  }\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("    ct original ip daddr @routed_public_v4 return\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    ct original ip6 daddr @routed_public_v6 return\n"),
+            "{text}"
+        );
+        // Never on the packet's own source: that would let the holder of a
+        // public address open anything it liked towards another segment.
+        assert!(!text.contains("saddr @routed_public"), "{text}");
+    }
+
+    /// No routed address on the node still writes both sets, empty: the chain
+    /// refers to them either way, and an anonymous set may not be empty.
+    #[test]
+    fn with_no_routed_address_the_sets_are_there_and_empty() {
+        let text = ruleset(&[], &two_segments(&[]));
+        assert!(
+            text.contains("  set routed_public_v4 {\n    type ipv4_addr\n  }\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  set routed_public_v6 {\n    type ipv6_addr\n  }\n"),
+            "{text}"
+        );
+    }
+
+    /// The wildcard is only ever the prefix. An empty prefix would be `"*"` —
+    /// every interface on the machine, uplink included — so the named bridges
+    /// stand in for it; and with neither there is nothing to separate.
+    #[test]
+    fn the_separation_never_matches_every_interface() {
+        let named = Isolation {
+            prefix: String::new(),
+            bridges: vec!["vbra".into(), "vbrb".into()],
+            routed_public: Vec::new(),
+        };
+        assert_eq!(
+            named.any_bridge().as_deref(),
+            Some("{ \"vbra\", \"vbrb\" }")
+        );
+        let text = ruleset(&[], &named);
+        assert!(
+            text.contains("iifname { \"vbra\", \"vbrb\" } oifname { \"vbra\", \"vbrb\" } jump"),
+            "{text}"
+        );
+        assert!(!text.contains("\"*\""), "{text}");
+        // A prefix nft would read as something else is not written as a
+        // wildcard either.
+        let odd = Isolation {
+            prefix: "v\"br".into(),
+            ..named.clone()
+        };
+        assert_eq!(odd.any_bridge(), named.any_bridge());
+        let none = Isolation::default();
+        assert_eq!(none.any_bridge(), None);
+        assert!(!per_port(&[]).contains("cross-segment"));
+    }
+
     /// A port with no rules is not filtered — which is what it was before this
     /// existed, and what a cell with no security groups expects.
     #[test]
     fn a_port_with_no_rules_is_left_alone() {
-        let text = ruleset(&[guarded(Vec::new())]);
+        let text = per_port(&[guarded(Vec::new())]);
         assert!(!text.contains("vt0web1a2b"), "{text}");
         assert!(text.contains("policy accept"), "{text}");
         let bridged = ruleset_bridge(&[guarded(Vec::new())]);
@@ -562,7 +852,7 @@ mod tests {
     /// and adding a rule would silently widen a port.
     #[test]
     fn one_rule_makes_everything_else_a_drop() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Tcp,
             Some((443, 443)),
@@ -576,7 +866,7 @@ mod tests {
     /// second rule. Everybody's first firewall breaks on this.
     #[test]
     fn the_answer_to_an_allowed_request_is_not_a_second_rule() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Egress,
             Protocol::Tcp,
             Some((443, 443)),
@@ -594,7 +884,7 @@ mod tests {
     #[test]
     fn the_directions_are_named_from_the_guests_point_of_view() {
         // A rule each way, so both chains exist and both jumps can be read.
-        let text = ruleset(&[guarded(vec![
+        let text = per_port(&[guarded(vec![
             rule(
                 Direction::Ingress,
                 Protocol::Tcp,
@@ -629,7 +919,7 @@ mod tests {
     /// package, or finish its own cloud-init.
     #[test]
     fn a_port_with_only_ingress_rules_still_reaches_the_world() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Tcp,
             Some((443, 443)),
@@ -653,7 +943,7 @@ mod tests {
     /// for what it names, and left open inbound.
     #[test]
     fn a_port_with_only_egress_rules_is_not_closed_inbound() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Egress,
             Protocol::Udp,
             Some((53, 53)),
@@ -673,13 +963,13 @@ mod tests {
     /// both-directions reading was protecting.
     #[test]
     fn adding_an_egress_rule_narrows_egress_rather_than_widening_it() {
-        let open = ruleset(&[guarded(vec![rule(
+        let open = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Tcp,
             Some((443, 443)),
             "0.0.0.0/0",
         )])]);
-        let narrowed = ruleset(&[guarded(vec![
+        let narrowed = per_port(&[guarded(vec![
             rule(
                 Direction::Ingress,
                 Protocol::Tcp,
@@ -703,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_v6_remote_is_matched_in_the_v6_family() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Tcp,
             Some((443, 443)),
@@ -717,7 +1007,7 @@ mod tests {
     /// nobody wrote.
     #[test]
     fn anywhere_matches_both_families() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Tcp,
             Some((80, 80)),
@@ -729,7 +1019,7 @@ mod tests {
 
     #[test]
     fn a_range_is_a_range() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Udp,
             Some((30_000, 30_010)),
@@ -742,7 +1032,7 @@ mod tests {
     fn icmp_is_named_per_family() {
         // A real prefix settles the family: `10.0.0.0/8` can only be v4.
         // "Anywhere" does not, and has its own test.
-        let v4 = ruleset(&[guarded(vec![rule(
+        let v4 = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Icmp,
             None,
@@ -750,7 +1040,7 @@ mod tests {
         )])]);
         assert!(v4.contains("meta l4proto icmp"), "{v4}");
         assert!(!v4.contains("ipv6-icmp"), "{v4}");
-        let v6 = ruleset(&[guarded(vec![rule(
+        let v6 = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Icmp,
             None,
@@ -769,7 +1059,7 @@ mod tests {
     /// traceroute and any Packet Too Big for a flow conntrack does not hold.
     #[test]
     fn an_icmp_rule_from_anywhere_reaches_a_guest_on_either_family() {
-        let text = ruleset(&[guarded(vec![rule(
+        let text = per_port(&[guarded(vec![rule(
             Direction::Ingress,
             Protocol::Icmp,
             None,
@@ -809,7 +1099,7 @@ mod tests {
                 )],
             },
         ];
-        assert_eq!(ruleset(&ports), ruleset(&ports));
+        assert_eq!(per_port(&ports), per_port(&ports));
     }
 
     #[test]
