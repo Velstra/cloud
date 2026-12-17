@@ -51,7 +51,17 @@
 //! `"replay": true`, and resolves anything it had seen firing as a standby that
 //! is gone by then. A process that stops leading drops its retry queue and its
 //! record of what it announced; whoever leads next starts from the truth, not
-//! from a queue that may by then be stale.
+//! from a queue that may by then be stale. A lease lost and won back between
+//! two passes counts as a change of leader too: the caller says so with
+//! [`Notifier::leadership_changed`], because the flag reads `true` both times.
+//!
+//! What a new leader cannot do is resolve an alert that cleared before it
+//! first looked. A standby has seen everything its predecessor could have
+//! announced and resolves what has gone since; a controller that *starts* as
+//! the leader — the only one, restarted — has seen nothing, so an alert that
+//! cleared while it was down stays open at the receiver until it fires and
+//! resolves again. Give such alerts a timeout at the receiver, or run a
+//! standby.
 //!
 //! So delivery is **at least once**: a receiver sees one repeated `firing` for
 //! each alert still active across a change of leader or a restart. Every
@@ -70,13 +80,17 @@
 //!   ([`RULES`]) that is also what the gauge iterates. It is on the webhook
 //!   body and in the mail subject, because that is what a receiver routes on.
 //! - **Whether it arrives.** A delivery a target refuses is kept and tried
-//!   again on the next pass, bounded. Before that it was dropped: the firing
-//!   set is updated before delivery is attempted, so nothing would ever
-//!   mention it again.
+//!   again, by that target alone, with a growing pause, in order, and
+//!   bounded. Before that it was dropped: the firing set is updated before
+//!   delivery is attempted, so nothing would ever mention it again.
+//! - **Whether anything else waits for it.** Nothing does. The pass hands
+//!   transitions over and moves on; each target, and the heartbeat, has a
+//!   worker of its own — see `dispatch.rs`.
 //! - **Whether the silence means anything.** Every rule here fires only when
 //!   something is wrong, so a controller that is down produces exactly the
-//!   stream a healthy cell does. A periodic `heartbeat` to the webhook is what
-//!   lets an external watcher tell those apart — alert on its absence.
+//!   stream a healthy cell does. A `heartbeat` to the webhook once a minute,
+//!   from the leader, on a timer no queue can hold up, is what lets an
+//!   external watcher tell those apart — alert on its absence.
 //!
 //! And one thing that stops a rule firing at all: a node inside a maintenance
 //! window somebody declared is not reported silent. Being paged for work you
@@ -94,6 +108,11 @@ use velstra_cloud_model::{
 };
 
 use crate::{Metrics, drift::Divergent};
+
+mod dispatch;
+
+pub use dispatch::Timing;
+use dispatch::{Dispatcher, Pending, State};
 
 /// Where an alert goes. Empty means nobody is told, and the gauge still moves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -591,17 +610,6 @@ fn is_out_for_maintenance(
 /// What is wrong with what: an alert's identity, without its sentence.
 type AlertKey = (&'static str, String);
 
-/// One transition on its way to the targets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Pending {
-    /// `firing` or `resolved`.
-    kind: &'static str,
-    alert: Alert,
-    /// Sent because this process became the leader, not because the alert
-    /// changed: an earlier leader may already have said the same.
-    replay: bool,
-}
-
 /// Keeps what is firing, delivers the difference.
 pub struct Notifier {
     config: Config,
@@ -617,46 +625,22 @@ pub struct Notifier {
     /// Whether the previous pass delivered, so a pass can tell that this
     /// process has just become the leader, or has just stopped being it.
     was_leading: bool,
-    /// Transitions a target would not take, kept to try again while this
-    /// process leads.
-    ///
-    /// Without this a transition lost to a 500 or a dropped connection was
-    /// lost for good: the announced set is updated when delivery is attempted,
-    /// so the next pass sees no transition and says nothing. An alert that
-    /// silently did not arrive is worse than no alerting, because the silence
-    /// reads as "nothing is wrong".
-    undelivered: Vec<Pending>,
-    /// When the last dead-man beat went out.
-    last_beat: Timestamp,
-    client: reqwest::Client,
+    /// Bumped on every change of leadership. Every transition carries the term
+    /// it was produced in, and delivery drops what an older term left behind.
+    term: u64,
+    timing: Timing,
+    /// The delivery workers, started on the first pass that delivers.
+    dispatcher: Option<Dispatcher>,
 }
 
 pub const FIRING: &str = "alerts_firing";
 pub const DELIVERIES: &str = "alert_deliveries_total";
-/// How many transitions are waiting for a target that would not take them.
+/// How many transitions are waiting for a target that has not taken them,
+/// labelled by `target`.
 pub const WAITING: &str = "alerts_undelivered";
-
-/// How many undelivered transitions are kept before the oldest are dropped.
-///
-/// A cell has a few dozen objects that can be wrong at once; this is room for
-/// several passes' worth of everything being wrong at the same time as the
-/// webhook being down, which is the case worth surviving.
-const MOST_UNDELIVERED: usize = 512;
-
-/// How often the dead-man beat goes out, at most. The pass itself is slower
-/// than this by default, so in practice it is one beat per pass.
-const BEAT_EVERY: Duration = Duration::from_secs(60);
-
-/// How long a target gets. Short, because a pass that waits on an unreachable
-/// endpoint is a pass that notices nothing else.
-const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Notifier {
     pub fn new(config: Config, cell: &str, metrics: Metrics) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(DELIVERY_TIMEOUT)
-            .build()
-            .unwrap_or_default();
         Self {
             config,
             cell: cell.to_string(),
@@ -664,29 +648,50 @@ impl Notifier {
             firing: BTreeMap::new(),
             announced: BTreeMap::new(),
             was_leading: false,
-            undelivered: Vec::new(),
-            last_beat: Timestamp(0),
-            client,
+            term: 0,
+            timing: Timing::default(),
+            dispatcher: None,
         }
+    }
+
+    /// The same, with other delivery timing. For tests that cannot wait ten
+    /// seconds for a timeout.
+    pub fn with_timing(self, timing: Timing) -> Self {
+        Self { timing, ..self }
     }
 
     pub fn rules(&self) -> &Rules {
         &self.config.rules
     }
 
-    /// How many transitions are waiting for a target that would not take them.
-    pub fn waiting(&self) -> usize {
-        self.undelivered.len()
+    /// Forget that this process was leading, whatever the next pass says.
+    ///
+    /// For a caller that saw leadership change between two passes. A process
+    /// that lost the lease and won it back before the next pass reads `true`
+    /// both times, and without this it would neither drop what it had queued
+    /// as the old leader nor re-announce what is firing as the new one.
+    pub fn leadership_changed(&mut self) {
+        if self.was_leading {
+            info!("leadership changed since the last alert pass; starting a new term");
+        }
+        self.was_leading = false;
+        self.announced.clear();
+        self.term += 1;
+        self.publish(false);
     }
 
-    /// Take this pass's alerts, publish the gauge, and — when `deliver` — tell
-    /// the targets what changed. Returns what changed in what is firing
+    /// Take this pass's alerts, publish the gauge, and — when `deliver` — hand
+    /// what changed to delivery. Returns what changed in what is firing
     /// either way, so a test can assert on transitions without a target.
     ///
     /// `deliver` is whether this process leads. What is *delivered* is the
     /// difference from what this process has announced, which is not always
     /// what changed: on the first pass as leader every active alert is
     /// announced again — see the module note.
+    ///
+    /// Never waits for a target. Delivery runs beside the pass, so a target
+    /// that hangs delays neither the next pass nor anything else that runs on
+    /// it — see the module note on getting there.
     pub async fn observe(&mut self, current: Vec<Alert>, deliver: bool) -> Transitions {
         // Compared by *what is wrong with what*, not by the sentence. Several
         // rules put the elapsed time in their message — "has been NotReady for
@@ -711,17 +716,13 @@ impl Notifier {
             );
         }
 
-        if !deliver && self.was_leading {
-            // Stood down. Whoever leads next announces what is still true when
-            // it takes over; this queue could only repeat that, or — if this
-            // process leads again later — say something stale.
-            if !self.undelivered.is_empty() {
-                info!(
-                    dropped = self.undelivered.len(),
-                    "no longer the leader; leaving undelivered alerts to the next one"
-                );
-            }
-            self.undelivered.clear();
+        if deliver != self.was_leading {
+            // A new term either way. Stood down: whoever leads next announces
+            // what is still true when it takes over, and anything this process
+            // still had queued could only repeat that — or, were it to lead
+            // again later, say something stale. Took over: nothing from an
+            // earlier term of this process belongs in the new one.
+            self.term += 1;
             self.announced.clear();
         }
 
@@ -742,181 +743,64 @@ impl Notifier {
                     missing_from(&self.announced, &self.firing),
                 )
             };
-            // What an earlier pass could not get out, first: an alert is worth
-            // less the later it arrives, and the oldest one waiting is the one
-            // that has already lost the most.
-            let waiting = std::mem::take(&mut self.undelivered);
-            for pending in waiting {
-                self.attempt(pending).await;
-            }
+            self.publish(true);
+            let term = self.term;
+            let dispatcher = self.dispatcher();
             for alert in to_fire {
                 warn!(rule = alert.rule, severity = alert.severity().as_str(), subject = %alert.subject, replay, "{}", alert.message);
-                self.attempt(Pending {
+                dispatcher.send(&Pending {
                     kind: "firing",
                     alert,
                     replay,
-                })
-                .await;
+                    term,
+                });
             }
             for alert in to_resolve {
                 info!(rule = alert.rule, subject = %alert.subject, replay, "resolved: {}", alert.message);
-                self.attempt(Pending {
+                dispatcher.send(&Pending {
                     kind: "resolved",
                     alert,
                     replay,
-                })
-                .await;
+                    term,
+                });
             }
-            // Announced means handed to delivery: what a target refused is in
-            // the queue, and must not be announced a second time as new.
+            // Announced means handed to delivery: what a target refuses is in
+            // its queue, and must not be announced a second time as new.
             self.announced = self.firing.clone();
-            self.beat(Timestamp::now()).await;
+        } else {
+            self.publish(false);
         }
         self.was_leading = deliver;
-        // mem::take above drains the queue before retrying it. Successful
-        // attempts do not requeue anything, so publish the final state even
-        // when every retry succeeds and no failure path updates the gauge.
-        self.metrics
-            .set(WAITING, &[], self.undelivered.len() as f64);
         Transitions { fired, resolved }
     }
 
-    /// Deliver, and keep it if nobody took it.
-    ///
-    /// Bounded: a webhook that has been down for a day must not turn this into
-    /// a queue that eats the process. Past the bound the oldest are dropped
-    /// with a line saying so, because a controller that ran out of memory
-    /// holding alerts would be the outage.
-    async fn attempt(&mut self, pending: Pending) {
-        if self.deliver(&pending).await {
-            return;
-        }
-        self.undelivered.push(pending);
-        if self.undelivered.len() > MOST_UNDELIVERED {
-            let dropped = self.undelivered.len() - MOST_UNDELIVERED;
-            self.undelivered.drain(..dropped);
-            warn!(
-                dropped,
-                "the alert targets have been unreachable long enough that older messages are \
-                 being dropped"
-            );
-        }
-        self.metrics
-            .set(WAITING, &[], self.undelivered.len() as f64);
+    /// The delivery workers, started the first time they are needed.
+    fn dispatcher(&mut self) -> &Dispatcher {
+        let state = self.state(true);
+        self.dispatcher.get_or_insert_with(|| {
+            Dispatcher::start(
+                &self.config.targets,
+                &self.cell,
+                &self.metrics,
+                self.timing,
+                state,
+            )
+        })
     }
 
-    /// Say, periodically, that this is still running.
-    ///
-    /// Every rule here fires only when something is wrong, which means a
-    /// controller that is down, or has lost the election, or whose store reads
-    /// are failing, produces exactly the same stream as a healthy cell: none.
-    /// Nothing outside can tell those apart, and "the pager has been quiet"
-    /// stops being evidence of anything. A beat is what makes the quiet mean
-    /// something — an external watcher alerts when it stops.
-    ///
-    /// The webhook only. A heartbeat in somebody's inbox every five minutes is
-    /// a heartbeat somebody makes a mail rule for.
-    async fn beat(&mut self, now: Timestamp) {
-        if now.0.saturating_sub(self.last_beat.0) < BEAT_EVERY.as_millis() as u64 {
-            return;
+    fn state(&self, leading: bool) -> State {
+        State {
+            leading,
+            firing: self.firing.len(),
+            term: self.term,
         }
-        let Some(url) = self.config.targets.webhook.clone() else {
-            return;
-        };
-        self.last_beat = now;
-        let body = serde_json::json!({
-            "kind": "heartbeat",
-            "rule": "watchdog",
-            "severity": Severity::Warning.as_str(),
-            "subject": self.cell,
-            "message": "the alerting controller is running and is the leader; \
-                        alert on the absence of this",
-            "cell": self.cell,
-            "firing": self.firing.len(),
-            "at": now.0,
-        });
-        let sent = self
-            .client
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await;
-        let outcome = match sent {
-            Ok(r) if r.status().is_success() => "ok",
-            Ok(_) => "refused",
-            Err(_) => "unreachable",
-        };
-        self.metrics
-            .count(DELIVERIES, &[("target", "heartbeat"), ("outcome", outcome)]);
     }
 
-    /// One attempt at every target. `false` when any of them would not take it,
-    /// which is what puts it in the retry queue.
-    async fn deliver(&self, pending: &Pending) -> bool {
-        let Pending {
-            kind,
-            alert,
-            replay,
-        } = pending;
-        let mut delivered = true;
-        let targets = &self.config.targets;
-        if let Some(url) = &targets.webhook {
-            let body = serde_json::json!({
-                "kind": kind,
-                "rule": alert.rule,
-                // The one field an on-call rota routes on. Without it every
-                // alert arrived looking the same, and a receiver could only
-                // tell a stopped machine from a pool at 80 % by keeping its
-                // own copy of this table.
-                "severity": alert.severity().as_str(),
-                "subject": alert.subject,
-                "message": alert.message,
-                "cell": self.cell,
-                "at": Timestamp::now().0,
-                // The same for every message about the same problem, so a
-                // receiver can deduplicate: delivery is at least once, and a
-                // change of leader repeats what is still firing.
-                "fingerprint": fingerprint(&self.cell, alert),
-                // Sent because this process became the leader, not because
-                // the alert changed.
-                "replay": replay,
-            });
-            let sent = self
-                .client
-                .post(url)
-                .header("content-type", "application/json")
-                .body(body.to_string())
-                .send()
-                .await;
-            let outcome = match sent {
-                Ok(r) if r.status().is_success() => "ok",
-                Ok(r) => {
-                    warn!(status = %r.status(), "the alert webhook refused the message");
-                    "refused"
-                }
-                Err(e) => {
-                    warn!(error = %e, "the alert webhook could not be reached");
-                    "unreachable"
-                }
-            };
-            delivered &= outcome == "ok";
-            self.metrics
-                .count(DELIVERIES, &[("target", "webhook"), ("outcome", outcome)]);
+    /// Tell delivery where this process stands, if delivery has started.
+    fn publish(&self, leading: bool) {
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.publish(self.state(leading));
         }
-        if !targets.mail_to.is_empty() {
-            let outcome = match send_mail(targets, &self.cell, kind, alert, *replay).await {
-                Ok(()) => "ok",
-                Err(e) => {
-                    warn!(error = %e, "the alert mail could not be handed to sendmail");
-                    "failed"
-                }
-            };
-            delivered &= outcome == "ok";
-            self.metrics
-                .count(DELIVERIES, &[("target", "mail"), ("outcome", outcome)]);
-        }
-        delivered
     }
 }
 
@@ -935,8 +819,8 @@ pub fn fingerprint(cell: &str, alert: &Alert) -> String {
 pub fn mail_body(targets: &Targets, cell: &str, kind: &str, alert: &Alert, replay: bool) -> String {
     // A person reading a repeat should know it is one, and why.
     let repeat = if replay {
-        "\r\n\r\nRepeated because another controller has become the leader; \
-         an earlier message may already have said this."
+        "\r\n\r\nRepeated because this controller has just become the leader or \
+         restarted; an earlier message may already have said this."
     } else {
         ""
     };
@@ -952,21 +836,6 @@ pub fn mail_body(targets: &Targets, cell: &str, kind: &str, alert: &Alert, repla
         alert.subject,
         alert.message
     )
-}
-
-async fn send_mail(
-    targets: &Targets,
-    cell: &str,
-    kind: &str,
-    alert: &Alert,
-    replay: bool,
-) -> Result<(), String> {
-    run_sendmail(
-        &targets.sendmail,
-        mail_body(targets, cell, kind, alert, replay),
-        DELIVERY_TIMEOUT,
-    )
-    .await
 }
 
 /// What is in `these` and not in `those`, in key order.
@@ -1362,72 +1231,127 @@ mod tests {
         assert!(alerts[0].message.contains("120 s"));
     }
 
+    /// Delivery timing for tests: quick retries, an attempt long enough that a
+    /// loaded runner does not time out a healthy loopback target, and no
+    /// heartbeat after the first unless a test asks for one.
+    fn quick() -> Timing {
+        Timing {
+            attempt: Duration::from_secs(2),
+            backoff: Duration::from_millis(20),
+            most_backoff: Duration::from_millis(200),
+            beat_every: Duration::from_secs(3600),
+        }
+    }
+
+    /// Long enough for several retries at [`quick`] timing, so "nothing more
+    /// arrived" means something.
+    const SETTLE: Duration = Duration::from_millis(500);
+
+    /// Wait for `check` to hold, for at most `within`. Delivery runs beside
+    /// the pass, so a test asks *when* something happened, not whether it had
+    /// by the time the pass returned.
+    async fn eventually(what: &str, within: Duration, check: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !check() {
+            assert!(started.elapsed() < within, "{what}: not within {within:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    const WITHIN: Duration = Duration::from_secs(10);
+
+    fn waiting(metrics: &Metrics, target: &str) -> f64 {
+        metrics.get(WAITING, &[("target", target)]).unwrap_or(0.0)
+    }
+
+    fn deliveries(metrics: &Metrics, target: &str, outcome: &str) -> f64 {
+        metrics
+            .get(DELIVERIES, &[("target", target), ("outcome", outcome)])
+            .unwrap_or(0.0)
+    }
+
+    /// What a [`mail_fixture`] that appends to `<program>.out` has been sent.
+    fn mailed(program: &std::path::Path) -> String {
+        std::fs::read_to_string(program.with_extension("out")).unwrap_or_default()
+    }
+
     /// A transition a target would not take is kept and tried again. Without
     /// this it was lost for good: the firing set is updated before delivery is
     /// attempted, so the next pass sees no transition and says nothing, and
     /// the silence reads as "nothing is wrong".
     #[tokio::test]
     async fn a_refused_delivery_is_kept_and_tried_again() {
+        let receiver = Receiver::start().await;
         let metrics = Metrics::new();
-        // Nothing is listening there, so the connection is refused at once.
-        let mut n = Notifier::new(
-            Config {
-                targets: Targets {
-                    webhook: Some("http://127.0.0.1:1/alerts".into()),
-                    ..Default::default()
-                },
-                rules: Rules::default(),
-            },
-            "cell-1",
-            metrics.clone(),
+        let mut n = notifier_for(&receiver, &metrics);
+        let a = stuck("projects/p1/instances/i1");
+
+        receiver.accept(false);
+        n.observe(vec![a.clone()], true).await;
+        eventually("the refused delivery is tried again", WITHIN, || {
+            deliveries(&metrics, "webhook", "refused") >= 3.0
+        })
+        .await;
+        assert_eq!(
+            waiting(&metrics, "webhook"),
+            1.0,
+            "a delivery nobody took was forgotten"
         );
-        let a = Alert {
-            rule: "stuck",
-            subject: "projects/p1/instances/i1".into(),
-            message: "m".into(),
-        };
-        n.observe(vec![a.clone()], true).await;
-        assert_eq!(n.waiting(), 1, "a delivery nobody took was forgotten");
-        assert_eq!(metrics.get(WAITING, &[]), Some(1.0));
 
-        // The next pass tries it again — and, still failing, keeps it. What it
-        // must not do is drop it or double it.
+        // Passes while it waits neither drop it nor double it.
         n.observe(vec![a.clone()], true).await;
-        assert_eq!(n.waiting(), 1);
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(waiting(&metrics, "webhook"), 1.0);
 
-        // Recover through a real stdin-consuming target. cat -t accepts the
-        // same switch, consumes the complete message and exits successfully.
-        n.config.targets.webhook = None;
-        n.config.targets.mail_to = vec!["alerts@example.invalid".into()];
-        n.config.targets.sendmail = "cat".into();
-        n.observe(vec![a], true).await;
-        assert_eq!(n.waiting(), 0);
-        assert_eq!(metrics.get(WAITING, &[]), Some(0.0));
+        // Once the target takes it, it arrives, once.
+        receiver.accept(true);
+        eventually("the kept delivery arrives", WITHIN, || {
+            receiver.alerts().len() == 1
+        })
+        .await;
+        eventually("the queue empties", WITHIN, || {
+            waiting(&metrics, "webhook") == 0.0
+        })
+        .await;
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(receiver.alerts().len(), 1, "a kept delivery was doubled");
 
         // Refused again, this time the resolution, and then this process stops
         // leading. The queue goes with the leadership: whoever leads next
         // announces what is true when it takes over, and this queue could only
         // repeat that — or, were this process to lead again later, say
         // something stale.
-        n.config.targets.webhook = Some("http://127.0.0.1:1/alerts".into());
-        n.config.targets.mail_to.clear();
+        receiver.accept(false);
         n.observe(vec![], true).await;
-        assert_eq!(n.waiting(), 1);
+        eventually("the resolution waits", WITHIN, || {
+            waiting(&metrics, "webhook") == 1.0
+        })
+        .await;
         n.observe(vec![], false).await;
+        eventually(
+            "a process that no longer leads kept a delivery queue",
+            WITHIN,
+            || waiting(&metrics, "webhook") == 0.0,
+        )
+        .await;
+        receiver.accept(true);
+        tokio::time::sleep(SETTLE).await;
         assert_eq!(
-            n.waiting(),
-            0,
-            "a process that no longer leads kept a delivery queue"
+            receiver.alerts().len(),
+            1,
+            "a process that stopped leading still delivered"
         );
-        assert_eq!(metrics.get(WAITING, &[]), Some(0.0));
     }
 
-    /// A webhook receiver on a loopback port that keeps every alert it takes.
-    /// It refuses with a 503 while `accept` is false, and keeps nothing then.
+    /// A webhook receiver on a loopback port that keeps every message it takes.
+    /// It refuses with a 503 while `accept` is false and keeps nothing then,
+    /// and while `hang` is true it never answers an alert — heartbeats still
+    /// go through.
     struct Receiver {
         url: String,
         taken: Arc<Mutex<Vec<serde_json::Value>>>,
         accept: Arc<AtomicBool>,
+        hang: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -1435,20 +1359,26 @@ mod tests {
         async fn start() -> Self {
             let taken = Arc::new(Mutex::new(Vec::new()));
             let accept = Arc::new(AtomicBool::new(true));
+            let hang = Arc::new(AtomicBool::new(false));
             let app = axum::Router::new().route(
                 "/alerts",
                 axum::routing::post({
                     let taken = taken.clone();
                     let accept = accept.clone();
+                    let hang = hang.clone();
                     move |body: String| {
                         let taken = taken.clone();
                         let accept = accept.clone();
+                        let hang = hang.clone();
                         async move {
                             if !accept.load(Ordering::SeqCst) {
                                 return axum::http::StatusCode::SERVICE_UNAVAILABLE;
                             }
                             let body: serde_json::Value =
                                 serde_json::from_str(&body).expect("the webhook body is JSON");
+                            if hang.load(Ordering::SeqCst) && body["kind"] != "heartbeat" {
+                                std::future::pending::<()>().await;
+                            }
                             taken.lock().unwrap().push(body);
                             axum::http::StatusCode::OK
                         }
@@ -1464,12 +1394,17 @@ mod tests {
                 url,
                 taken,
                 accept,
+                hang,
                 server,
             }
         }
 
         fn accept(&self, accept: bool) {
             self.accept.store(accept, Ordering::SeqCst);
+        }
+
+        fn hang(&self, hang: bool) {
+            self.hang.store(hang, Ordering::SeqCst);
         }
 
         /// Every `firing` and `resolved` taken so far, without the heartbeats.
@@ -1481,6 +1416,15 @@ mod tests {
                 .filter(|body| body["kind"] != "heartbeat")
                 .cloned()
                 .collect()
+        }
+
+        fn heartbeats(&self) -> usize {
+            self.taken
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|body| body["kind"] == "heartbeat")
+                .count()
         }
     }
 
@@ -1502,6 +1446,7 @@ mod tests {
             "cell-1",
             metrics.clone(),
         )
+        .with_timing(quick())
     }
 
     fn stuck(subject: &str) -> Alert {
@@ -1526,9 +1471,14 @@ mod tests {
         let x = stuck("projects/p1/instances/i1");
 
         n.observe(vec![x.clone()], false).await;
+        tokio::time::sleep(SETTLE).await;
         assert!(receiver.alerts().is_empty(), "a standby delivered");
 
         n.observe(vec![x.clone()], true).await;
+        eventually("the new leader announces the active alert", WITHIN, || {
+            !receiver.alerts().is_empty()
+        })
+        .await;
         let taken = receiver.alerts();
         assert_eq!(
             taken.len(),
@@ -1542,12 +1492,16 @@ mod tests {
 
         // Once announced, it is not announced again while it stands.
         n.observe(vec![x.clone()], true).await;
+        tokio::time::sleep(SETTLE).await;
         assert_eq!(receiver.alerts().len(), 1, "a standing alert was repeated");
 
         // And when it goes, it resolves once, as an ordinary transition.
         n.observe(vec![], true).await;
+        eventually("the resolution arrives", WITHIN, || {
+            receiver.alerts().len() == 2
+        })
+        .await;
         let taken = receiver.alerts();
-        assert_eq!(taken.len(), 2);
         assert_eq!(taken[1]["kind"], "resolved");
         assert_eq!(taken[1]["replay"], false);
         assert_eq!(taken[1]["fingerprint"], taken[0]["fingerprint"]);
@@ -1569,13 +1523,23 @@ mod tests {
         receiver.accept(false);
         a.observe(vec![x.clone()], true).await;
         b.observe(vec![x.clone()], false).await;
-        assert_eq!(a.waiting(), 1);
+        eventually("the old leader keeps the refused alert", WITHIN, || {
+            waiting(&metrics_a, "webhook") == 1.0
+        })
+        .await;
 
-        // Failover, while the condition persists and the receiver recovers.
-        receiver.accept(true);
+        // Failover while the condition persists; then the receiver recovers.
         a.observe(vec![x.clone()], false).await;
-        assert_eq!(a.waiting(), 0, "the old leader kept its queue");
+        eventually("the old leader drops its queue", WITHIN, || {
+            waiting(&metrics_a, "webhook") == 0.0
+        })
+        .await;
+        receiver.accept(true);
         b.observe(vec![x.clone()], true).await;
+        eventually("the new leader announces it", WITHIN, || {
+            !receiver.alerts().is_empty()
+        })
+        .await;
         let taken = receiver.alerts();
         assert_eq!(taken.len(), 1, "{taken:?}");
         assert_eq!(taken[0]["kind"], "firing");
@@ -1584,12 +1548,18 @@ mod tests {
         // Further passes on both sides add nothing.
         a.observe(vec![x.clone()], false).await;
         b.observe(vec![x.clone()], true).await;
+        tokio::time::sleep(SETTLE).await;
         assert_eq!(receiver.alerts().len(), 1, "the receiver was flooded");
 
         // Back again: one more repeat for the second failover, still with the
         // same fingerprint — and not the stale entry the old queue held.
         b.observe(vec![x.clone()], false).await;
         a.observe(vec![x.clone()], true).await;
+        eventually("the second failover repeats it", WITHIN, || {
+            receiver.alerts().len() >= 2
+        })
+        .await;
+        tokio::time::sleep(SETTLE).await;
         let taken = receiver.alerts();
         assert_eq!(taken.len(), 2, "{taken:?}");
         assert_eq!(taken[1]["replay"], true);
@@ -1608,11 +1578,228 @@ mod tests {
 
         n.observe(vec![x.clone()], false).await;
         n.observe(vec![], true).await;
+        eventually("the resolution arrives", WITHIN, || {
+            !receiver.alerts().is_empty()
+        })
+        .await;
         let taken = receiver.alerts();
         assert_eq!(taken.len(), 1, "{taken:?}");
         assert_eq!(taken[0]["kind"], "resolved");
         assert_eq!(taken[0]["replay"], true);
         assert_eq!(taken[0]["fingerprint"], fingerprint("cell-1", &x));
+    }
+
+    /// A lease lost and won back between two passes reads as leading on both,
+    /// so only the caller can say it happened. When it does, the queue from
+    /// before is dropped and what is firing is announced again — once.
+    #[tokio::test]
+    async fn leadership_lost_and_won_back_between_passes_is_a_new_term() {
+        let receiver = Receiver::start().await;
+        let metrics = Metrics::new();
+        let mut n = notifier_for(&receiver, &metrics);
+        let x = stuck("projects/p1/instances/i1");
+
+        receiver.accept(false);
+        n.observe(vec![x.clone()], true).await;
+        eventually("the refused alert is kept", WITHIN, || {
+            waiting(&metrics, "webhook") == 1.0
+        })
+        .await;
+
+        n.leadership_changed();
+        eventually(
+            "the queue from the old term survived a change of leadership",
+            WITHIN,
+            || waiting(&metrics, "webhook") == 0.0,
+        )
+        .await;
+
+        receiver.accept(true);
+        n.observe(vec![x.clone()], true).await;
+        eventually("the new term announces it", WITHIN, || {
+            !receiver.alerts().is_empty()
+        })
+        .await;
+        tokio::time::sleep(SETTLE).await;
+        let taken = receiver.alerts();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0]["replay"], true);
+    }
+
+    /// A webhook that takes connections and never answers an alert, with its
+    /// queue full: the pass does not wait for it, the heartbeat keeps going,
+    /// a working mail target keeps working, and a fresh critical alert
+    /// reaches that mail within one attempt. Before, all of it queued behind
+    /// the backlog, one full timeout per entry — over an hour.
+    #[tokio::test]
+    async fn a_target_that_never_answers_holds_up_nothing_else() {
+        let receiver = Receiver::start().await;
+        receiver.hang(true);
+        let (directory, sendmail) = mail_fixture("healthy", "cat >> \"${0}.out\"");
+        let metrics = Metrics::new();
+        let timing = Timing {
+            attempt: Duration::from_millis(500),
+            beat_every: Duration::from_millis(100),
+            ..quick()
+        };
+        let mut n = Notifier::new(
+            Config {
+                targets: Targets {
+                    webhook: Some(receiver.url.clone()),
+                    mail_to: vec!["noc@example.invalid".into()],
+                    mail_from: "velstra@example.invalid".into(),
+                    sendmail: sendmail.clone(),
+                },
+                rules: Rules::default(),
+            },
+            "cell-1",
+            metrics.clone(),
+        )
+        .with_timing(timing);
+
+        // A full queue's worth, all at once.
+        let mut current: Vec<Alert> = (0..dispatch::MOST_UNDELIVERED)
+            .map(|i| stuck(&format!("projects/p1/instances/i{i}")))
+            .collect();
+        let started = std::time::Instant::now();
+        n.observe(current.clone(), true).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the pass waited for delivery: {:?}",
+            started.elapsed()
+        );
+        eventually(
+            "the mail took the whole backlog",
+            Duration::from_secs(120),
+            || mailed(&sendmail).matches("Subject:").count() >= dispatch::MOST_UNDELIVERED,
+        )
+        .await;
+        assert_eq!(
+            waiting(&metrics, "webhook"),
+            dispatch::MOST_UNDELIVERED as f64,
+            "the hanging webhook's queue is not the backlog"
+        );
+        assert_eq!(waiting(&metrics, "mail"), 0.0);
+
+        // The heartbeat goes out on its own timer, backlog or not.
+        let before = receiver.heartbeats();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            receiver.heartbeats() >= before + 3,
+            "heartbeats stalled behind the backlog: {} in a second",
+            receiver.heartbeats() - before
+        );
+
+        // A fresh critical alert reaches the working target within one attempt.
+        current.push(Alert {
+            rule: "node-silent",
+            subject: "nodes/hv-9".into(),
+            message: "hv-9 has not reported".into(),
+        });
+        let started = std::time::Instant::now();
+        n.observe(current.clone(), true).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the pass waited for delivery: {:?}",
+            started.elapsed()
+        );
+        eventually(
+            "the fresh critical alert reached the working target",
+            timing.attempt,
+            || mailed(&sendmail).contains("FIRING CRITICAL node-silent nodes/hv-9"),
+        )
+        .await;
+
+        // And the hanging target's queue stays bounded.
+        current.extend((0..88).map(|i| stuck(&format!("projects/p1/volumes/v{i}"))));
+        n.observe(current, true).await;
+        eventually("the hanging target's queue is bounded", WITHIN, || {
+            waiting(&metrics, "webhook") == dispatch::MOST_UNDELIVERED as f64
+        })
+        .await;
+        assert!(receiver.alerts().is_empty());
+
+        // No sendmail still running when its directory goes.
+        eventually("the mail drained", Duration::from_secs(120), || {
+            waiting(&metrics, "mail") == 0.0
+        })
+        .await;
+        drop(n);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// One target failing does not make the other hear the same thing again:
+    /// each target keeps its own record of what it took. The failing one gets
+    /// everything once it recovers, `firing` before `resolved`.
+    #[tokio::test]
+    async fn one_failing_target_does_not_make_the_other_hear_it_twice() {
+        let receiver = Receiver::start().await;
+        let (directory, sendmail) = mail_fixture(
+            "flaky",
+            "[ -e \"${0}.fail\" ] && exit 1\ncat >> \"${0}.out\"",
+        );
+        let failing = sendmail.with_extension("fail");
+        std::fs::write(&failing, "").unwrap();
+        let metrics = Metrics::new();
+        let mut n = Notifier::new(
+            Config {
+                targets: Targets {
+                    webhook: Some(receiver.url.clone()),
+                    mail_to: vec!["noc@example.invalid".into()],
+                    mail_from: "velstra@example.invalid".into(),
+                    sendmail: sendmail.clone(),
+                },
+                rules: Rules::default(),
+            },
+            "cell-1",
+            metrics.clone(),
+        )
+        .with_timing(quick());
+        let x = stuck("projects/p1/instances/i1");
+
+        n.observe(vec![x.clone()], true).await;
+        n.observe(vec![], true).await;
+        eventually("the webhook took both", WITHIN, || {
+            receiver.alerts().len() == 2
+        })
+        .await;
+        eventually("the mail was tried three times", WITHIN, || {
+            deliveries(&metrics, "mail", "failed") >= 3.0
+        })
+        .await;
+        let taken = receiver.alerts();
+        assert_eq!(
+            taken.len(),
+            2,
+            "the webhook heard it again because the mail failed: {taken:?}"
+        );
+        assert_eq!(taken[0]["kind"], "firing");
+        assert_eq!(taken[1]["kind"], "resolved");
+        assert_eq!(waiting(&metrics, "mail"), 2.0);
+
+        std::fs::remove_file(&failing).unwrap();
+        eventually("the mail caught up", WITHIN, || {
+            mailed(&sendmail).matches("Subject:").count() >= 2
+        })
+        .await;
+        let out = mailed(&sendmail);
+        let firing = out.find("FIRING WARNING stuck").expect("the firing mail");
+        let resolved = out
+            .find("RESOLVED WARNING stuck")
+            .expect("the resolved mail");
+        assert!(
+            firing < resolved,
+            "the mail heard it resolve before it fired"
+        );
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(receiver.alerts().len(), 2, "the webhook heard it twice");
+
+        eventually("the mail drained", WITHIN, || {
+            waiting(&metrics, "mail") == 0.0
+        })
+        .await;
+        drop(n);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// The fingerprint names the problem, not the sentence or the moment: the

@@ -90,9 +90,11 @@ The controller posts each alert transition to `--alert-webhook` (`alerts.webhook
 | `fingerprint` | Hex SHA-256 of the cell, rule and subject, joined with vertical bars. It is the same for every message about the same problem |
 | `replay` | `true` when the message was sent because a controller became the leader, not because the alert changed |
 
-Delivery is at least once. Only the leader delivers, and a new leader cannot know what its predecessor sent before it stopped. When a controller becomes the leader, or starts as one, it sends `firing` again for every alert that is still active and `resolved` for any it saw go away during the handover, all with `replay: true`. Expect one repeated message per active alert for each failover or restart. Deduplicate on `fingerprint`. A delivery that a target refuses is retried while the same controller leads, and is dropped when it stops leading, because the next leader announces the current state.
+Delivery is at least once. Only the leader delivers, and a new leader cannot know what its predecessor sent before it stopped. When a controller becomes the leader, or starts as one, it sends `firing` again for every alert that is still active and `resolved` for any it saw go away during the handover, all with `replay: true`. Expect one repeated message per active alert for each failover or restart. Deduplicate on `fingerprint`. A controller that starts as the only leader has seen nothing before its first pass, so an alert that cleared while it was down gets no `resolved`. Expire alerts at the receiver, or run a standby controller.
 
-Alert on the *absence* of the `heartbeat`. A controller that is down sends nothing, and so does a healthy cell with no alerts.
+The webhook and the mail are delivered independently. Each target has its own queue of up to 512 transitions, in order, with one attempt in flight at a time (10 s timeout). A target that refuses or times out is retried after 5 s, then after twice as long on each further failure, up to 5 minutes. A target that works is never held up by one that does not, and is never sent the same transition again because the other target failed. Past 512 waiting transitions, the oldest are dropped and logged. The queues are dropped when the controller stops leading, because the next leader announces the current state. The `alerts_undelivered` gauge, labelled `target` (`webhook` or `mail`), shows what is waiting, and `alert_deliveries_total`, labelled `target` and `outcome`, counts attempts.
+
+Alert on the *absence* of the `heartbeat`. The leader posts it once a minute on its own timer, so a backlog of alerts never delays it. A controller that is down sends nothing, and so does a healthy cell with no alerts.
 
 ## More operator checks
 
