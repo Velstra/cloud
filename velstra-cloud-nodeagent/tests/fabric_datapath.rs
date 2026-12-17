@@ -101,6 +101,10 @@ struct Fabric {
 impl Drop for Fabric {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // Reaped, not just signalled: until the process is gone its listeners
+        // are still bound, and the next fixture on these ports — the same test
+        // run again straight away — found them taken.
+        let _ = self.child.wait();
     }
 }
 
@@ -111,8 +115,62 @@ impl Drop for Fabric {
 /// whatever *is* there and tests against somebody else's state. That is either
 /// a leftover controller from a killed run or another test binary using the
 /// same number, and both should be loud.
+///
+/// It is only a first look, though: a port free now can be taken before the
+/// controller binds it. [`listens_on`] is what proves the fixture got them.
 fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Whether process `pid` itself is the one listening on each of `ports` on
+/// 127.0.0.1.
+///
+/// "Something answers on the port" is not the same question. When two runs of
+/// this suite start at once — two checkouts on one machine — both see the
+/// ports free, both spawn a controller, and the one that loses the bind either
+/// exits or carries on without that listener. Its fixture still found a server
+/// answering on its ports, the winner's, and went on to test somebody else's
+/// fabric: it passed or failed by luck, and when it failed the failure looked
+/// like a bug in whatever it happened to be asserting. So readiness asks the
+/// kernel who owns each listener — the socket inodes in `/proc/net/tcp`
+/// against the controller's own descriptors — rather than trusting whoever
+/// answers.
+fn listens_on(pid: u32, ports: &[u16]) -> bool {
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let sockets: std::collections::HashSet<String> = fds
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|link| {
+            let link = link.to_str()?;
+            Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    // The address column is the raw 32-bit value printed in hex, so it is in
+    // host byte order.
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    const LISTEN: &str = "0A";
+    ports.iter().all(|&port| {
+        table.lines().skip(1).any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                return false;
+            };
+            let Some((addr, p)) = local.split_once(':') else {
+                return false;
+            };
+            u32::from_str_radix(addr, 16) == Ok(loopback)
+                && u16::from_str_radix(p, 16) == Ok(port)
+                && *state == LISTEN
+                && sockets.contains(*inode)
+        })
+    })
 }
 
 impl Fabric {
@@ -155,11 +213,9 @@ impl Fabric {
     /// being honest about what that did **not** fix. This suite fails
     /// intermittently, and a shared directory looked like the culprit — it was
     /// not: the controller is started without `--raft-dir`, so its state is in
-    /// memory and this directory is never passed to it at all. The real race is
-    /// the one `floating_ip_mirror` documents: the controller is asked what it
-    /// holds immediately after being told, and Raft append-commit-apply is
-    /// asynchronous even for one bootstrapped node. The checks below that read
-    /// back served config have the same shape and the same exposure.
+    /// memory and this directory is never passed to it at all. What it was is
+    /// in [`listens_on`] (a fixture testing a fabric that was not its own) and
+    /// in [`Fabric::served_with`] (a node's config read before it was derived).
     async fn start_on(binary: &PathBuf, base: u16) -> Option<Self> {
         // `lo` is down in a fresh network namespace, and the controller and this
         // test talk to each other over it.
@@ -206,19 +262,85 @@ impl Fabric {
             control: format!("http://127.0.0.1:{listen}"),
         };
         // Waited for by asking it something, not by sleeping: a fixture that
-        // sleeps is a fixture that is flaky on a busy machine.
+        // sleeps is a fixture that is flaky on a busy machine. Ready means this
+        // child holds all three listeners — not merely that something answers
+        // on them, see `listens_on` — and leads, so it takes a write.
+        let ports = [listen, admin, raft];
         for _ in 0..80 {
             if let Ok(Some(status)) = me.child.try_wait() {
                 let details = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 panic!("fabric controller exited during startup ({status}): {details}");
             }
-            if me.client().await.is_ok() {
+            if listens_on(me.child.id(), &ports) && me.leads().await {
                 return Some(me);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let details = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        panic!("fabric controller did not become ready: {details}");
+        panic!(
+            "fabric controller did not become ready (holds its own listeners on {ports:?}: {}): \
+             {details}",
+            listens_on(me.child.id(), &ports)
+        );
+    }
+
+    /// Whether this controller is the Raft leader, so a write to it is taken
+    /// rather than redirected.
+    async fn leads(&self) -> bool {
+        let Ok(mut client) = self.client().await else {
+            return false;
+        };
+        client
+            .get_leader(pb::LeaderRequest {})
+            .await
+            .is_ok_and(|r| r.into_inner().leader)
+    }
+
+    /// The config `node` is served, once it reflects the port on `tap`.
+    ///
+    /// Not asked once, straight after the write: in cluster mode the fabric
+    /// acknowledges a write when Raft has applied it to the topology, and a
+    /// node's served config is re-derived from that topology *afterwards*, by
+    /// the task the apply notification wakes. A read in between is served the
+    /// config from before the write — for an SRv6 host, its endpoint with no
+    /// SIDs yet, which looked exactly like the fabric not deriving them. Agents
+    /// are not exposed to this: they watch their config and take each version
+    /// as it is derived. So does this — the same stream, waited on until the
+    /// port is in it.
+    ///
+    /// The port's interface is the condition because it says only that the
+    /// write was derived, and nothing about what the caller then asserts: the
+    /// derivation that adds it is the one that adds everything else the port
+    /// brings.
+    async fn served_with(&self, node: &str, tap: &str) -> pb::NodeConfig {
+        let mut stream = self
+            .control()
+            .await
+            .expect("the agent-facing channel")
+            .watch_config(pb::NodeRequest {
+                node_id: node.into(),
+            })
+            .await
+            .expect("watching this node's config")
+            .into_inner();
+        let mut last = None;
+        let derived = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(config) = stream.message().await.expect("this node's config stream") {
+                if config.interfaces.iter().any(|i| i.name == tap) {
+                    return Some(config);
+                }
+                last = Some(config);
+            }
+            None
+        })
+        .await;
+        match derived {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                panic!("the config stream for {node} ended before {tap} was in it: {last:?}")
+            }
+            Err(_) => panic!("{node} was not served a config with {tap} within 10 s: {last:?}"),
+        }
     }
 
     async fn client(
@@ -398,16 +520,7 @@ async fn a_port_with_rules_reaches_the_fabric() {
     // (every guest-in-a-guest cloud) was clamping to a size its own path cannot
     // carry, and the symptom is large transfers that hang on some paths rather
     // than a network that is visibly broken.
-    let config = fabric
-        .control()
-        .await
-        .expect("the agent-facing channel")
-        .get_config(pb::NodeRequest {
-            node_id: "node-a".into(),
-        })
-        .await
-        .expect("asking for this node's config")
-        .into_inner();
+    let config = fabric.served_with("node-a", &tap).await;
     assert_eq!(
         config.overlay.as_ref().map(|o| o.underlay_mtu),
         Some(1450),
@@ -867,16 +980,7 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
         .await
         .expect("creating the port");
 
-    let config = fabric
-        .control()
-        .await
-        .expect("the agent-facing channel")
-        .get_config(pb::NodeRequest {
-            node_id: "node-s".into(),
-        })
-        .await
-        .expect("asking for this node's config")
-        .into_inner();
+    let config = fabric.served_with("node-s", "vs0").await;
 
     let srv6 = config
         .srv6
