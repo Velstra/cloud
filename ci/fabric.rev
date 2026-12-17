@@ -10,4 +10,6 @@
 # whose contract differs from the vendored copy is a red gate. Fabric's main is
 # watched separately by the nightly `fabric-main` job, which never gates a
 # merge.
-aec888d837303a18ef9ffd76c8edaf1e927adfbe
+#
+# Fabric v0.6.0 (the commit the annotated tag v0.6.0 points to).
+fe35527c10a5177df017a1c695e88fc0d8ec990e
