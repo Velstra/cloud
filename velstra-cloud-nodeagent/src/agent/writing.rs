@@ -164,7 +164,9 @@ impl Agent {
             names
         };
         next.status.datapath = match self.datapath.datapath_name() {
-            "tap" if self.localnet.is_some() => "local-network".to_string(),
+            "tap" if self.localnet.is_some() => {
+                velstra_cloud_model::reconcile::LOCAL_NETWORK_DATAPATH.to_string()
+            }
             other => other.to_string(),
         };
         next.status.fetching = host.fetching.iter().cloned().collect();
@@ -341,6 +343,27 @@ impl Agent {
                 pass.failures += 1;
                 Default::default()
             }
+        };
+        // A port the local datapath refused a segment is not a wire this node
+        // answers on. Left in, its address would be one the tenant already on
+        // that range also holds, and two guests on one address is answered
+        // for neither — so the guest already here would lose its metadata to
+        // the one that was turned away.
+        let refused = self
+            .range_in_use
+            .lock()
+            .expect("the map is never poisoned")
+            .clone();
+        let carried: BTreeMap<String, Port>;
+        let ports = if refused.is_empty() {
+            ports
+        } else {
+            carried = ports
+                .iter()
+                .filter(|(name, _)| !refused.contains_key(name.as_str()))
+                .map(|(name, port)| (name.clone(), port.clone()))
+                .collect();
+            &carried
         };
         self.guests.replace(guests::derive(
             mine, ports, &subnets, &networks, taps, &public,
