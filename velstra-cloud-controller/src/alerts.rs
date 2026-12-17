@@ -35,13 +35,32 @@
 //! A pool at 85 % is at 85 % on every pass. What a person wants to hear is that
 //! it *became* so, and later that it stopped being so — so the notifier keeps
 //! the set of alerts that are firing and delivers the difference: a `firing`
-//! message when one appears and a `resolved` message when it goes. The set is
-//! in memory: a restarted controller repeats every open alert once, which is
-//! the right side to err on for something that exists to be noticed.
+//! message when one appears and a `resolved` message when it goes.
 //!
 //! Only the leader delivers. Every process evaluates (the gauge is per process
 //! and cheap), but two controllers telling the same person the same thing is
 //! how a pager gets silenced.
+//!
+//! ## A new leader, and what it says
+//!
+//! What is firing and what this process has *told anybody* are two different
+//! sets, kept apart: a standby observes every pass for its gauge and delivers
+//! nothing. When it becomes the leader — or a controller starts as one — it
+//! cannot know what its predecessor got out before it stopped, so it announces
+//! every alert that is active at that moment as `firing`, marked
+//! `"replay": true`, and resolves anything it had seen firing as a standby that
+//! is gone by then. A process that stops leading drops its retry queue and its
+//! record of what it announced; whoever leads next starts from the truth, not
+//! from a queue that may by then be stale.
+//!
+//! So delivery is **at least once**: a receiver sees one repeated `firing` for
+//! each alert still active across a change of leader or a restart. Every
+//! message carries a `fingerprint`, the hex SHA-256 of `cell|rule|subject`,
+//! which is the same for every message about the same problem; a receiver
+//! that deduplicates on it sees each problem open once and close once. Exactly
+//! once would need the announced set written to the store on every
+//! transition, and an alert is the wrong thing to make depend on the store
+//! being healthy.
 //!
 //! ## Getting there
 //!
@@ -569,22 +588,44 @@ fn is_out_for_maintenance(
         .any(|w| (w.node == id || w.node == node) && w.is_open(now))
 }
 
+/// What is wrong with what: an alert's identity, without its sentence.
+type AlertKey = (&'static str, String);
+
+/// One transition on its way to the targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    /// `firing` or `resolved`.
+    kind: &'static str,
+    alert: Alert,
+    /// Sent because this process became the leader, not because the alert
+    /// changed: an earlier leader may already have said the same.
+    replay: bool,
+}
+
 /// Keeps what is firing, delivers the difference.
 pub struct Notifier {
     config: Config,
     cell: String,
     metrics: Metrics,
     /// What is currently wrong, keyed by rule and subject rather than by the
-    /// whole alert — see [`Notifier::observe`].
-    firing: BTreeMap<(&'static str, String), Alert>,
-    /// Transitions a target would not take, kept to try again.
+    /// whole alert — see [`Notifier::observe`]. Kept on every process, leader
+    /// or not, because it is what the gauge reads.
+    firing: BTreeMap<AlertKey, Alert>,
+    /// What this process has announced as the leader: the baseline delivery
+    /// is the difference from. Empty while not leading — see the module note.
+    announced: BTreeMap<AlertKey, Alert>,
+    /// Whether the previous pass delivered, so a pass can tell that this
+    /// process has just become the leader, or has just stopped being it.
+    was_leading: bool,
+    /// Transitions a target would not take, kept to try again while this
+    /// process leads.
     ///
     /// Without this a transition lost to a 500 or a dropped connection was
-    /// lost for good: the firing set is updated before delivery is attempted,
+    /// lost for good: the announced set is updated when delivery is attempted,
     /// so the next pass sees no transition and says nothing. An alert that
     /// silently did not arrive is worse than no alerting, because the silence
     /// reads as "nothing is wrong".
-    undelivered: Vec<(&'static str, Alert)>,
+    undelivered: Vec<Pending>,
     /// When the last dead-man beat went out.
     last_beat: Timestamp,
     client: reqwest::Client,
@@ -621,6 +662,8 @@ impl Notifier {
             cell: cell.to_string(),
             metrics,
             firing: BTreeMap::new(),
+            announced: BTreeMap::new(),
+            was_leading: false,
             undelivered: Vec::new(),
             last_beat: Timestamp(0),
             client,
@@ -637,30 +680,26 @@ impl Notifier {
     }
 
     /// Take this pass's alerts, publish the gauge, and — when `deliver` — tell
-    /// the targets what changed. Returns what changed either way, so a test
-    /// can assert on transitions without a target.
+    /// the targets what changed. Returns what changed in what is firing
+    /// either way, so a test can assert on transitions without a target.
+    ///
+    /// `deliver` is whether this process leads. What is *delivered* is the
+    /// difference from what this process has announced, which is not always
+    /// what changed: on the first pass as leader every active alert is
+    /// announced again — see the module note.
     pub async fn observe(&mut self, current: Vec<Alert>, deliver: bool) -> Transitions {
         // Compared by *what is wrong with what*, not by the sentence. Several
         // rules put the elapsed time in their message — "has been NotReady for
         // 10053 s" — so a set of whole alerts changed on every pass: the same
         // condition resolved and fired again every five minutes, for ever, and
         // an on-call reading that could not tell a new problem from an old one.
-        let now: BTreeMap<(&'static str, String), Alert> = current
+        let now: BTreeMap<AlertKey, Alert> = current
             .into_iter()
             .map(|a| ((a.rule, a.subject.clone()), a))
             .collect();
-        let fired: Vec<Alert> = now
-            .iter()
-            .filter(|(key, _)| !self.firing.contains_key(*key))
-            .map(|(_, a)| a.clone())
-            .collect();
-        let resolved: Vec<Alert> = self
-            .firing
-            .iter()
-            .filter(|(key, _)| !now.contains_key(*key))
-            .map(|(_, a)| a.clone())
-            .collect();
-        self.firing = now;
+        let fired = missing_from(&now, &self.firing);
+        let resolved = missing_from(&self.firing, &now);
+        let observed_before = std::mem::replace(&mut self.firing, now);
 
         self.metrics.clear(FIRING, &[]);
         for (rule, severity) in RULES {
@@ -672,24 +711,68 @@ impl Notifier {
             );
         }
 
+        if !deliver && self.was_leading {
+            // Stood down. Whoever leads next announces what is still true when
+            // it takes over; this queue could only repeat that, or — if this
+            // process leads again later — say something stale.
+            if !self.undelivered.is_empty() {
+                info!(
+                    dropped = self.undelivered.len(),
+                    "no longer the leader; leaving undelivered alerts to the next one"
+                );
+            }
+            self.undelivered.clear();
+            self.announced.clear();
+        }
+
         if deliver {
+            let replay = !self.was_leading;
+            let (to_fire, to_resolve): (Vec<Alert>, Vec<Alert>) = if replay {
+                // Just became the leader. What the predecessor got out is
+                // unknown, so everything active is announced again, and
+                // anything this process saw firing as a standby that has gone
+                // since is resolved — its predecessor may have announced it.
+                (
+                    self.firing.values().cloned().collect(),
+                    missing_from(&observed_before, &self.firing),
+                )
+            } else {
+                (
+                    missing_from(&self.firing, &self.announced),
+                    missing_from(&self.announced, &self.firing),
+                )
+            };
             // What an earlier pass could not get out, first: an alert is worth
             // less the later it arrives, and the oldest one waiting is the one
             // that has already lost the most.
             let waiting = std::mem::take(&mut self.undelivered);
-            for (kind, alert) in waiting {
-                self.attempt(kind, &alert).await;
+            for pending in waiting {
+                self.attempt(pending).await;
             }
-            for a in &fired {
-                warn!(rule = a.rule, severity = a.severity().as_str(), subject = %a.subject, "{}", a.message);
-                self.attempt("firing", a).await;
+            for alert in to_fire {
+                warn!(rule = alert.rule, severity = alert.severity().as_str(), subject = %alert.subject, replay, "{}", alert.message);
+                self.attempt(Pending {
+                    kind: "firing",
+                    alert,
+                    replay,
+                })
+                .await;
             }
-            for a in &resolved {
-                info!(rule = a.rule, subject = %a.subject, "resolved: {}", a.message);
-                self.attempt("resolved", a).await;
+            for alert in to_resolve {
+                info!(rule = alert.rule, subject = %alert.subject, replay, "resolved: {}", alert.message);
+                self.attempt(Pending {
+                    kind: "resolved",
+                    alert,
+                    replay,
+                })
+                .await;
             }
+            // Announced means handed to delivery: what a target refused is in
+            // the queue, and must not be announced a second time as new.
+            self.announced = self.firing.clone();
             self.beat(Timestamp::now()).await;
         }
+        self.was_leading = deliver;
         // mem::take above drains the queue before retrying it. Successful
         // attempts do not requeue anything, so publish the final state even
         // when every retry succeeds and no failure path updates the gauge.
@@ -704,11 +787,11 @@ impl Notifier {
     /// a queue that eats the process. Past the bound the oldest are dropped
     /// with a line saying so, because a controller that ran out of memory
     /// holding alerts would be the outage.
-    async fn attempt(&mut self, kind: &'static str, alert: &Alert) {
-        if self.deliver(kind, alert).await {
+    async fn attempt(&mut self, pending: Pending) {
+        if self.deliver(&pending).await {
             return;
         }
-        self.undelivered.push((kind, alert.clone()));
+        self.undelivered.push(pending);
         if self.undelivered.len() > MOST_UNDELIVERED {
             let dropped = self.undelivered.len() - MOST_UNDELIVERED;
             self.undelivered.drain(..dropped);
@@ -770,7 +853,12 @@ impl Notifier {
 
     /// One attempt at every target. `false` when any of them would not take it,
     /// which is what puts it in the retry queue.
-    async fn deliver(&self, kind: &str, alert: &Alert) -> bool {
+    async fn deliver(&self, pending: &Pending) -> bool {
+        let Pending {
+            kind,
+            alert,
+            replay,
+        } = pending;
         let mut delivered = true;
         let targets = &self.config.targets;
         if let Some(url) = &targets.webhook {
@@ -786,6 +874,13 @@ impl Notifier {
                 "message": alert.message,
                 "cell": self.cell,
                 "at": Timestamp::now().0,
+                // The same for every message about the same problem, so a
+                // receiver can deduplicate: delivery is at least once, and a
+                // change of leader repeats what is still firing.
+                "fingerprint": fingerprint(&self.cell, alert),
+                // Sent because this process became the leader, not because
+                // the alert changed.
+                "replay": replay,
             });
             let sent = self
                 .client
@@ -810,7 +905,7 @@ impl Notifier {
                 .count(DELIVERIES, &[("target", "webhook"), ("outcome", outcome)]);
         }
         if !targets.mail_to.is_empty() {
-            let outcome = match send_mail(targets, &self.cell, kind, alert).await {
+            let outcome = match send_mail(targets, &self.cell, kind, alert, *replay).await {
                 Ok(()) => "ok",
                 Err(e) => {
                     warn!(error = %e, "the alert mail could not be handed to sendmail");
@@ -825,10 +920,28 @@ impl Notifier {
     }
 }
 
+/// The identity of a problem, stable across passes, processes and leaders:
+/// the hex SHA-256 of `cell|rule|subject`. Neither a cell name nor a rule
+/// contains `|`, so the three cannot run into each other.
+pub fn fingerprint(cell: &str, alert: &Alert) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(format!("{cell}|{}|{}", alert.rule, alert.subject).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The message as sendmail reads it from stdin.
-pub fn mail_body(targets: &Targets, cell: &str, kind: &str, alert: &Alert) -> String {
+pub fn mail_body(targets: &Targets, cell: &str, kind: &str, alert: &Alert, replay: bool) -> String {
+    // A person reading a repeat should know it is one, and why.
+    let repeat = if replay {
+        "\r\n\r\nRepeated because another controller has become the leader; \
+         an earlier message may already have said this."
+    } else {
+        ""
+    };
     format!(
-        "From: {}\r\nTo: {}\r\nSubject: [velstra {cell}] {} {} {} {}\r\n\r\n{}\r\n",
+        "From: {}\r\nTo: {}\r\nSubject: [velstra {cell}] {} {} {} {}\r\n\r\n{}{repeat}\r\n",
         targets.mail_from,
         targets.mail_to.join(", "),
         kind.to_uppercase(),
@@ -841,13 +954,31 @@ pub fn mail_body(targets: &Targets, cell: &str, kind: &str, alert: &Alert) -> St
     )
 }
 
-async fn send_mail(targets: &Targets, cell: &str, kind: &str, alert: &Alert) -> Result<(), String> {
+async fn send_mail(
+    targets: &Targets,
+    cell: &str,
+    kind: &str,
+    alert: &Alert,
+    replay: bool,
+) -> Result<(), String> {
     run_sendmail(
         &targets.sendmail,
-        mail_body(targets, cell, kind, alert),
+        mail_body(targets, cell, kind, alert, replay),
         DELIVERY_TIMEOUT,
     )
     .await
+}
+
+/// What is in `these` and not in `those`, in key order.
+fn missing_from(
+    these: &BTreeMap<AlertKey, Alert>,
+    those: &BTreeMap<AlertKey, Alert>,
+) -> Vec<Alert> {
+    these
+        .iter()
+        .filter(|(key, _)| !those.contains_key(*key))
+        .map(|(_, alert)| alert.clone())
+        .collect()
 }
 
 async fn run_sendmail(
@@ -931,6 +1062,11 @@ async fn run_sendmail(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName},
         reconcile::DivergenceReason,
@@ -1259,10 +1395,6 @@ mod tests {
         n.observe(vec![a.clone()], true).await;
         assert_eq!(n.waiting(), 1);
 
-        // And a pass that is not the leader's does not touch the queue.
-        n.observe(vec![], false).await;
-        assert_eq!(n.waiting(), 1);
-
         // Recover through a real stdin-consuming target. cat -t accepts the
         // same switch, consumes the complete message and exits successfully.
         n.config.targets.webhook = None;
@@ -1271,6 +1403,244 @@ mod tests {
         n.observe(vec![a], true).await;
         assert_eq!(n.waiting(), 0);
         assert_eq!(metrics.get(WAITING, &[]), Some(0.0));
+
+        // Refused again, this time the resolution, and then this process stops
+        // leading. The queue goes with the leadership: whoever leads next
+        // announces what is true when it takes over, and this queue could only
+        // repeat that — or, were this process to lead again later, say
+        // something stale.
+        n.config.targets.webhook = Some("http://127.0.0.1:1/alerts".into());
+        n.config.targets.mail_to.clear();
+        n.observe(vec![], true).await;
+        assert_eq!(n.waiting(), 1);
+        n.observe(vec![], false).await;
+        assert_eq!(
+            n.waiting(),
+            0,
+            "a process that no longer leads kept a delivery queue"
+        );
+        assert_eq!(metrics.get(WAITING, &[]), Some(0.0));
+    }
+
+    /// A webhook receiver on a loopback port that keeps every alert it takes.
+    /// It refuses with a 503 while `accept` is false, and keeps nothing then.
+    struct Receiver {
+        url: String,
+        taken: Arc<Mutex<Vec<serde_json::Value>>>,
+        accept: Arc<AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Receiver {
+        async fn start() -> Self {
+            let taken = Arc::new(Mutex::new(Vec::new()));
+            let accept = Arc::new(AtomicBool::new(true));
+            let app = axum::Router::new().route(
+                "/alerts",
+                axum::routing::post({
+                    let taken = taken.clone();
+                    let accept = accept.clone();
+                    move |body: String| {
+                        let taken = taken.clone();
+                        let accept = accept.clone();
+                        async move {
+                            if !accept.load(Ordering::SeqCst) {
+                                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                            let body: serde_json::Value =
+                                serde_json::from_str(&body).expect("the webhook body is JSON");
+                            taken.lock().unwrap().push(body);
+                            axum::http::StatusCode::OK
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/alerts", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                url,
+                taken,
+                accept,
+                server,
+            }
+        }
+
+        fn accept(&self, accept: bool) {
+            self.accept.store(accept, Ordering::SeqCst);
+        }
+
+        /// Every `firing` and `resolved` taken so far, without the heartbeats.
+        fn alerts(&self) -> Vec<serde_json::Value> {
+            self.taken
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|body| body["kind"] != "heartbeat")
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn notifier_for(receiver: &Receiver, metrics: &Metrics) -> Notifier {
+        Notifier::new(
+            Config {
+                targets: Targets {
+                    webhook: Some(receiver.url.clone()),
+                    ..Default::default()
+                },
+                rules: Rules::default(),
+            },
+            "cell-1",
+            metrics.clone(),
+        )
+    }
+
+    fn stuck(subject: &str) -> Alert {
+        Alert {
+            rule: "stuck",
+            subject: subject.into(),
+            message: "has been NotReady for 900 s".into(),
+        }
+    }
+
+    /// A standby that becomes the leader announces what is already firing.
+    ///
+    /// A standby observes every pass for its gauge, so when it took over, an
+    /// alert that had been active all along was no transition at all and
+    /// nobody was told — and whatever its predecessor had not got out was
+    /// gone with the predecessor.
+    #[tokio::test]
+    async fn a_standby_that_becomes_the_leader_announces_what_is_already_firing() {
+        let receiver = Receiver::start().await;
+        let metrics = Metrics::new();
+        let mut n = notifier_for(&receiver, &metrics);
+        let x = stuck("projects/p1/instances/i1");
+
+        n.observe(vec![x.clone()], false).await;
+        assert!(receiver.alerts().is_empty(), "a standby delivered");
+
+        n.observe(vec![x.clone()], true).await;
+        let taken = receiver.alerts();
+        assert_eq!(
+            taken.len(),
+            1,
+            "the new leader did not announce exactly the one active alert: {taken:?}"
+        );
+        assert_eq!(taken[0]["kind"], "firing");
+        assert_eq!(taken[0]["subject"], "projects/p1/instances/i1");
+        assert_eq!(taken[0]["replay"], true);
+        assert_eq!(taken[0]["fingerprint"], fingerprint("cell-1", &x));
+
+        // Once announced, it is not announced again while it stands.
+        n.observe(vec![x.clone()], true).await;
+        assert_eq!(receiver.alerts().len(), 1, "a standing alert was repeated");
+
+        // And when it goes, it resolves once, as an ordinary transition.
+        n.observe(vec![], true).await;
+        let taken = receiver.alerts();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[1]["kind"], "resolved");
+        assert_eq!(taken[1]["replay"], false);
+        assert_eq!(taken[1]["fingerprint"], taken[0]["fingerprint"]);
+    }
+
+    /// An alert whose delivery failed on the old leader is neither lost in a
+    /// failover nor sent again from the old leader's queue: each change of
+    /// leader costs one repeat, marked as one, and no more.
+    #[tokio::test]
+    async fn a_failed_delivery_survives_a_failover_once_and_does_not_flood() {
+        let receiver = Receiver::start().await;
+        let metrics_a = Metrics::new();
+        let metrics_b = Metrics::new();
+        let mut a = notifier_for(&receiver, &metrics_a);
+        let mut b = notifier_for(&receiver, &metrics_b);
+        let x = stuck("projects/p1/volumes/v1");
+
+        // "a" leads and the receiver refuses; "b" stands by.
+        receiver.accept(false);
+        a.observe(vec![x.clone()], true).await;
+        b.observe(vec![x.clone()], false).await;
+        assert_eq!(a.waiting(), 1);
+
+        // Failover, while the condition persists and the receiver recovers.
+        receiver.accept(true);
+        a.observe(vec![x.clone()], false).await;
+        assert_eq!(a.waiting(), 0, "the old leader kept its queue");
+        b.observe(vec![x.clone()], true).await;
+        let taken = receiver.alerts();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0]["kind"], "firing");
+        assert_eq!(taken[0]["replay"], true);
+
+        // Further passes on both sides add nothing.
+        a.observe(vec![x.clone()], false).await;
+        b.observe(vec![x.clone()], true).await;
+        assert_eq!(receiver.alerts().len(), 1, "the receiver was flooded");
+
+        // Back again: one more repeat for the second failover, still with the
+        // same fingerprint — and not the stale entry the old queue held.
+        b.observe(vec![x.clone()], false).await;
+        a.observe(vec![x.clone()], true).await;
+        let taken = receiver.alerts();
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        assert_eq!(taken[1]["replay"], true);
+        assert_eq!(taken[1]["fingerprint"], taken[0]["fingerprint"]);
+    }
+
+    /// An alert that resolved between the old leader's last pass and the new
+    /// leader's first is still resolved: the predecessor may have announced
+    /// it, and nobody else will ever say it is over.
+    #[tokio::test]
+    async fn a_new_leader_resolves_what_went_away_during_the_handover() {
+        let receiver = Receiver::start().await;
+        let metrics = Metrics::new();
+        let mut n = notifier_for(&receiver, &metrics);
+        let x = stuck("projects/p1/instances/i1");
+
+        n.observe(vec![x.clone()], false).await;
+        n.observe(vec![], true).await;
+        let taken = receiver.alerts();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0]["kind"], "resolved");
+        assert_eq!(taken[0]["replay"], true);
+        assert_eq!(taken[0]["fingerprint"], fingerprint("cell-1", &x));
+    }
+
+    /// The fingerprint names the problem, not the sentence or the moment: the
+    /// same cell, rule and subject give the same one, anything else differs.
+    #[test]
+    fn the_fingerprint_names_the_problem_and_nothing_else() {
+        let x = stuck("projects/p1/instances/i1");
+        let later = Alert {
+            message: "has been NotReady for 1800 s".into(),
+            ..x.clone()
+        };
+        assert_eq!(fingerprint("cell-1", &x), fingerprint("cell-1", &later));
+        assert_eq!(fingerprint("cell-1", &x).len(), 64);
+        assert_ne!(fingerprint("cell-1", &x), fingerprint("cell-2", &x));
+        assert_ne!(
+            fingerprint("cell-1", &x),
+            fingerprint("cell-1", &stuck("projects/p1/instances/i2"))
+        );
+        assert_ne!(
+            fingerprint("cell-1", &x),
+            fingerprint(
+                "cell-1",
+                &Alert {
+                    rule: "node-silent",
+                    ..x.clone()
+                }
+            )
+        );
     }
 
     /// A node whose wires lead nowhere says so. It is the shape that looks like
@@ -1801,16 +2171,12 @@ mod tests {
             mail_from: "velstra@example.org".into(),
             sendmail: "/usr/sbin/sendmail".into(),
         };
-        let body = mail_body(
-            &targets,
-            "cell-1",
-            "firing",
-            &Alert {
-                rule: "node-silent",
-                subject: "nodes/hv-2".into(),
-                message: "hv-2 has not reported".into(),
-            },
-        );
+        let alert = Alert {
+            rule: "node-silent",
+            subject: "nodes/hv-2".into(),
+            message: "hv-2 has not reported".into(),
+        };
+        let body = mail_body(&targets, "cell-1", "firing", &alert, false);
         assert!(body.starts_with("From: velstra@example.org\r\nTo: noc@example.org\r\n"));
         // The severity is in the subject, because a mail client sorts and
         // filters on the subject and nothing else.
@@ -1820,5 +2186,10 @@ mod tests {
             )
         );
         assert!(body.ends_with("hv-2 has not reported\r\n"));
+
+        // A repeat after a change of leader says it is one.
+        let repeated = mail_body(&targets, "cell-1", "firing", &alert, true);
+        assert!(repeated.contains("hv-2 has not reported\r\n\r\nRepeated because"));
+        assert!(repeated.ends_with("may already have said this.\r\n"));
     }
 }

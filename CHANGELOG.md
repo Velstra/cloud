@@ -61,6 +61,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 - Require heartbeat-scoped external fencing confirmation before recovering
   guests, force-stop guests during self-fencing, and preserve unknown guests
   during recovery from a restored store.
+- A controller that becomes the alert leader, or starts as one, announces
+  every alert still active instead of only new transitions. Before, an alert
+  already active when a standby took over was never sent, and what the old
+  leader had not delivered was lost with it. Re-sent messages carry
+  `"replay": true`. Every webhook message now has a stable `fingerprint` for
+  deduplication, because delivery is at least once. A controller that stops
+  leading drops its retry queue.
 - Serialize API admission with atomic store transactions so concurrent quota
   and exclusive-volume checks cannot both succeed. Keep deleting attachments
   exclusive until their finalizers finish.
