@@ -70,25 +70,82 @@ pub enum Expect {
     Revision(Revision),
 }
 
-/// Admission reads this watermark before checking cross-object invariants.
-/// A commit compares and advances it atomically with the resource write, so
-/// another API replica cannot admit against the same obsolete inventory.
-#[derive(Clone, Debug)]
-pub struct Admission {
+/// One watermark, and the revision it was read at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
     pub key: String,
     pub revision: Revision,
 }
 
+/// The watermarks a write is admitted against.
+///
+/// A writer reads them *before* the inventory it checks an invariant
+/// against. The commit compares every one of them and advances every one of
+/// them atomically with the resource write, so a second writer that checked
+/// the same inventory, as it was before the first commit, is refused rather
+/// than admitted against a world that no longer exists.
+///
+/// More than one, because one write can be answerable to more than one
+/// inventory. A port the API creates with a pinned address is checked against
+/// the cell's admission inventory (quota and the like) *and* against its
+/// subnet's address range, which the address allocators also write to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    markers: Vec<Marker>,
+}
+
 impl Admission {
+    /// The API's cell-wide watermark: everything an admission check counts.
     pub async fn read(store: &dyn Store, cell: &str) -> Result<Self> {
-        let key = key_for(cell, "admission", "api");
+        Self::read_key(store, key_for(cell, "admission", "api")).await
+    }
+
+    /// One subnet's address range: every writer that gives out or pins an
+    /// address in it — a port, a floating IP, a load balancer's VIP — commits
+    /// against this, so two of them cannot both decide the same address is
+    /// free. See [`ipam_key`].
+    pub async fn ipam(store: &dyn Store, cell: &str, subnet: &str) -> Result<Self> {
+        Self::read_key(store, ipam_key(cell, subnet)).await
+    }
+
+    /// Any watermark, by key. A key nothing has written yet is at revision 0,
+    /// and the first commit against it creates it.
+    pub async fn read_key(store: &dyn Store, key: String) -> Result<Self> {
         let revision = store
             .get(&key)
             .await?
             .map(|e| e.revision)
             .unwrap_or(Revision(0));
-        Ok(Self { key, revision })
+        Ok(Self {
+            markers: vec![Marker { key, revision }],
+        })
     }
+
+    /// Both sets of watermarks, for a write answerable to both. A key in both
+    /// keeps the revision it was first read at — the older reading, which is
+    /// the one the check that used it relied on.
+    pub fn and(mut self, other: Self) -> Self {
+        for marker in other.markers {
+            if !self.markers.iter().any(|held| held.key == marker.key) {
+                self.markers.push(marker);
+            }
+        }
+        self
+    }
+
+    pub fn markers(&self) -> &[Marker] {
+        &self.markers
+    }
+}
+
+/// The key of one subnet's address-allocation watermark.
+///
+/// There is no allocation table (see `velstra_cloud_model::ipam`): what is
+/// taken is still counted from the ports, floating IPs and balancers that
+/// exist. This key holds nothing; it only moves, once per address given out
+/// or pinned in the subnet, so every allocator over one range takes its turn.
+pub fn ipam_key(cell: &str, subnet: &str) -> String {
+    key_for(cell, "ipam", subnet)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

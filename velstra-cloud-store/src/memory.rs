@@ -167,17 +167,19 @@ impl Store for MemoryStore {
         admission: &crate::Admission,
     ) -> Result<Revision> {
         let mut inner = self.inner.lock().unwrap();
-        let actual = inner
-            .data
-            .get(&admission.key)
-            .map(|e| e.revision)
-            .unwrap_or(Revision(0));
-        if actual != admission.revision {
-            return Err(StoreError::Conflict {
-                key: admission.key.clone(),
-                expected: admission.revision,
-                actual,
-            });
+        for marker in admission.markers() {
+            let actual = inner
+                .data
+                .get(&marker.key)
+                .map(|e| e.revision)
+                .unwrap_or(Revision(0));
+            if actual != marker.revision {
+                return Err(StoreError::Conflict {
+                    key: marker.key.clone(),
+                    expected: marker.revision,
+                    actual,
+                });
+            }
         }
         let current = inner.data.get(key).map(|e| e.revision);
         match (expect, current) {
@@ -210,13 +212,16 @@ impl Store for MemoryStore {
         };
         inner.data.insert(key.to_string(), entry.clone());
         Self::publish(&mut inner, Event::Put(entry));
-        let marker = Entry {
-            key: admission.key.clone(),
-            value: Vec::new(),
-            revision: Revision(inner.revision),
-        };
-        inner.data.insert(admission.key.clone(), marker.clone());
-        Self::publish(&mut inner, Event::Put(marker));
+        // Every watermark at the write's own revision: one transaction.
+        for marker in admission.markers() {
+            let advanced = Entry {
+                key: marker.key.clone(),
+                value: Vec::new(),
+                revision: Revision(inner.revision),
+            };
+            inner.data.insert(marker.key.clone(), advanced.clone());
+            Self::publish(&mut inner, Event::Put(advanced));
+        }
         Ok(Revision(inner.revision))
     }
 

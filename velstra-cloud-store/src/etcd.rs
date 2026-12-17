@@ -386,11 +386,17 @@ impl Store for EtcdStore {
         admission: &crate::Admission,
     ) -> Result<Revision> {
         bounded("admission", async {
-            let mut checks = vec![Compare::mod_revision(
-                admission.key.clone(),
-                CompareOp::Equal,
-                admission.revision.0 as i64,
-            )];
+            let markers = admission.markers();
+            // Every watermark compared and every one advanced, with the write,
+            // in one transaction: a commit answerable to two inventories that
+            // checked only one of them would be admitted against the other's
+            // stale copy.
+            let mut checks: Vec<Compare> = markers
+                .iter()
+                .map(|m| {
+                    Compare::mod_revision(m.key.clone(), CompareOp::Equal, m.revision.0 as i64)
+                })
+                .collect();
             match expect {
                 Expect::Any => {}
                 Expect::Absent => checks.push(Compare::create_revision(key, CompareOp::Equal, 0)),
@@ -398,21 +404,18 @@ impl Store for EtcdStore {
                     checks.push(Compare::mod_revision(key, CompareOp::Equal, rev.0 as i64))
                 }
             }
+            let mut writes = vec![TxnOp::put(key, value, None)];
+            writes.extend(
+                markers
+                    .iter()
+                    .map(|m| TxnOp::put(m.key.clone(), Vec::<u8>::new(), None)),
+            );
+            let mut reads = vec![TxnOp::get(key, None)];
+            reads.extend(markers.iter().map(|m| TxnOp::get(m.key.clone(), None)));
             let response = self
                 .client
                 .kv_client()
-                .txn(
-                    Txn::new()
-                        .when(checks)
-                        .and_then([
-                            TxnOp::put(key, value, None),
-                            TxnOp::put(admission.key.clone(), Vec::<u8>::new(), None),
-                        ])
-                        .or_else([
-                            TxnOp::get(key, None),
-                            TxnOp::get(admission.key.clone(), None),
-                        ]),
-                )
+                .txn(Txn::new().when(checks).and_then(writes).or_else(reads))
                 .await
                 .map_err(backend)?;
             let revision = self.observe(response.header());
@@ -420,21 +423,23 @@ impl Store for EtcdStore {
                 return Ok(revision);
             }
             let ops = response.op_responses();
-            let read_revision = |i: usize| match &ops[i] {
-                TxnOpResponse::Get(get) => get
+            let read_revision = |i: usize| match ops.get(i) {
+                Some(TxnOpResponse::Get(get)) => get
                     .kvs()
                     .first()
                     .map(|kv| Revision(kv.mod_revision() as u64))
                     .unwrap_or(Revision(0)),
                 _ => Revision(0),
             };
-            let actual = read_revision(1);
-            if actual != admission.revision {
-                return Err(StoreError::Conflict {
-                    key: admission.key.clone(),
-                    expected: admission.revision,
-                    actual,
-                });
+            for (i, marker) in markers.iter().enumerate() {
+                let actual = read_revision(i + 1);
+                if actual != marker.revision {
+                    return Err(StoreError::Conflict {
+                        key: marker.key.clone(),
+                        expected: marker.revision,
+                        actual,
+                    });
+                }
             }
             match expect {
                 Expect::Absent => Err(StoreError::Exists { key: key.into() }),
@@ -443,7 +448,9 @@ impl Store for EtcdStore {
                     expected,
                     actual: read_revision(0),
                 }),
-                Expect::Any => unreachable!("the admission comparison was the only condition"),
+                Expect::Any => Err(StoreError::Backend(
+                    "an admitted write was refused with every watermark where it was read".into(),
+                )),
             }
         })
         .await
