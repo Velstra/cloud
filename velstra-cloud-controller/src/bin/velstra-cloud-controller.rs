@@ -82,6 +82,9 @@ struct Args {
 
     /// How long an unrenewed lease stands before another process may take it,
     /// in seconds. Also the longest a leader's death pauses reconciliation.
+    /// The leader renews at a third of it. At least 3, at most 3600: shorter
+    /// leaves no room for a slow store call before a healthy leader has to
+    /// stand down, and the process refuses to start.
     #[arg(long, default_value_t = 15)]
     lease_seconds: u64,
 
@@ -156,6 +159,15 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    // Checked before anything is opened, so a timing under which a healthy
+    // leader would flap is a refusal to start rather than an incident.
+    let election_config = ElectionConfig::for_lease(Duration::from_secs(args.lease_seconds));
+    if !args.no_leader_election
+        && let Err(error) = election_config.validate()
+    {
+        error!(%error, lease_seconds = args.lease_seconds, "refusing this --lease-seconds");
+        std::process::exit(2);
+    }
     let config = LoopConfig {
         resync: Duration::from_secs(args.resync_interval),
         rate: Duration::from_millis(args.rate_limit_ms),
@@ -197,14 +209,13 @@ async fn main() {
         std::mem::forget(tx);
         (rx, None)
     } else {
-        let config = ElectionConfig {
-            lease: Duration::from_secs(args.lease_seconds),
-            // A third of the lease: three attempts fit inside one, so two may
-            // fail outright and a healthy leader still keeps it.
-            renew: Duration::from_secs((args.lease_seconds / 3).max(1)),
-            ..Default::default()
-        };
-        let (rx, handle) = elect(store.clone(), cell, &identity, config, shutdown.clone());
+        let (rx, handle) = elect(
+            store.clone(),
+            cell,
+            &identity,
+            election_config,
+            shutdown.clone(),
+        );
         info!(identity = %identity, lease_s = args.lease_seconds, "campaigning for the cell");
         (rx, Some(handle))
     };

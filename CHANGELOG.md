@@ -70,6 +70,11 @@ is. A tag makes that revision a real one instead of `dirty`.
 - Write credentials and snapshots with private permissions from creation,
   recover interrupted quickstart enrollment, and keep curl secrets off argv.
 - Wire the documented NixOS API TLS options and update rustls to 0.23.45.
+- Expire controller leadership on a hard deadline, timed from when the last
+  successful renewal was sent: a slow or stalled store call no longer keeps a
+  leader acting after a challenger may take the lease over, and a renewal
+  acknowledged after that deadline is not believed. The controller refuses a
+  `--lease-seconds` outside 3..=3600.
 
 
 - **A rebooted control plane kept its cell.** On the sealed image the store

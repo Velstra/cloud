@@ -36,6 +36,28 @@
 //! and the moment a decision starts depending on it this becomes the design in
 //! the paragraph above.
 //!
+//! ## A deadline, not a hope
+//!
+//! The same reasoning, turned around, says when a leader must stop believing
+//! it leads. A challenger starts its stopwatch no earlier than the moment a
+//! renewal *reached* the store, and that is no earlier than the moment the
+//! leader *sent* it. So a leader times its lease from when it sent the last
+//! renewal that succeeded, not from when the answer came back — a slow answer
+//! is time the challenger was already counting — and stops a margin short of
+//! the full lease, for clock rates that are not quite equal and a scheduler
+//! that is not quite punctual.
+//!
+//! That instant is a hard deadline. The campaign races every store call, and
+//! the wait between renewals, against it: a get that takes eight seconds
+//! followed by a put that never returns stands the leader down on time,
+//! instead of whenever the store gets round to answering. A renewal that
+//! succeeds only after the deadline does not count either — the lease it
+//! renewed may already have been taken and handed on in between.
+//!
+//! [`ElectionConfig::validate`] keeps the timing honest: a lease too short
+//! for the margin, or renewals too sparse to fit three into one lease, is
+//! refused at startup rather than discovered as a leader that flaps.
+//!
 //! ## What this does not give you
 //!
 //! It bounds how many processes *believe* they lead. It does not fence a write
@@ -52,13 +74,13 @@
 //! only when the new leader has not yet reached the same object. Stated plainly
 //! because the alternative is to imply a guarantee that is not here.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+// Tokio's clock rather than the standard one: identical in production, and the
+// one a test can pause and advance, which is what lets the deadline tests below
+// run an eight-second store stall in no time at all.
+use tokio::{sync::watch, time::Instant};
 use tracing::{debug, info, warn};
 use velstra_cloud_model::meta::Timestamp;
 use velstra_cloud_store::{Expect, Store, key_for};
@@ -73,12 +95,91 @@ pub struct ElectionConfig {
     /// its last renewal and a challenger noticing. Everything here is
     /// level-triggered, so the cost is latency and never lost work.
     pub lease: Duration,
-    /// How often the holder renews. Must be comfortably below `lease`, because
-    /// the difference is the budget for a slow store, a scheduling hiccup and a
-    /// retry — spend it all and a healthy leader loses its own lease.
+    /// How often the holder renews, measured from when one renewal is sent to
+    /// when the next is. At most a third of `lease`, because the rest is the
+    /// budget for a slow store, a scheduling hiccup and a retry — spend it all
+    /// and a healthy leader loses its own lease.
     pub renew: Duration,
-    /// How often a follower looks again.
+    /// How often a follower looks again. Below `lease`, or a takeover is late by
+    /// up to a whole poll.
     pub poll: Duration,
+}
+
+/// The shortest lease [`ElectionConfig::validate`] accepts. Below this the
+/// margin a leader keeps for itself eats most of the lease, and an ordinary
+/// slow store call is enough to make a healthy leader stand down.
+pub const MIN_LEASE: Duration = Duration::from_secs(3);
+
+/// The longest lease [`ElectionConfig::validate`] accepts. A lease is also how
+/// long a dead leader pauses the cell, so anything longer is a typo — and an
+/// absurd one would overflow the deadline arithmetic.
+pub const MAX_LEASE: Duration = Duration::from_secs(3600);
+
+/// The least a leader keeps back from its lease. See [`margin`].
+const MIN_MARGIN: Duration = Duration::from_millis(500);
+
+/// How far short of the full lease a leader stops believing it leads: a tenth
+/// of the lease, and never less than [`MIN_MARGIN`].
+///
+/// This covers what "measured on two clocks" cannot promise — that a second on
+/// the leader's clock is a second on the challenger's, and that a task wakes
+/// when its timer says. It is deliberately not configurable: it is part of
+/// the safety argument, not a tuning knob.
+fn margin(lease: Duration) -> Duration {
+    (lease / 10).max(MIN_MARGIN)
+}
+
+/// How long after *sending* a renewal that succeeded this process may go on
+/// believing it leads. Zero for a lease too short to keep any margin, which
+/// [`ElectionConfig::validate`] refuses — and which, unvalidated, fails safe:
+/// a process that can never hold the lease long enough never leads.
+fn budget(lease: Duration) -> Duration {
+    lease.saturating_sub(margin(lease))
+}
+
+/// Why an [`ElectionConfig`] was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidElectionConfig {
+    #[error("a lease of {lease:?} is outside {min:?}..={max:?}", min = MIN_LEASE, max = MAX_LEASE)]
+    Lease { lease: Duration },
+    #[error("renewing every {renew:?} does not fit three renewals into a {lease:?} lease")]
+    Renew { renew: Duration, lease: Duration },
+    #[error("polling every {poll:?} is not more often than the {lease:?} lease")]
+    Poll { poll: Duration, lease: Duration },
+}
+
+impl ElectionConfig {
+    /// The configuration for a lease of `lease`: renew at a third of it, poll
+    /// at the default. What the controller binary's `--lease-seconds` means.
+    pub fn for_lease(lease: Duration) -> Self {
+        Self {
+            lease,
+            // Three attempts fit inside one lease, so two may fail outright and
+            // a healthy leader still keeps it.
+            renew: lease / 3,
+            ..Self::default()
+        }
+    }
+
+    /// Refuse a timing under which a healthy leader would flap, or a dead one
+    /// would never be replaced.
+    ///
+    /// - `lease` within [`MIN_LEASE`]..=[`MAX_LEASE`];
+    /// - `renew` non-zero and at most a third of `lease`;
+    /// - `poll` non-zero and below `lease`.
+    pub fn validate(&self) -> Result<(), InvalidElectionConfig> {
+        let Self { lease, renew, poll } = *self;
+        if !(MIN_LEASE..=MAX_LEASE).contains(&lease) {
+            return Err(InvalidElectionConfig::Lease { lease });
+        }
+        if renew.is_zero() || renew.checked_mul(3).is_none_or(|three| three > lease) {
+            return Err(InvalidElectionConfig::Renew { renew, lease });
+        }
+        if poll.is_zero() || poll >= lease {
+            return Err(InvalidElectionConfig::Poll { poll, lease });
+        }
+        Ok(())
+    }
 }
 
 impl Default for ElectionConfig {
@@ -145,55 +246,84 @@ async fn campaign(
     // and when it first saw that revision — on this machine's clock, never
     // anybody else's.
     let mut seen: Option<(velstra_cloud_model::meta::Revision, Instant)> = None;
-    // When this process last renewed successfully. A leader that cannot reach
-    // the store must give up before a challenger could take over, or there are
-    // two leaders — so this is measured and acted on, not assumed.
-    let mut held_since: Option<Instant> = None;
+    // While leading: the instant this process stops believing it does, unless
+    // a renewal sent before then succeeds first. Timed from when the last
+    // successful renewal was *sent*, and acted on by a timer of its own rather
+    // than whenever a store call happens to return — see the module note.
+    let mut held_until: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
             break;
         }
         let am_leader = *leading.borrow();
-        let wait = match step(&store, &key, &me, config, am_leader, &mut seen).await {
-            Outcome::Leading => {
-                held_since = Some(Instant::now());
-                if !am_leader {
-                    info!(holder = %me, "elected: this process now acts for the cell");
-                    let _ = leading.send(true);
-                }
-                config.renew
+        let sent_at = Instant::now();
+        // `held_until` is only set while leading, so a follower's step is not
+        // raced against anything: it has no lease to lose.
+        let outcome = tokio::select! {
+            biased;
+            () = expiry(held_until) => None,
+            outcome = step(&store, &key, &me, config, am_leader, &mut seen) => Some(outcome),
+        };
+        let wake = match outcome {
+            None => {
+                // The step is dropped here, mid-call. Whatever it was doing may
+                // still land in the store; the next pass reads what did.
+                warn!("the lease ran out while renewing it; standing down");
+                stand_down(&leading, &mut held_until);
+                Instant::now() + config.poll
             }
-            Outcome::Following { holder } => {
-                held_since = None;
+            Some(Outcome::Leading) => {
+                let until = sent_at + budget(config.lease);
+                if Instant::now() >= until {
+                    // The store said yes, but only after the lease this renewal
+                    // was meant to extend could already have been taken over
+                    // and renewed by somebody else. Believing it would be the
+                    // second leader; ask again instead.
+                    warn!("the lease was renewed too late to rely on; not acting on it");
+                    stand_down(&leading, &mut held_until);
+                    Instant::now() + config.poll
+                } else {
+                    held_until = Some(until);
+                    if !am_leader {
+                        info!(holder = %me, "elected: this process now acts for the cell");
+                        let _ = leading.send(true);
+                    }
+                    // From when this renewal was sent, so a slow store eats into
+                    // the wait and not into the lease.
+                    sent_at + config.renew
+                }
+            }
+            Some(Outcome::Following { holder }) => {
+                held_until = None;
                 if am_leader {
                     info!(%holder, "lost the lease; standing down");
                     let _ = leading.send(false);
                 }
-                config.poll
+                Instant::now() + config.poll
             }
-            Outcome::Unreachable(error) => {
+            Some(Outcome::Unreachable(error)) => {
                 warn!(%error, "cannot reach the store to renew the lease");
-                // A leader that has not renewed within a whole lease duration
-                // must assume a challenger has taken over, whether or not it can
-                // see that happen. Standing down here is what keeps a partition
-                // from producing two leaders.
-                if am_leader {
-                    let stale = held_since
-                        .map(|t| t.elapsed() >= config.lease)
-                        .unwrap_or(true);
-                    if stale {
-                        warn!("could not renew within the lease; standing down");
-                        let _ = leading.send(false);
-                        held_since = None;
-                    }
+                // A leader that has not renewed in time must assume a
+                // challenger has taken over, whether or not it can see that
+                // happen. Standing down is what keeps a partition from
+                // producing two leaders. If there is time left, the deadline
+                // below still stands it down when it runs out.
+                if am_leader && held_until.is_none_or(|until| Instant::now() >= until) {
+                    warn!("could not renew within the lease; standing down");
+                    stand_down(&leading, &mut held_until);
                 }
-                config.poll
+                Instant::now() + config.poll
             }
         };
 
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            biased;
+            () = expiry(held_until) => {
+                warn!("could not renew within the lease; standing down");
+                stand_down(&leading, &mut held_until);
+            }
+            _ = tokio::time::sleep_until(wake) => {}
             _ = shutdown.changed() => {}
         }
     }
@@ -210,6 +340,22 @@ async fn campaign(
             let _ = store.delete(&key, Expect::Revision(entry.revision)).await;
             info!(holder = %me, "released the lease on the way out");
         }
+    }
+}
+
+/// Resolves at `deadline`, and never if there is none.
+async fn expiry(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stop believing this process leads, and say so if it did.
+fn stand_down(leading: &watch::Sender<bool>, held_until: &mut Option<Instant>) {
+    *held_until = None;
+    if *leading.borrow() {
+        let _ = leading.send(false);
     }
 }
 
@@ -326,13 +472,24 @@ mod tests {
     const CELL: &str = "cell-1";
 
     fn fast() -> ElectionConfig {
-        // Short enough that a test is not a stopwatch exercise, and still in the
-        // ratio the real config uses: renewal well inside the lease.
+        // The shortest lease `validate` accepts, in the ratio the real config
+        // uses. Every test that waits runs on tokio's paused clock, so a lease
+        // of seconds costs no real time and the timing is exact.
         ElectionConfig {
-            lease: Duration::from_millis(300),
-            renew: Duration::from_millis(80),
-            poll: Duration::from_millis(40),
+            lease: Duration::from_secs(3),
+            renew: Duration::from_secs(1),
+            poll: Duration::from_millis(400),
         }
+    }
+
+    /// Whether `rx` reads `want` before `deadline`, on the (paused) tokio clock.
+    async fn reads_by(rx: &mut watch::Receiver<bool>, want: bool, deadline: Instant) -> bool {
+        // `is_ok_and` consumes the borrow `wait_for` hands back. Holding it
+        // would hold the channel's lock, and the campaign's next `send` would
+        // then wait for this test forever.
+        tokio::time::timeout_at(deadline, rx.wait_for(|leads| *leads == want))
+            .await
+            .is_ok_and(|read| read.is_ok())
     }
 
     async fn leader_of(store: &Arc<dyn Store>) -> Option<String> {
@@ -457,7 +614,7 @@ mod tests {
 
     /// Two candidates against one store: exactly one leads, and the other says
     /// so rather than assuming.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn only_one_of_two_candidates_leads() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let (_stop, shutdown) = watch::channel(false);
@@ -465,8 +622,9 @@ mod tests {
         let (a, _ha) = elect(store.clone(), CELL, "a", fast(), shutdown.clone());
         let (b, _hb) = elect(store.clone(), CELL, "b", fast(), shutdown.clone());
 
-        // Long enough for both to have tried several times.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Long enough for both to have tried several times, and for the leader
+        // to have renewed across more than one lease.
+        tokio::time::sleep(fast().lease * 2).await;
 
         let (leads_a, leads_b) = (*a.borrow(), *b.borrow());
         assert!(
@@ -486,7 +644,7 @@ mod tests {
     ///
     /// The two halves are one test on purpose: a takeover that is merely *fast*
     /// is the bug, not the feature — it means a healthy leader can be displaced.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_leader_is_replaced_only_after_the_lease_stands_still() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let config = fast();
@@ -507,7 +665,7 @@ mod tests {
         let died_at = Instant::now();
 
         let (_stop_b, shutdown_b) = watch::channel(false);
-        let (b, _hb) = elect(store.clone(), CELL, "b", config, shutdown_b);
+        let (mut b, _hb) = elect(store.clone(), CELL, "b", config, shutdown_b);
 
         // Before the lease has stood still long enough, "b" must NOT have taken
         // it: a lease that can be seized early is not a lease.
@@ -520,13 +678,10 @@ mod tests {
         );
 
         // And after it has, "b" takes over without anybody intervening.
-        for _ in 0..40 {
-            if *b.borrow() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(*b.borrow(), "the lease was never taken over");
+        assert!(
+            reads_by(&mut b, true, died_at + config.lease * 2).await,
+            "the lease was never taken over"
+        );
         assert!(
             died_at.elapsed() >= config.lease,
             "the takeover happened before the lease could have expired"
@@ -536,7 +691,7 @@ mod tests {
 
     /// A leader that shuts down gracefully hands the lease back, so a restart
     /// costs one poll instead of a whole lease.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_graceful_shutdown_releases_the_lease() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let (stop, shutdown) = watch::channel(false);
@@ -556,12 +711,12 @@ mod tests {
 
     /// Losing the lease to somebody else stands this process down rather than
     /// letting it go on believing it leads.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_leader_whose_lease_was_taken_stands_down() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let config = fast();
         let (_stop, shutdown) = watch::channel(false);
-        let (a, _h) = elect(store.clone(), CELL, "a", config, shutdown);
+        let (mut a, _h) = elect(store.clone(), CELL, "a", config, shutdown);
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(*a.borrow());
 
@@ -577,15 +732,297 @@ mod tests {
             .await
             .unwrap();
 
-        for _ in 0..40 {
-            if !*a.borrow() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // It finds out at its next renewal.
         assert!(
-            !*a.borrow(),
+            reads_by(&mut a, false, Instant::now() + config.renew * 2).await,
             "the old leader still believes it leads after its lease was taken"
         );
+    }
+
+    /// What a [`Slow`] store does to a call before passing it on.
+    #[derive(Clone, Copy, Debug)]
+    enum Delay {
+        /// Straight through.
+        None,
+        /// Pass it on after this long.
+        For(Duration),
+        /// Never answer: a call stuck on a connection nobody is reading.
+        Forever,
+        /// Answer at once, with an error.
+        Fail,
+    }
+
+    impl Delay {
+        async fn apply(self) -> velstra_cloud_store::Result<()> {
+            match self {
+                Delay::None => Ok(()),
+                Delay::For(delay) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                }
+                Delay::Forever => std::future::pending::<velstra_cloud_store::Result<()>>().await,
+                Delay::Fail => Err(velstra_cloud_store::StoreError::Backend(
+                    "injected store failure".into(),
+                )),
+            }
+        }
+    }
+
+    /// A store whose gets and puts can each be slowed, stalled or failed,
+    /// independently, while a campaign is running against it.
+    ///
+    /// The delay is read when a call starts, so changing it affects the next
+    /// call and not one already in flight. The delay happens *before* the call
+    /// reaches the real store: a put dropped while it waits never lands, and a
+    /// put that waits and then proceeds lands late — the acknowledgement and
+    /// the write arrive together, which is the worst case for the leader.
+    struct Slow {
+        inner: Arc<MemoryStore>,
+        get: std::sync::Mutex<Delay>,
+        put: std::sync::Mutex<Delay>,
+    }
+
+    impl Slow {
+        fn new(inner: Arc<MemoryStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                get: std::sync::Mutex::new(Delay::None),
+                put: std::sync::Mutex::new(Delay::None),
+            })
+        }
+
+        fn set(&self, get: Delay, put: Delay) {
+            *self.get.lock().unwrap() = get;
+            *self.put.lock().unwrap() = put;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Slow {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> velstra_cloud_store::Result<Option<velstra_cloud_store::Entry>> {
+            let delay = *self.get.lock().unwrap();
+            delay.apply().await?;
+            self.inner.get(key).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> velstra_cloud_store::Result<Vec<velstra_cloud_store::Entry>> {
+            self.inner.list(prefix).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> velstra_cloud_store::Result<velstra_cloud_store::Page> {
+            self.inner.list_page(prefix, after, limit).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            expect: Expect,
+        ) -> velstra_cloud_store::Result<velstra_cloud_model::meta::Revision> {
+            let delay = *self.put.lock().unwrap();
+            delay.apply().await?;
+            self.inner.put(key, value, expect).await
+        }
+        async fn delete(
+            &self,
+            key: &str,
+            expect: Expect,
+        ) -> velstra_cloud_store::Result<velstra_cloud_model::meta::Revision> {
+            self.inner.delete(key, expect).await
+        }
+        fn watch(
+            &self,
+            prefix: &str,
+            from: Option<velstra_cloud_model::meta::Revision>,
+        ) -> tokio::sync::mpsc::Receiver<velstra_cloud_store::Event> {
+            self.inner.watch(prefix, from)
+        }
+        async fn revision(
+            &self,
+        ) -> velstra_cloud_store::Result<velstra_cloud_model::meta::Revision> {
+            self.inner.revision().await
+        }
+    }
+
+    /// The scenario of the hard-deadline finding, at production timing: a
+    /// renewal whose get takes eight seconds and whose put then never returns.
+    /// The leader stands down by its deadline — before a challenger, timing
+    /// the unchanged record on its own clock, can take the lease over.
+    ///
+    /// Without the deadline, the leader noticed nothing until a store call
+    /// returned, and a stalled put never does: it went on believing it led
+    /// after "b" had taken over. Fails then on the first assertion.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_whose_renewal_stalls_stands_down_before_a_takeover() {
+        let config = ElectionConfig::default();
+        let inner = Arc::new(MemoryStore::new());
+        let plain: Arc<dyn Store> = inner.clone();
+        let slow = Slow::new(inner);
+        let (_stop, shutdown) = watch::channel(false);
+
+        let t0 = Instant::now();
+        let (mut a, _ha) = elect(slow.clone(), CELL, "a", config, shutdown.clone());
+        assert!(
+            reads_by(&mut a, true, t0 + config.renew).await,
+            "the first candidate did not take an empty lease"
+        );
+        // Every call from here on: a slow get, then a put that never returns.
+        slow.set(Delay::For(Duration::from_secs(8)), Delay::Forever);
+
+        // A challenger on the same store, starting its stopwatch on the record
+        // "a" has just written.
+        let (mut b, _hb) = elect(plain.clone(), CELL, "b", config, shutdown.clone());
+
+        // "a" last renewed successfully with a write sent no earlier than t0,
+        // so nobody can take over before t0 + lease — and "a" must be gone by
+        // then.
+        assert!(
+            reads_by(&mut a, false, t0 + config.lease).await,
+            "the leader still believed it led when its lease could be taken over"
+        );
+        assert!(
+            reads_by(&mut b, true, t0 + config.lease * 2).await,
+            "the challenger never took over the stalled leader's lease"
+        );
+        assert!(!*a.borrow(), "two processes believe they lead");
+        assert_eq!(leader_of(&plain).await.as_deref(), Some("b"));
+    }
+
+    /// A leader whose every store call fails stands down with its margin to
+    /// spare, not at the very instant a challenger may take over.
+    ///
+    /// Without the deadline this happened at the first failed poll at or past
+    /// a whole lease after the last renewal *completed* — in the same instant
+    /// the challenger's stopwatch runs out, or later.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_whose_store_fails_stands_down_inside_the_lease() {
+        let config = ElectionConfig::default();
+        let slow = Slow::new(Arc::new(MemoryStore::new()));
+        let (_stop, shutdown) = watch::channel(false);
+
+        let t0 = Instant::now();
+        let (mut a, _ha) = elect(slow.clone(), CELL, "a", config, shutdown);
+        assert!(reads_by(&mut a, true, t0 + config.renew).await);
+        slow.set(Delay::Fail, Delay::Fail);
+
+        assert!(
+            reads_by(&mut a, false, t0 + config.lease - MIN_MARGIN).await,
+            "a leader that could not renew kept believing it led into its margin"
+        );
+    }
+
+    /// A lease the store acknowledges only after its deadline is not believed.
+    ///
+    /// Here every write lands — the record does name "a" — but each only after
+    /// the lease it was meant to extend could have been taken over in between.
+    /// A process that believed those acknowledgements would lead on the
+    /// strength of a lease that may already belong to somebody else.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_acknowledged_after_its_deadline_is_not_believed() {
+        let config = ElectionConfig::default();
+        let inner = Arc::new(MemoryStore::new());
+        let plain: Arc<dyn Store> = inner.clone();
+        let slow = Slow::new(inner);
+        slow.set(
+            Delay::None,
+            Delay::For(config.lease + Duration::from_secs(1)),
+        );
+        let (_stop, shutdown) = watch::channel(false);
+
+        let (mut a, _ha) = elect(slow.clone(), CELL, "a", config, shutdown);
+
+        assert!(
+            !reads_by(&mut a, true, Instant::now() + config.lease * 4).await,
+            "a process led on a lease acknowledged after its deadline"
+        );
+        assert_eq!(
+            leader_of(&plain).await.as_deref(),
+            Some("a"),
+            "the late writes never landed, so this proved nothing"
+        );
+
+        // And it is not wedged: once the store answers in time, it leads.
+        slow.set(Delay::None, Delay::None);
+        assert!(
+            reads_by(&mut a, true, Instant::now() + config.lease * 2).await,
+            "a process whose store recovered never led"
+        );
+    }
+
+    /// The other side of the deadline: a store that is slow but answers keeps
+    /// a healthy leader in office. Two seconds per call is far slower than a
+    /// healthy etcd, and five minutes is sixty renewals.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_answering_store_does_not_unseat_a_healthy_leader() {
+        let config = ElectionConfig::default();
+        let slow = Slow::new(Arc::new(MemoryStore::new()));
+        slow.set(
+            Delay::For(Duration::from_secs(2)),
+            Delay::For(Duration::from_secs(2)),
+        );
+        let (_stop, shutdown) = watch::channel(false);
+
+        let (mut a, _ha) = elect(slow.clone(), CELL, "a", config, shutdown);
+        assert!(reads_by(&mut a, true, Instant::now() + config.lease).await);
+
+        assert!(
+            !reads_by(&mut a, false, Instant::now() + Duration::from_secs(300)).await,
+            "a healthy leader on a slow store stood down"
+        );
+    }
+
+    /// A timing under which a healthy leader would flap, or a dead one would
+    /// never be replaced, is refused — and every `--lease-seconds` the binary
+    /// accepts produces one that is not.
+    #[test]
+    fn validate_refuses_a_timing_that_would_flap_or_never_hand_over() {
+        assert_eq!(ElectionConfig::default().validate(), Ok(()));
+        assert_eq!(fast().validate(), Ok(()));
+        for seconds in MIN_LEASE.as_secs()..=MAX_LEASE.as_secs() {
+            let config = ElectionConfig::for_lease(Duration::from_secs(seconds));
+            assert_eq!(config.validate(), Ok(()), "--lease-seconds {seconds}");
+            assert!(
+                budget(config.lease) > config.renew,
+                "--lease-seconds {seconds} leaves no room for a renewal"
+            );
+        }
+
+        for seconds in [0, 1, 2, MAX_LEASE.as_secs() + 1] {
+            assert!(
+                matches!(
+                    ElectionConfig::for_lease(Duration::from_secs(seconds)).validate(),
+                    Err(InvalidElectionConfig::Lease { .. })
+                ),
+                "a lease of {seconds}s was accepted"
+            );
+        }
+        for renew in [Duration::ZERO, Duration::from_secs(6)] {
+            let config = ElectionConfig {
+                renew,
+                ..ElectionConfig::default()
+            };
+            assert!(
+                matches!(config.validate(), Err(InvalidElectionConfig::Renew { .. })),
+                "renewing every {renew:?} in a 15 s lease was accepted"
+            );
+        }
+        for poll in [Duration::ZERO, Duration::from_secs(15)] {
+            let config = ElectionConfig {
+                poll,
+                ..ElectionConfig::default()
+            };
+            assert!(
+                matches!(config.validate(), Err(InvalidElectionConfig::Poll { .. })),
+                "polling every {poll:?} in a 15 s lease was accepted"
+            );
+        }
     }
 }
