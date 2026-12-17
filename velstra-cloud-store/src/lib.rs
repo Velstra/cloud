@@ -19,6 +19,7 @@ use velstra_cloud_model::meta::Revision;
 pub mod cache;
 pub mod etcd;
 pub mod memory;
+pub mod snapshot;
 pub mod typed;
 
 pub use cache::Cached;

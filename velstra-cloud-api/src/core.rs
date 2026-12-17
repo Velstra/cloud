@@ -49,6 +49,8 @@ use crate::{
     served::Served,
 };
 
+mod maintenance;
+
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
 /// interface that answers a typo with `[]` sends somebody looking for their
@@ -198,22 +200,6 @@ fn window_view(
         note: w.spec.note.clone(),
     }
 }
-
-/// How often the background reaper deletes expired sessions.
-///
-/// An hour: a session lives eight (see
-/// [`velstra_cloud_model::identity::SESSION_LIFETIME_MS`]), so this is well
-/// inside the lifetime and an expired record lingers at most one interval past
-/// the moment it stopped being accepted. Longer would let dead rows accumulate
-/// between sweeps; shorter would list the collection more often to reclaim
-/// almost nothing. The bound this protects against is slow growth, not a leak
-/// that matters within the hour.
-const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-/// How many store snapshots stay. Hourly, so a day of history — enough to step
-/// back over a bad afternoon, small enough that the directory never becomes
-/// the thing that fills a disk.
-const KEEP_STORE_SNAPSHOTS: usize = 24;
 
 /// One event on a watch, in the two shapes the contract defines.
 #[derive(Clone, Debug, PartialEq)]
@@ -1261,7 +1247,6 @@ impl Api {
         self
     }
 
-    /// Name where the store's snapshots go. See `Inner::store_backup_dir`.
     /// Name the keys an image signature may verify under.
     ///
     /// Without any, `spec.signature` is refused at admission, as it always was.
@@ -1287,6 +1272,7 @@ impl Api {
         self
     }
 
+    /// Name where the store's snapshots go. See `Inner::store_backup_dir`.
     pub fn with_store_backups(mut self, dir: std::path::PathBuf) -> Self {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("the backup dir is named before the API is shared");
@@ -2451,87 +2437,6 @@ impl Api {
                 served.insert(kind, Served::start(collection.clone()));
             }
         }
-    }
-
-    /// Start a background task that deletes expired sessions on a timer.
-    ///
-    /// The request path sweeps a session the moment it is presented past its
-    /// expiry, but a token never presented again leaves a record nothing ever
-    /// reads — so without this the store grows one row per such sign-in for ever.
-    /// This is the periodic reaper for exactly those; see
-    /// [`crate::sessions::IdentityStore::sweep_expired_sessions`] for why it is
-    /// expiry-only.
-    ///
-    /// Spawned by the server process and not by [`Api::new`], for the same reason
-    /// [`Api::serve_agents`] is: a test or a one-shot tool that builds an `Api`
-    /// pays for none of it. The clock lives here, so the swept-against time is
-    /// real in production and injectable in a test that calls
-    /// `sweep_expired_sessions` directly.
-    pub fn spawn_session_sweeper(&self) {
-        let identity = self.inner.identity.clone();
-        // A second thing to reap on the same timer, for the same reason: a
-        // console session outlives the ticket it carried, and without this every
-        // click on Console leaves a row behind for ever.
-        let api = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(SESSION_SWEEP_INTERVAL);
-            // The store's history, on the same heartbeat. A store that keeps
-            // every revision for ever fills up and stops taking writes — found
-            // live: a two-day-old cell held 393 kB of objects under two
-            // gigabytes of their history, hit etcd's quota, and answered
-            // `database space exceeded` to a login. Nobody was compacting, so
-            // nothing could recover without an operator and etcdctl.
-            //
-            // Compacted to where the revision stood a full interval ago, never
-            // to now: a watcher that reconnects resumes from the revision its
-            // list gave it, and a window of one interval is what makes an
-            // ordinary reconnect land inside history that still exists. One
-            // that sleeps longer gets the compaction error the watch path
-            // already turns into a clean resync.
-            //
-            // The file does not shrink — freed pages are reused, which is what
-            // stops the growth; `etcdctl defrag` is the operator's tool for
-            // reclaiming disk after an incident.
-            let mut behind: Option<Revision> = None;
-            loop {
-                ticker.tick().await;
-                if let Err(e) = identity.sweep_expired_sessions(Timestamp::now()).await {
-                    tracing::warn!(error = %e, "the session sweep could not run this round");
-                }
-                if let Err(e) = api.sweep_spent_consoles(Timestamp::now()).await {
-                    tracing::warn!(error = %e, "the console sweep could not run this round");
-                }
-                if let Err(e) = api.sweep_spent_idempotency_keys(Timestamp::now()).await {
-                    tracing::warn!(error = %e, "the idempotency sweep could not run this round");
-                }
-                if let Some(dir) = &api.inner.store_backup_dir {
-                    match api.inner.store.snapshot(dir).await {
-                        Ok(Some(wrote)) => {
-                            tracing::info!(snapshot = %wrote.display(), "the store was snapshotted");
-                            prune_snapshots(dir, KEEP_STORE_SNAPSHOTS).await;
-                        }
-                        Ok(None) => { /* a backend with nothing durable to copy */ }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the store could not be snapshotted this round");
-                        }
-                    }
-                }
-                match api.inner.store.revision().await {
-                    Ok(now) => {
-                        if let Some(keep) = behind.take()
-                            && keep.0 > 1
-                            && let Err(e) = api.inner.store.compact(keep).await
-                        {
-                            tracing::warn!(error = %e, "the store's history could not be compacted this round");
-                        }
-                        behind = Some(now);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not read the store's revision, so nothing was compacted");
-                    }
-                }
-            }
-        });
     }
 
     /// The cache for a collection, if a filtered caller may be served from one.
@@ -10890,34 +10795,6 @@ fn refuse_unwritable(body: &Value) -> ApiResult<()> {
 
 /// The shape a create answers with, per the contract: the operation to follow
 /// and the object it is about.
-/// Keep the newest `keep` snapshots in `dir`, quietly.
-///
-/// Quietly, because this runs on a timer with nobody watching: a prune that
-/// cannot read the directory logs and moves on, and the next round tries
-/// again. The names sort by time by construction (`etcd-<ms>.snap`).
-async fn prune_snapshots(dir: &std::path::Path, keep: usize) {
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return;
-    };
-    let mut snaps: Vec<std::path::PathBuf> = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("snap") {
-            snaps.push(path);
-        }
-    }
-    snaps.sort();
-    if snaps.len() <= keep {
-        return;
-    }
-    let excess = snaps.len() - keep;
-    for old in &snaps[..excess] {
-        if let Err(e) = tokio::fs::remove_file(old).await {
-            tracing::warn!(snapshot = %old.display(), error = %e, "an old snapshot would not go");
-        }
-    }
-}
-
 pub fn created_body(created: &Created) -> Value {
     let mut body = Map::new();
     body.insert(

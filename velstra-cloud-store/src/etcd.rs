@@ -552,46 +552,21 @@ impl Store for EtcdStore {
     }
 
     async fn snapshot(&self, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
-        use tokio::io::AsyncWriteExt;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| StoreError::Backend(format!("creating {}: {e}", dir.display())))?;
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| StoreError::Backend(e.to_string()))?;
-        // Named by the moment, so a listing is a history and pruning is a sort.
-        let at = velstra_cloud_model::meta::Timestamp::now().0;
-        let final_path = dir.join(format!("etcd-{at:013}.snap"));
-        let partial = dir.join(format!("etcd-{at:013}.partial"));
-        let mut stream = self
-            .client
-            .maintenance_client()
-            .snapshot()
-            .await
-            .map_err(backend)?;
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&partial)
-            .await
-            .map_err(|e| StoreError::Backend(format!("creating {}: {e}", partial.display())))?;
-        while let Some(chunk) = stream.message().await.map_err(backend)? {
-            file.write_all(chunk.blob())
+        // Not under `bounded`: a snapshot is the whole keyspace and legitimately
+        // takes longer than one call may. Its own deadlines bound the wait for
+        // every chunk and the whole write, and dropping the stream on either
+        // cancels the call on the server.
+        let mut maintenance = self.client.maintenance_client();
+        let open = async move {
+            maintenance
+                .snapshot()
                 .await
-                .map_err(|e| StoreError::Backend(format!("writing the snapshot: {e}")))?;
-        }
-        // Flushed before the rename: a snapshot that exists but is missing its
-        // tail is worse than one that plainly never finished.
-        file.sync_all()
+                .map(EtcdSnapshot)
+                .map_err(backend)
+        };
+        crate::snapshot::write_snapshot(dir, open, crate::snapshot::DEADLINES)
             .await
-            .map_err(|e| StoreError::Backend(format!("syncing the snapshot: {e}")))?;
-        drop(file);
-        tokio::fs::rename(&partial, &final_path)
-            .await
-            .map_err(|e| StoreError::Backend(format!("finishing the snapshot: {e}")))?;
-        Ok(Some(final_path))
+            .map(Some)
     }
 
     async fn compact(&self, keep: Revision) -> Result<()> {
@@ -622,6 +597,22 @@ impl Store for EtcdStore {
             Ok(self.observe(response.header()))
         })
         .await
+    }
+}
+
+/// etcd's snapshot stream, as the chunks [`crate::snapshot::write_snapshot`]
+/// writes.
+struct EtcdSnapshot(etcd_client::SnapshotStreaming);
+
+#[async_trait]
+impl crate::snapshot::Chunks for EtcdSnapshot {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .0
+            .message()
+            .await
+            .map_err(backend)?
+            .map(|chunk| chunk.blob().to_vec()))
     }
 }
 
