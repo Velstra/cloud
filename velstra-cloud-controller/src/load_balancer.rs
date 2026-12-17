@@ -119,6 +119,9 @@ impl LoadBalancerController {
         if lb.spec.vip.is_some() {
             return Ok(false);
         }
+        // Read before counting, committed against below: see
+        // [`crate::address`] for the race this closes.
+        let range = self.balancers.ipam_admission(&lb.spec.subnet).await?;
         let subnet = self.subnets.get(&lb.spec.subnet).await?;
         let ports = self.ports.list().await?;
         let floating = self.floating.list().await?;
@@ -132,6 +135,8 @@ impl LoadBalancerController {
                 // refuses a spec change that forgot.
                 next.meta.generation += 1;
                 self.balancers
+                    .clone()
+                    .with_admission(Some(range))
                     .update(&next, &Writer::controller(WHO))
                     .await?;
                 info!(load_balancer = %lb.meta.name, %vip, "gave a load balancer its address");
@@ -679,7 +684,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            Self::over(Arc::new(MemoryStore::new()))
+        }
+
+        fn over(raw: Arc<dyn Store>) -> Self {
             Self {
                 balancers: TypedStore::new(raw.clone(), CELL, "load-balancers"),
                 subnets: TypedStore::new(raw.clone(), CELL, "subnets"),
@@ -961,6 +969,57 @@ mod tests {
                 .meta
                 .has_finalizer(FABRIC_RELEASE_FINALIZER),
             "a cell with no fabric held a guard nothing will ever release"
+        );
+    }
+
+    /// A port given an address while this balancer was counting the same range
+    /// for its VIP: without the range's watermark both were handed `.2`.
+    #[tokio::test]
+    async fn a_vip_is_not_an_address_given_to_a_port_meanwhile() {
+        let (held, reached, release) = crate::testing::Held::over(
+            Arc::new(MemoryStore::new()),
+            velstra_cloud_store::prefix_for(CELL, "load-balancers"),
+        );
+        let f = Fixture::over(held);
+        f.subnet("10.20.0.0/24").await;
+        let lb = f.balancer(None).await;
+
+        // This one counts the range and is held after its last read, before
+        // it writes; meanwhile the address controller gives a new port the
+        // lowest free address. Then this one writes what it counted.
+        let first = f.controller();
+        let (outcome, port) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(first.address(&lb), async {
+                reached.await.unwrap();
+                let port = crate::testing::addressed_port(
+                    f.raw.clone(),
+                    CELL,
+                    SUBNET,
+                    "projects/p1/ports/web",
+                )
+                .await;
+                release.send(()).unwrap();
+                port
+            })
+        })
+        .await
+        .expect("the allocator never reached its write");
+        assert_eq!(port.spec.address.as_deref(), Some("10.20.0.2"));
+
+        if let Err(error) = &outcome {
+            assert!(error.is_conflict(), "lost for the wrong reason: {error}");
+            f.controller().address(&f.current().await).await.unwrap();
+        }
+
+        let after = f.current().await;
+        assert_ne!(
+            after.spec.vip, port.spec.address,
+            "a load balancer was handed a port's address"
+        );
+        assert_eq!(after.spec.vip.as_deref(), Some("10.20.0.3"));
+        assert!(
+            outcome.is_err(),
+            "a write counted against a range that had moved was let through"
         );
     }
 }

@@ -91,6 +91,9 @@ impl FloatingIpController {
         if fip.spec.address.is_some() {
             return Ok(false);
         }
+        // Read before counting, committed against below: see
+        // [`crate::address`] for the race this closes.
+        let range = self.floating.ipam_admission(&fip.spec.subnet).await?;
         let subnet = self.subnets.get(&fip.spec.subnet).await?;
         let ports = self.ports.list().await?;
         let others = self.floating.list().await?;
@@ -105,6 +108,8 @@ impl FloatingIpController {
                 // spec change that forgot it.
                 next.meta.generation += 1;
                 self.floating
+                    .clone()
+                    .with_admission(Some(range))
                     .update(&next, &Writer::controller(WHO))
                     .await?;
                 info!(floating_ip = %fip.meta.name, %address, "gave a floating IP its address");
@@ -716,7 +721,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            Self::over(Arc::new(MemoryStore::new()))
+        }
+
+        fn over(raw: Arc<dyn Store>) -> Self {
             Self {
                 floating: TypedStore::new(raw.clone(), CELL, "floatingips"),
                 subnets: TypedStore::new(raw.clone(), CELL, "subnets"),
@@ -928,5 +936,60 @@ mod tests {
             "a floating IP claimed an allocation with no fabric to hold it"
         );
         assert!(after.status.fabric_id.is_empty());
+    }
+
+    /// A port given an address while this floating IP was counting the same
+    /// range. Two allocators over two collections: no compare-and-swap on
+    /// either object sees the other, and without the range's watermark both
+    /// were handed `.2`. With it, the floating IP writes second, loses, counts
+    /// again, and takes the next one.
+    #[tokio::test]
+    async fn an_address_given_to_a_port_meanwhile_is_not_given_again() {
+        let (held, reached, release) = crate::testing::Held::over(
+            Arc::new(MemoryStore::new()),
+            velstra_cloud_store::prefix_for(CELL, "load-balancers"),
+        );
+        let f = Fixture::over(held);
+        f.subnet("10.20.0.0/24").await;
+        let fip = f.fip(None).await;
+
+        // This one counts the range and is held after its last read, before
+        // it writes; meanwhile the address controller gives a new port the
+        // lowest free address. Then this one writes what it counted.
+        let first = f.controller();
+        let (outcome, port) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(first.address(&fip), async {
+                reached.await.unwrap();
+                let port = crate::testing::addressed_port(
+                    f.raw.clone(),
+                    CELL,
+                    SUBNET,
+                    "projects/p1/ports/web",
+                )
+                .await;
+                release.send(()).unwrap();
+                port
+            })
+        })
+        .await
+        .expect("the allocator never reached its write");
+        assert_eq!(port.spec.address.as_deref(), Some("10.20.0.2"));
+
+        if let Err(error) = &outcome {
+            assert!(error.is_conflict(), "lost for the wrong reason: {error}");
+            let fresh = f.floating.get(FIP).await.unwrap().unwrap();
+            f.controller().address(&fresh).await.unwrap();
+        }
+
+        let after = f.floating.get(FIP).await.unwrap().unwrap();
+        assert_ne!(
+            after.spec.address, port.spec.address,
+            "a floating IP was handed a port's address"
+        );
+        assert_eq!(after.spec.address.as_deref(), Some("10.20.0.3"));
+        assert!(
+            outcome.is_err(),
+            "a write counted against a range that had moved was let through"
+        );
     }
 }

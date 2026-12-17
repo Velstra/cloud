@@ -3,9 +3,16 @@
 //!
 //! The same shape as the scheduler, and for the same reasons. There is no
 //! allocation table and no reservation: what is taken is counted from the ports
-//! that exist, so a controller that dies mid-decision leaves nothing behind,
-//! and two controllers looking at one port produce one assignment and one
-//! retry — the compare-and-swap is the whole race protocol.
+//! that exist, so a controller that dies mid-decision leaves nothing behind.
+//!
+//! The compare-and-swap on the port is not the whole race protocol, though it
+//! was once said to be: it serialises two writers of *one* port, and the race
+//! that matters is between two *different* objects that both count the range
+//! before either writes — two ports, or a port and a floating IP, both handed
+//! the same free address. So every writer that gives out or pins an address
+//! also commits against the subnet's allocation watermark
+//! ([`velstra_cloud_store::Admission::ipam`]), read before it counts; the one
+//! that commits second loses and counts again.
 //!
 //! Why a controller and not the API at create: an address that could not be
 //! given yet is an ordinary state to be in (the subnet object arrives a moment
@@ -125,6 +132,12 @@ impl Reconciler for AddressController {
             return Ok(());
         }
 
+        // The range's watermark, read before anything is counted against it.
+        // The write below commits only if it has not moved, so a port, floating
+        // IP or balancer given an address from this range in between — by any
+        // allocator, or pinned through the API — makes this pass lose and count
+        // again, rather than hand out what that one was just given.
+        let range = self.ports.ipam_admission(&port.spec.subnet).await?;
         let subnet = self.subnets.get(&port.spec.subnet).await?;
         let others = self.ports.list().await?;
         // Floating IPs and load balancer VIPs come out of the same range.
@@ -177,6 +190,8 @@ impl Reconciler for AddressController {
         }
         next.meta.generation += 1;
         self.ports
+            .clone()
+            .with_admission(Some(range))
             .update(&next, &Writer::controller("address"))
             .await?;
         self.pending.lock().unwrap().remove(name);
@@ -203,13 +218,16 @@ mod tests {
     use super::*;
 
     struct Fixture {
-        raw: Arc<MemoryStore>,
+        raw: Arc<dyn Store>,
         ports: TypedStore<PortSpec, PortStatus>,
         subnets: TypedStore<SubnetSpec, SubnetStatus>,
     }
 
     fn fixture() -> Fixture {
-        let raw = Arc::new(MemoryStore::new());
+        fixture_over(Arc::new(MemoryStore::new()))
+    }
+
+    fn fixture_over(raw: Arc<dyn Store>) -> Fixture {
         Fixture {
             ports: TypedStore::new(raw.clone(), "cell-1", "ports"),
             subnets: TypedStore::new(raw.clone(), "cell-1", "subnets"),
@@ -448,5 +466,59 @@ mod tests {
         let port = f.read("port-a").await;
         assert_eq!(port.spec.address.as_deref(), Some("10.20.0.99"));
         assert!(port.spec.mac.is_some(), "the MAC was not filled in either");
+    }
+
+    /// Two ports counted the same range before either wrote. The
+    /// compare-and-swap on each port cannot see the other port, so the range's
+    /// watermark has to: the one that writes second loses, counts again, and
+    /// takes the next address. Without it both were handed `.2`.
+    #[tokio::test]
+    async fn two_ports_counted_at_once_are_not_given_one_address() {
+        let (held, reached, release) = crate::testing::Held::over(
+            Arc::new(MemoryStore::new()),
+            prefix_for("cell-1", "load-balancers"),
+        );
+        let f = fixture_over(held);
+        f.subnet("10.20.0.0/24").await;
+        f.port("port-a").await;
+        f.port("port-b").await;
+
+        // A counts the range and is held after its last read, before it
+        // writes; meanwhile B counts the same range, finds `.2` free, and
+        // takes it. Then A writes what it counted.
+        let a = f.read("port-a").await;
+        let first = f.controller();
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                first.reconcile("projects/p1/ports/port-a", Some(&a)),
+                async {
+                    reached.await.unwrap();
+                    f.run("port-b").await;
+                    release.send(()).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("the first port never reached its write");
+        assert_eq!(
+            f.read("port-b").await.spec.address.as_deref(),
+            Some("10.20.0.2")
+        );
+        if let Err(error) = &outcome {
+            assert!(error.is_conflict(), "lost for the wrong reason: {error}");
+            // What the runner does with a conflict: read again, decide again.
+            f.run("port-a").await;
+        }
+
+        let (a, b) = (f.read("port-a").await, f.read("port-b").await);
+        assert_ne!(
+            a.spec.address, b.spec.address,
+            "two ports were handed one address"
+        );
+        assert_eq!(a.spec.address.as_deref(), Some("10.20.0.3"));
+        assert!(
+            outcome.is_err(),
+            "a write counted against a range that had moved was let through"
+        );
     }
 }
