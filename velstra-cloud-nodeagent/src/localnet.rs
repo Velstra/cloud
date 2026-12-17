@@ -389,9 +389,15 @@ impl LocalNet {
     ///
     /// `add` before `delete` so the delete cannot fail on a node where the table
     /// was never there — the standard way to say "this table is mine and this is
-    /// all of it" in one atomic load. `oifname != <bridge>` is what keeps a
-    /// guest talking to its neighbour on the same segment from being translated
-    /// on the way.
+    /// all of it" in one atomic load. `oifname != <any bridge of ours>` is what
+    /// keeps a guest talking to its neighbour on the same segment from being
+    /// translated on the way — and a guest reaching a routed public address on
+    /// another segment, the one thing allowed across (see
+    /// [`crate::nftfilter::Isolation`]): translated, it would arrive from that
+    /// segment's own gateway, and the target's security group would judge the
+    /// node instead of the guest. It used to exclude only the segment's own
+    /// bridge, so a frame to any other tenant's bridge was masqueraded too and
+    /// the far side saw its own gateway as the source.
     /// Only the v4 segments are translated, and that is deliberate rather than
     /// unfinished. Masquerading IPv6 is a thing people do and a thing every
     /// v6 document asks them not to: the address space exists so that a host
@@ -407,15 +413,39 @@ impl LocalNet {
         out.push_str(
             "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n",
         );
+        let ours = self.isolation(segments).any_bridge();
         for segment in segments.iter().filter(|s| s.gateway.is_ipv4()) {
+            let ours = ours
+                .clone()
+                .unwrap_or_else(|| format!("\"{}\"", self.bridge_for(&segment.subnet)));
             out.push_str(&format!(
-                "    ip saddr {} oifname != \"{}\" masquerade\n",
+                "    ip saddr {} oifname != {ours} masquerade\n",
                 segment.network,
-                self.bridge_for(&segment.subnet)
             ));
         }
         out.push_str("  }\n}\n");
         out
+    }
+
+    /// What keeps this node's segments apart, for the firewall — see
+    /// [`crate::nftfilter::Isolation`]. Every bridge this node holds a segment
+    /// on, the prefix all of them share, and the routed public addresses its
+    /// guests hold: the one thing a guest may reach on another segment.
+    pub fn isolation(&self, segments: &[Segment]) -> crate::nftfilter::Isolation {
+        let mut routed_public: Vec<IpAddr> = segments
+            .iter()
+            .flat_map(|s| s.public.iter().copied())
+            .collect();
+        routed_public.sort();
+        routed_public.dedup();
+        crate::nftfilter::Isolation {
+            prefix: self.prefix.clone(),
+            bridges: segments
+                .iter()
+                .map(|s| self.bridge_for(&s.subnet))
+                .collect(),
+            routed_public,
+        }
     }
 
     /// What this node currently has of ours: bridge name, its addresses, and
@@ -597,7 +627,7 @@ impl LocalNet {
                 }
             }
             self.nft(&self.ruleset(segments)).await?;
-            self.filter(guarded).await?;
+            self.filter(segments, guarded).await?;
             return Ok(());
         }
         // Removals first: a bridge on its way out may be holding the very
@@ -624,7 +654,7 @@ impl LocalNet {
             }
         }
         self.nft(&self.ruleset(segments)).await?;
-        self.filter(guarded).await?;
+        self.filter(segments, guarded).await?;
         forwarding_on().await?;
         Ok(())
     }
@@ -771,8 +801,15 @@ impl LocalNet {
     /// [`crate::nftfilter::BRIDGE_TABLE`]. The second is written only once
     /// [`LocalNet::verify_same_segment_filtering`] has said the kernel can
     /// track a bridged flow; without that every reply would be dropped.
-    async fn filter(&self, guarded: &[crate::nftfilter::Guarded]) -> Result<()> {
-        let wanted = crate::nftfilter::ruleset(guarded);
+    ///
+    /// `segments` is for the separation between them, which the `inet` table
+    /// carries whether or not any port has a rule.
+    async fn filter(
+        &self,
+        segments: &[Segment],
+        guarded: &[crate::nftfilter::Guarded],
+    ) -> Result<()> {
+        let wanted = crate::nftfilter::ruleset(guarded, &self.isolation(segments));
         self.write_once(
             &self.filter_in_force,
             "inet",
@@ -1344,12 +1381,9 @@ mod tests {
         // A guest talking to its neighbour on the same segment must not be
         // translated on the way: it would arrive from the node instead of from
         // the guest, and a security group about the neighbour would match
-        // nothing.
-        let bridge = net.bridge_for("projects/p/subnets/s");
-        assert!(
-            full.contains(&format!("oifname != \"{bridge}\" masquerade")),
-            "{full}"
-        );
+        // nothing. Nor one reaching another segment of this node's — see
+        // `nothing_bound_for_another_segment_is_translated`.
+        assert!(full.contains("oifname != \"vbr*\" masquerade"), "{full}");
 
         let empty = net.ruleset(&[]);
         assert!(!empty.contains("masquerade"), "{empty}");
@@ -2053,9 +2087,9 @@ mod balancer_addresses {
                 remote: "0.0.0.0/0".into(),
             }],
         }];
-        assert!(net.filter(&guarded).await.is_err());
+        assert!(net.filter(&[], &guarded).await.is_err());
         assert!(
-            net.filter(&guarded).await.is_err(),
+            net.filter(&[], &guarded).await.is_err(),
             "a write that failed was remembered as in force"
         );
 
@@ -2070,10 +2104,171 @@ mod balancer_addresses {
         // "writing the ruleset to nft: Broken pipe (os error 32)" against a
         // tree that had not touched this file.
         net.nft = "true".to_string();
-        net.filter(&guarded).await.expect("this one takes");
+        net.filter(&[], &guarded).await.expect("this one takes");
         net.nft = "/nonexistent/bin/nft".to_string();
-        net.filter(&guarded)
+        net.filter(&[], &guarded)
             .await
             .expect("an unchanged ruleset was written again");
+    }
+}
+
+#[cfg(test)]
+mod segment_isolation {
+    use velstra_cloud_model::security::{Direction, PortRange, Protocol, ResolvedRule};
+
+    use super::*;
+
+    /// Two tenants on one node: p1's `front` with two guests, p2's `back`
+    /// with one, which holds a routed public address.
+    fn two_tenants() -> Vec<Segment> {
+        vec![
+            Segment {
+                subnet: "projects/p1/subnets/front".into(),
+                gateway: "10.1.0.1".parse().unwrap(),
+                prefix_len: 24,
+                network: "10.1.0.0/24".into(),
+                taps: vec!["vtporta".into(), "vtporta2".into()],
+                vips: Vec::new(),
+                public: Vec::new(),
+            },
+            Segment {
+                subnet: "projects/p2/subnets/back".into(),
+                gateway: "10.2.0.1".parse().unwrap(),
+                prefix_len: 24,
+                network: "10.2.0.0/24".into(),
+                taps: vec!["vtportb".into()],
+                vips: Vec::new(),
+                public: vec!["203.0.113.10".parse().unwrap()],
+            },
+        ]
+    }
+
+    fn guarded(port: &str, tap: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
+        crate::nftfilter::Guarded {
+            port: port.into(),
+            tap: tap.into(),
+            mac: None,
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            rules: Vec::new(),
+        }
+    }
+
+    /// The ports of [`two_tenants`]. `b` admits ICMP and UDP 5353 from
+    /// anywhere, so a frame the VM check sees dropped on its way to `b` was
+    /// dropped by the separation and not by `b`'s own rules — and a frame to
+    /// any other port of `b`'s public address shows its rules still apply.
+    fn two_tenants_ports() -> Vec<crate::nftfilter::Guarded> {
+        let mut b = guarded(
+            "projects/p2/ports/b",
+            "vtportb",
+            &["10.2.0.10", "203.0.113.10"],
+        );
+        b.rules = vec![
+            ResolvedRule {
+                direction: Direction::Ingress,
+                protocol: Protocol::Icmp,
+                ports: None,
+                remote: "0.0.0.0/0".into(),
+            },
+            ResolvedRule {
+                direction: Direction::Ingress,
+                protocol: Protocol::Udp,
+                ports: Some(PortRange {
+                    from: 5353,
+                    to: 5353,
+                }),
+                remote: "0.0.0.0/0".into(),
+            },
+        ];
+        vec![
+            guarded("projects/p1/ports/a", "vtporta", &["10.1.0.10"]),
+            guarded("projects/p1/ports/a2", "vtporta2", &["10.1.0.11"]),
+            b,
+        ]
+    }
+
+    /// Every segment this node holds is separated, and the one way across —
+    /// a routed public address held here — is handed to the firewall.
+    #[test]
+    fn the_firewall_is_told_every_segment_and_every_routed_address() {
+        let net = LocalNet::new("vbr");
+        let isolation = net.isolation(&two_tenants());
+        assert_eq!(isolation.prefix, "vbr");
+        assert_eq!(
+            isolation.bridges,
+            vec![
+                net.bridge_for("projects/p1/subnets/front"),
+                net.bridge_for("projects/p2/subnets/back"),
+            ]
+        );
+        assert_eq!(
+            isolation.routed_public,
+            vec!["203.0.113.10".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    /// **Nothing bound for another segment is translated.**
+    ///
+    /// The masquerade excluded only the segment's own bridge, so a frame to
+    /// any other tenant's bridge was translated on the way — the far side saw
+    /// its own gateway as the source, and its security group judged the node.
+    #[test]
+    fn nothing_bound_for_another_segment_is_translated() {
+        let text = LocalNet::new("vbr").ruleset(&two_tenants());
+        assert!(
+            text.contains("    ip saddr 10.1.0.0/24 oifname != \"vbr*\" masquerade\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    ip saddr 10.2.0.0/24 oifname != \"vbr*\" masquerade\n"),
+            "{text}"
+        );
+    }
+
+    /// Where the fixtures for the `local-isolation` VM check live.
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    /// Compare `wanted` with the fixture, or write it when asked to.
+    fn matches_fixture(name: &str, wanted: &str) {
+        let path = fixture(name);
+        if std::env::var_os("VELSTRA_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, wanted).expect("writing the fixture");
+            return;
+        }
+        let held = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        assert_eq!(
+            held,
+            wanted,
+            "{} is not what this code writes; regenerate it with \
+             VELSTRA_WRITE_FIXTURES=1 cargo test -p velstra-cloud-nodeagent --lib \
+             segment_isolation, and read the diff before committing it",
+            path.display()
+        );
+    }
+
+    /// **The VM check loads what this code writes, not a copy of it.**
+    ///
+    /// `checks.local-isolation` puts these two rulesets into a real kernel,
+    /// between real bridges, and asserts what a guest can and cannot reach.
+    /// That proves something only while the files are byte for byte what the
+    /// agent would write for the same two tenants, which is what this
+    /// compares.
+    #[test]
+    fn the_vm_check_loads_what_this_code_writes() {
+        let net = LocalNet::new("vbr");
+        let segments = two_tenants();
+        // The bridge names the VM check builds by hand.
+        assert_eq!(net.bridge_for("projects/p1/subnets/front"), "vbrfront5ddb");
+        assert_eq!(net.bridge_for("projects/p2/subnets/back"), "vbrback8a3f");
+        matches_fixture("local-isolation-nat.nft", &net.ruleset(&segments));
+        matches_fixture(
+            "local-isolation-filter.nft",
+            &crate::nftfilter::ruleset(&two_tenants_ports(), &net.isolation(&segments)),
+        );
     }
 }

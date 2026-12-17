@@ -197,6 +197,14 @@ The rules mean the same thing they mean on the fabric:
   is somebody connecting to the guest's 443, egress 443 is the guest
   connecting to somebody's 443.
 
+Independently of any rule, such a node keeps the networks it carries apart:
+traffic routed from one subnet's bridge to another's is dropped, connections
+already open included. The one way across is a **routed** floating IP held by a
+guest on that node, and traffic to it is judged by the target port's ingress
+rules like any other. It arrives from the sender's own address, not translated
+to a gateway. Between two nodes nothing carries a segment at all; that is what
+a fabric is for.
+
 What each port turned away is reported on the port:
 
 ```json
