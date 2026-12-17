@@ -306,6 +306,39 @@ pub async fn a_watch_from_a_past_revision_gets_what_it_missed(store: &impl Store
     assert_eq!(next(&mut rx).await.key(), key(cell, "c"));
 }
 
+/// The revision a list reports is the one it was read at: a watch from it
+/// replays exactly the writes after the list, and none it already held.
+///
+/// A watch cache built from a list and a revision read separately replayed
+/// writes the list already held — rolling itself back to them — or skipped the
+/// ones in between, depending on which was read first.
+pub async fn a_list_says_the_revision_it_was_read_at(store: &impl Store, cell: &str) {
+    create(store, cell, "a", "1").await;
+    let b = create(store, cell, "b", "1").await;
+    let prefix = prefix_for(cell, "instances");
+
+    let (listed, at) = store.list_at(&prefix).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
+        vec![key(cell, "a"), key(cell, "b")],
+        "list_at did not list what list lists"
+    );
+    assert!(
+        at >= b,
+        "the list reported a revision older than what it holds"
+    );
+
+    let c = create(store, cell, "c", "1").await;
+    let mut rx = store.watch(&prefix, Some(at));
+    let first = next(&mut rx).await;
+    assert_eq!(
+        first.key(),
+        key(cell, "c"),
+        "a watch from the list's revision replayed a write the list held"
+    );
+    assert_eq!(first.revision(), c);
+}
+
 pub async fn a_delete_tells_watchers_which_key_went(store: &impl Store, cell: &str) {
     let created = create(store, cell, "a", "1").await;
     let mut rx = store.watch(&prefix_for(cell, "instances"), Some(created));

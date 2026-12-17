@@ -36,6 +36,7 @@ cases! {
     reading_what_is_not_there_is_not_an_error,
     a_watch_sees_changes_under_its_prefix_and_no_others,
     a_watch_from_a_past_revision_gets_what_it_missed,
+    a_list_says_the_revision_it_was_read_at,
     a_delete_tells_watchers_which_key_went,
     a_watcher_that_stops_reading_is_dropped_rather_than_queued,
     a_dropped_watcher_does_not_wedge_the_store,
