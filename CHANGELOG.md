@@ -68,6 +68,15 @@ is. A tag makes that revision a real one instead of `dirty`.
   `"replay": true`. Every webhook message now has a stable `fingerprint` for
   deduplication, because delivery is at least once. A controller that stops
   leading drops its retry queue.
+- Alert delivery no longer runs inside the alert pass. A webhook that hung
+  with a full retry queue used to hold one pass for over an hour, and with it
+  fresh alerts, the mail, the heartbeat and the drift gauges. Each target now
+  has its own worker, with an ordered queue bounded at 512, exponential
+  backoff (5 s up to 5 min) and its own acknowledgement, so a transition the
+  webhook took is not re-sent because the mail failed, and the reverse. The
+  heartbeat runs on its own one-minute timer. `alerts_undelivered` is now
+  labelled by `target`. A lease lost and regained between two passes now
+  also counts as a change of leader.
 - Serialize API admission with atomic store transactions so concurrent quota
   and exclusive-volume checks cannot both succeed. Keep deleting attachments
   exclusive until their finalizers finish.

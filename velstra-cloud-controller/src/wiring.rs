@@ -482,7 +482,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
     // answered and asking the store twice would be two answers.
     let scan_metrics = metrics.clone();
     let mut scan_shutdown = loops.shutdown.clone();
-    let leading = loops.leader.clone();
+    let mut leading = loops.leader.clone();
     let mut notifier = crate::alerts::Notifier::new(loops.alerts.clone(), id, metrics.clone());
     let scanned_nodes = nodes.clone();
     let scanned_projects = projects.clone();
@@ -581,8 +581,14 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                                     notifier.rules(),
                                     now,
                                 );
+                                // A lost lease won back before this pass reads
+                                // `true` both times; only the change says that
+                                // this process stood down in between.
+                                if leading.has_changed().unwrap_or(false) {
+                                    notifier.leadership_changed();
+                                }
                                 // Every process judges; only the leader tells anybody.
-                                let deliver = *leading.borrow();
+                                let deliver = *leading.borrow_and_update();
                                 notifier.observe(alerts, deliver).await;
                                 // The same list, put to a second use: readings
                                 // of projects that are gone. The leader only —
