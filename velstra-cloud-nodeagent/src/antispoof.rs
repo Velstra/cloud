@@ -20,10 +20,23 @@
 //! whoever it is for.
 //!
 //! **What is bound.** For each tap: the addresses the platform gave that port,
-//! in ARP and in IP, and — where the platform chose it — the MAC. A frame
-//! arriving on a tap claiming anything else is dropped and counted. Nothing is
-//! said about traffic *to* a guest: that is the firewall's question, and this
-//! one is only "are you who you say you are".
+//! in ARP and in IP, and — where the platform chose it — the MAC, both as the
+//! frame's source and as the client hardware address inside a DHCP request. A
+//! frame arriving on a tap claiming anything else is dropped and counted.
+//! Nothing is said about traffic *to* a guest: that is the firewall's
+//! question, and this one is only "are you who you say you are".
+//!
+//! **Why DHCP's `chaddr` is bound here.** The DHCP responder promises to
+//! identify a guest by `(tap, chaddr)` (see [`crate::dhcp`]). On a shared
+//! bridge it cannot keep that promise by itself: its socket is bound to the
+//! bridge, which every guest on the segment shares, so it learns the segment
+//! and not the tap, and the MAC written *inside* the BOOTP payload is all that
+//! is left to pick the guest out — a MAC any guest can write. The frame's
+//! `ether saddr` is already bound to the tap above, but `chaddr` is a field of
+//! the payload, not of the frame, so a guest could ask with its own source MAC
+//! and its neighbour's `chaddr` and be handed the neighbour's lease: address,
+//! hostname and options. This table sees the real ingress tap, so it is where
+//! the second half of the pair is checked.
 //!
 //! **A tap with no address is not filtered.** A port the platform has not
 //! addressed yet, or one on a network whose addresses are somebody else's
@@ -56,6 +69,22 @@ pub struct Bound {
 pub struct Spoofed {
     pub packets: u64,
     pub bytes: u64,
+}
+
+/// The DHCP server's port, which every client request is sent to.
+const DHCP_SERVER_PORT: u16 = 67;
+
+/// Where `chaddr` starts, in bits from the start of the transport header: the
+/// UDP header (8 bytes), then BOOTP's op, htype, hlen, hops (1 each), xid (4),
+/// secs, flags (2 each) and ciaddr, yiaddr, siaddr, giaddr (4 each) — 36
+/// bytes in all.
+const CHADDR_BIT: u32 = (8 + 28) * 8;
+
+/// A MAC as the hexadecimal number nft compares a raw payload field with, or
+/// `None` for one that is not a MAC.
+fn chaddr_hex(mac: &str) -> Option<String> {
+    let octets = velstra_cloud_model::network::parse_mac(mac)?;
+    Some(velstra_cloud_model::network::format_mac(&octets).replace(':', ""))
 }
 
 /// The chain a tap's checks live in.
@@ -118,6 +147,19 @@ pub fn ruleset(bound: &[Bound]) -> String {
         // address says.
         if let Some(mac) = b.mac.as_deref().filter(|m| !m.is_empty()) {
             out.push_str(&format!("    ether saddr != {mac} counter drop\n"));
+            // And the MAC a DHCP request names inside its payload: see the
+            // module doc. `chaddr` sits 28 bytes into BOOTP, after the 8-byte
+            // UDP header — bit 288 of the transport header, 48 bits wide.
+            // Before the address accepts below, because a renewal comes from
+            // the guest's own address and would otherwise be let through on
+            // that alone. Only where the MAC parses: the DHCP responder
+            // answers nothing for a port whose MAC does not, so there is no
+            // lease behind it to protect.
+            if let Some(hex) = chaddr_hex(mac) {
+                out.push_str(&format!(
+                    "    udp dport {DHCP_SERVER_PORT} @th,{CHADDR_BIT},48 != 0x{hex} counter drop\n"
+                ));
+            }
         }
         for address in &b.addresses {
             if address.contains(':') {
@@ -274,6 +316,46 @@ mod tests {
         assert!(
             text.contains("ip saddr 0.0.0.0 udp dport 67 counter accept"),
             "a guest could not ask for its own address: {text}"
+        );
+    }
+
+    /// **A guest cannot ask for its neighbour's lease.**
+    ///
+    /// On a shared bridge the DHCP responder hears the segment, not the tap,
+    /// and picks the guest out by the `chaddr` inside the request — which the
+    /// guest writes. Bound here to the tap the frame really arrived on, so the
+    /// `(tap, chaddr)` identity the responder promises is the kernel's.
+    #[test]
+    fn a_dhcp_request_may_only_name_the_ports_own_mac() {
+        let text = ruleset(&[bound("vta", "10.19.136.2", Some("52:54:00:AA:bb:cc"))]);
+        let rule = "    udp dport 67 @th,288,48 != 0x525400aabbcc counter drop\n";
+        assert!(
+            text.contains(rule),
+            "a DHCP request could name any MAC: {text}"
+        );
+        // Ahead of every accept: a renewal comes from the guest's own
+        // address, and the DISCOVER from 0.0.0.0 — both are accepted by
+        // rules that know nothing of the payload.
+        let at = text.find(rule).unwrap();
+        for accept in [
+            "ip saddr 10.19.136.2 counter accept",
+            "ip saddr 0.0.0.0 udp dport 67 counter accept",
+        ] {
+            let later = text.find(accept).unwrap_or_else(|| panic!("{text}"));
+            assert!(at < later, "{accept} comes first: {text}");
+        }
+
+        // No MAC chosen by the platform: nothing to compare against, and the
+        // responder has no lease for such a port either.
+        let unknown = ruleset(&[bound("vtb", "10.19.136.3", None)]);
+        assert!(!unknown.contains("@th"), "{unknown}");
+        // A MAC that does not parse is not turned into a number nft would
+        // read as something else.
+        assert_eq!(chaddr_hex("52:54:00:aa:bb"), None);
+        assert_eq!(chaddr_hex("not a mac"), None);
+        assert_eq!(
+            chaddr_hex("02-00-00-00-00-01").as_deref(),
+            Some("020000000001")
         );
     }
 

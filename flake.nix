@@ -1235,7 +1235,8 @@
           '';
         };
 
-        # Two tenants' segments on one node do not route into each other.
+        # Two tenants' segments on one node do not route into each other, and a
+        # guest cannot ask DHCP for its neighbour's lease.
         #
         # Every segment on the local datapath is a connected route on one host
         # with forwarding on, and nothing in the firewall said otherwise: a
@@ -1270,15 +1271,16 @@
                 ${ip} link add "$2" type veth peer name eth0 netns "$1"
                 ${ip} link set "$2" master "$3" up
                 ${ip} -n "$1" link set lo up
+                ${ip} -n "$1" link set eth0 address "$6"
                 ${ip} -n "$1" link set eth0 up
                 ${ip} -n "$1" addr add "$4" dev eth0
                 ${ip} -n "$1" route add default via "$5"
               }
               bridge vbrfront5ddb 10.1.0.1/24
               bridge vbrback8a3f 10.2.0.1/24
-              guest a vtporta vbrfront5ddb 10.1.0.10/24 10.1.0.1
-              guest a2 vtporta2 vbrfront5ddb 10.1.0.11/24 10.1.0.1
-              guest b vtportb vbrback8a3f 10.2.0.10/24 10.2.0.1
+              guest a vtporta vbrfront5ddb 10.1.0.10/24 10.1.0.1 52:54:00:00:00:0a
+              guest a2 vtporta2 vbrfront5ddb 10.1.0.11/24 10.1.0.1 52:54:00:00:00:a2
+              guest b vtportb vbrback8a3f 10.2.0.10/24 10.2.0.1 52:54:00:00:00:0b
               ${ip} -n b addr add 203.0.113.10/32 dev eth0
               ${ip} route replace 203.0.113.10/32 dev vbrback8a3f
             '';
@@ -1300,6 +1302,42 @@
 
               s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
               s.sendto(b"x", (sys.argv[1], int(sys.argv[2])))
+            '';
+            # The node's side of DHCP, as far as this check needs it: the
+            # `chaddr` of every request that reaches port 67, one per line.
+            dhcpListen = pkgs.writeText "dhcp-listen.py" ''
+              import socket
+              import sys
+
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("0.0.0.0", 67))
+              while True:
+                  data, _ = s.recvfrom(1500)
+                  with open(sys.argv[1], "a") as f:
+                      f.write(data[28:34].hex() + "\n")
+            '';
+            # A DHCPREQUEST naming `chaddr` (argv 2), sent to the gateway the
+            # way a renewal is — from the guest's own address, which the
+            # anti-spoofing table accepts on the address alone.
+            dhcpSend = pkgs.writeText "dhcp-send.py" ''
+              import socket
+              import sys
+
+              chaddr = bytes.fromhex(sys.argv[2].replace(":", ""))
+              bootp = (
+                  bytes([1, 1, 6, 0])
+                  + bytes([0x12, 0x34, 0x56, 0x78])
+                  + bytes(20)
+                  + chaddr
+                  + bytes(10)
+                  + bytes(192)
+                  + bytes([0x63, 0x82, 0x53, 0x63, 53, 1, 3, 255])
+              )
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("0.0.0.0", 68))
+              s.sendto(bootp, (sys.argv[1], 67))
             '';
           in
           pkgs.testers.runNixOSTest {
@@ -1323,8 +1361,9 @@
               drops = "grep -E 'counter packets [1-9][0-9]* bytes [0-9]+ drop'"
 
               with subtest("without the separation, one tenant reaches the other: the bug"):
-                  # The NAT table alone, which is all a node had in front of
-                  # the forward hook while no port carried a rule.
+                  # The anti-spoofing and NAT tables, which is all a node had
+                  # in front of the forward hook while no port carried a rule.
+                  machine.succeed("nft -f ${fixtures}/local-isolation-antispoof.nft")
                   machine.succeed("nft -f ${fixtures}/local-isolation-nat.nft")
                   machine.succeed("ip netns exec a ping -c 1 -W 2 10.2.0.10")
 
@@ -1375,6 +1414,36 @@
                   machine.sleep(2)
                   machine.fail("test -e /tmp/heard-6000")
                   machine.succeed(f"nft list chain inet velstra-filter vtportb-in | {drops}")
+
+              with subtest("a DHCP request may name only its own port's MAC"):
+                  machine.succeed(
+                      "systemd-run --unit=dhcp-heard ${python} ${dhcpListen} /tmp/dhcp-heard"
+                  )
+                  machine.wait_until_succeeds("ss -uln | grep -q ':67 '", timeout=30)
+                  # Its own: heard.
+                  machine.wait_until_succeeds(
+                      "ip netns exec a ${python} ${dhcpSend} 10.1.0.1 52:54:00:00:00:0a"
+                      " && grep -qx 52540000000a /tmp/dhcp-heard",
+                      timeout=30,
+                  )
+                  # Its neighbour's, from its own tap and its own source MAC
+                  # and address: never heard, and counted as a claim.
+                  for _ in range(5):
+                      machine.succeed(
+                          "ip netns exec a ${python} ${dhcpSend} 10.1.0.1 52:54:00:00:00:a2"
+                      )
+                  machine.sleep(2)
+                  machine.fail("grep -qx 5254000000a2 /tmp/dhcp-heard")
+                  machine.succeed(
+                      "nft list chain bridge velstra-antispoof claim-vtporta"
+                      " | grep -E 'udp dport 67 .*counter packets [1-9][0-9]* bytes [0-9]+ drop'"
+                  )
+                  # The neighbour asking for itself is heard.
+                  machine.wait_until_succeeds(
+                      "ip netns exec a2 ${python} ${dhcpSend} 10.1.0.1 52:54:00:00:00:a2"
+                      " && grep -qx 5254000000a2 /tmp/dhcp-heard",
+                      timeout=30,
+                  )
 
               with subtest("with br_netfilter loaded, as on a machine that also runs Docker"):
                   # Switched frames now reach the forward hook too, with the

@@ -29,6 +29,18 @@
 //! another guest's tap, which is why both halves are required to find a
 //! binding.
 //!
+//! **Where each half is enforced.** On a tap that is its own L3 device, with
+//! no bridge above it, the socket is bound to the tap, so the kernel
+//! establishes the tap and [`answer`] checks the `chaddr` against it. On a
+//! shared bridge — a node that is its guests' first hop — the socket is bound
+//! to the bridge and learns only the segment: [`answer_behind`] tries every
+//! tap on it, and by itself the effective key would be the `chaddr` alone. The
+//! tap half is enforced there by the anti-spoofing table instead
+//! ([`crate::antispoof`]), which sees the real ingress tap and drops a request
+//! whose `chaddr` is not that tap's port's MAC before it reaches this socket.
+//! So `answer_behind` relies on that table, and the first tap that has the
+//! MAC behind it is the tap the request came from.
+//!
 //! ## What is exercised by tests and what is not
 //!
 //! [`answer`] is a pure function from bytes to bytes and is tested as one. The
@@ -280,7 +292,11 @@ fn options(mut rest: &[u8]) -> BTreeMap<u8, Vec<u8>> {
 /// One tap on a plain tap device; several on a shared bridge, where the frame
 /// does not say which of them it came from and the MAC is what picks the guest
 /// out. Tried in order, and the first tap that has this MAC behind it wins —
-/// which is exact, because a MAC belongs to one Port and a Port is on one tap.
+/// which is exact, because a MAC belongs to one Port and a Port is on one tap,
+/// **and** because the anti-spoofing table has already dropped any request
+/// whose `chaddr` is not the MAC of the tap it arrived on (see "Where each
+/// half is enforced" in the module doc). Without that table a guest could
+/// name its neighbour's MAC here and be answered with the neighbour's lease.
 pub fn answer_behind(
     taps: &[String],
     packet: &[u8],
