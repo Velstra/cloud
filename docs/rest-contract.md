@@ -1443,7 +1443,11 @@ address the port already carries: mask and gateway from the subnet, resolvers
 from the subnet, MTU from the network, hostname from the instance. A guest is
 identified by the pair (tap it arrived on, MAC in the packet) — it can forge the
 MAC, but not which tap the frame came out of, so a spoofed neighbour's MAC finds
-no binding at all.
+no binding at all. Where a tap is its own device, the responder itself sees the
+tap. Where guests share a bridge (a node that is its guests' first hop), the
+responder sees only the bridge, and the tap half is enforced by the node's
+anti-spoofing table: a request whose client MAC is not the MAC of the port
+behind the tap it arrived on is dropped, and counted, before it is answered.
 
 **There is no lease anywhere.** The binding is the `Port` object and nothing
 else; an ACK writes nothing, and the answer is re-derived from the objects each

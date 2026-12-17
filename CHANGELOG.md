@@ -106,6 +106,14 @@ is. A tag makes that revision a real one instead of `dirty`.
   relied on reaching another network's private addresses through the node —
   across projects or between two networks of one project — stops working on
   the first pass of the new agent, and needs a routed floating IP instead.
+- **A guest can no longer ask DHCP for its neighbour's lease.** On a node that
+  is its guests' first hop the DHCP responder listens on the shared bridge, so
+  it learned the segment but not the tap, and identified the guest by the MAC
+  written inside the request — which the guest chooses. A guest naming a
+  neighbour's MAC was answered with that neighbour's address, hostname and
+  options. The node's anti-spoofing table now drops a DHCP request whose
+  client MAC is not the MAC of the port behind the tap it arrived on, so the
+  promised (tap, MAC) identity holds on a shared bridge too.
 
 ## [0.1.0] — 2026-09-10
 

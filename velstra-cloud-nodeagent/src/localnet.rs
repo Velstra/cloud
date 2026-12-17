@@ -771,16 +771,7 @@ impl LocalNet {
     /// zeroes its counters, and "how often did this guest claim somebody
     /// else's address" is a number an operator reads after the fact.
     async fn antispoof(&self, guarded: &[crate::nftfilter::Guarded]) -> Result<()> {
-        let bound: Vec<crate::antispoof::Bound> = guarded
-            .iter()
-            .map(|g| crate::antispoof::Bound {
-                port: g.port.clone(),
-                tap: g.tap.clone(),
-                addresses: g.addresses.clone(),
-                mac: g.mac.clone(),
-            })
-            .collect();
-        let wanted = crate::antispoof::ruleset(&bound);
+        let wanted = crate::antispoof::ruleset(&bounds(guarded));
         self.write_once(
             &self.antispoof_in_force,
             "bridge",
@@ -1022,6 +1013,20 @@ fn addresses_of_value(link: &serde_json::Value) -> Vec<String> {
                 a.get("local")?.as_str()?,
                 a.get("prefixlen")?.as_u64()?
             ))
+        })
+        .collect()
+}
+
+/// What each guest may claim to be, from the same description of each port
+/// the firewall is written from — see [`crate::nftfilter::Guarded::mac`].
+fn bounds(guarded: &[crate::nftfilter::Guarded]) -> Vec<crate::antispoof::Bound> {
+    guarded
+        .iter()
+        .map(|g| crate::antispoof::Bound {
+            port: g.port.clone(),
+            tap: g.tap.clone(),
+            addresses: g.addresses.clone(),
+            mac: g.mac.clone(),
         })
         .collect()
 }
@@ -2143,11 +2148,11 @@ mod segment_isolation {
         ]
     }
 
-    fn guarded(port: &str, tap: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
+    fn guarded(port: &str, tap: &str, mac: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
         crate::nftfilter::Guarded {
             port: port.into(),
             tap: tap.into(),
-            mac: None,
+            mac: Some(mac.into()),
             addresses: addresses.iter().map(|a| a.to_string()).collect(),
             rules: Vec::new(),
         }
@@ -2161,6 +2166,7 @@ mod segment_isolation {
         let mut b = guarded(
             "projects/p2/ports/b",
             "vtportb",
+            "52:54:00:00:00:0b",
             &["10.2.0.10", "203.0.113.10"],
         );
         b.rules = vec![
@@ -2181,8 +2187,18 @@ mod segment_isolation {
             },
         ];
         vec![
-            guarded("projects/p1/ports/a", "vtporta", &["10.1.0.10"]),
-            guarded("projects/p1/ports/a2", "vtporta2", &["10.1.0.11"]),
+            guarded(
+                "projects/p1/ports/a",
+                "vtporta",
+                "52:54:00:00:00:0a",
+                &["10.1.0.10"],
+            ),
+            guarded(
+                "projects/p1/ports/a2",
+                "vtporta2",
+                "52:54:00:00:00:a2",
+                &["10.1.0.11"],
+            ),
             b,
         ]
     }
@@ -2253,7 +2269,7 @@ mod segment_isolation {
 
     /// **The VM check loads what this code writes, not a copy of it.**
     ///
-    /// `checks.local-isolation` puts these two rulesets into a real kernel,
+    /// `checks.local-isolation` puts these rulesets into a real kernel,
     /// between real bridges, and asserts what a guest can and cannot reach.
     /// That proves something only while the files are byte for byte what the
     /// agent would write for the same two tenants, which is what this
@@ -2269,6 +2285,10 @@ mod segment_isolation {
         matches_fixture(
             "local-isolation-filter.nft",
             &crate::nftfilter::ruleset(&two_tenants_ports(), &net.isolation(&segments)),
+        );
+        matches_fixture(
+            "local-isolation-antispoof.nft",
+            &crate::antispoof::ruleset(&bounds(&two_tenants_ports())),
         );
     }
 }
