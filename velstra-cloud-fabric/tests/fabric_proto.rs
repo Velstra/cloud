@@ -52,6 +52,15 @@ fn the_vendored_copy_matches_fabric_when_fabric_is_here() {
         .as_ref()
         .or_else(|| candidates.iter().find(|p| p.exists()))
     else {
+        // Where the checkout is a precondition rather than a convenience — CI,
+        // which checks out the revision pinned in `ci/fabric.rev` — a missing
+        // one is a broken gate, and a skip there would pass for the wrong
+        // reason.
+        assert!(
+            std::env::var_os("VELSTRA_FABRIC_REQUIRED").is_none(),
+            "VELSTRA_FABRIC_REQUIRED is set, and no fabric checkout was found beside this \
+             repository. Check it out first: ci/checkout-fabric.sh"
+        );
         eprintln!("skipped: the fabric repository is not checked out beside this one");
         return;
     };
@@ -60,8 +69,7 @@ fn the_vendored_copy_matches_fabric_when_fabric_is_here() {
     assert_eq!(
         digest(&ours),
         digest(&theirs),
-        "the vendored copy has fallen behind fabric's. Refresh it:\n    \
-         cp ../fabric/velstra-proto/proto/velstra.proto \
-         velstra-cloud-nodeagent/proto/vendor/velstra.proto"
+        "the vendored copy differs from fabric's. Refresh it, its digest and the pin in \
+         ci/fabric.rev together, as velstra-cloud-fabric/proto/vendor/README.md describes"
     );
 }

@@ -69,7 +69,7 @@ the fabric controller is not built, because that case would otherwise skip and a
 skipped run looks exactly like one that proved SRv6 works. Either build it:
 
 ```sh
-git clone https://github.com/Velstra/fabric ../fabric
+ci/checkout-fabric.sh    # the revision pinned in ci/fabric.rev, as ../fabric
 cargo build -p velstra-controller --manifest-path ../fabric/Cargo.toml
 ```
 
