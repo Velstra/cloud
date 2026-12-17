@@ -212,7 +212,9 @@ routing table. So such a node carries **one** subnet per range. The segment
 already there keeps it, and a port arriving on a different subnet whose range
 overlaps gets no segment on that node, which leaves its guest with no network
 there. The port says so with `Ready=False` and reason `AddressRangeInUse`,
-naming its own range and never the other network. The scheduler does not send
+naming its own range and never the other network. Two overlapping segments
+that were both already up (from before this rule) are both left up; the later
+one's ports still report `AddressRangeInUse`. The scheduler does not send
 a guest there in the first place: a first-hop node already carrying an
 overlapping subnet of another guest is rejected with `SubnetOverlapsOnNode`,
 and `:explainMigration`, a migration and an evacuation refuse it the same way.

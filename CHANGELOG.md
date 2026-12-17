@@ -176,8 +176,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   `:explainPlacement`, migrations, `:explainMigration` and evacuations reject
   such a node with `SubnetOverlapsOnNode`. Cells with a fabric are unaffected.
   **Upgrade note:** a node that already carries two overlapping subnets keeps
-  the one with the oldest port and takes the other's bridge down on the first
-  pass of the new agent, cutting those guests off; move them to another node.
+  both as they are; the ports of the later one report `AddressRangeInUse` and
+  the agent logs a warning. Move one of those guests to another node.
 
 ## [0.1.0] — 2026-09-10
 

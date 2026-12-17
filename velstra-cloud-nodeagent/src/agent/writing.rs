@@ -348,19 +348,23 @@ impl Agent {
         // answers on. Left in, its address would be one the tenant already on
         // that range also holds, and two guests on one address is answered
         // for neither — so the guest already here would lose its metadata to
-        // the one that was turned away.
-        let refused = self
+        // the one that was turned away. A segment left standing is still a
+        // wire, and is answered exactly as it was.
+        let refused: std::collections::BTreeSet<String> = self
             .range_in_use
             .lock()
             .expect("the map is never poisoned")
-            .clone();
+            .iter()
+            .filter(|(_, in_use)| !in_use.standing)
+            .map(|(port, _)| port.clone())
+            .collect();
         let carried: BTreeMap<String, Port>;
         let ports = if refused.is_empty() {
             ports
         } else {
             carried = ports
                 .iter()
-                .filter(|(name, _)| !refused.contains_key(name.as_str()))
+                .filter(|(name, _)| !refused.contains(name.as_str()))
                 .map(|(name, port)| (name.clone(), port.clone()))
                 .collect();
             &carried

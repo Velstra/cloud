@@ -527,56 +527,6 @@ impl LocalNet {
             .collect()
     }
 
-    /// The bridges of subnets this node has just refused, if they are up.
-    ///
-    /// A refused subnet's bridge is never built, so on its own this is empty.
-    /// It is not empty on a node that carried two overlapping subnets before
-    /// the refusal existed: both bridges are up, both hold the gateway, and
-    /// [`LocalNet::removals`] leaves a bridge with a guest on it alone — which
-    /// is right for a port the control plane forgot and wrong here, where the
-    /// guests on it are exactly the ones refused. Deleting the bridge takes
-    /// their taps off it and leaves the taps themselves in place.
-    ///
-    /// Never a bridge a kept segment uses, even should two subnets' names
-    /// derive the same bridge.
-    pub fn cut_off(
-        &self,
-        segments: &[Segment],
-        refused: &BTreeMap<String, InUse>,
-        observed: &[Bridge],
-    ) -> Vec<Step> {
-        let kept: BTreeSet<String> = segments
-            .iter()
-            .map(|s| self.bridge_for(&s.subnet))
-            .collect();
-        let gone: BTreeSet<String> = refused
-            .values()
-            .map(|r| self.bridge_for(&r.subnet))
-            .filter(|b| !kept.contains(b))
-            .collect();
-        observed
-            .iter()
-            .filter(|b| b.name.starts_with(&self.prefix) && gone.contains(&b.name))
-            .map(|b| step(["link", "del", &b.name]))
-            .collect()
-    }
-
-    /// Run [`LocalNet::cut_off`]. Not fatal: a bridge that would not go is
-    /// said out loud, and the next pass tries again.
-    pub async fn cut_off_refused(
-        &self,
-        segments: &[Segment],
-        refused: &BTreeMap<String, InUse>,
-        observed: &[Bridge],
-    ) {
-        for step in self.cut_off(segments, refused, observed) {
-            let args: Vec<&str> = step.iter().map(String::as_str).collect();
-            if let Err(e) = self.ip(&args).await {
-                tracing::warn!(error = %e, "could not take down a refused segment's bridge");
-            }
-        }
-    }
-
     /// What has to go before the plan runs.
     ///
     /// The plan alone is additive — `addr replace` adds and never takes away —
@@ -1153,7 +1103,7 @@ pub fn segments(
 /// The reason a port carries when its range is already somebody else's here.
 pub const RANGE_IN_USE: &str = "AddressRangeInUse";
 
-/// A port this node has a tap for and builds no segment for.
+/// A port whose range overlaps another segment on this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InUse {
     /// The port's own subnet.
@@ -1161,6 +1111,9 @@ pub struct InUse {
     /// Its range, as the network address and prefix — the port's own range,
     /// never the other subnet's name: that belongs to another tenant.
     pub range: String,
+    /// Its segment was already up when the overlap was found, and stays up.
+    /// `false` is the ordinary case: the port gets no segment at all.
+    pub standing: bool,
 }
 
 /// What this node builds, and which ports it turned away.
@@ -1198,6 +1151,14 @@ pub struct Layout {
 /// so the guest has no network on this node at all. That is the fail-closed
 /// half; the scheduler's [`velstra_cloud_model::reconcile::Footprint`] is the
 /// half that keeps a guest from being sent here in the first place.
+///
+/// **Nothing already up is taken down.** Two overlapping segments that are
+/// both standing — a node that carried them before this refusal existed —
+/// both stay as they are: cutting either off would be this node changing a
+/// tenant's network that was working a moment ago. The ports of the one that
+/// would have lost are still reported, as [`InUse::standing`], so the
+/// collision is visible and somebody can move one of the guests. Only a new
+/// segment is ever refused.
 pub fn layout(
     ports: &BTreeMap<String, velstra_cloud_model::resources::Port>,
     subnets: &BTreeMap<String, velstra_cloud_model::resources::Subnet>,
@@ -1371,7 +1332,21 @@ fn first_come(
     let mut kept: Vec<(velstra_cloud_model::network::Cidr, Segment)> = Vec::new();
     let mut refused = BTreeMap::new();
     for candidate in ordered {
-        if kept.iter().any(|(cidr, _)| cidr.overlaps(&candidate.cidr)) {
+        if !kept.iter().any(|(cidr, _)| cidr.overlaps(&candidate.cidr)) {
+            kept.push((candidate.cidr, candidate.segment));
+            continue;
+        }
+        // Standing ranks first, so a standing candidate that overlaps
+        // something kept overlaps something that is standing too: two
+        // segments that were both up before anybody looked.
+        if candidate.standing {
+            tracing::warn!(
+                subnet = %candidate.segment.subnet,
+                range = %candidate.segment.network,
+                "two segments on this node overlap and both were already up; leaving both \
+                 as they are — move one of their guests to another node"
+            );
+        } else {
             // Debug, not warn: it is said on the port every pass, and the
             // same line in the journal every resync would bury everything else.
             tracing::debug!(
@@ -1379,18 +1354,20 @@ fn first_come(
                 range = %candidate.segment.network,
                 "this range overlaps a segment already on this node; its ports get no segment here"
             );
-            for port in candidate.ports {
-                refused.insert(
-                    port,
-                    InUse {
-                        subnet: candidate.segment.subnet.clone(),
-                        range: candidate.segment.network.clone(),
-                    },
-                );
-            }
-            continue;
         }
-        kept.push((candidate.cidr, candidate.segment));
+        for port in &candidate.ports {
+            refused.insert(
+                port.clone(),
+                InUse {
+                    subnet: candidate.segment.subnet.clone(),
+                    range: candidate.segment.network.clone(),
+                    standing: candidate.standing,
+                },
+            );
+        }
+        if candidate.standing {
+            kept.push((candidate.cidr, candidate.segment));
+        }
     }
     let by_subnet = kept
         .into_iter()
@@ -2611,6 +2588,7 @@ mod overlapping_ranges {
                 InUse {
                     subnet: THEIRS.to_string(),
                     range: "10.0.0.0/24".to_string(),
+                    standing: false,
                 }
             )])
         );
@@ -2722,31 +2700,59 @@ mod overlapping_ranges {
     }
 
     /// A node that carried both subnets before the refusal existed has both
-    /// bridges up. The refused one goes, guests and all — they are the ones
-    /// refused — and the kept one is never touched.
+    /// bridges up. Neither is taken down — either would be a working tenant
+    /// network turned off — but the one that would have lost is reported.
     #[test]
-    fn a_refused_subnets_bridge_from_before_is_taken_down() {
-        let net = net();
+    fn two_segments_already_up_both_stay_and_the_later_one_is_reported() {
         let out = laid_out(
             &both_tenants(1_000, 2_000),
             &both_subnets("10.0.0.0/24"),
             &[OURS, THEIRS],
         );
-        let ours = net.bridge_for(OURS);
-        let theirs = net.bridge_for(THEIRS);
-        let observed = [
-            bridge_with(&ours, &["10.0.0.1/24"], &["vta"]),
-            bridge_with(&theirs, &["10.0.0.1/24"], &["vtb"]),
-        ];
+        let built: Vec<&str> = out.segments.iter().map(|s| s.subnet.as_str()).collect();
+        assert_eq!(built, [OURS, THEIRS]);
         assert_eq!(
-            net.cut_off(&out.segments, &out.refused, &observed),
-            [step(["link", "del", &theirs])]
+            out.refused,
+            BTreeMap::from([(
+                THEIR_PORT.to_string(),
+                InUse {
+                    subnet: THEIRS.to_string(),
+                    range: "10.0.0.0/24".to_string(),
+                    standing: true,
+                }
+            )])
         );
-        // And nothing at all once it has gone.
-        assert!(
-            net.cut_off(&out.segments, &out.refused, &observed[..1])
-                .is_empty()
+        // With the bridges left as they are, nothing wants either removed.
+        let net = net();
+        let observed = [
+            bridge_with(&net.bridge_for(OURS), &["10.0.0.1/24"], &["vta"]),
+            bridge_with(&net.bridge_for(THEIRS), &["10.0.0.1/24"], &["vtb"]),
+        ];
+        assert!(net.removals(&out.segments, &observed).is_empty());
+
+        // A third arrival on the same range is still refused outright.
+        let mut ports = both_tenants(1_000, 2_000);
+        ports.insert(
+            "projects/p3/ports/c".to_string(),
+            made_at(
+                "projects/p3/ports/c",
+                "projects/p3/subnets/s",
+                "10.0.0.5",
+                500,
+            )
+            .1,
         );
+        let mut subnets = both_subnets("10.0.0.0/24");
+        subnets.insert(
+            "projects/p3/subnets/s".to_string(),
+            subnet("projects/p3/subnets/s", "10.0.0.0/24", "10.0.0.1").1,
+        );
+        let mut taps = both_taps();
+        taps.insert("projects/p3/ports/c".to_string(), "vtc".to_string());
+        let standing: BTreeSet<String> = [OURS.to_string(), THEIRS.to_string()].into();
+        let out = layout(&ports, &subnets, &logical(), &taps, &[], &[], &standing);
+        assert_eq!(out.segments.len(), 2, "{:?}", out.segments);
+        assert!(!out.refused["projects/p3/ports/c"].standing);
     }
 
     /// Standing means a bridge with a guest on it. An empty one left behind

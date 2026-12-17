@@ -583,7 +583,12 @@ impl Footprint {
         };
         let mut held = Vec::new();
         for other in instances {
-            if other.meta.name == instance.meta.name {
+            // A guest being deleted is on its way off the node, and its
+            // segment with it. A stopped one still counts: its ports keep
+            // their taps and its segment its bridge, and it may start again —
+            // so placement stays a little stricter than the agent rather than
+            // promising a node whose range is only resting.
+            if other.meta.name == instance.meta.name || other.meta.is_deleting() {
                 continue;
             }
             let mut on: Vec<&str> = [other.spec.node.as_deref(), other.status.node.as_deref()]
@@ -1977,9 +1982,10 @@ mod tests {
         }
 
         /// A guest still reported on a node holds its segment there even once
-        /// it has been assigned elsewhere; and a guest is never in its own way.
+        /// it has been assigned elsewhere. A guest is never in its own way,
+        /// and one being deleted is in nobody's.
         #[test]
-        fn the_footprint_counts_where_a_guest_is_and_where_it_is_going_but_not_itself() {
+        fn the_footprint_counts_where_a_guest_is_and_is_going_but_not_itself_or_the_deleted() {
             let ports = [
                 port("projects/p1/ports/old", OLD),
                 port("projects/p2/ports/new", NEW),
@@ -1996,14 +2002,25 @@ mod tests {
                 "projects/p2/ports/new",
                 Some("c"),
             );
-            let footprint = Footprint::of(&arriving, &[moving, arriving.clone()], &ports, &subnets);
+            let mut leaving = guest(
+                "projects/p1/instances/leaving",
+                "projects/p1/ports/old",
+                Some("c"),
+            );
+            leaving.meta.deleted_at = Some(crate::meta::Timestamp(1));
+            let footprint = Footprint::of(
+                &arriving,
+                &[moving, leaving, arriving.clone()],
+                &ports,
+                &subnets,
+            );
             let on: Vec<&str> = footprint.held.iter().map(|(n, _)| n.as_str()).collect();
             assert_eq!(on, ["b", "a"]);
             assert!(footprint.clash_on(&local("a")).is_some());
             assert!(footprint.clash_on(&local("b")).is_some());
             assert!(
                 footprint.clash_on(&local("c")).is_none(),
-                "a guest refused its own node"
+                "refused for a guest itself, or for one being deleted"
             );
         }
     }

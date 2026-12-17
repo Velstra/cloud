@@ -321,9 +321,6 @@ impl Agent {
         let layout = crate::localnet::layout(
             ports, subnets, networks, taps, balancers, &floating, &standing,
         );
-        localnet
-            .cut_off_refused(&layout.segments, &layout.refused, &observed)
-            .await;
         *self.range_in_use.lock().expect("the map is never poisoned") = layout.refused;
         let segments = layout.segments;
         match localnet.apply(&segments, guarded).await {
@@ -3090,16 +3087,27 @@ impl Agent {
             // Before `programmed`: the tap is there and leads nowhere, which
             // is the refusal working, and "Ready" would be the one false
             // thing this report could say.
-            Condition::new(
-                "Ready",
-                ConditionStatus::False,
-                crate::localnet::RANGE_IN_USE,
-                &format!(
+            let message = if in_use.standing {
+                format!(
+                    "{} overlaps another network on this node. Both were already up and \
+                     both are left as they are, but an address in the overlap may reach \
+                     the other network's guest. Move this guest to another node, or give \
+                     its subnet a range of its own.",
+                    in_use.range
+                )
+            } else {
+                format!(
                     "{} is already in use on this node by another network, so this node \
                      gives this port no segment and the guest has no network here. Move the \
                      guest to another node, or give its subnet a range of its own.",
                     in_use.range
-                ),
+                )
+            };
+            Condition::new(
+                "Ready",
+                ConditionStatus::False,
+                crate::localnet::RANGE_IN_USE,
+                &message,
                 stored.meta.generation,
             )
         } else if next.status.programmed {
