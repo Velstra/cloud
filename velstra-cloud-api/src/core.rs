@@ -5743,6 +5743,32 @@ impl Api {
 
     // ---- placement --------------------------------------------------------
 
+    /// Which ranges this guest brings and which each node already holds — the
+    /// same reading the scheduler and the evacuation controller make, so the
+    /// explain verbs and a migration's refusal cannot disagree with them.
+    ///
+    /// Read only when some node is its guests' first hop; on a cell with a
+    /// fabric the answer cannot refuse anything.
+    async fn footprint(
+        &self,
+        instance: &Instance,
+        instances: &[Instance],
+        nodes: &[Node],
+    ) -> ApiResult<velstra_cloud_model::reconcile::Footprint> {
+        if !nodes
+            .iter()
+            .any(|n| n.status.datapath == velstra_cloud_model::reconcile::LOCAL_NETWORK_DATAPATH)
+        {
+            return Ok(Default::default());
+        }
+        let ports: Vec<velstra_cloud_model::resources::Port> = self.typed_list("", "ports").await?;
+        let subnets: Vec<velstra_cloud_model::resources::Subnet> =
+            self.typed_list("", "subnets").await?;
+        Ok(velstra_cloud_model::reconcile::Footprint::of(
+            instance, instances, &ports, &subnets,
+        ))
+    }
+
     /// Why an instance is where it is, or why it is nowhere.
     ///
     /// The answer is computed from the same function the scheduler runs, on the
@@ -5806,6 +5832,7 @@ impl Api {
                 ))
             })
             .collect();
+        let footprint = self.footprint(&instance, &instances, &nodes).await?;
         let (candidate, rejected) = match place(
             &instance,
             &nodes,
@@ -5814,6 +5841,7 @@ impl Api {
             &classes,
             &closed,
             velstra_cloud_model::meta::Timestamp::now(),
+            &footprint,
         ) {
             Ok(node) => (Some(node), Vec::new()),
             Err(chain) => (None, chain),
@@ -7870,7 +7898,21 @@ impl Api {
                 .filter(|m| !m.meta.is_deleting())
                 .map(|m| m.spec.instance.clone())
                 .collect();
-            velstra_cloud_model::migration::evacuate(&node, &mine, &others, &cached, &moving)
+            let ports: Vec<velstra_cloud_model::resources::Port> =
+                self.typed_list("", "ports").await?;
+            let subnets: Vec<velstra_cloud_model::resources::Subnet> =
+                self.typed_list("", "subnets").await?;
+            let footprint_of = |guest: &Instance| {
+                velstra_cloud_model::reconcile::Footprint::of(guest, &all, &ports, &subnets)
+            };
+            velstra_cloud_model::migration::evacuate(
+                &node,
+                &mine,
+                &others,
+                &cached,
+                &moving,
+                &footprint_of,
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -9654,7 +9696,13 @@ impl Api {
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
-        if let Err(refusal) = may_migrate(&instance, &source, &destination, &cached, mode) {
+        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
+        let footprint = self
+            .footprint(&instance, &instances, std::slice::from_ref(&destination))
+            .await?;
+        if let Err(refusal) =
+            may_migrate(&instance, &source, &destination, &cached, mode, &footprint)
+        {
             // The field is the control an operator can act on: a destination
             // that cannot receive is a different problem from a guest that is
             // not running.
@@ -9989,6 +10037,8 @@ impl Api {
         let cached = self
             .image_cached_on(&instance.spec.image, &mut Scratch::default())
             .await?;
+        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
+        let footprint = self.footprint(&instance, &instances, &nodes).await?;
 
         let now = Timestamp::now();
         let destinations: Vec<Value> = nodes
@@ -10014,7 +10064,7 @@ impl Api {
                         )
                     });
                 }
-                let verdict = may_migrate(&instance, source, to, &cached, mode);
+                let verdict = may_migrate(&instance, source, to, &cached, mode, &footprint);
                 let d = velstra_cloud_proto::convert::destination_of(id, verdict.as_ref().err());
                 json!({ "node": d.node, "allowed": d.allowed, "why": d.why, "detail": d.detail })
             })

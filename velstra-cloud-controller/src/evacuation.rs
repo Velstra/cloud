@@ -31,8 +31,10 @@ use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, ResourceName},
     migration::{MigrationMode, MigrationSpec, MigrationStatus, evacuate},
+    reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
     resources::{
-        Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
+        Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
+        PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
     },
 };
 use velstra_cloud_store::TypedStore;
@@ -45,6 +47,11 @@ pub struct EvacuationController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
+    /// Ports and subnets, from the store the instances are in, so a guest is
+    /// not handed to a first-hop node whose segments its range overlaps —
+    /// the same rule the scheduler applies. See [`Footprint`].
+    ports: TypedStore<PortSpec, PortStatus>,
+    subnets: TypedStore<SubnetSpec, SubnetStatus>,
     /// Read only to turn an image's name into the name its bytes are filed
     /// under. The aggregate itself still comes from the nodes.
     images: TypedStore<
@@ -75,6 +82,8 @@ impl EvacuationController {
         >,
     ) -> Self {
         Self {
+            ports: instances.sibling("ports"),
+            subnets: instances.sibling("subnets"),
             instances,
             nodes,
             migrations,
@@ -197,7 +206,19 @@ impl Reconciler for EvacuationController {
             .map(|m| m.spec.instance.clone())
             .collect();
 
-        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving);
+        // Read only when a destination could refuse on it. A failed read
+        // fails the pass rather than moving guests blind.
+        let (ports, subnets) = if others
+            .iter()
+            .any(|n| n.status.datapath == LOCAL_NETWORK_DATAPATH)
+        {
+            (self.ports.list().await?, self.subnets.list().await?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let footprint_of = |guest: &Instance| Footprint::of(guest, &all, &ports, &subnets);
+
+        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &footprint_of);
 
         for handover in going {
             let Ok(instance_name) = ResourceName::parse(&handover.instance) else {

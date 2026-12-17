@@ -499,12 +499,129 @@ pub enum Rejected {
         minutes_left: u64,
         note: String,
     },
+    /// The node is its guests' first hop, and one of this guest's subnets
+    /// overlaps a different subnet a guest there is already on.
+    ///
+    /// Carries this guest's own subnet and range and nothing of the other:
+    /// the sentence lands on the instance, which its tenant reads, and the
+    /// network it collides with is somebody else's.
+    SubnetOverlapsOnNode {
+        subnet: String,
+        range: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Explanation {
     pub node: String,
     pub why: Rejected,
+}
+
+/// What a node reports as its datapath when it is its own guests' first hop.
+pub const LOCAL_NETWORK_DATAPATH: &str = "local-network";
+
+/// One subnet a guest is on, by name and range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub subnet: String,
+    pub cidr: crate::network::Cidr,
+}
+
+/// The ranges one guest brings to a machine, and the ranges other guests
+/// already hold on each machine.
+///
+/// Only a node that is its guests' first hop cares. There every subnet is a
+/// bridge holding its gateway and a route for its range in that machine's one
+/// routing table, so two projects that both chose `10.0.0.0/24` cannot share
+/// it: the agent builds the segment already there and refuses the other (see
+/// the node agent's `localnet::layout`). This is the half that keeps a guest
+/// from being sent somewhere it would be refused. A cell with a fabric carries
+/// every segment in the fabric, where reusing a range is ordinary, and nothing
+/// here refuses it — which is why this is a question about one node and not a
+/// rule about the cell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    /// The subnets of this guest's ports.
+    pub wants: Vec<Range>,
+    /// `(node, range)` for every other guest assigned to a node or reported
+    /// on one — both, while the two differ, because a guest on its way
+    /// somewhere still holds the segment it is leaving.
+    pub held: Vec<(String, Range)>,
+}
+
+impl Footprint {
+    /// Read from the objects, the same way on every caller: the scheduler, the
+    /// explain API, a migration and an evacuation must not disagree about
+    /// which ranges are where.
+    pub fn of(
+        instance: &Instance,
+        instances: &[Instance],
+        ports: &[crate::resources::Port],
+        subnets: &[crate::resources::Subnet],
+    ) -> Self {
+        let ports: std::collections::BTreeMap<String, &crate::resources::Port> =
+            ports.iter().map(|p| (p.meta.name.to_string(), p)).collect();
+        let subnets: std::collections::BTreeMap<String, &crate::resources::Subnet> = subnets
+            .iter()
+            .map(|s| (s.meta.name.to_string(), s))
+            .collect();
+        let ranges = |guest: &Instance| -> Vec<Range> {
+            guest
+                .spec
+                .ports
+                .iter()
+                .filter_map(|name| ports.get(name))
+                .filter_map(|port| {
+                    let subnet = subnets.get(&port.spec.subnet)?;
+                    let cidr = crate::network::Cidr::parse(&subnet.spec.cidr).ok()?;
+                    Some(Range {
+                        subnet: port.spec.subnet.clone(),
+                        cidr,
+                    })
+                })
+                .collect()
+        };
+        let mut held = Vec::new();
+        for other in instances {
+            if other.meta.name == instance.meta.name {
+                continue;
+            }
+            let mut on: Vec<&str> = [other.spec.node.as_deref(), other.status.node.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|n| !n.is_empty())
+                .collect();
+            on.dedup();
+            if on.is_empty() {
+                continue;
+            }
+            for range in ranges(other) {
+                held.extend(on.iter().map(|n| (n.to_string(), range.clone())));
+            }
+        }
+        Self {
+            wants: ranges(instance),
+            held,
+        }
+    }
+
+    /// The first of this guest's ranges that overlaps a different subnet
+    /// already on this node — `None` on any node that is not its guests'
+    /// first hop, where an overlap is nobody's problem.
+    ///
+    /// The same subnet is not an overlap: two guests on one network share its
+    /// segment, which is the point of a network.
+    pub fn clash_on(&self, node: &Node) -> Option<&Range> {
+        if node.status.datapath != LOCAL_NETWORK_DATAPATH {
+            return None;
+        }
+        let id = node.meta.name.id();
+        self.wants.iter().find(|want| {
+            self.held.iter().any(|(on, held)| {
+                on == id && held.subnet != want.subnet && held.cidr.overlaps(&want.cidr)
+            })
+        })
+    }
 }
 
 /// Choose a node, or explain every rejection.
@@ -514,6 +631,9 @@ pub struct Explanation {
 /// node's revision and retries on conflict. There is no claim, no reservation,
 /// and therefore no reservation to leak when a scheduler dies — the bug that
 /// makes a cluster report "no valid host" while half of it is idle.
+// Every argument is one independent fact the caller reads from the cell; a
+// struct around them would be a second name for the same list.
+#[allow(clippy::too_many_arguments)]
 pub fn place(
     instance: &Instance,
     nodes: &[Node],
@@ -540,6 +660,10 @@ pub fn place(
     // differently on a second call with the same arguments would be
     // untestable and unexplainable.
     now: crate::meta::Timestamp,
+    // The ranges this guest brings and the ranges each node already holds,
+    // from [`Footprint::of`]. Empty asks nothing, which is what a cell with a
+    // fabric gets anyway.
+    footprint: &Footprint,
 ) -> Result<String, Vec<Explanation>> {
     let mut rejected = Vec::new();
     let mut best: Option<(&Node, (u8, u8, u64))> = None;
@@ -648,6 +772,18 @@ pub fn place(
                 });
                 continue;
             }
+        }
+        // Before capacity, like the hardware: a node whose segments this guest
+        // would collide with cannot take it at any size.
+        if let Some(range) = footprint.clash_on(node) {
+            rejected.push(Explanation {
+                node: id,
+                why: Rejected::SubnetOverlapsOnNode {
+                    subnet: range.subnet.clone(),
+                    range: format!("{}/{}", range.cidr.network(), range.cidr.prefix_len),
+                },
+            });
+            continue;
         }
         // Anti-affinity and affinity, both of which can be a rule or a wish.
         //
@@ -1041,6 +1177,9 @@ fn describe(why: &Rejected) -> String {
         }
         Rejected::InMaintenance { minutes_left, note } => {
             format!("out of service for another {minutes_left} minutes: {note}")
+        }
+        Rejected::SubnetOverlapsOnNode { subnet, range } => {
+            format!("{range} ({subnet}) overlaps a network already on this node")
         }
     }
 }
@@ -1668,12 +1807,223 @@ mod tests {
         );
     }
 
+    /// Two projects that both chose `10.0.0.0/24`, on a cell whose nodes are
+    /// their guests' first hop.
+    mod overlapping_subnets {
+        use super::*;
+        use crate::resources::{Port, PortSpec, Subnet, SubnetSpec};
+
+        const OLD: &str = "projects/p1/subnets/s";
+        const NEW: &str = "projects/p2/subnets/s";
+
+        fn subnet(name: &str, cidr: &str) -> Subnet {
+            Resource::new(
+                Meta::new(
+                    ResourceName::parse(name).unwrap(),
+                    Placement::new("eu", "cell-1"),
+                ),
+                SubnetSpec {
+                    cidr: cidr.into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        }
+
+        fn port(name: &str, subnet: &str) -> Port {
+            Resource::new(
+                Meta::new(
+                    ResourceName::parse(name).unwrap(),
+                    Placement::new("eu", "cell-1"),
+                ),
+                PortSpec {
+                    subnet: subnet.into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        }
+
+        fn guest(name: &str, port: &str, on: Option<&str>) -> Instance {
+            let mut i = inst(name);
+            i.spec.ports = vec![port.into()];
+            i.spec.node = on.map(String::from);
+            i
+        }
+
+        fn local(id: &str) -> Node {
+            let mut n = node(id, 8, 16384);
+            n.status.datapath = LOCAL_NETWORK_DATAPATH.into();
+            n
+        }
+
+        /// p1's guest already on node `a`, and p2's guest asking to be
+        /// placed, its subnet on `range`.
+        fn cell(range: &str) -> (Instance, Footprint) {
+            let ports = [
+                port("projects/p1/ports/old", OLD),
+                port("projects/p2/ports/new", NEW),
+                port("projects/p1/ports/sibling", OLD),
+            ];
+            let subnets = [subnet(OLD, "10.0.0.0/24"), subnet(NEW, range)];
+            let arriving = guest("projects/p2/instances/new", "projects/p2/ports/new", None);
+            let all = [
+                guest(
+                    "projects/p1/instances/old",
+                    "projects/p1/ports/old",
+                    Some("a"),
+                ),
+                arriving.clone(),
+            ];
+            let footprint = Footprint::of(&arriving, &all, &ports, &subnets);
+            (arriving, footprint)
+        }
+
+        fn placed(
+            i: &Instance,
+            nodes: &[Node],
+            footprint: &Footprint,
+        ) -> Result<String, Vec<Explanation>> {
+            place(
+                i,
+                nodes,
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                footprint,
+            )
+        }
+
+        #[test]
+        fn a_node_holding_the_range_for_another_subnet_is_refused() {
+            let (i, footprint) = cell("10.0.0.0/24");
+            let why = placed(&i, &[local("a")], &footprint).unwrap_err();
+            assert_eq!(
+                why,
+                [Explanation {
+                    node: "a".into(),
+                    why: Rejected::SubnetOverlapsOnNode {
+                        subnet: NEW.into(),
+                        range: "10.0.0.0/24".into(),
+                    },
+                }]
+            );
+            // The sentence lands on p2's instance; p1's network is not in it.
+            let said = unschedulable_condition(&why, 1).message;
+            assert!(said.contains("10.0.0.0/24"), "{said}");
+            assert!(
+                !said.contains("p1"),
+                "another tenant's subnet named: {said}"
+            );
+
+            // Anywhere else will do, however much emptier `a` is.
+            let mut roomy = local("a");
+            roomy.status.capacity.memory_mib = 1 << 20;
+            assert_eq!(placed(&i, &[roomy, local("b")], &footprint).unwrap(), "b");
+        }
+
+        /// One inside the other is still one route claimed twice.
+        #[test]
+        fn a_range_inside_another_overlaps_and_one_beside_it_does_not() {
+            let (i, footprint) = cell("10.0.0.0/16");
+            assert!(placed(&i, &[local("a")], &footprint).is_err());
+            let (i, footprint) = cell("10.0.1.0/24");
+            assert_eq!(placed(&i, &[local("a")], &footprint).unwrap(), "a");
+        }
+
+        /// On a fabric every segment lives in the fabric, and reusing a range
+        /// across projects is ordinary. A node that reports no datapath at all
+        /// is not refused either: the rule is about a first hop, not a guess.
+        #[test]
+        fn only_a_node_that_is_its_guests_first_hop_refuses() {
+            let (i, footprint) = cell("10.0.0.0/24");
+            for datapath in ["fabric", "tap", ""] {
+                let mut n = node("a", 8, 16384);
+                n.status.datapath = datapath.into();
+                assert_eq!(
+                    placed(&i, &[n], &footprint).unwrap(),
+                    "a",
+                    "refused on a {datapath:?} node"
+                );
+            }
+        }
+
+        /// Two guests on one subnet share its segment; that is what a network
+        /// is for.
+        #[test]
+        fn the_same_subnet_is_not_an_overlap() {
+            let ports = [
+                port("projects/p1/ports/old", OLD),
+                port("projects/p1/ports/sibling", OLD),
+            ];
+            let subnets = [subnet(OLD, "10.0.0.0/24")];
+            let sibling = guest(
+                "projects/p1/instances/sibling",
+                "projects/p1/ports/sibling",
+                None,
+            );
+            let all = [
+                guest(
+                    "projects/p1/instances/old",
+                    "projects/p1/ports/old",
+                    Some("a"),
+                ),
+                sibling.clone(),
+            ];
+            let footprint = Footprint::of(&sibling, &all, &ports, &subnets);
+            assert_eq!(placed(&sibling, &[local("a")], &footprint).unwrap(), "a");
+        }
+
+        /// A guest still reported on a node holds its segment there even once
+        /// it has been assigned elsewhere; and a guest is never in its own way.
+        #[test]
+        fn the_footprint_counts_where_a_guest_is_and_where_it_is_going_but_not_itself() {
+            let ports = [
+                port("projects/p1/ports/old", OLD),
+                port("projects/p2/ports/new", NEW),
+            ];
+            let subnets = [subnet(OLD, "10.0.0.0/24"), subnet(NEW, "10.0.0.0/24")];
+            let mut moving = guest(
+                "projects/p1/instances/old",
+                "projects/p1/ports/old",
+                Some("b"),
+            );
+            moving.status.node = Some("a".into());
+            let arriving = guest(
+                "projects/p2/instances/new",
+                "projects/p2/ports/new",
+                Some("c"),
+            );
+            let footprint = Footprint::of(&arriving, &[moving, arriving.clone()], &ports, &subnets);
+            let on: Vec<&str> = footprint.held.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(on, ["b", "a"]);
+            assert!(footprint.clash_on(&local("a")).is_some());
+            assert!(footprint.clash_on(&local("b")).is_some());
+            assert!(
+                footprint.clash_on(&local("c")).is_none(),
+                "a guest refused its own node"
+            );
+        }
+    }
+
     #[test]
     fn a_machine_that_has_gone_quiet_is_given_no_work() {
         let i = inst("projects/p1/instances/i1");
         let mut dead = node("a", 8, 16384);
         dead.status.last_heartbeat = crate::meta::Timestamp(now().0 - NODE_SILENT_AFTER_MS - 1_000);
-        let why = place(&i, &[dead], &[], &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &[dead],
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(why.first().map(|e| &e.why), Some(Rejected::Silent { .. })),
             "a silent node was not refused as silent: {why:?}"
@@ -1681,7 +2031,17 @@ mod tests {
         // And it is told apart from a machine that answered and said no.
         let mut refusing = node("b", 8, 16384);
         refusing.status.conditions.clear();
-        let why = place(&i, &[refusing], &[], &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &[refusing],
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert_eq!(why.first().map(|e| &e.why), Some(&Rejected::NotReady));
     }
 
@@ -1929,14 +2289,25 @@ mod tests {
                 &[],
                 &classes,
                 &[],
-                now()
+                now(),
+                &Footprint::default()
             )
             .unwrap(),
             "has"
         );
 
         // With only the two that cannot, both rejections say why.
-        let why = place(&i, &[bare, busy], &[], &[], &classes, &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &[bare, busy],
+            &[],
+            &[],
+            &classes,
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         let all: String = why
             .iter()
             .map(|e| format!("{}: {}\n", e.node, describe(&e.why)))
@@ -1961,6 +2332,7 @@ mod tests {
             &Default::default(),
             &[],
             now(),
+            &Footprint::default(),
         )
         .unwrap_err();
         assert!(
@@ -2171,9 +2543,31 @@ mod tests {
         let mut big = inst("projects/p1/instances/i1");
         big.spec.vcpus = 16;
         big.spec.memory_mib = 1024;
-        assert!(place(&big, &[plain], &[], &[], &Default::default(), &[], now()).is_err());
+        assert!(
+            place(
+                &big,
+                &[plain],
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .is_err()
+        );
         assert_eq!(
-            place(&big, &[shared], &[], &[], &Default::default(), &[], now()).unwrap(),
+            place(
+                &big,
+                &[shared],
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "n1"
         );
     }
@@ -2226,7 +2620,17 @@ mod tests {
         let i = inst("projects/p1/instances/i1");
         let nodes = vec![node("a", 8, 4096), node("b", 8, 16384)];
         assert_eq!(
-            place(&i, &nodes, &[], &[], &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &nodes,
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "b"
         );
     }
@@ -2248,13 +2652,33 @@ mod tests {
         }];
         // The emptiest node would have won on every other pass.
         assert_eq!(
-            place(&i, &nodes, &[], &[], &Default::default(), &closed, now()).unwrap(),
+            place(
+                &i,
+                &nodes,
+                &[],
+                &[],
+                &Default::default(),
+                &closed,
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "a"
         );
 
         let mut alone = nodes;
         alone.remove(0);
-        let why = place(&i, &alone, &[], &[], &Default::default(), &closed, now()).unwrap_err();
+        let why = place(
+            &i,
+            &alone,
+            &[],
+            &[],
+            &Default::default(),
+            &closed,
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert!(matches!(
             why[0].why,
             Rejected::InMaintenance {
@@ -2282,14 +2706,34 @@ mod tests {
         let nodes = vec![node("a", 8, 65_536), node("b", 8, 16_384)];
         let with = vec![("web".to_string(), "b".to_string())];
         assert_eq!(
-            place(&i, &nodes, &[], &with, &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &nodes,
+                &[],
+                &with,
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "b"
         );
 
         // With nobody placed yet there is nothing to be near, and refusing
         // every node would mean a group whose first member could never start.
         assert_eq!(
-            place(&i, &nodes, &[], &[], &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &nodes,
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "a"
         );
     }
@@ -2305,7 +2749,17 @@ mod tests {
         let nodes = vec![node("a", 8, 65_536), node("b", 8, 16_384)];
         let with = vec![("web".to_string(), "b".to_string())];
 
-        let why = place(&i, &nodes, &[], &with, &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &nodes,
+            &[],
+            &with,
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         let about_a = why.iter().find(|e| e.node == "a").unwrap();
         assert!(matches!(about_a.why, Rejected::NotWithGroup { .. }));
         assert!(
@@ -2319,7 +2773,17 @@ mod tests {
         // too small.
         i.spec.placement_policy.affinity = crate::resources::Strength::Preferred;
         assert_eq!(
-            place(&i, &nodes, &[], &with, &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &nodes,
+                &[],
+                &with,
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "a"
         );
     }
@@ -2337,12 +2801,32 @@ mod tests {
 
         // Required — the default, and what this platform did before the field
         // existed.
-        let why = place(&i, &only, &taken, &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &only,
+            &taken,
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert!(matches!(why[0].why, Rejected::AntiAffinity { .. }));
 
         i.spec.placement_policy.spread = crate::resources::Strength::Preferred;
         assert_eq!(
-            place(&i, &only, &taken, &[], &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &only,
+                &taken,
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "a"
         );
 
@@ -2350,7 +2834,17 @@ mod tests {
         // even though it has less room than the crowded one.
         let both = vec![node("a", 8, 65_536), node("b", 8, 16_384)];
         assert_eq!(
-            place(&i, &both, &taken, &[], &Default::default(), &[], now()).unwrap(),
+            place(
+                &i,
+                &both,
+                &taken,
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .unwrap(),
             "b",
             "a preference for spreading lost to free memory"
         );
@@ -2361,7 +2855,17 @@ mod tests {
         let mut i = super::tests::inst("projects/p1/instances/i1");
         i.spec.memory_mib = 99999;
         let nodes = vec![node("a", 8, 4096), node("b", 8, 16384)];
-        let why = place(&i, &nodes, &[], &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &nodes,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert_eq!(why.len(), 2, "an operator must learn about every candidate");
         assert!(matches!(why[0].why, Rejected::InsufficientMemory { .. }));
     }
@@ -2374,7 +2878,17 @@ mod tests {
         i.spec.memory_mib = 8192;
         let mut n = node("a", 8, 16384);
         n.status.capacity.numa_free_mib = vec![4096, 4096];
-        let why = place(&i, &[n], &[], &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &[n],
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert_eq!(why[0].why, Rejected::NoNumaNodeFits { want_mib: 8192 });
     }
 
@@ -2384,7 +2898,19 @@ mod tests {
         i.spec.placement_policy.anti_affinity_group = Some("web".into());
         let nodes = vec![node("a", 8, 16384)];
         let occupied = vec![("web".to_string(), "a".to_string())];
-        assert!(place(&i, &nodes, &occupied, &[], &Default::default(), &[], now()).is_err());
+        assert!(
+            place(
+                &i,
+                &nodes,
+                &occupied,
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Footprint::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2392,7 +2918,17 @@ mod tests {
         let i = inst("projects/p1/instances/i1");
         let mut n = node("a", 8, 16384);
         n.spec.schedulable = false;
-        let why = place(&i, &[n], &[], &[], &Default::default(), &[], now()).unwrap_err();
+        let why = place(
+            &i,
+            &[n],
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
         assert_eq!(why[0].why, Rejected::Unschedulable);
     }
 

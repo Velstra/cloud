@@ -1941,6 +1941,9 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // the platform, and a console showing it as a capacity or a CPU
         // problem would send somebody to the wrong place entirely.
         Refusal::RootDiskIsNotShared { .. } => "RootDiskIsNotShared",
+        // The same token placement uses, because it is the same fact about the
+        // same node: a console that explains one can explain the other.
+        Refusal::SubnetOverlapsOnNode { .. } => "SubnetOverlapsOnNode",
     };
     v1::Destination {
         node: node.to_string(),
@@ -2073,6 +2076,16 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
                 } else {
                     format!("out of service for another {minutes_left} minutes: {note}")
                 },
+            ),
+            // The guest's own subnet and range, never the network it collides
+            // with: this detail is read on the instance, by its tenant, and the
+            // other network belongs to somebody else.
+            Rejected::SubnetOverlapsOnNode { subnet, range } => (
+                "SubnetOverlapsOnNode",
+                format!(
+                    "this node is its guests' first hop and already carries a network \
+                     overlapping {range} ({subnet})"
+                ),
             ),
         };
         Self {
