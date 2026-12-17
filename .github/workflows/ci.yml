@@ -21,6 +21,11 @@ name: CI
 #   nix-vm   — the flake's checks that boot a NixOS machine, one job each.
 #              Nightly and on demand: each builds a system closure and boots it,
 #              which on a two-vCPU hosted runner is tens of minutes even warm.
+#   fabric-main — the vendored Fabric contract and the SRv6 case against
+#              Fabric's moving main. Nightly and on demand, never on a pull
+#              request: a merge gate is tested against the Fabric revision
+#              pinned in `ci/fabric.rev`, so an unchanged Cloud commit gets the
+#              same answer tomorrow. This lane is where drift shows up first.
 #
 # The nightly schedule re-runs the first three unchanged. Nothing here is nightly-only:
 # it exists to catch what moves underneath us — a new nightly rustfmt, a mirror
@@ -37,6 +42,15 @@ on:
     # repository, and sentinel's nightly alone asks for twelve of them.
     - cron: "0 5 * * *"
   workflow_dispatch:
+    inputs:
+      fabric_ref:
+        description: >-
+          Test against this Fabric ref instead of the pin in ci/fabric.rev — a
+          full commit SHA, a branch or a tag; for a Cloud change coupled to an
+          unmerged Fabric one. The run records the SHA it resolved to.
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -104,17 +118,44 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Fabric, at the revision this commit names in `ci/fabric.rev`, checked
+      # out as `<repo>/../fabric` — where the tests below look for it — and
+      # *before* the contract gate, so that gate compares rather than skips.
+      #
+      # Pinned, not Fabric's main: an unchanged Cloud commit must get the same
+      # answer tomorrow that it got today. A clone of main made the verdict on
+      # a Cloud pull request depend on whatever Fabric merged that morning. The
+      # nightly `fabric-main` job watches main instead, where drift is a signal
+      # and not a blocked merge.
+      #
+      # `VELSTRA_FABRIC_REQUIRED` turns the proto comparison's skip into a
+      # failure for every later step: here a missing checkout is a broken gate,
+      # never an acceptable gap. `workflow_dispatch` may name another Fabric ref
+      # (`fabric_ref`) for a Cloud change coupled to an unmerged Fabric one; the
+      # step summary records which revisions were tested together either way.
+      # The input travels through the environment, never into the script text.
+      #
+      # Shallow, and a plain git fetch rather than actions/checkout, which cannot
+      # write outside the workspace.
+      - name: Check out Fabric at the pinned revision
+        env:
+          FABRIC_REF: ${{ inputs.fabric_ref }}
+          CLOUD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          ci/checkout-fabric.sh "$FABRIC_REF"
+          echo "VELSTRA_FABRIC_REQUIRED=1" >> "$GITHUB_ENV"
+
       # Cross-repo and cross-document drift, run as a named gate so a broken
       # contract is legible in the log rather than buried in the workspace run.
-      # `--nocapture` is deliberate: the fabric byte-for-byte check skips when the
-      # fabric repository is not checked out beside this one — which it is not
-      # here — and the skip must be *visible* rather than passing for a silent
-      # green. The digest check and the route-in-contract checks are hard gates
-      # and run regardless.
+      # The digest check and the route-in-contract checks are hard gates; the
+      # byte-for-byte comparison with Fabric runs against the checkout above
+      # and fails, rather than skips, if that checkout is missing.
       #
       #   - fabric_proto:    the vendored data-plane proto matches its recorded
-      #                      sha256, and fabric's own copy when both repos are
-      #                      colocated (skips loudly otherwise).
+      #                      sha256, and Fabric's own copy at the pinned
+      #                      revision. Refresh the copy, its digest and the pin
+      #                      together (velstra-cloud-fabric/proto/vendor/README.md).
       #   - contract_routes: every collection, route and verb the API serves is
       #                      named in docs/rest-contract.md.
       #   - openapi:         docs/openapi.json is byte-for-byte what the API
@@ -131,7 +172,7 @@ jobs:
       # is a change nobody made on purpose, and it is better found here than in
       # a release build.
       #
-      # The fabric controller, built beside this checkout.
+      # The fabric controller, built from the pinned checkout above.
       #
       # `tests/fabric_datapath.rs` deliberately goes red when it is missing:
       # the SRv6 end-to-end case is the one thing here with no unit fallback —
@@ -142,20 +183,11 @@ jobs:
       # purpose. This builds it instead, because accepting the gap in the one
       # place that could close it is not accepting a gap, it is hiding one.
       #
-      # Cloned rather than checked out with the action: the test looks for
-      # `<repo>/../fabric`, and actions/checkout cannot write outside the
-      # workspace. Shallow, and only the one binary — the eBPF crate needs a
-      # nightly toolchain and bpf-linker, and none of that is wanted here.
-      #
-      # The cost is honest and worth naming: cloud's CI now goes red if fabric's
-      # main does not build. That is information rather than noise — the two are
-      # a client and a server of one contract, and a fabric that does not build
-      # is a fabric this cannot talk to either.
+      # Only the one binary — the eBPF crate needs a nightly toolchain and
+      # bpf-linker, and none of that is wanted here.
       - name: Build the fabric controller, so SRv6 is really exercised
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/Velstra/fabric.git \
-            "$GITHUB_WORKSPACE/../fabric"
           cargo build -p velstra-controller \
             --manifest-path "$GITHUB_WORKSPACE/../fabric/Cargo.toml"
           test -x "$GITHUB_WORKSPACE/../fabric/target/debug/velstra-controller"
@@ -722,3 +754,47 @@ jobs:
           path: ${{ runner.temp }}/nixos-test
           retention-days: 7
           if-no-files-found: warn
+
+  # Fabric's main, watched rather than gated on.
+  #
+  # Every merge gate above tests against the revision pinned in
+  # `ci/fabric.rev`. This is the other half of that bargain: a nightly look at
+  # whether Cloud still agrees with what Fabric is doing *now* — the vendored
+  # proto byte for byte, and the SRv6 case against main's controller. Red here
+  # means "refresh the vendored contract and move the pin", in one reviewed
+  # change; it never blocks a pull request, because it does not run on one.
+  # Both checks run even when the first fails, so one red run says everything
+  # that drifted.
+  fabric-main:
+    name: fabric main — drift watch, not a merge gate
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Check out Fabric main
+        env:
+          CLOUD_SHA: ${{ github.sha }}
+        run: ci/checkout-fabric.sh main
+
+      - name: The vendored contract against Fabric main
+        env:
+          VELSTRA_FABRIC_REQUIRED: "1"
+        run: cargo test -p velstra-cloud-fabric --test fabric_proto --locked -- --nocapture
+
+      - name: Build Fabric main's controller
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo build -p velstra-controller \
+            --manifest-path "$GITHUB_WORKSPACE/../fabric/Cargo.toml"
+          test -x "$GITHUB_WORKSPACE/../fabric/target/debug/velstra-controller"
+
+      - name: The SRv6 case against Fabric main's controller
+        if: ${{ !cancelled() }}
+        run: cargo test -p velstra-cloud-nodeagent --test fabric_datapath --locked -- --nocapture

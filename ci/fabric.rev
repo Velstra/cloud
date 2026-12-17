@@ -1,0 +1,13 @@
+# The Fabric revision Cloud's pull-request gate is built and tested against.
+#
+# One full commit SHA, on the one line below that is not a comment. CI checks
+# it out as ../fabric before the contract gate, compares the vendored proto
+# (velstra-cloud-fabric/proto/vendor/velstra.proto) with Fabric's copy at this
+# revision, and builds Fabric's controller from it for the SRv6 case.
+#
+# Move it in the same change that refreshes the vendored proto and its digest,
+# never on its own: the two say the same thing, and a pin that names a Fabric
+# whose contract differs from the vendored copy is a red gate. Fabric's main is
+# watched separately by the nightly `fabric-main` job, which never gates a
+# merge.
+aec888d837303a18ef9ffd76c8edaf1e927adfbe

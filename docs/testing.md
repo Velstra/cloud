@@ -13,9 +13,11 @@ cargo test -p velstra-cloud-model --locked
 
 The full workspace also needs `protoc`, `etcd` and the Fabric controller binary.
 Check out [Fabric](https://github.com/Velstra/fabric) beside this checkout as
-`../fabric`, then build its host-only controller:
+`../fabric`, at the revision pinned in `ci/fabric.rev` — the one CI tests
+against — then build its host-only controller:
 
 ```sh
+ci/checkout-fabric.sh            # or: ci/checkout-fabric.sh <sha|branch|tag>
 cargo build -p velstra-controller --manifest-path ../fabric/Cargo.toml --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -41,8 +43,12 @@ cargo test -p velstra-cloud-api --test openapi --locked
 ```
 
 The recorded protobuf digest always runs; comparing a sibling Fabric copy
-requires that checkout. The OpenAPI test compares generated output with
-[openapi.json](openapi.json); do not hand-edit the generated contract.
+requires that checkout. CI sets `VELSTRA_FABRIC_REQUIRED=1`, which turns a
+missing checkout into a failure instead of a skip. Pull requests are tested
+against the pinned Fabric revision; the nightly `fabric-main` job compares
+against Fabric's main and is not a merge gate. The OpenAPI test compares
+generated output with [openapi.json](openapi.json); do not hand-edit the
+generated contract.
 
 ## Browser tests
 
