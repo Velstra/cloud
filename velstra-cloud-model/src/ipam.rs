@@ -14,6 +14,14 @@
 //! because the write is a compare-and-swap and the loser re-reads a port that
 //! now needs nothing.
 //!
+//! Two writers looking at two *different* objects in one range are the case a
+//! compare-and-swap on each object does not cover: both count the same free
+//! address and both write it. Every writer that gives out or pins an address
+//! therefore also commits against the subnet's allocation watermark, which it
+//! read before counting. It is a revision with nothing in it, not a table — the
+//! count still comes from the objects — and the writer that commits second
+//! loses and counts again.
+//!
 //! **An address, once given, is never moved.** A port whose address changes
 //! under a running guest is an outage with no error message, so this only ever
 //! fills in what is absent.

@@ -55,6 +55,8 @@ pub mod scheduler;
 pub mod snapshot;
 pub mod snapshot_schedule;
 pub mod status;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod volume;
 pub mod wiring;
 

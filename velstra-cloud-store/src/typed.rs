@@ -92,6 +92,16 @@ where
         self
     }
 
+    /// The address-allocation watermark of `subnet`, read from this
+    /// collection's store and cell. A writer that gives out or pins an address
+    /// reads it before counting what is taken, and commits through
+    /// [`Self::with_admission`]. See [`crate::Admission::ipam`].
+    pub async fn ipam_admission(&self, subnet: &str) -> Result<crate::Admission> {
+        crate::Admission::ipam(self.store.as_ref(), &self.cell, subnet)
+            .await
+            .map_err(TypedError::from)
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, expect: Expect) -> crate::Result<Revision> {
         match &self.admission {
             Some(admission) => self.store.put_admitted(key, bytes, expect, admission).await,

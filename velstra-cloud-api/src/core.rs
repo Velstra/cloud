@@ -2112,7 +2112,7 @@ impl Api {
         &self,
         name: &ResourceName,
         spec: &Value,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Option<velstra_cloud_store::Admission>> {
         use velstra_cloud_model::network::Cidr;
 
         // Which field carries the pin here — a port's address, a floating IP's,
@@ -2122,26 +2122,26 @@ impl Api {
             "ports" => ("address", "spec.address"),
             "floatingips" => ("address", "spec.address"),
             "load-balancers" => ("vip", "spec.vip"),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
         let Some(pinned) = spec
             .get(field)
             .and_then(Value::as_str)
             .filter(|a| !a.is_empty())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let Ok(wanted) = pinned.parse::<std::net::IpAddr>() else {
             // Not an address at all. `check_port` refuses that for a port with
             // a better sentence; nothing to add here.
-            return Ok(());
+            return Ok(None);
         };
         let Some(subnet_name) = spec
             .get("subnet")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let project = name.parent().map(|p| p.to_string()).unwrap_or_default();
         let Ok(subnet) = self
@@ -2151,7 +2151,7 @@ impl Api {
             )
             .await
         else {
-            return Ok(());
+            return Ok(None);
         };
 
         if let Ok(range) = Cidr::parse(&subnet.spec.cidr)
@@ -2166,6 +2166,16 @@ impl Api {
             .at(wire));
         }
 
+        // The range's watermark, read before anything is counted against it,
+        // and handed back for the write to commit against. The address
+        // allocators commit against the same one, so a pin and an allocation
+        // that both find this address free cannot both be written.
+        let range = velstra_cloud_store::Admission::ipam(
+            self.inner.store.as_ref(),
+            &self.inner.placement.cell,
+            subnet_name,
+        )
+        .await?;
         let ports: Vec<velstra_cloud_model::resources::Port> =
             self.typed_list(&project, "ports").await?;
         let floating: Vec<velstra_cloud_model::resources::FloatingIp> =
@@ -2234,7 +2244,7 @@ impl Api {
             )
             .at(wire));
         }
-        Ok(())
+        Ok(Some(range))
     }
 
     async fn refuse_a_port_two_guests_would_share(
@@ -3206,7 +3216,7 @@ impl Api {
         // going too fast first — which is true, and which they discover the
         // moment they slow down.
         self.may_write_now(who)?;
-        let admission = velstra_cloud_store::Admission::read(
+        let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,
         )
@@ -3325,9 +3335,12 @@ impl Api {
         }
         // A pinned address is only honest if the subnet can give it. One door
         // for the three things that may pin one.
-        if matches!(kind, "ports" | "floatingips" | "load-balancers") {
-            self.refuse_an_address_this_subnet_cannot_give(&name, &spec)
-                .await?;
+        if matches!(kind, "ports" | "floatingips" | "load-balancers")
+            && let Some(range) = self
+                .refuse_an_address_this_subnet_cannot_give(&name, &spec)
+                .await?
+        {
+            admission = admission.and(range);
         }
         if kind == "volumes" || kind == "backups" {
             let project = if kind == "volumes" {
@@ -4804,7 +4817,7 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Changed> {
         self.may_write_now(who)?;
-        let admission = velstra_cloud_store::Admission::read(
+        let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,
         )
@@ -5060,8 +5073,25 @@ impl Api {
                 let stored: Value = self.get(name, who).await?;
                 let mut merged = stored["spec"].clone();
                 merge(&mut merged, spec);
-                self.refuse_an_address_this_subnet_cannot_give(name, &merged)
+                let range = self
+                    .refuse_an_address_this_subnet_cannot_give(name, &merged)
                     .await?;
+                // A pin that moves — to another address, or into another
+                // subnet — takes its turn on the range; one that stays where it
+                // was gives nothing out, and waiting in line behind every
+                // allocation in the subnet would only turn an unrelated edit
+                // into a conflict.
+                let field = if name.collection() == "load-balancers" {
+                    "vip"
+                } else {
+                    "address"
+                };
+                let moved = ["subnet", field]
+                    .iter()
+                    .any(|f| merged.get(f) != stored["spec"].get(f));
+                if moved && let Some(range) = range {
+                    admission = admission.and(range);
+                }
             }
             // `cpu_baseline`, not `cpuBaseline`: the body was converted out of
             // its wire spelling before it got here.

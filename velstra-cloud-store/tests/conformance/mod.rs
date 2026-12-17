@@ -575,12 +575,85 @@ pub async fn admission_is_atomic(store: &dyn Store, cell: &str) {
     assert_eq!(
         velstra_cloud_store::Admission::read(store, cell)
             .await
-            .unwrap()
-            .revision,
-        current.revision
+            .unwrap(),
+        current
     );
     store
         .put_admitted(&c_key, vec![4], Expect::Absent, &current)
         .await
         .unwrap();
+}
+
+/// A write answerable to two inventories — the cell's admission count and one
+/// subnet's address range — commits against both or neither, and moves both.
+///
+/// The case it exists for: the API pins an address on a port while an address
+/// allocator gives the same address to another. Each checked its own copy of
+/// the range; only a watermark they both commit against makes one of them lose.
+pub async fn admission_against_several_watermarks_is_one_transaction(
+    store: &dyn Store,
+    cell: &str,
+) {
+    let subnet = "projects/p1/subnets/s1";
+    let both = velstra_cloud_store::Admission::read(store, cell)
+        .await
+        .unwrap()
+        .and(
+            velstra_cloud_store::Admission::ipam(store, cell, subnet)
+                .await
+                .unwrap(),
+        );
+    assert_eq!(both.markers().len(), 2);
+
+    // An allocator commits against the range alone, and moves it.
+    let range = velstra_cloud_store::Admission::ipam(store, cell, subnet)
+        .await
+        .unwrap();
+    let allocated = store
+        .put_admitted(&key(cell, "allocated"), vec![1], Expect::Absent, &range)
+        .await
+        .unwrap();
+
+    // So the write that read both before it is refused, by the range's marker,
+    // and leaves nothing behind: not the object, and not the cell's marker.
+    let refused = store
+        .put_admitted(&key(cell, "pinned"), vec![2], Expect::Absent, &both)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::Conflict { key, .. } if *key == velstra_cloud_store::ipam_key(cell, subnet)),
+        "refused for the wrong reason: {refused:?}"
+    );
+    assert!(store.get(&key(cell, "pinned")).await.unwrap().is_none());
+    assert_eq!(
+        velstra_cloud_store::Admission::read(store, cell)
+            .await
+            .unwrap()
+            .markers(),
+        &both.markers()[..1],
+        "a refused write moved the cell's watermark"
+    );
+
+    // Read again, it commits — and moves both, to the write's own revision.
+    let again = velstra_cloud_store::Admission::read(store, cell)
+        .await
+        .unwrap()
+        .and(
+            velstra_cloud_store::Admission::ipam(store, cell, subnet)
+                .await
+                .unwrap(),
+        );
+    let written = store
+        .put_admitted(&key(cell, "pinned"), vec![2], Expect::Absent, &again)
+        .await
+        .unwrap();
+    assert!(written > allocated);
+    for marker in again.markers() {
+        assert_eq!(
+            store.get(&marker.key).await.unwrap().map(|e| e.revision),
+            Some(written),
+            "{} did not move with the write",
+            marker.key
+        );
+    }
 }
