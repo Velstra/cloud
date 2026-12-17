@@ -532,7 +532,8 @@
                   "RESOURCE_EXHAUSTED",
                   "PERMISSION_DENIED",
                   "UNAUTHENTICATED",
-                  "INTERNAL"
+                  "INTERNAL",
+                  "UNAVAILABLE"
                 ],
                 "type": "string"
               },

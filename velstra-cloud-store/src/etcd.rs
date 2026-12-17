@@ -221,6 +221,10 @@ impl Store for EtcdStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
+        Ok(self.list_at(prefix).await?.0)
+    }
+
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
         bounded("list", async {
             // etcd answers a range in one message and a message has a size ceiling,
             // so a collection large enough to reach it has to be read in pages.
@@ -254,11 +258,14 @@ impl Store for EtcdStore {
                 .await
                 .map_err(backend)?;
                 let revision = self.observe(response.header());
+                // The first page's revision is the one the whole read is
+                // pinned to, so it is the revision the list was taken at.
+                let at = *pinned.get_or_insert(revision.0 as i64);
                 for kv in response.kvs() {
                     entries.push(entry(kv)?);
                 }
                 if !response.more() {
-                    return Ok(entries);
+                    return Ok((entries, Revision(at.max(0) as u64)));
                 }
                 let Some(last) = entries.last() else {
                     return Err(StoreError::Backend(
@@ -268,7 +275,6 @@ impl Store for EtcdStore {
                 // The next page starts at the key just past the last one seen.
                 start = last.key.as_bytes().to_vec();
                 start.push(0);
-                pinned.get_or_insert(revision.0 as i64);
             }
         })
         .await

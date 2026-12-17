@@ -73,6 +73,14 @@ impl Store for Counting {
         self.entries.fetch_add(out.len(), Ordering::SeqCst);
         Ok(out)
     }
+    async fn list_at(
+        &self,
+        prefix: &str,
+    ) -> Result<(Vec<Entry>, velstra_cloud_model::meta::Revision), StoreError> {
+        let out = self.inner.list_at(prefix).await?;
+        self.entries.fetch_add(out.0.len(), Ordering::SeqCst);
+        Ok(out)
+    }
     async fn list_page(
         &self,
         prefix: &str,

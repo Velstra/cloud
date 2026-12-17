@@ -22,7 +22,7 @@ pub mod memory;
 pub mod snapshot;
 pub mod typed;
 
-pub use cache::Cached;
+pub use cache::{Cached, Engine, Refused, Source};
 pub use etcd::EtcdStore;
 pub use memory::MemoryStore;
 pub use typed::TypedStore;
@@ -144,6 +144,20 @@ pub trait Store: Send + Sync + 'static {
     /// Everything under a prefix, in key order. Callers page by key, never by
     /// offset — an offset into a changing collection skips objects.
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>>;
+
+    /// [`Self::list`], and the revision the read was taken at.
+    ///
+    /// The one way to start a watch exactly where a list ended: a watch from
+    /// this revision replays everything written after the list and nothing it
+    /// already held. Reading the revision separately — before the list, or
+    /// after it — is a guess at that point, and a watch started from a guess
+    /// either replays changes older than the list (rolling a cache back to them)
+    /// or skips the ones in between.
+    ///
+    /// Deliberately without a default, for the reason [`Self::list_page`]
+    /// gives: one in terms of `list` and `revision` would compile and would be
+    /// exactly that guess.
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)>;
 
     /// One page of a prefix, in key order, starting strictly after `after`.
     ///

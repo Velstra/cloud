@@ -935,7 +935,7 @@ fn common_schemas(schemas: &mut Map<String, Value>) {
             "type": "object",
             "required": ["code", "message"],
             "properties": {
-                "code": { "type": "string", "enum": ["INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION", "ABORTED", "RESOURCE_EXHAUSTED", "PERMISSION_DENIED", "UNAUTHENTICATED", "INTERNAL"] },
+                "code": { "type": "string", "enum": ["INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION", "ABORTED", "RESOURCE_EXHAUSTED", "PERMISSION_DENIED", "UNAUTHENTICATED", "INTERNAL", "UNAVAILABLE"] },
                 "message": { "type": "string", "description": "A sentence for a person." },
                 "field": { "type": "string", "description": "The offending path, `spec.vcpus`, when there is one." },
             },

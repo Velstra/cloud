@@ -1933,7 +1933,26 @@ data: {"type":"DELETE","name":"projects/p1/instances/i1","revision":"460"}
 
 A client lists first, notes `meta.revision` of the newest object (or the
 `X-Velstra-Revision` header on the list response), then watches from it. Nothing
-between the list and the watch is lost.
+between the list and the watch is lost. That holds for a node's filtered watch
+(`?node=` / `?pool=`) as well, which is served from the API's shared copy of the
+collection rather than from the store: the copy keeps its recent history and
+replays from `fromRevision`.
+
+```
+data: {"type":"RESYNC"}
+```
+
+is the last event of any stream the server ends, and the only event of one it
+cannot start — a `fromRevision` older than anything it can still replay. It
+names nothing: something may have happened that the stream did not carry, so
+list again and watch from the revision that list reports. Reconnecting from the
+last revision seen is *not* enough after a `RESYNC`; it is after a connection
+that simply dropped. A client that ignores event types it does not know keeps
+working, and keeps the gap. gRPC says the same with `EVENT_TYPE_RESYNC`.
+
+A read served from that shared copy answers `UNAVAILABLE` (`503`) when the copy
+has not been able to follow the store for thirty seconds, rather than describe a
+cell that has moved on; so does a filtered watch started then.
 
 ## Errors
 
@@ -1943,8 +1962,9 @@ between the list and the watch is lost.
 
 `code` is one of `INVALID_ARGUMENT`, `NOT_FOUND`, `ALREADY_EXISTS`,
 `FAILED_PRECONDITION`, `ABORTED` (revision conflict), `RESOURCE_EXHAUSTED`
-(quota), `PERMISSION_DENIED`, `UNAUTHENTICATED`, `INTERNAL`. `message` is a
-sentence for a person; `field` points at the offending path when there is one.
+(quota), `PERMISSION_DENIED`, `UNAUTHENTICATED`, `INTERNAL`, `UNAVAILABLE`
+(try again shortly). `message` is a sentence for a person; `field` points at the
+offending path when there is one.
 
 ## Explain
 

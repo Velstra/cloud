@@ -66,6 +66,16 @@ impl MemoryStore {
     pub fn watchers(&self) -> usize {
         self.inner.lock().unwrap().watchers.len()
     }
+
+    /// Everything under `prefix`, in key order.
+    fn scan(inner: &Inner, prefix: &str) -> Vec<Entry> {
+        inner
+            .data
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -76,12 +86,14 @@ impl Store for MemoryStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
         let inner = self.inner.lock().unwrap();
-        Ok(inner
-            .data
-            .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(_, v)| v.clone())
-            .collect())
+        Ok(Self::scan(&inner, prefix))
+    }
+
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
+        // Under the one lock that every write also takes, so the revision is
+        // exactly the one the scan saw.
+        let inner = self.inner.lock().unwrap();
+        Ok((Self::scan(&inner, prefix), Revision(inner.revision)))
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {

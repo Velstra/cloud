@@ -293,6 +293,9 @@ mod tests {
         async fn list(&self, prefix: &str) -> Result<Vec<Entry>, StoreError> {
             self.inner.list(prefix).await
         }
+        async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision), StoreError> {
+            self.inner.list_at(prefix).await
+        }
         async fn list_page(
             &self,
             prefix: &str,

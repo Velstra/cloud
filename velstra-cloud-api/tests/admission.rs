@@ -24,6 +24,9 @@ impl Store for Racing {
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
         self.inner.list(prefix).await
     }
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
+        self.inner.list_at(prefix).await
+    }
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
         self.inner.list_page(prefix, after, limit).await
     }

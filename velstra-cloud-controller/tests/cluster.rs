@@ -455,6 +455,10 @@ impl Store for DiesAfter {
         self.inner.list(prefix).await
     }
 
+    async fn list_at(&self, prefix: &str) -> velstra_cloud_store::Result<(Vec<Entry>, Revision)> {
+        self.inner.list_at(prefix).await
+    }
+
     async fn list_page(
         &self,
         prefix: &str,

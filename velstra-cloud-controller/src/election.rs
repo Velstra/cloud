@@ -540,6 +540,18 @@ mod tests {
         {
             self.inner.list(prefix).await
         }
+        async fn list_at(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<
+            (
+                Vec<velstra_cloud_store::Entry>,
+                velstra_cloud_model::meta::Revision,
+            ),
+            velstra_cloud_store::StoreError,
+        > {
+            self.inner.list_at(prefix).await
+        }
         async fn list_page(
             &self,
             prefix: &str,
@@ -812,6 +824,15 @@ mod tests {
             prefix: &str,
         ) -> velstra_cloud_store::Result<Vec<velstra_cloud_store::Entry>> {
             self.inner.list(prefix).await
+        }
+        async fn list_at(
+            &self,
+            prefix: &str,
+        ) -> velstra_cloud_store::Result<(
+            Vec<velstra_cloud_store::Entry>,
+            velstra_cloud_model::meta::Revision,
+        )> {
+            self.inner.list_at(prefix).await
         }
         async fn list_page(
             &self,
