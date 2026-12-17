@@ -64,6 +64,19 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **One address, one holder, under concurrency.** Two writers that counted a
+  subnet's free addresses before either wrote could both hand out the same
+  one: two address-controller replicas on two ports, a port and a floating IP,
+  a load balancer's VIP, or an address pinned through the API while a
+  controller allocated it. The compare-and-swap on each object never saw the
+  other object. Every writer that gives out or pins an address now commits
+  against the subnet's allocation watermark, read before it counts; the one
+  that commits second loses, counts again, and takes the next address — or,
+  through the API, is answered `ABORTED` and told on retry who holds it.
+  Admission in the store takes several watermarks in one transaction, so the
+  API's pin commits against the cell's admission watermark and the subnet's
+  together. Changing a pinned address or moving it to another subnet takes the
+  same turn; an edit that leaves the address alone does not.
 - Require heartbeat-scoped external fencing confirmation before recovering
   guests, force-stop guests during self-fencing, and preserve unknown guests
   during recovery from a restored store.
