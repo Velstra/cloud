@@ -407,6 +407,13 @@ impl ApiCell {
     /// Bound response headers and the gap between frames. A half-open TCP
     /// connection can survive failover without delivering a reset; the API's
     /// keep-alives distinguish that from a healthy watch with no changes.
+    ///
+    /// Every subscription that the API accepts wakes the agent once, before
+    /// any event. The watch only carries changes made after it was
+    /// established, so a change made between the agent's list and this
+    /// subscription, or while a previous one was down, is in neither. One full
+    /// pass after the subscription is up reads it. The agent is
+    /// level-triggered, so the extra pass costs a pass and nothing else.
     async fn stream(&self, path: &str, tx: &tokio::sync::mpsc::Sender<()>) -> Result<()> {
         let (mut sender, connection) = self.connect_within().await?;
         let _pump = ConnectionPump(tokio::spawn(async move {
@@ -423,6 +430,12 @@ impl ApiCell {
                 "{path}: the API answered {}",
                 response.status()
             )));
+        }
+        // The subscription is up: anything from before it is only visible to a
+        // pass that reads. A full channel already holds a pass, so only a
+        // closed one matters.
+        if tx.try_send(()).is_err() && tx.is_closed() {
+            return Ok(());
         }
         let mut body = response.into_body();
         while let Some(frame) = tokio::time::timeout(WATCH_IDLE_TIMEOUT, body.frame())
@@ -848,6 +861,73 @@ mod tests {
             0,
             "timed-out connection pump was not closed"
         );
+    }
+
+    /// Every accepted (re)subscription asks for one full pass, before any event.
+    ///
+    /// The watch carries only changes made after it was established. A change
+    /// made between the agent's list and its subscription, or while the watch
+    /// was down, arrives on neither, and before this it waited for the resync
+    /// timer. The API here answers each subscription with headers and nothing
+    /// else, which is a quiet cell: the only thing that can wake the agent is
+    /// the subscription itself. A refused subscription is not one, and must
+    /// not wake it.
+    #[tokio::test]
+    async fn every_accepted_subscription_wakes_the_agent_once() {
+        use tokio::io::AsyncWriteExt;
+        const HEADERS_ONLY: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cell = Arc::new(
+            ApiCell::for_pool(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                "test-token",
+                "local",
+            )
+            .unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let follower = tokio::spawn(cell.follow("volumes", tx));
+
+        // Refused: no subscription, so no pass on its account.
+        let (mut refused, _) = listener.accept().await.unwrap();
+        read_request_headers(&mut refused).await;
+        refused
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .is_err(),
+            "a refused subscription woke the agent"
+        );
+
+        // Accepted: one wake, with no event behind it.
+        let (mut first, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the follower did not subscribe again after a refusal")
+            .unwrap();
+        read_request_headers(&mut first).await;
+        first.write_all(HEADERS_ONLY).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("an accepted subscription did not wake the agent")
+            .unwrap();
+
+        // The connection drops. The resubscription is a second chance to have
+        // missed something, so it asks for a second pass.
+        drop(first);
+        let (mut second, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the follower did not resubscribe after the connection dropped")
+            .unwrap();
+        read_request_headers(&mut second).await;
+        second.write_all(HEADERS_ONLY).await.unwrap();
+        let woken = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        follower.abort();
+        woken
+            .expect("a resubscription did not wake the agent")
+            .unwrap();
     }
 
     #[tokio::test]
