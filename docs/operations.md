@@ -6,6 +6,8 @@ This runbook covers control-plane state, host loss and storage. For ordinary VM 
 
 The etcd store contains resource specifications, observed state, identities and policies. Volume data and release artifacts have separate lifecycles. Configure `VELSTRA_STORE_BACKUP_DIR` on durable storage outside the control-plane machine. Keep the directory private and verify that snapshots continue arriving. The Debian default is `/var/lib/velstra/store-backups`.
 
+The API writes one snapshot an hour as `etcd-<ms>.snap` and keeps the newest 24. A snapshot in progress is named `etcd-<ms>.partial`. An attempt that makes no progress for 60 seconds, or runs past 15 minutes, is abandoned and its partial file removed. The next hour tries again. Partial files left by a crashed or killed process are removed once they are older than 32 minutes. A stuck backup does not delay session cleanup or store compaction, which run on their own schedule. Look for the `the store could not be snapshotted` and `did not finish in time` warnings in the API's log.
+
 Check one snapshot before relying on it. Supply the path of a **completed** snapshot:
 
 ```sh
