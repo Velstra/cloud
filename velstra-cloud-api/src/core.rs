@@ -38,7 +38,7 @@ use velstra_cloud_model::{
     security::{SecurityGroupSpec, SecurityGroupStatus, group_condition, validate},
     storage::{may_create_volume, may_snapshot},
 };
-use velstra_cloud_store::{Event, Expect, Store};
+use velstra_cloud_store::{Event, Expect, Refused, Store};
 
 use crate::{
     auth::{Identity, TokenVerifier},
@@ -46,7 +46,7 @@ use crate::{
     error::{ApiError, ApiResult, Code},
     json::joined,
     paging::{PageToken, Paging},
-    served::Served,
+    served::{self, Served},
 };
 
 mod maintenance;
@@ -201,11 +201,28 @@ fn window_view(
     }
 }
 
-/// One event on a watch, in the two shapes the contract defines.
+/// One event on a watch, in the shapes the contract defines.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WatchEvent {
     Put(Value),
-    Delete { name: String, revision: Revision },
+    Delete {
+        name: String,
+        revision: Revision,
+    },
+    /// What this stream could tell the client is over, and something may have
+    /// happened that it was not told about: list again, and watch from the
+    /// revision that list reports. Always the last event of a stream that the
+    /// server ends — a watch that fell behind, a store watch that ended, a
+    /// cache that had to list again, or a `from` older than anything the cache
+    /// can replay. A client that never sees one was not lied to by silence.
+    Resync,
+}
+
+/// What feeds a watch: the store's events, then — once those end — the
+/// instruction to list again.
+enum Change {
+    Event(Event),
+    Resync,
 }
 
 /// A list, and the revision to watch from so nothing between the two is lost.
@@ -2859,7 +2876,7 @@ impl Api {
                 // From memory, and no read of the store at all. This is the line
                 // that decides how many nodes a cell can hold.
                 Some(cache) => {
-                    let (held, at) = cache.all().await;
+                    let (held, at) = cache.all().await?;
                     // The cache holds a whole collection, so its page is a slice —
                     // and only the slice is copied out. It used to clone every
                     // held document and then keep a page of them, which on a
@@ -5575,32 +5592,51 @@ impl Api {
         // them. One store watch feeds all of them; without this the store has
         // one watcher per agent and every write is delivered once per agent.
         //
-        // `from` is dropped when the cache answers, and that is the honest
-        // consequence of not keeping history in memory: a subscriber is told
-        // what happens *next*. It is safe here because the revision a cached
-        // list reported is the revision that list was current as of, and an
-        // agent lists before it watches.
+        // `from` is honoured either way. It used to be dropped when the cache
+        // answered — a subscriber was told only what happened *next* — so a
+        // write between an agent's list and its watch reached the agent on its
+        // next periodic pass rather than now. The cache keeps recent history
+        // and replays from `from`; a `from` older than that history is answered
+        // with `RESYNC` straight away, never with a quiet "from now".
         let receiver = match self.served(kind, &filter) {
-            Some(cache) => cache.subscribe(),
-            None => collection.watch(from),
+            Some(cache) => match cache.subscribe_from(from) {
+                Ok(receiver) => Some(receiver),
+                Err(Refused::TooOld { .. }) => None,
+                Err(unavailable) => return Err(served::refused(unavailable)),
+            },
+            None => Some(collection.watch(from)),
+        };
+        // However the events end, the stream says so before it closes: a
+        // closed subscription is the store's "list again", and a client that
+        // is only told by the connection dropping cannot tell that from a
+        // network hiccup after which watching on would be enough.
+        let changes = match receiver {
+            Some(receiver) => tokio_stream::wrappers::ReceiverStream::new(receiver)
+                .map(Change::Event)
+                .chain(futures::stream::once(std::future::ready(Change::Resync)))
+                .boxed(),
+            None => futures::stream::once(std::future::ready(Change::Resync)).boxed(),
         };
         let api = self.clone();
         let parent = parent.to_string();
         let kind = kind.to_string();
-        Ok(
-            tokio_stream::wrappers::ReceiverStream::new(receiver).filter_map(move |event| {
-                let api = api.clone();
-                let collection = collection.clone();
-                let parent = parent.clone();
-                let kind = kind.clone();
-                let filter = filter.clone();
-                let gate = gate.clone();
-                async move {
-                    api.event(&collection, &parent, &kind, &filter, &gate, event)
-                        .await
+        Ok(changes.filter_map(move |change| {
+            let api = api.clone();
+            let collection = collection.clone();
+            let parent = parent.clone();
+            let kind = kind.clone();
+            let filter = filter.clone();
+            let gate = gate.clone();
+            async move {
+                match change {
+                    Change::Event(event) => {
+                        api.event(&collection, &parent, &kind, &filter, &gate, event)
+                            .await
+                    }
+                    Change::Resync => Some(WatchEvent::Resync),
                 }
-            }),
-        )
+            }
+        }))
     }
 
     /// One store event, as this subscriber should see it — or nothing.

@@ -749,6 +749,105 @@ async fn a_list_says_where_to_watch_from_and_the_watch_loses_nothing() {
     );
 }
 
+/// A watch, by hand: the bytes of an SSE response as they arrive.
+async fn sse(h: &Harness, uri: &str) -> axum::body::BodyDataStream {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().into_data_stream()
+}
+
+/// The events in the next chunk a watch sends, or `None` once it has ended.
+async fn next_events(stream: &mut axum::body::BodyDataStream) -> Option<Vec<Value>> {
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("the watch sent nothing and did not end")?;
+    let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+    Some(
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect(),
+    )
+}
+
+/// #95. A node's watch is served from the API's shared copy, and that copy
+/// dropped `fromRevision` — it told a subscriber only what happened next. So
+/// the write between an agent's list and its watch, which the unfiltered watch
+/// above is careful to deliver, reached the agent on its next periodic pass.
+#[tokio::test]
+async fn a_node_watch_from_its_list_loses_nothing_either() {
+    let h = Harness::new();
+    h.api.serve_agents();
+    h.instance("p1", "i1", json!({ "vcpus": 2, "node": "node-0" }))
+        .await;
+    let listed = h
+        .get_query("projects/p1/instances", &[("node", "node-0")])
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
+    let revision = listed
+        .revision_header
+        .clone()
+        .expect("the list did not say where it ended");
+
+    h.instance("p1", "i2", json!({ "vcpus": 2, "node": "node-0" }))
+        .await;
+
+    let mut stream = sse(
+        &h,
+        &format!("/api/v1/projects/p1/instances?watch=true&node=node-0&fromRevision={revision}"),
+    )
+    .await;
+    loop {
+        let events = next_events(&mut stream)
+            .await
+            .expect("the watch ended without the write it missed");
+        if events.iter().any(|event| {
+            event["type"] == json!("PUT")
+                && event["resource"]["meta"]["name"] == json!("projects/p1/instances/i2")
+        }) {
+            break;
+        }
+    }
+}
+
+/// #95, and the owner's answer to it: a `fromRevision` the shared copy can no
+/// longer replay is told to list again, in so many words, and the stream ends.
+/// It used to be served as though it had said "from now".
+#[tokio::test]
+async fn a_node_watch_from_before_what_the_cache_holds_is_told_to_list_again() {
+    let h = Harness::new();
+    h.instance("p1", "i1", json!({ "vcpus": 2, "node": "node-0" }))
+        .await;
+    // Started after the write, so the copy's history begins past revision 0.
+    h.api.serve_agents();
+    let listed = h
+        .get_query("projects/p1/instances", &[("node", "node-0")])
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
+
+    let mut stream = sse(
+        &h,
+        "/api/v1/projects/p1/instances?watch=true&node=node-0&fromRevision=0",
+    )
+    .await;
+    assert_eq!(
+        next_events(&mut stream).await,
+        Some(vec![json!({ "type": "RESYNC" })]),
+        "a revision the cache cannot replay was not answered with RESYNC"
+    );
+    assert_eq!(
+        next_events(&mut stream).await,
+        None,
+        "the stream stayed open after telling the client to list again"
+    );
+}
+
 // ---- quota ---------------------------------------------------------------
 
 #[tokio::test]

@@ -413,6 +413,12 @@ macro_rules! service {
                                 revision: revision.to_string(),
                                 resource: None,
                             })),
+                            WatchEvent::Resync => Some(Ok(v1::$event {
+                                r#type: v1::EventType::Resync as i32,
+                                name: String::new(),
+                                revision: String::new(),
+                                resource: None,
+                            })),
                         }
                     });
                     Ok(Response::new(Box::pin(stream) as Self::$stream))
@@ -724,6 +730,12 @@ impl Operations for Service {
                         r#type: v1::EventType::Delete as i32,
                         name,
                         revision: revision.to_string(),
+                        resource: None,
+                    })),
+                    WatchEvent::Resync => Some(Ok(v1::OperationEvent {
+                        r#type: v1::EventType::Resync as i32,
+                        name: String::new(),
+                        revision: String::new(),
                         resource: None,
                     })),
                 }

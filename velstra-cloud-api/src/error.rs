@@ -28,6 +28,11 @@ pub enum Code {
     PermissionDenied,
     Unauthenticated,
     Internal,
+    /// The answer exists and this process cannot currently give a true one —
+    /// a watch cache that has lost the store for longer than it may answer
+    /// from memory. Retrying is the right response, which is what this code
+    /// tells a client and what `INTERNAL` does not.
+    Unavailable,
 }
 
 impl Code {
@@ -42,6 +47,7 @@ impl Code {
             Self::PermissionDenied => "PERMISSION_DENIED",
             Self::Unauthenticated => "UNAUTHENTICATED",
             Self::Internal => "INTERNAL",
+            Self::Unavailable => "UNAVAILABLE",
         }
     }
 
@@ -56,6 +62,7 @@ impl Code {
             Self::AlreadyExists | Self::Aborted => StatusCode::CONFLICT,
             Self::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -70,6 +77,7 @@ impl Code {
             Self::PermissionDenied => tonic::Code::PermissionDenied,
             Self::Unauthenticated => tonic::Code::Unauthenticated,
             Self::Internal => tonic::Code::Internal,
+            Self::Unavailable => tonic::Code::Unavailable,
         }
     }
 }

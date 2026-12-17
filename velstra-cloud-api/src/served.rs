@@ -37,187 +37,90 @@
 //! write and another pass. An operator reading back the object they just changed
 //! goes to the store, and this is never in that path.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+//!
+//! ## One engine
+//!
+//! The view itself — how it is built, kept current, replayed from a revision
+//! and given up on — is [`velstra_cloud_store::Engine`], the same one behind
+//! the controllers' [`velstra_cloud_store::Cached`]. There were two copies of
+//! it, and the same three bugs had to be found in each.
+
+use std::sync::Arc;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
-use tracing::{debug, warn};
+use tokio::sync::mpsc;
 use velstra_cloud_model::meta::Revision;
-use velstra_cloud_store::{Event, WATCH_QUEUE};
+use velstra_cloud_store::{Engine, Entry, Event, Refused, Source};
 
-use crate::collection::Collection;
+use crate::{
+    collection::Collection,
+    error::{ApiError, ApiResult, Code},
+};
 
-/// Resource name to the document, as the API hands it out.
-type Held = Arc<RwLock<BTreeMap<String, Arc<Value>>>>;
+/// A collection's documents, as a view reads them.
+struct Documents(Arc<dyn Collection>);
+
+#[async_trait::async_trait]
+impl Source for Documents {
+    type Value = Value;
+
+    fn describe(&self) -> String {
+        self.0.kind().to_string()
+    }
+
+    async fn list_at(&self) -> Result<(Vec<Entry>, Revision), String> {
+        self.0.entries_at().await.map_err(|e| e.to_string())
+    }
+
+    fn watch(&self, from: Revision) -> mpsc::Receiver<Event> {
+        self.0.watch(Some(from))
+    }
+
+    fn decode(&self, entry: &Entry) -> Result<Value, String> {
+        self.0
+            .decode(&entry.value, entry.revision)
+            .map_err(|e| e.to_string())
+    }
+}
 
 #[derive(Clone)]
 pub struct Served {
-    documents: Held,
-    /// The highest revision applied. A list served from here reports it, so a
-    /// watch that starts there starts exactly where the list ended — the same
-    /// contract the store gives, which is what lets a caller not care which of
-    /// the two answered.
-    revision: Arc<AtomicU64>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
-    ready: watch::Receiver<bool>,
+    engine: Engine<Value>,
 }
 
 impl Served {
     pub fn start(collection: Arc<dyn Collection>) -> Self {
-        let (ready_tx, ready) = watch::channel(false);
-        let me = Self {
-            documents: Arc::new(RwLock::new(BTreeMap::new())),
-            revision: Arc::new(AtomicU64::new(0)),
-            subscribers: Arc::new(Mutex::new(Vec::new())),
-            ready,
-        };
-        let feeding = me.clone();
-        tokio::spawn(async move { feeding.feed(collection, ready_tx).await });
-        me
+        Self {
+            engine: Engine::start(Documents(collection)),
+        }
     }
 
-    /// Every document, and the revision they are current as of.
-    pub async fn all(&self) -> (Vec<Arc<Value>>, Revision) {
-        self.wait().await;
-        let held = self.documents.read().unwrap();
-        (
-            held.values().cloned().collect(),
-            Revision(self.revision.load(Ordering::SeqCst)),
-        )
+    /// Every document, and the revision they are current as of — or
+    /// `UNAVAILABLE` when this copy has not been able to follow the store for
+    /// long enough that answering from it would be answering about the past.
+    pub async fn all(&self) -> ApiResult<(Vec<Arc<Value>>, Revision)> {
+        self.engine.all().await.map_err(refused)
     }
 
-    /// Changes from here on, in the store's own event shape, so the API's
-    /// existing event path does not have to know where they came from.
-    pub fn subscribe(&self) -> mpsc::Receiver<Event> {
-        let (tx, rx) = mpsc::channel(WATCH_QUEUE);
-        self.subscribers.lock().unwrap().push(tx);
-        rx
+    /// Changes after `from`, or from here on. A revision this copy can no
+    /// longer replay from is [`Refused::TooOld`], which a watch answers by
+    /// telling its client to list again.
+    pub fn subscribe_from(&self, from: Option<Revision>) -> Result<mpsc::Receiver<Event>, Refused> {
+        self.engine.subscribe_from(from)
     }
 
     pub fn subscribers(&self) -> usize {
-        self.subscribers.lock().unwrap().len()
-    }
-
-    async fn wait(&self) {
-        let mut ready = self.ready.clone();
-        while !*ready.borrow() {
-            if ready.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
-    /// Hand an event to everyone listening, and let go of anyone who has stopped.
-    ///
-    /// `try_send`, never `send`: awaiting one slow subscriber would stall the
-    /// single task that keeps this current, so one wedged agent would freeze the
-    /// view for every other. A dropped subscriber has to list again, which every
-    /// client of this API can do — and that is a far better failure than
-    /// unbounded memory in the one process everything talks to.
-    fn fan_out(&self, event: &Event) {
-        self.subscribers
-            .lock()
-            .unwrap()
-            .retain(|tx| match tx.try_send(event.clone()) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!("dropping a subscriber that fell behind; it will have to list again");
-                    false
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            });
-    }
-
-    /// Revision, then watch, then list — the order used everywhere here, so a
-    /// write between the two is replayed rather than lost.
-    async fn feed(self, collection: Arc<dyn Collection>, ready: watch::Sender<bool>) {
-        let kind = collection.kind();
-        loop {
-            let from = match collection.revision().await {
-                Ok(from) => from,
-                Err(error) => {
-                    warn!(%error, kind, "cache cannot reach the store; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    continue;
-                }
-            };
-            let mut events = collection.watch(Some(from));
-            match collection.list().await {
-                Ok(fresh) => {
-                    let mut held = self.documents.write().unwrap();
-                    held.clear();
-                    for document in fresh {
-                        if let Some(name) = name_of(&document) {
-                            held.insert(name, Arc::new(document));
-                        }
-                    }
-                    self.revision.store(from.0, Ordering::SeqCst);
-                }
-                Err(error) => {
-                    warn!(%error, kind, "cache cannot list; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    continue;
-                }
-            }
-            let _ = ready.send(true);
-            debug!(kind, held = self.documents.read().unwrap().len(), "cached");
-
-            while let Some(event) = events.recv().await {
-                match &event {
-                    Event::Put(entry) => {
-                        match collection.decode(&entry.value, entry.revision) {
-                            Ok(document) => {
-                                if let Some(name) = name_of(&document) {
-                                    self.documents
-                                        .write()
-                                        .unwrap()
-                                        .insert(name, Arc::new(document));
-                                }
-                            }
-                            // Something is there and this cannot read it.
-                            // Keeping the old copy would have the cache answer
-                            // with a version that no longer exists, so it goes
-                            // and the re-list is what repairs it.
-                            Err(error) => {
-                                warn!(%error, kind, "cache could not decode an object");
-                                if let Some((_, _, name)) =
-                                    velstra_cloud_store::parse_key(&entry.key)
-                                {
-                                    self.documents.write().unwrap().remove(name);
-                                }
-                            }
-                        }
-                        self.revision.store(entry.revision.0, Ordering::SeqCst);
-                    }
-                    Event::Delete { key, revision } => {
-                        if let Some((_, _, name)) = velstra_cloud_store::parse_key(key) {
-                            self.documents.write().unwrap().remove(name);
-                        }
-                        self.revision.store(revision.0, Ordering::SeqCst);
-                    }
-                }
-                // After the cache is current, never before: an agent woken by an
-                // event and then handed a view without it would decide nothing
-                // had changed and go back to sleep.
-                self.fan_out(&event);
-            }
-            warn!(kind, "the cache's watch ended; re-listing");
-        }
+        self.engine.subscribers()
     }
 }
 
-/// A document's resource name, which is a segment list in model shape rather
-/// than a string.
-fn name_of(document: &Value) -> Option<String> {
-    serde_json::from_value::<velstra_cloud_model::meta::ResourceName>(
-        document.get("meta")?.get("name")?.clone(),
-    )
-    .ok()
-    .map(|name| name.to_string())
+/// A refusal, as the API says it.
+pub(crate) fn refused(refusal: Refused) -> ApiError {
+    match refusal {
+        Refused::Unavailable(why) => ApiError::new(Code::Unavailable, why),
+        // Not reached by a read; a watch turns it into an event instead.
+        too_old @ Refused::TooOld { .. } => {
+            ApiError::new(Code::FailedPrecondition, too_old.to_string())
+        }
+    }
 }

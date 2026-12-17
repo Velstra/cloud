@@ -40,13 +40,44 @@
 //! watcher that falls behind, and for the same reason: unbounded memory in the
 //! one process that everything talks to is a worse failure than a client having
 //! to list again. Falling behind costs a re-list, which every client can do.
+//!
+//! ## Where a view starts, and what a subscriber is promised
+//!
+//! A view is built from one [`Store::list_at`] — the entries *and* the revision
+//! they were read at — and kept current by a watch from exactly that revision.
+//! It used to read the revision first, open the watch, and only then list, so
+//! every write landing between the two was in the list **and** replayed after
+//! it: the view went back to an older copy of an object and reported a
+//! revision older than the one its own list had been read at.
+//!
+//! A subscriber may start from a revision. The view keeps the last
+//! [`HISTORY`] events and replays the ones after it, so a caller that listed
+//! from here and then watches from the revision that list reported misses
+//! nothing in between. One that asks for a revision the view no longer holds is
+//! refused with [`Refused::TooOld`] rather than silently told only what happens
+//! next — which is what this did, and why a write between an agent's list and
+//! its watch was lost until its next periodic pass.
+//!
+//! **A subscription that closes means "list again".** That is the store's own
+//! contract for a watch, and it holds here for every reason a subscription
+//! ends: a subscriber that fell behind, and every subscriber when the view's own
+//! watch ended and it had to list again. The second used to re-list quietly and
+//! go on feeding the old subscribers, who never learned that what happened
+//! while it was re-listing reached nobody.
+//!
+//! ## When the store cannot be reached
+//!
+//! A view whose watch has ended still answers from what it holds, for at most
+//! [`STALE_LIMIT`]; after that [`Engine::all`] refuses with
+//! [`Refused::Unavailable`] instead of answering from a world that has stopped
+//! being current. The first list is bounded the same way. A caller that would
+//! rather wait for as long as it takes — a controller that cannot act without
+//! the view anyway — has [`Engine::all_waiting`].
 
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -57,90 +88,288 @@ use velstra_cloud_model::{
     resources::{Observed, Resource},
 };
 
-use crate::{Event, Store, TypedStore, WATCH_QUEUE, parse_key};
+use crate::{Entry, Event, Store, TypedStore, WATCH_QUEUE, parse_key};
 
-/// Resource name to the object.
-type Held<S, St> = Arc<RwLock<BTreeMap<String, Arc<Resource<S, St>>>>>;
+/// How long a view whose watch has ended — or that has not listed yet — is
+/// still answered from. Long enough to ride out an etcd leader election, short
+/// enough that nobody acts for minutes on a cell that has moved on.
+pub const STALE_LIMIT: Duration = Duration::from_secs(30);
 
-pub struct Cached<S, St> {
-    objects: Held<S, St>,
-    /// The highest revision this has applied. A list served from here reports
+/// How many recent events a view keeps for a subscriber that starts from a
+/// revision. The same as a subscriber's queue, so a replay always fits in it.
+pub const HISTORY: usize = WATCH_QUEUE;
+
+/// The pause between two attempts to list a store that did not answer.
+const RETRY: Duration = Duration::from_millis(250);
+
+/// Why a view would not answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It has not been current for longer than [`STALE_LIMIT`], or has not
+    /// managed a first list within it.
+    Unavailable(String),
+    /// A subscription from `from` cannot be honoured: the view no longer holds
+    /// what happened after it — or, when `floor` is `None`, has not listed yet
+    /// and holds nothing to replay. The answer is to list again and watch from
+    /// the revision that list reports.
+    TooOld {
+        from: Revision,
+        floor: Option<Revision>,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(why) => f.write_str(why),
+            Self::TooOld {
+                from,
+                floor: Some(floor),
+            } => write!(
+                f,
+                "revision {from} is older than {floor}, the oldest this can replay from; \
+                 list again and watch from the revision that list reports"
+            ),
+            Self::TooOld { from, floor: None } => write!(
+                f,
+                "nothing has been read yet, so nothing after revision {from} can be replayed; \
+                 list again and watch from the revision that list reports"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Where a view's contents come from: one list with the revision it was read
+/// at, a watch from that revision, and the one way to read an entry.
+///
+/// Every view decodes through its source, for the list and for each event
+/// alike. The store cache used to decode an event with a bare deserialise, so
+/// an object refused by every other read — one stored in this cell that says
+/// it lives in another — was served from here, and with whatever revision it
+/// had been written with rather than the one it was stored at.
+#[async_trait::async_trait]
+pub trait Source: Send + Sync + 'static {
+    type Value: Send + Sync + 'static;
+
+    /// What this is, for a log line.
+    fn describe(&self) -> String;
+
+    /// See [`Store::list_at`].
+    async fn list_at(&self) -> Result<(Vec<Entry>, Revision), String>;
+
+    /// Everything after `from`.
+    fn watch(&self, from: Revision) -> mpsc::Receiver<Event>;
+
+    fn decode(&self, entry: &Entry) -> Result<Self::Value, String>;
+}
+
+struct Subscriber {
+    tx: mpsc::Sender<Event>,
+    /// The revision it has already seen everything up to.
+    after: Revision,
+}
+
+struct State<V> {
+    /// Resource name to the object.
+    objects: BTreeMap<String, Arc<V>>,
+    /// The revision the view is current as of. A list served from here reports
     /// it, so a watch that starts there starts exactly where the list ended —
     /// the same contract the store gives, which is what lets a caller not care
     /// which of the two answered.
-    revision: Arc<AtomicU64>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
-    store: TypedStore<S, St>,
+    revision: Revision,
+    /// The last [`HISTORY`] events, oldest first.
+    recent: VecDeque<Event>,
+    /// The oldest revision a subscriber may start from: everything after it is
+    /// in `recent`.
+    floor: Revision,
+    subscribers: Vec<Subscriber>,
+    ready: bool,
+    /// When the view's watch ended, until it has listed again.
+    stale_since: Option<Instant>,
+}
+
+impl<V> State<V> {
+    fn new() -> Self {
+        Self {
+            objects: BTreeMap::new(),
+            revision: Revision(0),
+            recent: VecDeque::new(),
+            floor: Revision(0),
+            subscribers: Vec::new(),
+            ready: false,
+            stale_since: None,
+        }
+    }
+
+    /// A fresh list, and everything that follows from it being one.
+    ///
+    /// On every list but the first, every subscriber is let go of. Each was
+    /// following a stream with a gap in it — whatever was written while the
+    /// view had no watch — and the closed channel is how it learns to list
+    /// again. Feeding them on would hand them the next change after a hole they
+    /// cannot see. Before the first list there is no gap to speak of: nobody
+    /// can have read from a view that every read waits for.
+    fn relisted(&mut self, objects: BTreeMap<String, Arc<V>>, at: Revision) {
+        if self.ready {
+            self.subscribers.clear();
+        }
+        self.objects = objects;
+        self.revision = at;
+        self.recent.clear();
+        self.floor = at;
+        self.ready = true;
+        self.stale_since = None;
+    }
+
+    /// Keep an event for a subscriber that starts before it.
+    fn remember(&mut self, event: &Event) {
+        while self.recent.len() >= HISTORY {
+            let Some(oldest) = self.recent.pop_front() else {
+                break;
+            };
+            self.floor = oldest.revision();
+        }
+        self.recent.push_back(event.clone());
+    }
+
+    /// Hand an event to everyone listening, and let go of anyone who has stopped.
+    ///
+    /// `try_send` rather than `send`: awaiting a slow subscriber would stall the
+    /// one task that keeps the view current, so one wedged client would freeze
+    /// it for every other.
+    fn fan_out(&mut self, event: &Event) {
+        self.subscribers.retain(|s| {
+            // Already seen: it started from a revision past this one.
+            if event.revision() <= s.after {
+                return true;
+            }
+            match s.tx.try_send(event.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!("dropping a subscriber that fell behind; it will have to list again");
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        });
+    }
+
+    /// Whether the view may be answered from.
+    fn current(&self) -> Result<(), Refused> {
+        match self.stale_since {
+            Some(since) if since.elapsed() > STALE_LIMIT => Err(Refused::Unavailable(format!(
+                "this copy has not been able to follow the store for {}s, and answering \
+                 from it would describe a cell that has moved on",
+                since.elapsed().as_secs()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One view of one collection, fed by one watch, read by anybody.
+pub struct Engine<V> {
+    state: Arc<RwLock<State<V>>>,
     /// Whether the first list has landed. Every read waits for it: a caller
     /// handed an empty collection at startup would conclude the cell is empty
     /// and act on it.
     ready: watch::Receiver<bool>,
 }
 
-impl<S, St> Clone for Cached<S, St> {
+impl<V> Clone for Engine<V> {
     fn clone(&self) -> Self {
         Self {
-            objects: self.objects.clone(),
-            revision: self.revision.clone(),
-            subscribers: self.subscribers.clone(),
-            store: self.store.clone(),
+            state: self.state.clone(),
             ready: self.ready.clone(),
         }
     }
 }
 
-impl<S, St> Cached<S, St>
-where
-    S: Serialize + DeserializeOwned + PartialEq + Send + Sync + 'static,
-    St: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync + 'static,
-{
-    /// Start caching, and return immediately.
-    pub fn start(store: TypedStore<S, St>, raw: Arc<dyn Store>, prefix: String) -> Self {
+impl<V: Send + Sync + 'static> Engine<V> {
+    /// Start following `source`, and return immediately.
+    pub fn start<Src: Source<Value = V>>(source: Src) -> Self {
         let (ready_tx, ready) = watch::channel(false);
         let me = Self {
-            objects: Arc::new(RwLock::new(BTreeMap::new())),
-            revision: Arc::new(AtomicU64::new(0)),
-            subscribers: Arc::new(Mutex::new(Vec::new())),
-            store,
+            state: Arc::new(RwLock::new(State::new())),
             ready,
         };
         let feeding = me.clone();
-        tokio::spawn(async move { feeding.feed(raw, prefix, ready_tx).await });
+        tokio::spawn(async move { feeding.feed(source, ready_tx).await });
         me
     }
 
-    /// Everything in the collection, and the revision it is current as of.
-    pub async fn all(&self) -> (Vec<Arc<Resource<S, St>>>, Revision) {
-        self.wait().await;
-        let held = self.objects.read().unwrap();
-        (
-            held.values().cloned().collect(),
-            Revision(self.revision.load(Ordering::SeqCst)),
-        )
+    /// Everything, and the revision it is current as of — or a refusal when
+    /// there is no current answer to give. See the module's note on
+    /// [`STALE_LIMIT`].
+    pub async fn all(&self) -> Result<(Vec<Arc<V>>, Revision), Refused> {
+        if tokio::time::timeout(STALE_LIMIT, self.wait())
+            .await
+            .is_err()
+        {
+            return Err(Refused::Unavailable(format!(
+                "the store has not answered a list in {}s",
+                STALE_LIMIT.as_secs()
+            )));
+        }
+        let state = self.state.read().unwrap();
+        state.current()?;
+        Ok((state.objects.values().cloned().collect(), state.revision))
     }
 
-    /// One object, or `None`.
-    pub async fn get(&self, name: &str) -> Option<Arc<Resource<S, St>>> {
+    /// Everything, waiting for the first list however long it takes, and
+    /// answering from the last one however old it is.
+    pub async fn all_waiting(&self) -> (Vec<Arc<V>>, Revision) {
         self.wait().await;
-        self.objects.read().unwrap().get(name).cloned()
+        let state = self.state.read().unwrap();
+        (state.objects.values().cloned().collect(), state.revision)
     }
 
-    /// Changes from here on, in the store's own event shape.
+    /// One object, or `None`, on the terms of [`Self::all_waiting`].
+    pub async fn get_waiting(&self, name: &str) -> Option<Arc<V>> {
+        self.wait().await;
+        self.state.read().unwrap().objects.get(name).cloned()
+    }
+
+    /// Changes after `from`, or — with no revision — from here on.
     ///
-    /// Deliberately not "from a revision": a subscriber that needs history goes
-    /// to the store, which has it. This is for a caller that has just read
-    /// [`all`](Self::all) and wants to be told what happens next — and the
-    /// revision that read reported is what makes the two line up.
-    pub fn subscribe(&self) -> mpsc::Receiver<Event> {
+    /// The events after `from` that the view still holds are queued first, and
+    /// the subscription goes on from there; nothing in between is lost or
+    /// delivered twice, because both happen under the lock every event is
+    /// applied under. A revision older than the view's history is refused, not
+    /// quietly treated as "from now".
+    pub fn subscribe_from(&self, from: Option<Revision>) -> Result<mpsc::Receiver<Event>, Refused> {
         let (tx, rx) = mpsc::channel(WATCH_QUEUE);
-        self.subscribers.lock().unwrap().push(tx);
-        rx
+        let mut state = self.state.write().unwrap();
+        state.current()?;
+        let after = match from {
+            None => Revision(0),
+            Some(from) => {
+                if !state.ready {
+                    return Err(Refused::TooOld { from, floor: None });
+                }
+                if from < state.floor {
+                    return Err(Refused::TooOld {
+                        from,
+                        floor: Some(state.floor),
+                    });
+                }
+                for event in state.recent.iter().filter(|e| e.revision() > from) {
+                    // Cannot be full: the queue and the history are one size.
+                    let _ = tx.try_send(event.clone());
+                }
+                from
+            }
+        };
+        state.subscribers.push(Subscriber { tx, after });
+        Ok(rx)
     }
 
     /// How many subscribers are attached. For a metric, and for a test that
     /// wants to prove a dropped one is actually let go of.
     pub fn subscribers(&self) -> usize {
-        self.subscribers.lock().unwrap().len()
+        self.state.read().unwrap().subscribers.len()
     }
 
     async fn wait(&self) {
@@ -152,94 +381,196 @@ where
         }
     }
 
-    /// Hand an event to everyone listening, and let go of anyone who has stopped.
-    ///
-    /// `try_send` rather than `send`: awaiting a slow subscriber would stall the
-    /// one task that keeps the cache current, so one wedged client would freeze
-    /// the view for every other.
+    #[cfg(test)]
     fn fan_out(&self, event: &Event) {
-        let mut subscribers = self.subscribers.lock().unwrap();
-        subscribers.retain(|tx| match tx.try_send(event.clone()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                warn!("dropping a subscriber that fell behind; it will have to list again");
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        });
+        self.state.write().unwrap().fan_out(event);
     }
 
-    /// Revision, then watch, then list — the same order everything else here
-    /// uses, and for the same reason: watching from before the list replays a
-    /// few events the list already covered, and watching from after it loses
-    /// whatever was written in between.
-    async fn feed(self, raw: Arc<dyn Store>, prefix: String, ready: watch::Sender<bool>) {
+    /// List, then watch from exactly where the list was read, and apply.
+    async fn feed<Src: Source<Value = V>>(self, source: Src, ready: watch::Sender<bool>) {
+        let what = source.describe();
         loop {
-            let from = match self.store.revision().await {
-                Ok(from) => from,
+            let (entries, at) = match source.list_at().await {
+                Ok(listed) => listed,
                 Err(error) => {
-                    warn!(%error, prefix, "cache cannot reach the store; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    warn!(%error, what, "cache cannot list; retrying");
+                    tokio::time::sleep(RETRY).await;
                     continue;
                 }
             };
-            let mut events = raw.watch(&prefix, Some(from));
-            match self.store.list().await {
-                Ok(fresh) => {
-                    let mut held = self.objects.write().unwrap();
-                    held.clear();
-                    let mut highest = from.0;
-                    for object in fresh {
-                        highest = highest.max(object.meta.revision.0);
-                        held.insert(object.meta.name.to_string(), Arc::new(object));
-                    }
-                    self.revision.store(highest, Ordering::SeqCst);
-                }
-                Err(error) => {
-                    warn!(%error, prefix, "cache cannot list; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let mut objects = BTreeMap::new();
+            for entry in &entries {
+                let Some((_, _, name)) = parse_key(&entry.key) else {
                     continue;
+                };
+                match source.decode(entry) {
+                    Ok(value) => {
+                        objects.insert(name.to_string(), Arc::new(value));
+                    }
+                    Err(error) => {
+                        warn!(%error, name, what, "cache left out an object it cannot read")
+                    }
                 }
             }
+            let held = objects.len();
+            let mut events = source.watch(at);
+            self.state.write().unwrap().relisted(objects, at);
             let _ = ready.send(true);
-            debug!(prefix, held = self.objects.read().unwrap().len(), "cached");
+            debug!(what, held, %at, "cached");
 
             while let Some(event) = events.recv().await {
-                match &event {
-                    Event::Put(entry) => {
-                        if let Some((_, _, name)) = parse_key(&entry.key) {
-                            match serde_json::from_slice::<Resource<S, St>>(&entry.value) {
-                                Ok(object) => {
-                                    self.objects
-                                        .write()
-                                        .unwrap()
-                                        .insert(name.to_string(), Arc::new(object));
-                                }
-                                // Something is there and this cannot read it.
-                                // Leaving the old copy would have the cache
-                                // answer with a version that no longer exists.
-                                Err(error) => {
-                                    warn!(%error, name, "cache could not decode an object");
-                                    self.objects.write().unwrap().remove(name);
-                                }
-                            }
-                        }
-                        self.revision.store(entry.revision.0, Ordering::SeqCst);
-                    }
-                    Event::Delete { key, revision } => {
-                        if let Some((_, _, name)) = parse_key(key) {
-                            self.objects.write().unwrap().remove(name);
-                        }
-                        self.revision.store(revision.0, Ordering::SeqCst);
-                    }
-                }
-                // After the cache is current, never before: a subscriber woken
-                // by an event it can then not see in a read would be told to
-                // look at a world that has not arrived yet.
-                self.fan_out(&event);
+                self.apply(&source, event);
             }
-            warn!(prefix, "the cache's watch ended; re-listing");
+            warn!(what, "the cache's watch ended; re-listing");
+            {
+                let mut state = self.state.write().unwrap();
+                if state.stale_since.is_none() {
+                    state.stale_since = Some(Instant::now());
+                }
+            }
         }
+    }
+
+    fn apply<Src: Source<Value = V>>(&self, source: &Src, event: Event) {
+        // Decoded before the lock, so readers are not held up behind it.
+        let decoded = match &event {
+            Event::Put(entry) => Some(source.decode(entry)),
+            Event::Delete { .. } => None,
+        };
+        let Some((_, _, name)) = parse_key(event.key()) else {
+            return;
+        };
+        let mut state = self.state.write().unwrap();
+        // Older than the view: already in the list it was built from. A watch
+        // from the list's revision never sends one, and this keeps a store that
+        // did from rolling the view back to it. Strictly older — one
+        // transaction writes several keys at one revision.
+        if event.revision() < state.revision {
+            return;
+        }
+        match decoded {
+            Some(Ok(value)) => {
+                state.objects.insert(name.to_string(), Arc::new(value));
+            }
+            // Something is there and this cannot read it. Leaving the old copy
+            // would have the view answer with a version that no longer exists.
+            Some(Err(error)) => {
+                warn!(%error, name, "cache could not decode an object");
+                state.objects.remove(name);
+            }
+            None => {
+                state.objects.remove(name);
+            }
+        }
+        state.revision = event.revision();
+        state.remember(&event);
+        // After the view is current, never before: a subscriber woken by an
+        // event it can then not see in a read would be told to look at a world
+        // that has not arrived yet.
+        state.fan_out(&event);
+    }
+}
+
+/// A collection of typed resources, as the store holds them.
+struct Typed<S, St> {
+    store: TypedStore<S, St>,
+    raw: Arc<dyn Store>,
+    prefix: String,
+}
+
+#[async_trait::async_trait]
+impl<S, St> Source for Typed<S, St>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync + 'static,
+    St: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync + 'static,
+{
+    type Value = Resource<S, St>;
+
+    fn describe(&self) -> String {
+        self.prefix.clone()
+    }
+
+    async fn list_at(&self) -> Result<(Vec<Entry>, Revision), String> {
+        self.raw
+            .list_at(&self.prefix)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn watch(&self, from: Revision) -> mpsc::Receiver<Event> {
+        self.raw.watch(&self.prefix, Some(from))
+    }
+
+    fn decode(&self, entry: &Entry) -> Result<Resource<S, St>, String> {
+        self.store
+            .decode(&entry.value, entry.revision)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// One collection of typed resources, held in memory and kept current.
+pub struct Cached<S, St> {
+    engine: Engine<Resource<S, St>>,
+}
+
+impl<S, St> Clone for Cached<S, St> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: self.engine.clone(),
+        }
+    }
+}
+
+impl<S, St> Cached<S, St>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync + 'static,
+    St: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync + 'static,
+{
+    /// Start caching, and return immediately.
+    pub fn start(store: TypedStore<S, St>, raw: Arc<dyn Store>, prefix: String) -> Self {
+        Self {
+            engine: Engine::start(Typed { store, raw, prefix }),
+        }
+    }
+
+    /// Everything in the collection, and the revision it is current as of.
+    ///
+    /// Waits for the first list however long it takes, and answers from the
+    /// last one however old: every caller is a controller that can do nothing
+    /// useful without the view, and acts with a compare-and-swap that refuses
+    /// a decision taken on a stale copy anyway.
+    pub async fn all(&self) -> (Vec<Arc<Resource<S, St>>>, Revision) {
+        self.engine.all_waiting().await
+    }
+
+    /// One object, or `None`.
+    pub async fn get(&self, name: &str) -> Option<Arc<Resource<S, St>>> {
+        self.engine.get_waiting(name).await
+    }
+
+    /// Changes after `from`. See [`Engine::subscribe_from`].
+    pub fn subscribe_from(&self, from: Option<Revision>) -> Result<mpsc::Receiver<Event>, Refused> {
+        self.engine.subscribe_from(from)
+    }
+
+    /// Changes from here on, in the store's own event shape.
+    ///
+    /// A view that is refusing answers hands back a subscription that is
+    /// already closed, which says what a refusal would: list again.
+    pub fn subscribe(&self) -> mpsc::Receiver<Event> {
+        self.engine
+            .subscribe_from(None)
+            .unwrap_or_else(|_| mpsc::channel(1).1)
+    }
+
+    /// How many subscribers are attached.
+    pub fn subscribers(&self) -> usize {
+        self.engine.subscribers()
+    }
+
+    #[cfg(test)]
+    fn fan_out(&self, event: &Event) {
+        self.engine.fan_out(event);
     }
 }
 
@@ -455,5 +786,383 @@ mod tests {
             .expect("nothing arrived");
         assert!(matches!(event, Some(Event::Delete { .. })));
         assert!(cache.get("projects/p1/instances/i1").await.is_none());
+    }
+
+    // ---- what the view holds, and from where -------------------------------
+
+    const ARRIVES: Duration = Duration::from_secs(2);
+
+    fn writer() -> velstra_cloud_model::access::Writer {
+        velstra_cloud_model::access::Writer::controller("cache")
+    }
+
+    async fn next(events: &mut mpsc::Receiver<Event>) -> Event {
+        tokio::time::timeout(ARRIVES, events.recv())
+            .await
+            .expect("nothing arrived")
+            .expect("the subscription closed")
+    }
+
+    fn key(id: &str) -> String {
+        crate::key_for(
+            "cell-1",
+            "instances",
+            &format!("projects/p1/instances/{id}"),
+        )
+    }
+
+    /// A store whose first list can be held until the test lets it go, and
+    /// whose watches can be cut — the two moments a view has to get right and
+    /// that a test cannot otherwise arrange to happen.
+    struct Rigged {
+        inner: Arc<MemoryStore>,
+        hold_first_list: std::sync::atomic::AtomicBool,
+        listing: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        cuts: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl Rigged {
+        fn new(hold_first_list: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(MemoryStore::new()),
+                hold_first_list: std::sync::atomic::AtomicBool::new(hold_first_list),
+                listing: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                cuts: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn held(&self) {
+            if self
+                .hold_first_list
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.listing.notify_one();
+                self.release.notified().await;
+            }
+        }
+
+        /// End every watch opened so far, as a store does when it drops a
+        /// watcher or loses its connection.
+        fn cut(&self) {
+            self.cuts.lock().unwrap().clear();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Rigged {
+        async fn get(&self, key: &str) -> crate::Result<Option<Entry>> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> crate::Result<Vec<Entry>> {
+            self.held().await;
+            self.inner.list(prefix).await
+        }
+
+        async fn list_at(&self, prefix: &str) -> crate::Result<(Vec<Entry>, Revision)> {
+            self.held().await;
+            self.inner.list_at(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> crate::Result<crate::Page> {
+            self.inner.list_page(prefix, after, limit).await
+        }
+
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            expect: crate::Expect,
+        ) -> crate::Result<Revision> {
+            self.inner.put(key, value, expect).await
+        }
+
+        async fn delete(&self, key: &str, expect: crate::Expect) -> crate::Result<Revision> {
+            self.inner.delete(key, expect).await
+        }
+
+        fn watch(&self, prefix: &str, from: Option<Revision>) -> mpsc::Receiver<Event> {
+            let mut upstream = self.inner.watch(prefix, from);
+            let (tx, rx) = mpsc::channel(WATCH_QUEUE);
+            let (cut, mut severed) = tokio::sync::oneshot::channel::<()>();
+            self.cuts.lock().unwrap().push(cut);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut severed => break,
+                        event = upstream.recv() => match event {
+                            Some(event) => {
+                                if tx.send(event).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                    }
+                }
+            });
+            rx
+        }
+
+        async fn revision(&self) -> crate::Result<Revision> {
+            self.inner.revision().await
+        }
+    }
+
+    fn rigged_cell(
+        hold_first_list: bool,
+    ) -> (
+        Arc<Rigged>,
+        TypedStore<InstanceSpec, InstanceStatus>,
+        Cached<InstanceSpec, InstanceStatus>,
+    ) {
+        let rigged = Rigged::new(hold_first_list);
+        let raw: Arc<dyn Store> = rigged.clone();
+        let typed = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let cache = Cached::start(typed.clone(), raw, crate::prefix_for("cell-1", "instances"));
+        (rigged, typed, cache)
+    }
+
+    /// #93. An object that reached the view by its watch carried whatever
+    /// revision was inside its bytes — the one its writer had read, not the one
+    /// it was stored at — so a writer holding the cached copy was refused as
+    /// stale for as long as nothing else changed it.
+    #[tokio::test]
+    async fn an_object_arriving_by_watch_carries_the_revision_it_was_stored_at() {
+        let (raw, typed, _) = cell();
+        let cache = Cached::start(
+            typed.clone(),
+            raw.clone(),
+            crate::prefix_for("cell-1", "instances"),
+        );
+        cache.all().await;
+        let mut events = cache.subscribe();
+
+        typed.create(&instance("i1"), &writer()).await.unwrap();
+        let mut edited = typed
+            .get("projects/p1/instances/i1")
+            .await
+            .unwrap()
+            .unwrap();
+        edited.spec.vcpus = 4;
+        edited.meta.generation += 1;
+        let stored = typed.update(&edited, &writer()).await.unwrap();
+        next(&mut events).await;
+        next(&mut events).await;
+
+        let cached = cache
+            .get("projects/p1/instances/i1")
+            .await
+            .expect("the view does not hold what it was told about");
+        assert_eq!(
+            cached.meta.revision, stored,
+            "the view holds an object with a revision it was not stored at"
+        );
+        let mut again = (*cached).clone();
+        again.spec.vcpus = 8;
+        again.meta.generation += 1;
+        typed
+            .update(&again, &writer())
+            .await
+            .expect("a write from the cached copy was refused as stale");
+    }
+
+    /// #93. Every other read refuses an object stored in this cell that says
+    /// it lives in another; the view decoded events with a bare deserialise
+    /// and served it.
+    #[tokio::test]
+    async fn an_object_that_says_it_lives_in_another_cell_is_not_served() {
+        let (raw, typed, _) = cell();
+        let cache = Cached::start(
+            typed.clone(),
+            raw.clone(),
+            crate::prefix_for("cell-1", "instances"),
+        );
+        cache.all().await;
+        let mut events = cache.subscribe();
+
+        let mut theirs = instance("i9");
+        theirs.meta.placement = Placement::new("eu", "cell-2");
+        raw.put(
+            &key("i9"),
+            serde_json::to_vec(&theirs).unwrap(),
+            crate::Expect::Absent,
+        )
+        .await
+        .unwrap();
+        next(&mut events).await;
+
+        assert!(
+            typed.get("projects/p1/instances/i9").await.is_err(),
+            "the store itself serves a misplaced object, so this test proves nothing"
+        );
+        assert!(
+            cache.get("projects/p1/instances/i9").await.is_none(),
+            "the view serves an object every other read refuses"
+        );
+    }
+
+    /// #94. The view read the revision, opened its watch from it and only then
+    /// listed, so a write landing in between was in the list and then replayed
+    /// after it — the view went back to an older copy and its subscribers were
+    /// told about changes the list already held.
+    #[tokio::test]
+    async fn a_write_before_the_list_is_not_replayed_after_it() {
+        let (rigged, typed, cache) = rigged_cell(true);
+        let mut events = cache.subscribe();
+        tokio::time::timeout(ARRIVES, rigged.listing.notified())
+            .await
+            .expect("the view never listed");
+
+        typed.create(&instance("i1"), &writer()).await.unwrap();
+        let mut edited = typed
+            .get("projects/p1/instances/i1")
+            .await
+            .unwrap()
+            .unwrap();
+        edited.spec.vcpus = 4;
+        edited.meta.generation += 1;
+        typed.update(&edited, &writer()).await.unwrap();
+        rigged.release.notify_one();
+
+        let (held, listed) = cache.all().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].spec.vcpus, 4, "the list missed the update");
+
+        typed.create(&instance("i2"), &writer()).await.unwrap();
+        let first = next(&mut events).await;
+        assert_eq!(
+            first.key(),
+            key("i2"),
+            "a subscriber was told about a write the list already held"
+        );
+        assert!(first.revision() > listed);
+        let i1 = cache.get("projects/p1/instances/i1").await.unwrap();
+        assert_eq!(i1.spec.vcpus, 4, "the view went back to an older copy");
+    }
+
+    /// #95. A subscriber's `from` was ignored: it was told only what happened
+    /// next, so a write between an agent's list and its watch was lost until
+    /// the agent's next periodic pass.
+    #[tokio::test]
+    async fn a_subscriber_from_a_revision_is_handed_what_it_missed() {
+        let (raw, typed, _) = cell();
+        let cache = Cached::start(
+            typed.clone(),
+            raw.clone(),
+            crate::prefix_for("cell-1", "instances"),
+        );
+        let (_, listed) = cache.all().await;
+        let mut following = cache.subscribe();
+        typed.create(&instance("i1"), &writer()).await.unwrap();
+        typed.create(&instance("i2"), &writer()).await.unwrap();
+        next(&mut following).await;
+        next(&mut following).await;
+
+        let mut late = cache
+            .subscribe_from(Some(listed))
+            .expect("a revision the view holds was refused");
+        assert_eq!(next(&mut late).await.key(), key("i1"));
+        assert_eq!(next(&mut late).await.key(), key("i2"));
+        typed.create(&instance("i3"), &writer()).await.unwrap();
+        assert_eq!(
+            next(&mut late).await.key(),
+            key("i3"),
+            "the replay did not go on into the live stream"
+        );
+    }
+
+    /// #95. A revision older than anything the view can replay is refused,
+    /// not quietly treated as "from now".
+    #[tokio::test]
+    async fn a_revision_older_than_the_view_is_refused_rather_than_ignored() {
+        let (raw, typed, _) = cell();
+        typed.create(&instance("i1"), &writer()).await.unwrap();
+        typed.create(&instance("i2"), &writer()).await.unwrap();
+        let cache = Cached::start(
+            typed.clone(),
+            raw.clone(),
+            crate::prefix_for("cell-1", "instances"),
+        );
+        let (_, listed) = cache.all().await;
+        let first = typed
+            .get("projects/p1/instances/i1")
+            .await
+            .unwrap()
+            .unwrap()
+            .meta
+            .revision;
+        assert!(first < listed);
+        assert_eq!(
+            cache.subscribe_from(Some(first)).err(),
+            Some(Refused::TooOld {
+                from: first,
+                floor: Some(listed),
+            })
+        );
+    }
+
+    #[test]
+    fn history_is_bounded_and_the_floor_follows_it() {
+        let mut state: State<()> = State::new();
+        state.relisted(BTreeMap::new(), Revision(10));
+        for r in 11..(11 + HISTORY as u64 + 5) {
+            state.remember(&Event::Delete {
+                key: key("i1"),
+                revision: Revision(r),
+            });
+        }
+        assert_eq!(state.recent.len(), HISTORY);
+        assert_eq!(state.floor, Revision(15));
+        assert_eq!(state.recent.front().unwrap().revision(), Revision(16));
+    }
+
+    /// #96. When the view's own watch ended it listed again and went on
+    /// feeding the same subscribers, so whatever was written while it had no
+    /// watch reached none of them and none of them knew.
+    #[tokio::test]
+    async fn a_view_that_lists_again_lets_its_subscribers_go() {
+        let (rigged, typed, cache) = rigged_cell(false);
+        cache.all().await;
+        let mut events = cache.subscribe();
+
+        rigged.cut();
+        let closed = tokio::time::timeout(ARRIVES, events.recv())
+            .await
+            .expect("a subscriber was never told the view had a gap");
+        assert!(closed.is_none(), "{closed:?}");
+
+        // And the view itself carries on, from a fresh list.
+        typed.create(&instance("i1"), &writer()).await.unwrap();
+        let deadline = Instant::now() + ARRIVES;
+        while cache.get("projects/p1/instances/i1").await.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the view stopped following the store"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn a_view_that_cannot_follow_the_store_for_too_long_stops_answering() {
+        let mut state: State<()> = State::new();
+        state.relisted(BTreeMap::new(), Revision(1));
+        assert_eq!(state.current(), Ok(()));
+        state.stale_since = Some(Instant::now());
+        assert_eq!(state.current(), Ok(()), "refused at the first hiccup");
+        state.stale_since = Some(
+            Instant::now()
+                .checked_sub(STALE_LIMIT + Duration::from_secs(1))
+                .expect("a clock older than the limit"),
+        );
+        assert!(matches!(state.current(), Err(Refused::Unavailable(_))));
     }
 }

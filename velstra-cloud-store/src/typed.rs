@@ -235,7 +235,24 @@ where
         Ok((objects, page.more))
     }
 
-    fn decode(&self, bytes: &[u8], revision: Revision) -> Result<Resource<S, T>> {
+    /// The raw entries of this collection, and the revision they were read at.
+    ///
+    /// For a reader that keeps its own copy and has to start a watch exactly
+    /// where the read ended — see [`crate::Store::list_at`]. Undecoded, because
+    /// such a reader decodes each entry the same way it will decode each event,
+    /// through [`Self::decode`].
+    pub async fn entries_at(&self) -> Result<(Vec<crate::Entry>, Revision)> {
+        Ok(self.store.list_at(&self.prefix()).await?)
+    }
+
+    /// An object as stored, checked: refused if it is not valid, or if it says
+    /// it lives in another cell, and stamped with the revision it was read at.
+    ///
+    /// Public because every reader of these bytes needs the same check — a
+    /// cache fed by a watch reads them without going through [`Self::get`] or
+    /// [`Self::list`], and one that decoded them itself served exactly the
+    /// objects this refuses.
+    pub fn decode(&self, bytes: &[u8], revision: Revision) -> Result<Resource<S, T>> {
         let mut r: Resource<S, T> =
             serde_json::from_slice(bytes).map_err(|source| TypedError::Corrupt {
                 kind: self.kind,

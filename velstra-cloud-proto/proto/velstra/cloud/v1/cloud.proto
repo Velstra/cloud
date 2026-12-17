@@ -132,8 +132,9 @@ message WatchRequest {
   string from_revision = 2;
   // As on ListRequest. A filtered watch is also served from one shared watch on
   // the store rather than opening another, so a thousand agents are one watcher
-  // and not a thousand — and `from_revision` is then ignored, because what a
-  // shared view can offer is what happens next rather than what already has.
+  // and not a thousand. `from_revision` is honoured there too: the shared view
+  // keeps recent history, and a revision older than that is answered with a
+  // single EVENT_TYPE_RESYNC rather than quietly treated as "from now".
   string node = 3;
   // As on ListRequest.
   string pool = 4;
@@ -143,6 +144,10 @@ enum EventType {
   EVENT_TYPE_UNSPECIFIED = 0;
   EVENT_TYPE_PUT = 1;
   EVENT_TYPE_DELETE = 2;
+  // The last event of a stream the server ends: something may have happened
+  // that this stream did not carry, so list again and watch from the revision
+  // that list reports. It names nothing and carries no resource.
+  EVENT_TYPE_RESYNC = 3;
 }
 
 // ---- project --------------------------------------------------------------

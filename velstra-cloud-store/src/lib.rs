@@ -22,7 +22,7 @@ pub mod memory;
 pub mod snapshot;
 pub mod typed;
 
-pub use cache::Cached;
+pub use cache::{Cached, Engine, Refused, Source};
 pub use etcd::EtcdStore;
 pub use memory::MemoryStore;
 pub use typed::TypedStore;

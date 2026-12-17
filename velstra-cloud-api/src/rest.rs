@@ -1799,6 +1799,7 @@ async fn watch(
                 WatchEvent::Delete { name, revision } => {
                     json!({ "type": "DELETE", "name": name, "revision": revision.to_string() })
                 }
+                WatchEvent::Resync => json!({ "type": "RESYNC" }),
             };
             Ok::<Event, Infallible>(Event::default().data(data.to_string()))
         });

@@ -23,7 +23,7 @@ use velstra_cloud_model::{
     reconcile::may_delete,
     resources::{Assigned, Observed, Resource},
 };
-use velstra_cloud_store::{Event, Store, TypedStore};
+use velstra_cloud_store::{Entry, Event, Store, TypedStore};
 
 use crate::error::{ApiError, ApiResult, Code};
 
@@ -167,7 +167,17 @@ pub trait Collection: Send + Sync {
     /// Decode what a watch handed over. Bytes rather than a document because a
     /// store event carries the stored form, and this is the only place that
     /// knows which type it is.
+    ///
+    /// Checked exactly as a read is — the same refusal of an object that says
+    /// it lives in another cell, the same revision stamped on it — because an
+    /// event is a read that arrives on its own.
     fn decode(&self, bytes: &[u8], revision: Revision) -> ApiResult<Value>;
+
+    /// The stored entries, undecoded, and the revision they were read at: for
+    /// a cache that decodes them as it decodes events, and has to start its
+    /// watch exactly where this read ended. See
+    /// [`velstra_cloud_store::Store::list_at`].
+    async fn entries_at(&self) -> ApiResult<(Vec<Entry>, Revision)>;
 
     /// Current store revision, for a list that will be watched from.
     async fn revision(&self) -> ApiResult<Revision>;
@@ -644,11 +654,12 @@ where
     }
 
     fn decode(&self, bytes: &[u8], revision: Revision) -> ApiResult<Value> {
-        let mut resource: Resource<S, T> = serde_json::from_slice(bytes).map_err(|e| {
-            ApiError::internal(format!("a stored {} could not be read: {e}", self.kind))
-        })?;
-        resource.meta.revision = revision;
+        let resource = self.store.decode(bytes, revision)?;
         Self::document(&resource)
+    }
+
+    async fn entries_at(&self) -> ApiResult<(Vec<Entry>, Revision)> {
+        Ok(self.store.entries_at().await?)
     }
 
     async fn revision(&self) -> ApiResult<Revision> {

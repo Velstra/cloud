@@ -55,6 +55,12 @@ is. A tag makes that revision a real one instead of `dirty`.
   join file appended after the ISO's last byte; the installer reads it off the
   medium's own tail and offers the token by name. One download, one stick,
   nothing typed — and the ISO's bytes are untouched.
+- **`RESYNC` on watches.** Every watch stream the server ends now ends with
+  `{"type":"RESYNC"}` (gRPC: `EVENT_TYPE_RESYNC`). This tells the client to
+  list again and watch from the revision that list reports. A filtered watch
+  from a revision older than the API's cached history is answered with
+  `RESYNC` alone. Reads served from that cache answer `UNAVAILABLE` (503)
+  once it has lost the store for 30 seconds.
 
 ### Fixed
 
@@ -82,6 +88,15 @@ is. A tag makes that revision a real one instead of `dirty`.
   leader acting after a challenger may take the lease over, and a renewal
   acknowledged after that deadline is not believed. The controller refuses a
   `--lease-seconds` outside 3..=3600.
+- Keep the watch caches consistent with the store. A cache now starts its
+  watch at the exact revision its list was read at, so writes made during
+  startup or a re-list are no longer replayed over newer state. It decodes
+  watched objects through the same checks as every other read, including
+  revision and cell placement. A node's filtered watch honours
+  `fromRevision` instead of silently starting from now. When a cache has to
+  list again, its subscribers are told to resync instead of being fed past
+  the gap. The API's cache and the controllers' cache now share one
+  implementation.
 
 
 - **A rebooted control plane kept its cell.** On the sealed image the store
