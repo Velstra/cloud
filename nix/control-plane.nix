@@ -263,7 +263,9 @@ in
           `firing` when a condition appears and `resolved` when it goes. The
           rules are fixed — a machine silent past its fencing deadline, a pool
           nearly full, a project out of quota, an object stuck — and nothing is
-          posted without this.
+          posted without this. Delivery is at least once: a new leader re-sends
+          every active alert with `"replay": true`, so deduplicate on the
+          message's `fingerprint`.
         '';
       };
 

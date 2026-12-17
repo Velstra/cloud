@@ -78,6 +78,22 @@ To change a volume's backing pool, take a backup to a different target, create a
 
 A tenant image may carry an Ed25519 signature over the digest string. Configure trusted image signing keys on the API and node agents, and require signed images on nodes where unsigned guest images must be refused. This policy covers guest images; node release channels have separate verification rules. [Signed images](rest-contract.md#signed-images) · [Node rollouts](upgrading.md)
 
+## Receive alerts
+
+The controller posts each alert transition to `--alert-webhook` (`alerts.webhook` in the NixOS module) as one JSON object, and mails it to `--alert-mail-to` if that is set:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `firing` when a condition appears, `resolved` when it goes, `heartbeat` once a minute from the leader |
+| `rule`, `severity`, `subject`, `message` | What is wrong, how urgent it is (`critical` or `warning`), which object, in a sentence |
+| `cell`, `at` | The cell, and when the message was sent (milliseconds since the epoch) |
+| `fingerprint` | Hex SHA-256 of the cell, rule and subject, joined with vertical bars. It is the same for every message about the same problem |
+| `replay` | `true` when the message was sent because a controller became the leader, not because the alert changed |
+
+Delivery is at least once. Only the leader delivers, and a new leader cannot know what its predecessor sent before it stopped. When a controller becomes the leader, or starts as one, it sends `firing` again for every alert that is still active and `resolved` for any it saw go away during the handover, all with `replay: true`. Expect one repeated message per active alert for each failover or restart. Deduplicate on `fingerprint`. A delivery that a target refuses is retried while the same controller leads, and is dropped when it stops leading, because the next leader announces the current state.
+
+Alert on the *absence* of the `heartbeat`. A controller that is down sends nothing, and so does a healthy cell with no alerts.
+
 ## More operator checks
 
 | Task | Read |
