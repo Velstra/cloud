@@ -205,6 +205,25 @@ rules like any other. It arrives from the sender's own address, not translated
 to a gateway. Between two nodes nothing carries a segment at all; that is what
 a fabric is for.
 
+Two projects may choose the same range — that is ordinary, and on a fabric
+nothing about it is refused. On a first-hop node it cannot work: each subnet is
+a bridge holding its gateway and a route for its range in that machine's one
+routing table. So such a node carries **one** subnet per range. The segment
+already there keeps it, and a port arriving on a different subnet whose range
+overlaps gets no segment on that node, which leaves its guest with no network
+there. The port says so with `Ready=False` and reason `AddressRangeInUse`,
+naming its own range and never the other network. Two overlapping segments
+that were both already up (from before this rule) are both left up; the later
+one's ports still report `AddressRangeInUse`. The scheduler does not send
+a guest there in the first place: a first-hop node already carrying an
+overlapping subnet of another guest is rejected with `SubnetOverlapsOnNode`,
+and `:explainMigration`, a migration and an evacuation refuse it the same way.
+
+```
+"rejected": [ { "node": "node-a", "why": "SubnetOverlapsOnNode",
+  "detail": "this node is its guests' first hop and already carries a network overlapping 10.0.0.0/24 (projects/p2/subnets/s)" } ]
+```
+
 What each port turned away is reported on the port:
 
 ```json

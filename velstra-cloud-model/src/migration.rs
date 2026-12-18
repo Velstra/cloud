@@ -227,6 +227,20 @@ pub enum Refusal {
     /// enough to report, not by finding another node.
     #[error("this guest has not reported its cpu, so {node} cannot be shown to match it")]
     GuestCpuUnknown { node: String },
+    /// The destination is its guests' first hop, and a guest there is already
+    /// on a different subnet whose range overlaps this guest's `range`.
+    ///
+    /// The same rule placement applies, and for the same reason: the agent
+    /// there keeps the segment it already has and gives this guest's port
+    /// none, so the move would land a guest with no network at all.
+    #[error(
+        "{node} is its guests' first hop and already carries a network overlapping {range} ({subnet})"
+    )]
+    SubnetOverlapsOnNode {
+        node: String,
+        subnet: String,
+        range: String,
+    },
 }
 
 /// Whether this guest may be moved there, and if not, the sentence that says
@@ -244,6 +258,9 @@ pub fn may_migrate(
     // How the guest is to be moved. Only `Reboot` can carry a guest that holds
     // hardware, because only `Reboot` does not have to transfer device state.
     mode: MigrationMode,
+    // The ranges this guest brings and the ranges each node already holds.
+    // See [`crate::reconcile::Footprint`].
+    footprint: &crate::reconcile::Footprint,
 ) -> Result<(), Refusal> {
     let from_id = from.meta.name.id();
     let to_id = to.meta.name.id();
@@ -274,6 +291,13 @@ pub fn may_migrate(
     if !to.spec.runs_guests() || !to.spec.schedulable {
         return Err(Refusal::DestinationDraining {
             node: to_id.to_string(),
+        });
+    }
+    if let Some(range) = footprint.clash_on(to) {
+        return Err(Refusal::SubnetOverlapsOnNode {
+            node: to_id.to_string(),
+            subnet: range.subnet.clone(),
+            range: format!("{}/{}", range.cidr.network(), range.cidr.prefix_len),
         });
     }
 
@@ -440,6 +464,9 @@ pub fn evacuate(
     others: &[&Node],
     image_cached_on: &dyn Fn(&str) -> Vec<String>,
     already_moving: &[String],
+    // Each guest's ranges against what every node already holds. See
+    // [`crate::reconcile::Footprint`].
+    footprint_of: &dyn Fn(&Instance) -> crate::reconcile::Footprint,
 ) -> (Vec<Handover>, Vec<Stranded>) {
     let mut going = Vec::new();
     let mut stuck = Vec::new();
@@ -453,11 +480,12 @@ pub fn evacuate(
             continue;
         }
         let cached = image_cached_on(&guest.spec.image);
+        let footprint = footprint_of(guest);
 
         let mut refusals = Vec::new();
         let mut best: Option<(&Node, u64)> = None;
         for to in others {
-            match may_migrate(guest, from, to, &cached, MigrationMode::Live) {
+            match may_migrate(guest, from, to, &cached, MigrationMode::Live, &footprint) {
                 Err(why) => refusals.push((to.meta.name.id().to_string(), why)),
                 Ok(()) => {
                     let free = free_memory_mib(to);
@@ -980,7 +1008,8 @@ mod tests {
                 &a,
                 &node("node-b", 16384, "0.1.0"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             )
             .is_ok()
         );
@@ -988,7 +1017,14 @@ mod tests {
         // Every one of these is knowable without touching a hypervisor, and
         // every one of them would otherwise fail after the memory was copied.
         assert_eq!(
-            may_migrate(&i, &a, &a, &cached, MigrationMode::Live),
+            may_migrate(
+                &i,
+                &a,
+                &a,
+                &cached,
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::AlreadyThere {
                 node: "node-a".into()
             })
@@ -999,7 +1035,8 @@ mod tests {
                 &a,
                 &node("node-b", 1024, "0.1.0"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             ),
             Err(Refusal::DestinationTooSmall { .. })
         ));
@@ -1009,14 +1046,22 @@ mod tests {
                 &a,
                 &node("node-b", 16384, "0.1.0"),
                 &["node-a".to_string()],
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             ),
             Err(Refusal::DestinationLacksImage { .. })
         ));
         let mut draining = node("node-b", 16384, "0.1.0");
         draining.spec.schedulable = false;
         assert!(matches!(
-            may_migrate(&i, &a, &draining, &cached, MigrationMode::Live),
+            may_migrate(
+                &i,
+                &a,
+                &draining,
+                &cached,
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::DestinationDraining { .. })
         ));
     }
@@ -1056,6 +1101,7 @@ mod tests {
             &smaller,
             &cached,
             MigrationMode::Live,
+            &Default::default(),
         ) else {
             panic!("a guest using avx2 was allowed onto a node without it");
         };
@@ -1105,6 +1151,7 @@ mod tests {
             &bigger,
             &cached,
             MigrationMode::Live,
+            &Default::default(),
         ) else {
             panic!("a running guest was moved onto a cpu it had not been given");
         };
@@ -1133,7 +1180,8 @@ mod tests {
                 &node("node-a", 16384, "1.0.0"),
                 &node("node-b", 16384, "1.0.0"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             )
             .is_ok()
         );
@@ -1154,7 +1202,8 @@ mod tests {
                 &node("node-a", 16384, "1.0.0"),
                 &other,
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             ),
             Err(Refusal::GuestCpuUnknown { .. })
         ));
@@ -1191,6 +1240,7 @@ mod tests {
             &ch,
             &cached,
             MigrationMode::Live,
+            &Default::default(),
         ) else {
             panic!("a cloud-hypervisor node took a guest it cannot reproduce");
         };
@@ -1210,7 +1260,8 @@ mod tests {
                 &node("node-a", 16384, "0.1.0"),
                 &node("node-b", 16384, "2.0.0"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             ),
             Err(Refusal::VersionsTooFarApart { .. })
         ));
@@ -1221,7 +1272,8 @@ mod tests {
                 &node("node-a", 16384, "1.0.0"),
                 &node("node-b", 16384, "2.0.0"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             )
             .is_ok()
         );
@@ -1233,7 +1285,8 @@ mod tests {
                 &node("node-a", 16384, "dev"),
                 &node("node-b", 16384, "?"),
                 &cached,
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             )
             .is_ok()
         );
@@ -1248,7 +1301,8 @@ mod tests {
                 &node("node-a", 16384, "0.1.0"),
                 &node("node-b", 16384, "0.1.0"),
                 &["node-b".to_string()],
-                MigrationMode::Live
+                MigrationMode::Live,
+                &Default::default()
             ),
             Err(Refusal::NotRunning { .. })
         ));
@@ -1269,9 +1323,14 @@ mod tests {
         let a = node("node-a", 16384, "1.0.0");
         let b = node("node-b", 16384, "1.0.0");
 
-        let Err(Refusal::HoldsDevices { devices }) =
-            may_migrate(&i, &a, &b, &cached, MigrationMode::Live)
-        else {
+        let Err(Refusal::HoldsDevices { devices }) = may_migrate(
+            &i,
+            &a,
+            &b,
+            &cached,
+            MigrationMode::Live,
+            &Default::default(),
+        ) else {
             panic!("a guest holding a PCI device was cleared for live migration");
         };
         assert_eq!(devices, "0000:41:00.0");
@@ -1283,14 +1342,29 @@ mod tests {
 
         // Post-copy is no better: it still has to carry device state.
         assert!(matches!(
-            may_migrate(&i, &a, &b, &cached, MigrationMode::PostCopy),
+            may_migrate(
+                &i,
+                &a,
+                &b,
+                &cached,
+                MigrationMode::PostCopy,
+                &Default::default()
+            ),
             Err(Refusal::HoldsDevices { .. })
         ));
 
         // Reboot stops the guest, so there is no device state to carry and the
         // guest picks up the destination's hardware when it starts again.
         assert!(
-            may_migrate(&i, &a, &b, &cached, MigrationMode::Reboot).is_ok(),
+            may_migrate(
+                &i,
+                &a,
+                &b,
+                &cached,
+                MigrationMode::Reboot,
+                &Default::default()
+            )
+            .is_ok(),
             "a reboot migration was refused for a guest holding a device"
         );
     }
@@ -1320,7 +1394,14 @@ mod tests {
                 "node-c".to_string(),
             ]
         };
-        let (going, stuck) = evacuate(&from, &[&one, &two], &[&tight, &roomy], &cached, &[]);
+        let (going, stuck) = evacuate(
+            &from,
+            &[&one, &two],
+            &[&tight, &roomy],
+            &cached,
+            &[],
+            &|_| Default::default(),
+        );
 
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going.len(), 2);
@@ -1328,6 +1409,84 @@ mod tests {
             going.iter().all(|h| h.to_node == "node-c"),
             "guests went to the tighter node: {going:?}"
         );
+    }
+
+    /// This guest on p1's `10.0.0.0/24`, and p2's subnet on the same range
+    /// already on `node`.
+    fn overlapping_on(node: &str) -> crate::reconcile::Footprint {
+        let range = |subnet: &str| crate::reconcile::Range {
+            subnet: subnet.into(),
+            cidr: crate::network::Cidr::parse("10.0.0.0/24").unwrap(),
+        };
+        crate::reconcile::Footprint {
+            wants: vec![range("projects/p1/subnets/s")],
+            held: vec![(node.into(), range("projects/p2/subnets/s"))],
+        }
+    }
+
+    fn first_hop(id: &str, mem: u64) -> Node {
+        let mut n = node(id, mem, "1.0.0");
+        n.status.datapath = crate::reconcile::LOCAL_NETWORK_DATAPATH.into();
+        n
+    }
+
+    /// A move is a placement too: the agent there would keep the segment it
+    /// has and give this guest none, so the move is refused before it starts.
+    #[test]
+    fn a_guest_is_not_moved_onto_another_projects_overlapping_range() {
+        let i = instance(InstanceState::Running, Some("node-a"));
+        let (a, b) = (first_hop("node-a", 16384), first_hop("node-b", 65536));
+        let cached = ["node-a".to_string(), "node-b".to_string()];
+        assert_eq!(
+            may_migrate(
+                &i,
+                &a,
+                &b,
+                &cached,
+                MigrationMode::Live,
+                &overlapping_on("node-b")
+            ),
+            Err(Refusal::SubnetOverlapsOnNode {
+                node: "node-b".into(),
+                subnet: "projects/p1/subnets/s".into(),
+                range: "10.0.0.0/24".into(),
+            })
+        );
+        // Not on a fabric, where reusing a range is ordinary.
+        let fabric = node("node-b", 65536, "1.0.0");
+        assert_eq!(
+            may_migrate(
+                &i,
+                &a,
+                &fabric,
+                &cached,
+                MigrationMode::Live,
+                &overlapping_on("node-b")
+            ),
+            Ok(())
+        );
+    }
+
+    /// And an evacuation chooses past it, however much emptier it is.
+    #[test]
+    fn an_evacuation_does_not_send_a_guest_onto_an_overlapping_range() {
+        let from = first_hop("node-a", 16384);
+        let roomy = first_hop("node-c", 65536);
+        let tight = first_hop("node-b", 16384);
+        let i = instance(InstanceState::Running, Some("node-a"));
+        let cached = |_: &str| {
+            vec![
+                "node-a".to_string(),
+                "node-b".to_string(),
+                "node-c".to_string(),
+            ]
+        };
+        let (going, stuck) = evacuate(&from, &[&i], &[&roomy, &tight], &cached, &[], &|_| {
+            overlapping_on("node-c")
+        });
+        assert!(stuck.is_empty(), "{stuck:?}");
+        assert_eq!(going.len(), 1);
+        assert_eq!(going[0].to_node, "node-b");
     }
 
     /// A guest already moving is not offered again.
@@ -1339,14 +1498,21 @@ mod tests {
         let name = i.meta.name.to_string();
         let cached = |_: &str| vec!["node-a".to_string(), "node-b".to_string()];
 
-        let (going, _) = evacuate(&from, &[&i], &[&to], &cached, std::slice::from_ref(&name));
+        let (going, _) = evacuate(
+            &from,
+            &[&i],
+            &[&to],
+            &cached,
+            std::slice::from_ref(&name),
+            &|_| Default::default(),
+        );
         assert!(
             going.is_empty(),
             "a guest with a migration in flight was sent again: {going:?}"
         );
 
         // Without that, it is offered.
-        let (going, _) = evacuate(&from, &[&i], &[&to], &cached, &[]);
+        let (going, _) = evacuate(&from, &[&i], &[&to], &cached, &[], &|_| Default::default());
         assert_eq!(going.len(), 1);
     }
 
@@ -1367,7 +1533,9 @@ mod tests {
         bound.status.devices = vec!["0000:41:00.0".into()];
 
         let cached = |_: &str| vec!["node-a".to_string(), "node-b".to_string()];
-        let (going, stuck) = evacuate(&from, &[&movable, &bound], &[&to], &cached, &[]);
+        let (going, stuck) = evacuate(&from, &[&movable, &bound], &[&to], &cached, &[], &|_| {
+            Default::default()
+        });
 
         assert_eq!(going.len(), 1, "{going:?}");
         assert_eq!(going[0].instance, "projects/p1/instances/i1");
@@ -1394,7 +1562,14 @@ mod tests {
         let i = instance(InstanceState::Running, Some("node-a"));
         // Only the source has it.
         let cached = |_: &str| vec!["node-a".to_string()];
-        let (going, stuck) = evacuate(&from, &[&i], &[&draining, &without_image], &cached, &[]);
+        let (going, stuck) = evacuate(
+            &from,
+            &[&i],
+            &[&draining, &without_image],
+            &cached,
+            &[],
+            &|_| Default::default(),
+        );
 
         assert!(going.is_empty());
         assert_eq!(stuck.len(), 1);
@@ -1736,7 +1911,14 @@ mod tests {
         b.status.shared_state = false;
 
         assert_eq!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Ok(()),
             "a guest whose root disk is in a pool was told it lives on a filesystem"
         );
@@ -1745,7 +1927,14 @@ mod tests {
         // exemption is the boot volume and not something that went slack.
         let plain = instance(InstanceState::Running, Some("node-a"));
         assert!(matches!(
-            may_migrate(&plain, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &plain,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
     }
@@ -1768,8 +1957,15 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
 
-        let refusal = may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live)
-            .expect_err("a guest was cleared to leave its disk behind");
+        let refusal = may_migrate(
+            &guest,
+            &a,
+            &b,
+            &cached(),
+            MigrationMode::Live,
+            &Default::default(),
+        )
+        .expect_err("a guest was cleared to leave its disk behind");
         assert!(
             matches!(refusal, Refusal::RootDiskIsNotShared { .. }),
             "{refusal:?}"
@@ -1793,7 +1989,14 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
         assert!(matches!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
     }
@@ -1806,17 +2009,52 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
         a.status.local_migration_targets = vec!["node-b".into()];
-        assert!(may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot).is_ok());
         assert!(
-            may_migrate(&guest, &a, &b, &[], MigrationMode::Reboot).is_ok(),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &[],
+                MigrationMode::Reboot,
+                &Default::default()
+            )
+            .is_ok(),
             "the copied root disk includes the image; the destination needs no separate cache"
         );
         assert!(matches!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
         a.status.local_migration_targets = vec!["node-c".into()];
-        assert!(may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot).is_err());
+        assert!(
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1827,7 +2065,15 @@ mod tests {
         let from = node("node-a", 16384, "0.1.0");
         let to = node("node-b", 16384, "0.1.0");
         assert!(
-            may_migrate(&guest, &from, &to, &[], MigrationMode::Live).is_ok(),
+            may_migrate(
+                &guest,
+                &from,
+                &to,
+                &[],
+                MigrationMode::Live,
+                &Default::default()
+            )
+            .is_ok(),
             "a boot volume supplies the guest's image bytes on both hosts"
         );
     }
@@ -1847,7 +2093,14 @@ mod tests {
             b.status.shared_state = destination;
             assert!(
                 matches!(
-                    may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+                    may_migrate(
+                        &guest,
+                        &a,
+                        &b,
+                        &cached(),
+                        MigrationMode::Live,
+                        &Default::default()
+                    ),
                     Err(Refusal::RootDiskIsNotShared { .. })
                 ),
                 "source={source} destination={destination} was cleared"
@@ -1864,7 +2117,14 @@ mod tests {
         let b = node("node-b", 16384, "0.1.0");
         assert!(a.status.shared_state && b.status.shared_state);
         assert_eq!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Ok(())
         );
     }
@@ -1898,13 +2158,27 @@ mod tests {
 
         assert!(
             matches!(
-                may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+                may_migrate(
+                    &guest,
+                    &a,
+                    &b,
+                    &cached(),
+                    MigrationMode::Live,
+                    &Default::default()
+                ),
                 Err(Refusal::DestinationCpuIncompatible { .. })
             ),
             "a live move onto a different processor was allowed"
         );
         assert_eq!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Ok(()),
             "a cold move was refused for a reason that only applies to a live one"
         );
@@ -1919,12 +2193,26 @@ mod tests {
         let a = node("node-a", 16384, "0.1.0");
         let tiny = node("node-b", 256, "0.1.0");
         assert!(matches!(
-            may_migrate(&guest, &a, &tiny, &cached(), MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &tiny,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Err(Refusal::DestinationTooSmall { .. })
         ));
         let b = node("node-b", 16384, "0.1.0");
         assert!(matches!(
-            may_migrate(&guest, &a, &b, &[], MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &[],
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Err(Refusal::DestinationLacksImage { .. })
         ));
     }
@@ -1944,11 +2232,25 @@ mod tests {
         cpu.flags.remove("sse4_2");
         cpu.presented_flags.remove("sse4_2");
         assert!(matches!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::GuestCpuUnknown { .. })
         ));
         assert_eq!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Ok(())
         );
     }
@@ -1963,11 +2265,25 @@ mod tests {
         let a = node("node-a", 16384, "0.1.0");
         let b = node("node-b", 16384, "0.1.0");
         assert!(matches!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Live),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Live,
+                &Default::default()
+            ),
             Err(Refusal::HoldsDevices { .. })
         ));
         assert_eq!(
-            may_migrate(&guest, &a, &b, &cached(), MigrationMode::Reboot),
+            may_migrate(
+                &guest,
+                &a,
+                &b,
+                &cached(),
+                MigrationMode::Reboot,
+                &Default::default()
+            ),
             Ok(())
         );
     }

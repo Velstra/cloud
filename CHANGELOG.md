@@ -163,6 +163,21 @@ is. A tag makes that revision a real one instead of `dirty`.
   options. The node's anti-spoofing table now drops a DHCP request whose
   client MAC is not the MAC of the port behind the tap it arrived on, so the
   promised (tap, MAC) identity holds on a shared bridge too.
+- **Two projects on one range no longer share a first-hop node.** Nothing
+  keeps two projects from both choosing `10.0.0.0/24`, and on a fabric nothing
+  should. But on a node that is its guests' first hop each subnet is a bridge
+  holding its gateway and a route for its range, so the second project's
+  subnet claimed the same gateway and route as the first. Which guest a packet
+  reached was then up to the kernel, and the metadata service stopped answering
+  either guest on the shared address. The node agent now builds one segment
+  per range: the one already up keeps it. A port arriving on an overlapping
+  subnet gets no segment, reports `Ready=False` with reason
+  `AddressRangeInUse`, and is left out of DHCP and metadata. The scheduler,
+  `:explainPlacement`, migrations, `:explainMigration` and evacuations reject
+  such a node with `SubnetOverlapsOnNode`. Cells with a fabric are unaffected.
+  **Upgrade note:** a node that already carries two overlapping subnets keeps
+  both as they are; the ports of the later one report `AddressRangeInUse` and
+  the agent logs a warning. Move one of those guests to another node.
 
 ## [0.1.0] — 2026-09-10
 

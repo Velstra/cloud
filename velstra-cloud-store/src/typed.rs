@@ -109,6 +109,22 @@ where
         }
     }
 
+    /// Another collection of the same cell in the same store.
+    ///
+    /// For a reader that needs a second kind to answer a question about the
+    /// first — the scheduler reading ports beside instances — and that should
+    /// not be handed it from somewhere else: a second store wired in by hand
+    /// is one that a caller can forget, and a decision that silently reads an
+    /// empty collection is the hardest kind of wrong to notice. Read-only in
+    /// spirit, so it carries no admission.
+    pub fn sibling<S2, T2>(&self, kind: &'static str) -> TypedStore<S2, T2>
+    where
+        S2: Serialize + DeserializeOwned + PartialEq + Send + Sync,
+        T2: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
+    {
+        TypedStore::new(self.store.clone(), &self.cell, kind)
+    }
+
     /// Which collection this is — `instances`, `nodes`, … Exposed so a writer
     /// that routes a report through the API rather than the store can name the
     /// collection it is writing to without a second source of that string.

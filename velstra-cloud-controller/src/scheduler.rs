@@ -18,8 +18,14 @@ use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
     meta::{condition, set_condition},
-    reconcile::{needs_placement, place, scheduled_condition, unschedulable_condition},
-    resources::{Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
+    reconcile::{
+        Footprint, LOCAL_NETWORK_DATAPATH, needs_placement, place, scheduled_condition,
+        unschedulable_condition,
+    },
+    resources::{
+        Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, PortSpec, PortStatus,
+        SubnetSpec, SubnetStatus,
+    },
 };
 use velstra_cloud_store::{TypedStore, prefix_for};
 
@@ -42,6 +48,11 @@ pub(crate) fn window_view(
 pub struct Scheduler {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
+    /// Ports and subnets, from the store the instances are in, for the one
+    /// question that needs them: which ranges are already on a node that is
+    /// its guests' first hop. See [`Footprint`].
+    ports: TypedStore<PortSpec, PortStatus>,
+    subnets: TypedStore<SubnetSpec, SubnetStatus>,
     status: StatusWriter<InstanceSpec, InstanceStatus>,
     cell: String,
     /// Instances that could not be placed, so that a node coming back can wake
@@ -79,6 +90,8 @@ impl Scheduler {
         Self {
             classes: None,
             windows: None,
+            ports: instances.sibling("ports"),
+            subnets: instances.sibling("subnets"),
             instances,
             nodes,
             status,
@@ -160,6 +173,29 @@ impl Scheduler {
         }
     }
 
+    /// Which ranges this guest brings, and which each node already holds.
+    ///
+    /// Read only when some node is its guests' first hop: everywhere else the
+    /// answer cannot refuse anything, and a cell with a fabric pays nothing
+    /// for it. A read that fails fails the pass, which is retried — placing
+    /// blind would send a guest where its network will be refused.
+    async fn footprint(
+        &self,
+        instance: &Instance,
+        all: &[Instance],
+        nodes: &[Node],
+    ) -> Result<Footprint> {
+        if !nodes
+            .iter()
+            .any(|n| n.status.datapath == LOCAL_NETWORK_DATAPATH)
+        {
+            return Ok(Footprint::default());
+        }
+        let ports = self.ports.list().await?;
+        let subnets = self.subnets.list().await?;
+        Ok(Footprint::of(instance, all, &ports, &subnets))
+    }
+
     /// Which anti-affinity group already occupies which node.
     ///
     /// Derived from the instances themselves on every pass rather than cached:
@@ -226,6 +262,7 @@ impl Reconciler for Scheduler {
 
         let classes = self.device_classes().await;
         let closed = self.closed_nodes().await;
+        let footprint = self.footprint(instance, &all, &nodes).await?;
         match place(
             instance,
             &nodes,
@@ -234,6 +271,7 @@ impl Reconciler for Scheduler {
             &classes,
             &closed,
             velstra_cloud_model::meta::Timestamp::now(),
+            &footprint,
         ) {
             Err(why) => {
                 // The rejection chain goes on the object, because an operator
@@ -451,6 +489,115 @@ mod tests {
             revision,
             "reconciling a placed instance wrote something"
         );
+    }
+
+    /// Two projects that both chose `10.0.0.0/24`, on nodes that are their
+    /// guests' first hop: the second never lands beside the first, however
+    /// much emptier that node is.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_beside_another_projects_overlapping_range() {
+        let f = fixture();
+        f.node("a", 65536, true).await;
+        f.node("b", 8192, true).await;
+        for id in ["a", "b"] {
+            let mut n = f.nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();
+            n.status.datapath = LOCAL_NETWORK_DATAPATH.into();
+            f.nodes
+                .update(&n, &velstra_cloud_model::access::Writer::agent(id))
+                .await
+                .unwrap();
+        }
+        let who = velstra_cloud_model::access::Writer::controller("scheduler");
+        let ports: TypedStore<PortSpec, PortStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "ports");
+        let subnets: TypedStore<SubnetSpec, SubnetStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "subnets");
+        let at = |name: &str| {
+            Meta::new(
+                ResourceName::parse(name).unwrap(),
+                Placement::new("eu", "cell-1"),
+            )
+        };
+        for (project, port) in [("p1", "old"), ("p2", "new")] {
+            subnets
+                .create(
+                    &Resource::new(
+                        at(&format!("projects/{project}/subnets/s")),
+                        SubnetSpec {
+                            cidr: "10.0.0.0/24".into(),
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    ),
+                    &who,
+                )
+                .await
+                .unwrap();
+            ports
+                .create(
+                    &Resource::new(
+                        at(&format!("projects/{project}/ports/{port}")),
+                        PortSpec {
+                            subnet: format!("projects/{project}/subnets/s"),
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    ),
+                    &who,
+                )
+                .await
+                .unwrap();
+        }
+        let guest = |name: &str, port: &str, node: Option<&str>| {
+            Resource::new(
+                at(name),
+                InstanceSpec {
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    ports: vec![port.into()],
+                    node: node.map(String::from),
+                    ..Default::default()
+                },
+                InstanceStatus::default(),
+            )
+        };
+        f.instances
+            .create(
+                &guest(
+                    "projects/p1/instances/old",
+                    "projects/p1/ports/old",
+                    Some("a"),
+                ),
+                &who,
+            )
+            .await
+            .unwrap();
+        f.instances
+            .create(
+                &guest("projects/p2/instances/new", "projects/p2/ports/new", None),
+                &who,
+            )
+            .await
+            .unwrap();
+        let i = f
+            .instances
+            .get("projects/p2/instances/new")
+            .await
+            .unwrap()
+            .unwrap();
+
+        f.scheduler()
+            .reconcile(&i.meta.name.to_string(), Some(&i))
+            .await
+            .unwrap();
+
+        let placed = f
+            .instances
+            .get("projects/p2/instances/new")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(placed.spec.node.as_deref(), Some("b"));
     }
 
     #[tokio::test]

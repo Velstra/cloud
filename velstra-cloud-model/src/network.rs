@@ -105,6 +105,15 @@ impl Cidr {
         }
     }
 
+    /// Whether two ranges share any address.
+    ///
+    /// Two prefixes either nest or are disjoint, so one holding the other's
+    /// network address is the whole question. Two families never overlap,
+    /// which [`Cidr::contains`] already says.
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        self.contains(other.network()) || other.contains(self.network())
+    }
+
     /// How many addresses a guest could be given here, saturating at `u64::MAX`
     /// because an IPv6 subnet's size is not a number anybody needs exactly.
     pub fn usable(&self) -> u64 {
@@ -244,6 +253,19 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn ranges_overlap_when_one_holds_the_other() {
+        let c = |s: &str| Cidr::parse(s).unwrap();
+        assert!(c("10.0.0.0/24").overlaps(&c("10.0.0.0/24")));
+        // Nested either way round, and written with a host address.
+        assert!(c("10.0.0.0/16").overlaps(&c("10.0.5.0/24")));
+        assert!(c("10.0.5.7/24").overlaps(&c("10.0.0.0/16")));
+        assert!(!c("10.0.0.0/24").overlaps(&c("10.0.1.0/24")));
+        assert!(c("2001:db8::/48").overlaps(&c("2001:db8:0:1::/64")));
+        // The same bits in two families are two different addresses.
+        assert!(!c("0.0.0.0/0").overlaps(&c("::/0")));
     }
 
     #[test]
