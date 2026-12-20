@@ -66,14 +66,14 @@ export function AskProvider({ children }: { children: ReactNode }) {
                 A body that is markup — the list of what is about to go —
                 stands beside it, or the browser splits the paragraph and the
                 list ends up outside the dialog's own layout. */}
-            {typeof q?.body === "string" && <DialogDescription className="text-xs">{q.body}</DialogDescription>}
+            {typeof q?.body === "string" && <DialogDescription>{q.body}</DialogDescription>}
           </DialogHeader>
           {q?.body && typeof q.body !== "string" && (
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>{q.body}</div>
+            <div className="text-[13px] text-[var(--text-secondary)]">{q.body}</div>
           )}
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => settle(false)}>Cancel</Button>
-            <Button size="sm" variant={q?.tone === "danger" ? "destructive" : "default"}
+            <Button size="sm" variant={q?.tone === "danger" ? "danger" : "default"}
               autoFocus onClick={() => settle(true)}>
               {q?.confirmLabel ?? "Yes"}
             </Button>
@@ -94,11 +94,11 @@ export function Named({ ids }: { ids: string[] }) {
   const shown = ids.slice(0, 5);
   return (
     <div className="mt-1">
-      <ul className="grid gap-0.5 font-mono text-xs" style={{ color: "var(--text-body)" }}>
+      <ul className="grid gap-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--sheet-subtle)] px-3 py-2 font-mono text-[12.5px] text-[var(--text-primary)]">
         {shown.map((id) => <li key={id}>{id}</li>)}
       </ul>
       {ids.length > shown.length && (
-        <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>
+        <p className="mt-1.5 text-xs text-[var(--text-muted)]">
           and {ids.length - shown.length} more
         </p>
       )}
