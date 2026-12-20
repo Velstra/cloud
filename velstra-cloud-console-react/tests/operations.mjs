@@ -244,21 +244,21 @@ try {
   assert.match(await b.evaluate('decodeURIComponent(location.hash)'), /p1\/browser-network/, 'all-project creation retains project');
   await wait(b, `[...document.querySelectorAll("button")].some(x=>x.innerText==="Edit")`);
   refuseDetail = true;
-  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>x.innerText==='Refresh').at(-1).click()`);
+  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>(x.innerText==='Refresh'||x.getAttribute('aria-label')==='Refresh')&&x.offsetParent).at(-1).click()`);
   await wait(b, 'document.body.innerText.includes("Displaying the last known state")');
   refuseDetail = false;
-  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>x.innerText==='Refresh').at(-1).click()`);
+  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>(x.innerText==='Refresh'||x.getAttribute('aria-label')==='Refresh')&&x.offsetParent).at(-1).click()`);
   await wait(b, '!document.body.innerText.includes("Displaying the last known state")');
   for (const [status, message] of [[502, 'temporarily unavailable'], [504, 'did not respond in time'], [200, 'invalid response']]) {
     htmlDetailStatus = status;
-    await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>x.innerText==='Refresh').at(-1).click()`);
+    await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>(x.innerText==='Refresh'||x.getAttribute('aria-label')==='Refresh')&&x.offsetParent).at(-1).click()`);
     await wait(b, `document.body.innerText.includes(${JSON.stringify(message)})`);
     const errorText = await b.evaluate('document.body.innerText');
     assert.ok(errorText.includes('Displaying the last known state'), 'retain the resource when its refresh fails');
     assert.ok(!errorText.includes('private-upstream.example') && !errorText.includes('<!DOCTYPE'), 'proxy HTML must not appear in the UI');
   }
   htmlDetailStatus = 0;
-  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>x.innerText==='Refresh').at(-1).click()`);
+  await b.evaluate(`[...document.querySelectorAll('button')].filter(x=>(x.innerText==='Refresh'||x.getAttribute('aria-label')==='Refresh')&&x.offsetParent).at(-1).click()`);
   await wait(b, '!document.body.innerText.includes("Displaying the last known state")');
   await click(b, 'Edit'); await wait(b, '!!document.querySelector("form")');
   const reported = await fetch(`http://127.0.0.1:${fakePort}/__test/converge?name=projects/p1/networks/browser-network`, {method:'POST'});

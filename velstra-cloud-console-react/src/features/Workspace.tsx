@@ -3,6 +3,7 @@
 // on screen with the open row selected, so moving through the rows is one
 // click each, not back-and-forth.
 
+import { useState } from "react";
 import { Info, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -31,22 +32,23 @@ export function Workspace({ coll, route, onChanged, minted, setMinted }: {
   coll: Collection; route: BoardRoute; onChanged: () => void; minted: MintedHold | null; setMinted: (m: MintedHold | null) => void;
 }) {
   const open = !!(route.id || route.mode === "new");
+  const [refreshed, setRefreshed] = useState(0);
   return (
     <ResizablePanelGroup orientation="horizontal" className="resource-workspace h-full" data-detail={open}>
       <ResizablePanel defaultSize={open ? "40%" : "100%"} minSize="28%">
         <div className="flex h-full min-w-0 flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
           <PageHead coll={coll} />
-          <div className="min-h-0 flex-1"><Board coll={coll} selectedId={route.id} narrow={open} /></div>
+          <div className="min-h-0 flex-1"><Board coll={coll} selectedId={route.id} narrow={open} onRefreshed={() => setRefreshed((n) => n + 1)} /></div>
         </div>
       </ResizablePanel>
       {open && (
         <>
-          <ResizableHandle withHandle />
+          <ResizableHandle withHandle aria-label="Resize the list and the detail" />
           <ResizablePanel defaultSize="60%" minSize="40%">
-            <div className="h-full border-l border-[var(--border-subtle)]">
+            <div className="h-full">
               {route.mode === "new"
                 ? <NewPane coll={coll} onChanged={onChanged} minted={minted?.coll === coll.id ? minted : null} setMinted={setMinted} />
-                : <Detail key={route.id} coll={coll} id={route.id!} mode={route.mode === "edit" ? "edit" : undefined} onChanged={onChanged} />}
+                : <Detail key={route.id} coll={coll} id={route.id!} mode={route.mode === "edit" ? "edit" : undefined} onChanged={onChanged} refreshed={refreshed} />}
             </div>
           </ResizablePanel>
         </>

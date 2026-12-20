@@ -12,9 +12,11 @@ import {
   getCoreRowModel, getFilteredRowModel, getSortedRowModel, useReactTable,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, Columns3, Keyboard, RefreshCw, Search, Tag, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Columns3, Keyboard, RefreshCw, Search, SlidersHorizontal, Tag, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger,
@@ -42,8 +44,17 @@ const ROW_COMPACT = 38;
 const ROW_COMFORTABLE = 48;
 const SKELETON_ROWS = 6;
 const ANY = "any";
+/** Column sizes of the master list. They are minimums: the table spreads any
+ *  spare width over them, and together they fit the narrowest pane. */
+const LIST_NAME = 150;
+const LIST_STATUS = 116;
 
-export function Board({ coll, selectedId, narrow }: { coll: Collection; selectedId?: string; narrow?: boolean }) {
+export function Board({ coll, selectedId, narrow, onRefreshed }: {
+  coll: Collection; selectedId?: string; narrow?: boolean;
+  /** Called after Refresh re-read the list, so whatever is open beside the
+   *  board is re-read with it — one Refresh for the page. */
+  onRefreshed?: () => void;
+}) {
   const ask = useAsk();
   const project = useStore((s) => s.project);
   const who = useStore((s) => s.who);
@@ -64,9 +75,10 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
   const can = useCan();
   const [cursor, setCursor] = useState(0);
   useEffect(() => { setSelection({}); setCursor(0); }, [coll.id, project]);
-  // Beside an open detail the board is a list, not a table: the name, the
-  // verdict and one column that tells rows apart. Every column comes back the
-  // moment the detail closes, or on the switch for whoever wants it now.
+  // Beside an open detail, and on a phone, the board is a master list: the
+  // name (with its project under it) and the verdict, nothing clipped. Every
+  // column comes back the moment the detail closes, or from the board options
+  // for whoever wants them now.
   const [full, setFull] = useState(false);
   const [mobile, setMobile] = useState(() => matchMedia(PHONE).matches);
   useEffect(() => {
@@ -104,20 +116,20 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
       ),
     },
     {
-      id: "name", accessorFn: (r) => custom.name?.(r) ?? idOf(r), header: custom.nameLabel ?? (coll.singular === "project" ? "Project" : "Name"), size: mobile && asList ? 165 : 230,
+      id: "name", accessorFn: (r) => custom.name?.(r) ?? idOf(r), header: custom.nameLabel ?? (coll.singular === "project" ? "Project" : "Name"), size: asList ? LIST_NAME : 230,
       cell: ({ row }) => (
         <span className="flex min-w-0 flex-col leading-tight">
           <span className="truncate text-[13.5px] font-medium text-[var(--accent-text)]">{custom.name?.(row.original) ?? idOf(row.original)}</span>
-          {mobile && asList && project === ALL && coll.scope === "project" && <span className="truncate font-mono text-xs text-[var(--text-muted)]">{projectOf(nameOf(row.original))}</span>}
+          {asList && project === ALL && coll.scope === "project" && <span className="truncate font-mono text-xs text-[var(--text-muted)]">{projectOf(nameOf(row.original))}</span>}
         </span>
       ),
     },
-    ...(project === ALL && coll.scope === "project" && !(mobile && asList) ? [{
+    ...(project === ALL && coll.scope === "project" && !asList ? [{
       id: "project", accessorFn: (r: Resource) => projectOf(nameOf(r)) ?? "", header: "Project", size: 130,
       cell: (x: { getValue: () => unknown }) => <span className="font-mono text-[12.5px] text-[var(--text-secondary)]">{String(x.getValue() ?? "")}</span>,
     }] : []),
     ...(converges ? [{
-      id: "verdict", accessorFn: (r: Resource) => VERDICT_ORDER[verdict(r, coll).kind], header: "Status", size: mobile && asList ? 130 : 150,
+      id: "verdict", accessorFn: (r: Resource) => VERDICT_ORDER[verdict(r, coll).kind], header: "Status", size: asList ? LIST_STATUS : 150,
       cell: ({ row }: { row: { original: Resource } }) => <State of={row.original} coll={coll} />,
     }] : []),
     // Whether the system has caught up with the request — generation against
@@ -128,7 +140,7 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
     }] : []),
     // The one column that tells rows apart: the first that carries a word or
     // a name, not a yes/no or a count.
-    ...(asList ? mobile ? [] : [coll.columns.find((c) => c.cell === "text" || c.cell === "mono") ?? coll.columns[0]].filter(Boolean) : coll.columns).map<ColumnDef<Resource>>((c) => ({
+    ...(asList ? [] : coll.columns).map<ColumnDef<Resource>>((c) => ({
       id: c.path, accessorFn: (r) => at(r, c.path) as any, header: c.label, size: Math.max(c.width, 120),
       cell: ({ row }) => {
         const override = custom.cells?.[c.path];
@@ -143,7 +155,7 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
         );
       },
     })),
-  ], [coll, custom, asList, mobile, project, converges]);
+  ], [coll, custom, asList, project, converges]);
 
   const maySelect = (r: Resource) => {
     const here = projectOf(nameOf(r)) ?? project;
@@ -238,12 +250,28 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
   };
 
   const kinds = (Object.keys(counts) as Verdict[]).sort((a, b) => VERDICT_ORDER[a] - VERDICT_ORDER[b]);
+  const refresh = async () => { await loaded.refresh(); onRefreshed?.(); };
+  const labelFilter = (
+    <div className="relative">
+      <Tag className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
+      <Input aria-label="Filter by labels" placeholder="env=prod, tier=web" className={`h-7 pl-8 font-mono text-[12.5px] ${asList ? "w-full" : "w-[min(13rem,60vw)]"}`} value={labels}
+        onChange={(e) => setLabels(e.target.value)} />
+    </div>
+  );
+  const actionButtons = collectionActions(coll.id, !!who?.cellAdmin).filter(() => can("operate", coll)).map((a) => (
+    <Pressed key={a.id} size="sm" title={a.summary} variant="outline" className={asList ? "justify-start" : ""} onPress={async () => {
+      try {
+        const r = await call(a.id, a.method, a.path.replace("{project}", project), undefined, a.needsBody ? {} : undefined);
+        toast(a.label, { description: typeof r === "string" ? r : JSON.stringify(r).slice(0, 300) });
+      } catch (e) { toast.error((e as Error).message); }
+    }}>{a.label}</Pressed>
+  ));
 
   return (
     <section className="sheet flex h-full min-h-0 flex-col overflow-hidden" aria-label={`${coll.title} list`}>
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
+      <div className={`flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5 flex-wrap`}>
         {picked.length > 0 && (
-          <div className="arrive-up flex flex-wrap items-center gap-2 border-r border-[var(--border-subtle)] pr-2" role="group" aria-label="Selected rows">
+          <div className={`arrive-up flex flex-wrap items-center gap-2 ${asList ? "w-full" : "border-r border-[var(--border-subtle)] pr-2"}`} role="group" aria-label="Selected rows">
             <span className="rounded-[4px] bg-[var(--accent-soft)] px-2 py-1 text-[12.5px] font-medium tabular-nums text-[var(--accent-text)]">{picked.length} selected</span>
             {coll.id === "instances" && <>
               <Button size="sm" variant="outline" onClick={() => bulk("Start", { spec: { desiredState: "Running" } })}>Start</Button>
@@ -254,22 +282,18 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
             <Button size="sm" variant="ghost" onClick={() => setSelection({})}>Clear</Button>
           </div>
         )}
-        <div className="relative">
+        <div className={`relative ${asList ? "min-w-0 flex-1" : ""}`}>
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
-          <Input id="boardfilter" aria-label="Filter rows" placeholder="Filter rows" className="h-7 w-[min(15rem,60vw)] pr-12 pl-8"
+          <Input id="boardfilter" aria-label="Filter rows" placeholder="Filter rows" className={`h-7 pr-12 pl-8 ${asList ? "w-full" : "w-[min(15rem,60vw)]"}`}
             value={globalFilter} onChange={(e) => setGlobalFilter(e.target.value)} />
           {globalFilter
             ? <button aria-label="Clear row filter" className="absolute top-1/2 right-1 grid size-6 -translate-y-1/2 place-items-center rounded-[3px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" onClick={() => { setGlobalFilter(""); document.getElementById("boardfilter")?.focus(); }}><X className="size-3.5" /></button>
             : <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded-[3px] border border-[var(--border)] px-1 text-[10.5px] leading-4 text-[var(--text-muted)]" aria-hidden="true">/</kbd>}
         </div>
-        <div className="relative">
-          <Tag className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
-          <Input aria-label="Filter by labels" placeholder="env=prod, tier=web" className="h-7 w-[min(13rem,60vw)] pl-8 font-mono text-[12.5px]" value={labels}
-            onChange={(e) => setLabels(e.target.value)} />
-        </div>
+        {!asList && labelFilter}
         {converges && kinds.length > 0 && (
           <Select value={kind ?? ANY} onValueChange={(v) => setKind(!v || v === ANY ? null : v as Verdict)}>
-            <SelectTrigger size="sm" aria-label="Filter by status" className="min-w-36"><SelectValue>{(v: string) => v === ANY || !v ? "All statuses" : VERDICT_WORD[v as Verdict]}</SelectValue></SelectTrigger>
+            <SelectTrigger size="sm" aria-label="Filter by status" className={asList ? "w-[8.5rem] shrink-0" : "min-w-36"}><SelectValue>{(v: string) => v === ANY || !v ? "All statuses" : VERDICT_WORD[v as Verdict]}</SelectValue></SelectTrigger>
             <SelectContent>
               <SelectItem value={ANY}>All statuses <span className="ml-auto pl-3 tabular-nums text-[var(--text-muted)]">{loaded.rows.length}</span></SelectItem>
               {kinds.map((k) => (
@@ -281,32 +305,44 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
             </SelectContent>
           </Select>
         )}
-        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5 max-sm:ml-0 max-sm:w-full max-sm:justify-start">
-          {collectionActions(coll.id, !!who?.cellAdmin).filter(() => can("operate", coll)).map((a) => (
-            <Pressed key={a.id} size="sm" title={a.summary} variant="outline" onPress={async () => {
-              try {
-                const r = await call(a.id, a.method, a.path.replace("{project}", project), undefined, a.needsBody ? {} : undefined);
-                toast(a.label, { description: typeof r === "string" ? r : JSON.stringify(r).slice(0, 300) });
-              } catch (e) { toast.error((e as Error).message); }
-            }}>{a.label}</Pressed>
-          ))}
-          {(narrow || mobile) && (
-            <Button size="sm" variant="ghost" aria-pressed={full} onClick={() => setFull((f) => !f)} title={full ? "Back to the list" : "Every column, scrolling sideways"}>
-              {full ? "As a list" : "All columns"}
-            </Button>
-          )}
-          <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="sm" variant="ghost" />}><Columns3 /> Columns</DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {table.getAllLeafColumns().filter((c) => c.getCanHide()).map((c) => (
-                <DropdownMenuCheckboxItem key={c.id} checked={c.getIsVisible()} onCheckedChange={(v) => c.toggleVisibility(!!v)}>
-                  {String(c.columnDef.header)}
-                </DropdownMenuCheckboxItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <Pressed size="sm" variant="outline" onPress={loaded.refresh}><RefreshCw className={loaded.busy ? "animate-spin" : ""} />Refresh</Pressed>
-        </div>
+        {asList ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <Pressed size="icon-sm" variant="ghost" aria-label="Refresh" title="Refresh" busyLabel="Refreshing…" onPress={refresh}><RefreshCw className={loaded.busy ? "animate-spin" : ""} /></Pressed>
+            <Popover>
+              <PopoverTrigger render={<Button size="icon-sm" variant="ghost" className="relative" aria-label={labels ? "Board options, a label filter is on" : "Board options"} title="Board options" />}>
+                <SlidersHorizontal />{labels && <span aria-hidden="true" className="absolute top-1 right-1 size-1.5 rounded-full bg-[var(--accent)]" />}
+              </PopoverTrigger>
+              <PopoverContent align="end" className="grid w-72 gap-3 p-3">
+                <div className="grid gap-1.5"><span className="text-xs font-medium text-[var(--text-secondary)]" aria-hidden="true">Filter by labels</span>{labelFilter}</div>
+                {actionButtons.length > 0 && <div className="grid gap-1.5">{actionButtons}</div>}
+                {(narrow || mobile) && (
+                  <label className="flex items-center justify-between gap-3 text-[13px] text-[var(--text-primary)]">
+                    Show every column
+                    <Switch checked={full} onCheckedChange={(v) => setFull(!!v)} aria-label="Show every column" />
+                  </label>
+                )}
+              </PopoverContent>
+            </Popover>
+          </div>
+        ) : (
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+            {actionButtons}
+            {(narrow || mobile) && (
+              <Button size="sm" variant="ghost" aria-pressed={full} onClick={() => setFull(false)} title="Back to the list">As a list</Button>
+            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button size="sm" variant="ghost" />}><Columns3 /> Columns</DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {table.getAllLeafColumns().filter((c) => c.getCanHide()).map((c) => (
+                  <DropdownMenuCheckboxItem key={c.id} checked={c.getIsVisible()} onCheckedChange={(v) => c.toggleVisibility(!!v)}>
+                    {String(c.columnDef.header)}
+                  </DropdownMenuCheckboxItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Pressed size="sm" variant="outline" busyLabel="Refreshing…" onPress={refresh}><RefreshCw className={loaded.busy ? "animate-spin" : ""} />Refresh</Pressed>
+          </div>
+        )}
       </div>
 
       {loaded.error && <p className="banner m-3 mb-0" data-tone="failing" role="alert">{loaded.error}</p>}

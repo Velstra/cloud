@@ -16,25 +16,30 @@ export function Explain({ answer }: { answer: unknown }) {
     const placed = a.placed as string | null;
     const rejected = a.rejected as Rejected[];
     return (
-      <div className="grid gap-2">
-        <p className="text-sm" style={{ color: placed ? "var(--settled)" : "var(--failing)" }}>
-          {placed ? `Placed on ${placed}.` : `Not placed. ${rejected.length} ${rejected.length === 1 ? "machine" : "machines"} said no:`}
+      <div className="arrive-up grid gap-3">
+        <p className="banner text-[13px]" data-tone={placed ? "settled" : "failing"}>
+          <span><strong className="font-semibold">{placed ? `Placed on ${placed}.` : "Not placed."}</strong>
+            {rejected.length > 0 && ` ${rejected.length} ${rejected.length === 1 ? "machine" : "machines"} refused it${placed ? " first" : ""}:`}</span>
         </p>
         {rejected.length > 0 && (
-          <table className="w-full text-xs" style={{ tableLayout: "auto" }}>
-            <thead><tr style={{ color: "var(--text-faint)" }}>
-              <th className="pb-1 text-left font-medium">Machine</th><th className="pb-1 text-left font-medium">Refused because</th><th className="pb-1 text-left font-medium">Detail</th>
-            </tr></thead>
-            <tbody>
-              {rejected.map((x) => (
-                <tr key={x.node} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                  <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(x.node)}`} style={{ color: "var(--accent-text)" }}>{x.node}</a></td>
-                  <td className="py-1.5" style={{ color: "var(--failing)" }}>{humanise(x.why)}</td>
-                  <td className="py-1.5" style={{ color: "var(--text-muted)" }}>{x.detail ?? ""}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="overflow-x-auto rounded-[4px] border border-[var(--border-subtle)]">
+            <table className="w-full text-[13px]">
+              <thead className="bg-[var(--sheet-subtle)] text-left text-xs text-[var(--text-muted)]">
+                <tr><th scope="col" className="px-3 py-2 font-medium">Host</th><th scope="col" className="px-3 py-2 font-medium">Verdict</th><th scope="col" className="px-3 py-2 font-medium">Reason</th></tr>
+              </thead>
+              <tbody>
+                {rejected.map((x) => (
+                  <tr key={x.node} className="border-t border-[var(--border-subtle)] align-top">
+                    <td className="px-3 py-2.5 font-mono text-[12.5px] whitespace-nowrap"><a className="link" href={`#/c/nodes/${encodeURIComponent(x.node)}`}>{x.node}</a></td>
+                    <td className="px-3 py-2.5 whitespace-nowrap text-[var(--text-primary)]">
+                      <span className="inline-flex items-center gap-2"><span className="size-[7px] shrink-0 rounded-full bg-[var(--err-dot)]" aria-hidden="true" />{humanise(x.why)}</span>
+                    </td>
+                    <td className="px-3 py-2.5 text-[var(--text-secondary)]">{x.detail ?? ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     );

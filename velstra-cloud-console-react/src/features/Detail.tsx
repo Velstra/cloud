@@ -4,7 +4,7 @@
 // pane you can keep open while you move through the rows.
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, MapPinned, Pencil, RefreshCw, Trash2, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -12,7 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "sonner";
 import { call } from "@/api/transport";
 import { collectionChanged, fetchOne } from "@/hooks/useCollection";
-import { ago, cellText, disagreements, idOf, nameOf, type Resource } from "@/lib/model";
+import { ago, cellText, disagreements, idOf, nameOf, verdict, type Resource } from "@/lib/model";
 import { at, pathOf, projectOf, type Collection } from "@/lib/schema";
 import { entry, objectActions, type Action } from "@/registry";
 import { remember, useStore } from "@/app/store";
@@ -30,11 +30,18 @@ import { useAsk } from "@/features/Ask";
 const Relations = lazy(() => import("./Relations").then((m) => ({ default: m.Relations })));
 
 const SUMMARY_COLUMNS = 4;
+/** The more menu's first entry that is not Delete, or the menu itself. */
+const firstEdit = () => document.querySelector<HTMLElement>('[data-more-menu] button:not([data-tone="danger"])')
+  ?? document.querySelector<HTMLElement>("[data-more-menu]");
+/** "placement" → "Placement": an answer's heading starts with a capital. */
+const humaniseHead = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const MIN_RECHECK_S = 3;
 const DEFAULT_RECHECK_S = 5;
 
-export function Detail({ coll, id, mode, onChanged }: {
+export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
   coll: Collection; id: string; mode?: "edit"; onChanged: () => void;
+  /** Bumped by the board's Refresh: one Refresh re-reads the page. */
+  refreshed?: number;
 }) {
   const ask = useAsk();
   const project = useStore((s) => s.project);
@@ -43,6 +50,8 @@ export function Detail({ coll, id, mode, onChanged }: {
   const [r, setR] = useState<Resource | null>(null);
   const [err, setErr] = useState("");
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [tab, setTab] = useState("overview");
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const generation = useRef(0);
   const request = useRef(0);
@@ -63,6 +72,12 @@ export function Detail({ coll, id, mode, onChanged }: {
     const timer = setInterval(() => { if (!document.hidden) void load(); }, Math.max(MIN_RECHECK_S, coll.recheck || DEFAULT_RECHECK_S) * 1000);
     return () => { generation.current++; clearInterval(timer); };
   }, [coll.id, id, project, load]);
+  const seenRefresh = useRef(refreshed);
+  useEffect(() => {
+    if (refreshed === seenRefresh.current) return;
+    seenRefresh.current = refreshed;
+    void load();
+  }, [refreshed, load]);
 
   const close = () => go({ view: "board", coll: coll.id });
   const toDetail = () => go({ view: "board", coll: coll.id, id });
@@ -83,6 +98,10 @@ export function Detail({ coll, id, mode, onChanged }: {
   const allActions = objectActions(coll.id, !!who?.cellAdmin);
   const diagnostics = allActions.filter((a) => /explain/i.test(a.id));
   const actions = allActions.filter((a) => !/explain/i.test(a.id));
+  // What the verdict asks for first. A refused object's question is "why,
+  // and where could it go" — the placement answer, one click from the head.
+  const placement = diagnostics.find((a) => /:explainPlacement$/.test(a.path));
+  const refused = coll.condition !== "" && verdict(r, coll).kind === "failing";
   const custom = entry(coll.id);
   const here = projectOf(nameOf(r)) ?? project;
   const mayOperate = can("operate", coll, here); const mayWrite = can("write", coll, here);
@@ -109,6 +128,11 @@ export function Detail({ coll, id, mode, onChanged }: {
     );
   }
 
+  const inspectPlacement = async () => {
+    if (!placement) return;
+    setTab("diagnostics");
+    await run(placement);
+  };
   const run = async (a: Action) => {
     if (a.destructive && !(await ask({ title: `${a.label} ${idOf(r)}?`, confirmLabel: a.label, tone: "danger" }))) return;
     try {
@@ -133,27 +157,46 @@ export function Detail({ coll, id, mode, onChanged }: {
   return (
     <Pane coll={coll} title={custom.name?.(r) ?? idOf(r)} sub={nameOf(r)} onClose={close}
       status={converges ? <State of={r} coll={coll} /> : undefined}
+      onRefresh={load}
       actions={<>
-        <Pressed size="sm" variant="ghost" onPress={load}><RefreshCw />Refresh</Pressed>
+        {refused && placement && (
+          <Pressed size="sm" title={placement.summary} busyLabel="Asking the cell…" onPress={inspectPlacement}><MapPinned /> Inspect placement</Pressed>
+        )}
         {mayOperate && custom.quick?.(r, coll, load)}
-        {editable && <Button size="sm" variant="outline" onClick={edit}><Pencil /> Edit</Button>}
-        {mayOperate && actions.length > 0 && (
-          <Popover>
-            <PopoverTrigger render={<Button size="sm" variant="outline" />}>More actions<ChevronDown className="size-3.5" /></PopoverTrigger>
-            <PopoverContent align="end" className="w-64 gap-1 p-1.5">
-              {actions.map((a) => (
-                <Pressed key={a.id} size="sm" variant={a.destructive ? "destructive" : "ghost"} title={a.summary}
-                  className="w-full justify-start border-transparent" onPress={() => run(a)}>{a.label}</Pressed>
-              ))}
+        {editable && <Button size="sm" variant={refused && !placement ? "default" : "outline"} onClick={edit}><Pencil /> Edit</Button>}
+        {((mayOperate && (actions.length > 0 || custom.more)) || (coll.deletable && mayWrite)) && (
+          <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+            <PopoverTrigger render={<Button size="sm" variant="outline" aria-label="More actions" />}>More<ChevronDown className="size-3.5 transition-transform duration-[var(--dur-fast)] ease-[var(--ease-settle)] in-data-[popup-open]:rotate-180" aria-hidden="true" /></PopoverTrigger>
+            {/* Focus lands on the first edit, never on Delete; while the
+                menu's own parts are still arriving, on the menu itself. */}
+            <PopoverContent align="end" className="action-list w-72 gap-0 p-1" data-more-menu=""
+              initialFocus={firstEdit}>
+              {mayOperate && custom.more && <div role="group" aria-label="Edits" className="grid">{custom.more(r, coll, load)}</div>}
+              {mayOperate && actions.length > 0 && (
+                <div role="group" aria-label="Operations" className="grid">
+                  {actions.map((a) => (
+                    <Pressed key={a.id} size="sm" variant="ghost" title={a.summary} onPress={() => run(a)}><Zap /> {a.label}</Pressed>
+                  ))}
+                </div>
+              )}
+              {coll.deletable && mayWrite && (
+                <div role="group" aria-label="Delete" className="grid">
+                  <Pressed size="sm" variant="ghost" data-tone="danger" onPress={async () => { setMoreOpen(false); await remove(); }}><Trash2 /> Delete {coll.singular}</Pressed>
+                </div>
+              )}
             </PopoverContent>
           </Popover>
         )}
-        {coll.deletable && mayWrite && <Pressed size="sm" variant="destructive" onPress={remove}><Trash2 /> Delete</Pressed>}
       </>}
       summary={<Summary r={r} coll={coll} />}>
-      {err && <p role="alert" className="banner" data-tone="failing">Update failed. Displaying the last known state. {err}</p>}
+      {err && (
+        <div role="alert" className="banner" data-tone="failing">
+          <span className="min-w-0 flex-1">Update failed. Displaying the last known state. {err}</span>
+          <Pressed size="sm" variant="outline" onPress={load}><RefreshCw /> Retry</Pressed>
+        </div>
+      )}
 
-      <Tabs defaultValue="overview" className="gap-4">
+      <Tabs value={tab} onValueChange={(v) => setTab(String(v))} className="gap-4">
         <TabsList variant="line" className="w-full">
           <TabsTrigger value="overview">Overview{differing > 0 && <span className="count-pip" data-tone="drifting">{differing}</span>}</TabsTrigger>
           {diagnostics.length > 0 && <TabsTrigger value="diagnostics">Diagnostics</TabsTrigger>}
@@ -186,7 +229,7 @@ export function Detail({ coll, id, mode, onChanged }: {
               ))}</div>
             </Section>
             {Object.entries(answers).filter(([k]) => diagnostics.some((a) => a.id === k)).map(([k, a]) => (
-              <Section key={k} label={diagnostics.find((d) => d.id === k)!.label.replace(/^Explain /, "")}><Explain answer={a} /></Section>
+              <Section key={k} label={humaniseHead(diagnostics.find((d) => d.id === k)!.label.replace(/^Explain /, ""))}><Explain answer={a} /></Section>
             ))}
           </TabsContent>
         )}

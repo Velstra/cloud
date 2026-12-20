@@ -13,8 +13,9 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
-import { Copy } from "lucide-react";
+import { Copy, FileDown, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { call, token } from "@/api/transport";
 import { idOf, type Resource } from "@/lib/model";
 import type { Collection } from "@/lib/schema";
@@ -146,8 +147,31 @@ function MediumButton({
         }
       }}
     >
-      {label}
+      <FileDown className="size-3.5" /> {label}
     </Pressed>
+  );
+}
+
+/** The node's join token as files for a medium: the installer's join file and
+ *  a #cloud-config. */
+export function JoinMediaButtons({ node }: { node: string }) {
+  return (
+    <>
+      <MediumButton
+        node={node}
+        verb="joinFile"
+        filename={`${node}.join`}
+        label="Join file"
+        title="The token as the file the installer looks for. Put it at velstra/join on any medium you plug into the machine and it offers it by name — no typing."
+      />
+      <MediumButton
+        node={node}
+        verb="cloudInit"
+        filename={`${node}-cloud-init.yaml`}
+        label="cloud-init"
+        title="The same token as a #cloud-config, for a machine that boots Debian or Ubuntu: it writes the join file, runs the installer against it, and shreds it."
+      />
+    </>
   );
 }
 
@@ -164,26 +188,24 @@ export function JoinTokenButton({ r, c }: { r: Resource; c: Collection }) {
             if (hasMinted(a)) { setMinted(a); toast("Minted — copy it now."); }
             else toast.error("The cell answered without a token.");
           } catch (e) { toast.error((e as Error).message); }
-        }}>Join token</Pressed>
-      {c.id === "nodes" && (
-        <>
-          <MediumButton
-            node={idOf(r)}
-            verb="joinFile"
-            filename={`${idOf(r)}.join`}
-            label="Join file"
-            title="The token as the file the installer looks for. Put it at velstra/join on any medium you plug into the machine and it offers it by name — no typing."
-          />
-          <MediumButton
-            node={idOf(r)}
-            verb="cloudInit"
-            filename={`${idOf(r)}-cloud-init.yaml`}
-            label="cloud-init"
-            title="The same token as a #cloud-config, for a machine that boots Debian or Ubuntu: it writes the join file, runs the installer against it, and shreds it."
-          />
-        </>
-      )}
-      {minted && <div className="basis-full"><MintedBox minted={minted} what={`the ${noun}`} resource={r} /></div>}
+        }}><KeyRound className="size-3.5" /> Join token</Pressed>
+      {/* A dialog, not a box under the button: the token is shown once, and
+          the button may sit in a menu that closes, or in a head that has no
+          room for it. The dialog stays until it is dismissed on purpose. */}
+      {/* Only the acknowledgement closes it: no Escape, no outside press, no
+          close button — the UX contract keeps a once-shown credential until
+          somebody says they have it. */}
+      <Dialog open={!!minted} onOpenChange={() => { /* closed by the acknowledgement only */ }} disablePointerDismissal>
+        <DialogContent className="sm:max-w-xl" showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Join token for {idOf(r)}</DialogTitle>
+          </DialogHeader>
+          {minted && <MintedBox minted={minted} what={`the ${noun}`} resource={r} />}
+          <DialogFooter>
+            <Button size="sm" onClick={() => setMinted(null)}>I have copied it</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

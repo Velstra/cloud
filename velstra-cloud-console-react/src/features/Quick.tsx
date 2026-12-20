@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { ArrowRightLeft, Copy, Play, Power, RotateCw } from "lucide-react";
+import { Archive, ArrowRightLeft, ChevronRight, CircleCheck, CircleSlash, Copy, Globe, HardDrive, LogOut, Play, Plug, Power, RotateCw, Unplug, ChevronDown as ChevronDownIcon } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -18,7 +18,7 @@ import { go, href } from "@/app/router";
 import { useStore } from "@/app/store";
 import { Pressed } from "./Pressed";
 import { useAsk } from "@/features/Ask";
-import { JoinTokenButton } from "./Join";
+import { JoinTokenButton, JoinMediaButtons } from "./Join";
 import { InstallMediumButton } from "./Upgrade";
 
 const coll = (id: string) => SCHEMA.find((c) => c.id === id)!;
@@ -72,36 +72,27 @@ const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "").
 export function InstanceQuick({ r, c, reload }: { r: Resource; c: Collection; reload: () => void }) {
   const ask = useAsk();
   const project = useProjectOf(r);
-  const who = useStore((s) => s.who);
   const state: string = r.status?.state ?? ""; const wanted: string = r.spec?.desiredState ?? "Running";
   const running = state === "Running";
-  const [volumes, setVolumes] = useState<Resource[] | null>(null);
-  const attached: string[] = r.spec?.volumes ?? [];
 
   const want = async (desired: "Running" | "Stopped", said: string) => {
     try { await patch(project, r, c, { desiredState: desired }); toast(said); reload(); }
     catch (e) { toast.error((e as Error).message); }
   };
 
-  const loadFree = async () => {
-    const [vols, guests] = await Promise.all([all(project, "volumes"), all(project, "instances")]);
-    const held = new Set(guests.flatMap((g) => (g.spec?.volumes ?? []) as string[]));
-    setVolumes(vols.filter((v) => !held.has(nameOf(v))));
-  };
-
   return (
     <>
       {!running && wanted !== "Running" && (
-        <Pressed size="sm" variant="secondary" title="Ask for it to run" onPress={() => want("Running", `${idOf(r)} is being started.`)}><Play className="size-3.5" /> Start</Pressed>
+        <Pressed size="sm" variant="outline" title="Ask for it to run" onPress={() => want("Running", `${idOf(r)} is being started.`)}><Play className="size-3.5" /> Start</Pressed>
       )}
       {(running || wanted === "Running") && (
-        <Pressed size="sm" variant="secondary" title="Ask for it to be shut down; the guest gets an ACPI power button first" onPress={async () => {
+        <Pressed size="sm" variant="outline" title="Ask for it to be shut down; the guest gets an ACPI power button first" onPress={async () => {
           if (!(await ask({ title: `Stop ${idOf(r)}?`, body: `Anything unsaved inside it is lost.`, confirmLabel: "Stop", tone: "danger" }))) return;
           await want("Stopped", `${idOf(r)} is being stopped.`);
         }}><Power className="size-3.5" /> Stop</Pressed>
       )}
       {running && (
-        <Pressed size="sm" variant="secondary" busyLabel="Rebooting…" title="Stop, wait for it to be down, start again" onPress={async () => {
+        <Pressed size="sm" variant="outline" busyLabel="Rebooting…" title="Stop, wait for it to be down, start again" onPress={async () => {
           if (!(await ask({ title: `Reboot ${idOf(r)}?`, body: `It is stopped and started again — up to a minute and a half.`, confirmLabel: "Reboot", tone: "danger" }))) return;
           try {
             await patch(project, r, c, { desiredState: "Stopped" });
@@ -114,10 +105,28 @@ export function InstanceQuick({ r, c, reload }: { r: Resource; c: Collection; re
           } catch (e) { toast.error((e as Error).message); }
         }}><RotateCw className="size-3.5" /> Reboot</Pressed>
       )}
+      <MoveInProgress r={r} reload={reload} />
+    </>
+  );
+}
 
+/** What else can be done to a guest, for the head's "More actions": disks,
+ *  a public address, and — for an operator — moving it. */
+function InstanceMore({ r, c, reload }: { r: Resource; c: Collection; reload: () => void }) {
+  const project = useProjectOf(r);
+  const who = useStore((s) => s.who);
+  const [volumes, setVolumes] = useState<Resource[] | null>(null);
+  const attached: string[] = r.spec?.volumes ?? [];
+  const loadFree = async () => {
+    const [vols, guests] = await Promise.all([all(project, "volumes"), all(project, "instances")]);
+    const held = new Set(guests.flatMap((g) => (g.spec?.volumes ?? []) as string[]));
+    setVolumes(vols.filter((v) => !held.has(nameOf(v))));
+  };
+  return (
+    <>
       <DropdownMenu onOpenChange={(open) => { if (open && volumes == null) loadFree().catch((e) => toast.error((e as Error).message)); }}>
-        <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Hang a volume of this project on the guest" />}>Attach a volume ▾</DropdownMenuTrigger>
-        <DropdownMenuContent align="start">
+        <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Hang a volume of this project on the guest" />}><HardDrive className="size-3.5" /> Attach a volume<ChevronRight className="ml-auto size-3.5" /></DropdownMenuTrigger>
+        <DropdownMenuContent align="start" side="left">
           {volumes == null && <DropdownMenuItem disabled>Reading volumes…</DropdownMenuItem>}
           {volumes?.length === 0 && <DropdownMenuItem disabled>Every volume in {project} is attached already — make one under Volumes.</DropdownMenuItem>}
           {volumes?.map((v) => (
@@ -139,6 +148,43 @@ export function InstanceQuick({ r, c, reload }: { r: Resource; c: Collection; re
 
 type Destination = { node: string; allowed: boolean; why: string; detail?: string };
 
+const MOVE_POLL_MS = 5000;
+const moved = (m: Resource) => (m.status?.conditions ?? []).some((c: { kind: string; status: string }) => c.kind === "Moved" && c.status === "True");
+
+/** The guest's moves that have not finished, re-read every few seconds. */
+function useMoves(r: Resource) {
+  const project = useProjectOf(r);
+  const [moves, setMoves] = useState<Resource[]>([]);
+  const look = () => all(project, "migrations").then((m) => setMoves(m.filter((x) => x.spec?.instance === nameOf(r) && !moved(x)))).catch(() => {});
+  useEffect(() => { look(); const t = setInterval(look, MOVE_POLL_MS); return () => clearInterval(t); }, [r.meta.name]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { moves, look };
+}
+
+/** A move under way, in the head: where it is going, how far it got, and the
+ *  way to abandon it. Shown to operators, who are the ones who can move. */
+export function MoveInProgress({ r, reload }: { r: Resource; reload: () => void }) {
+  const ask = useAsk();
+  const project = useProjectOf(r);
+  const who = useStore((s) => s.who);
+  const { moves, look } = useMoves(r);
+  if (!who?.cellAdmin) return null;
+  const migs = coll("migrations");
+  return <>{moves.map((m) => {
+    const movement = (m.status?.conditions ?? []).find((c: { kind: string }) => c.kind === "Moved");
+    const progress = m.status?.transferredMib ? `${m.status.transferredMib} MiB copied`
+      : m.status?.receiverReady ? "receiver ready"
+      : movement?.message || `waiting for ${m.spec?.toNode} to prepare the receiver`;
+    return <Pressed key={nameOf(m)} size="sm" variant="outline" title={`Moving to ${m.spec?.toNode}${m.spec?.mode === "Reboot" ? " with a reboot" : ""} · ${progress}. Abandon it; the guest keeps running where it is.`}
+      busyLabel="Abandoning…" onPress={async () => {
+        if (!(await ask({ title: `Abandon the move of ${idOf(r)} to ${m.spec?.toNode}?`, body: `Cancel the transfer. A stopped guest can restart on ${m.spec?.fromNode ?? r.status?.node ?? "its source node"}; an incomplete disk copy is not used to start a destination guest.`, confirmLabel: "Abandon", tone: "danger" }))) return;
+        try { await call("delete:migrations", "DELETE", `${basePath(migs, project)}/${encodeURIComponent(idOf(m))}`); toast("Move abandoned."); look(); reload(); }
+        catch (e) { toast.error((e as Error).message); }
+      }}>
+      <span className="breathing size-1.5 shrink-0 rounded-full bg-[var(--warn-dot)]" aria-hidden="true" /> Abandon move<span className="sr-only"> to {m.spec?.toNode}, {progress}</span>
+    </Pressed>;
+  })}</>;
+}
+
 /** Move the guest, live, to a machine that can take it — and watch the move,
  *  or abandon it. The destinations come from `:explainMigration`, so what
  *  cannot receive the guest is listed with the reason rather than left out. */
@@ -151,11 +197,8 @@ function Migrate({ r, reload }: { r: Resource; reload: () => void }) {
   // is offered the best way it can take, with the reason when it can take
   // neither.
   const [plan, setPlan] = useState<{ from: string; live: Destination[]; reboot: Destination[] } | null>(null);
-  const [moves, setMoves] = useState<Resource[]>([]);
+  const { moves, look } = useMoves(r);
   const inst = coll("instances"); const migs = coll("migrations");
-  const done = (m: Resource) => (m.status?.conditions ?? []).some((c: { kind: string; status: string }) => c.kind === "Moved" && c.status === "True");
-  const look = () => all(project, "migrations").then((m) => setMoves(m.filter((x) => x.spec?.instance === nameOf(r) && !done(x)))).catch(() => {});
-  useEffect(() => { look(); const t = setInterval(look, 5000); return () => clearInterval(t); }, [r.meta.name]); // eslint-disable-line react-hooks/exhaustive-deps
   const explain = async () => {
     const ask = (mode: string) => call("explainMigration", "GET", `${basePath(inst, project)}/${encodeURIComponent(idOf(r))}:explainMigration`, { mode });
     try {
@@ -190,23 +233,11 @@ function Migrate({ r, reload }: { r: Resource; reload: () => void }) {
 
   return (
     <>
-      {moves.map((m) => {
-        const movement = (m.status?.conditions ?? []).find((c: { kind: string }) => c.kind === "Moved");
-        const progress = m.status?.transferredMib ? `${m.status.transferredMib} MiB copied`
-          : m.status?.receiverReady ? "receiver ready"
-          : movement?.message || `waiting for ${m.spec?.toNode} to prepare the receiver`;
-        return <Pressed key={nameOf(m)} size="sm" variant="secondary" title={`${idOf(m)} — abandon it; the guest keeps running where it is`} onPress={async () => {
-          if (!(await ask({ title: `Abandon the move of ${idOf(r)} to ${m.spec?.toNode}?`, body: `Cancel the transfer. A stopped guest can restart on ${m.spec?.fromNode ?? r.status?.node ?? "its source node"}; an incomplete disk copy is not used to start a destination guest.`, confirmLabel: "Abandon", tone: "danger" }))) return;
-          try { await call("delete:migrations", "DELETE", `${basePath(migs, project)}/${encodeURIComponent(idOf(m))}`); toast("Move abandoned."); look(); }
-          catch (e) { toast.error((e as Error).message); }
-        }}>
-          <ArrowRightLeft className="size-3.5" /> Moving to {m.spec?.toNode}{m.spec?.mode === "Reboot" ? " with a reboot" : ""} · {progress} — abandon
-        </Pressed>;
-      })}
+      {/* A move under way is shown — and abandoned — from the head. */}
       {moves.length === 0 && (
         <DropdownMenu onOpenChange={(open) => { if (open) { setPlan(null); explain(); } }}>
-          <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Move the running guest to another machine, live" />}><ArrowRightLeft className="size-3.5" /> Migrate ▾</DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-[24rem]">
+          <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Move the running guest to another machine, live" />}><ArrowRightLeft className="size-3.5" /> Migrate<ChevronRight className="ml-auto size-3.5" /></DropdownMenuTrigger>
+          <DropdownMenuContent align="start" side="left" className="min-w-[24rem]">
             {!plan && <DropdownMenuItem disabled>Asking which machines could take it…</DropdownMenuItem>}
             {offers.map((o) => (
               <DropdownMenuItem key={o.node} disabled={!o.mode} onClick={() => o.mode && start(o.node, o.mode)}>
@@ -274,18 +305,27 @@ export function NodeQuick({ r, c, reload }: { r: Resource; c: Collection; reload
   }
   return (
     <>
-      <Pressed size="sm" variant="secondary" title={schedulable ? "New guests stop being placed here; the ones here stay" : "Let new guests be placed here again"}
+      <Pressed size="sm" variant="outline" title={schedulable ? "New guests stop being placed here; the ones here stay" : "Let new guests be placed here again"}
         onPress={() => flip({ schedulable: !schedulable }, schedulable ? `${idOf(r)} takes no new guests.` : `${idOf(r)} takes guests again.`)}>
-        {schedulable ? "Cordon" : "Uncordon"}
+        {schedulable ? <><CircleSlash className="size-3.5" /> Cordon</> : <><CircleCheck className="size-3.5" /> Uncordon</>}
       </Pressed>
-      <Pressed size="sm" variant={evacuating ? "secondary" : "destructive"} title={evacuating ? "Stop moving guests away" : "Move every guest here to another machine, live where it can be"}
+      <Pressed size="sm" variant={evacuating ? "outline" : "destructive"} title={evacuating ? "Stop moving guests away" : "Move every guest here to another machine, live where it can be"}
         onPress={async () => {
           if (!evacuating && !(await ask({ title: `Evacuate ${idOf(r)}?`, body: "Every guest on it is moved to another machine — live where the destination can take it, otherwise stopped and started there.", confirmLabel: "Evacuate", tone: "danger" }))) return;
           await flip({ evacuate: !evacuating, ...(evacuating ? {} : { schedulable: false }) }, evacuating ? `${idOf(r)} keeps its guests.` : `${idOf(r)} is being evacuated.`);
         }}>
-        {evacuating ? "Stop evacuating" : "Evacuate"}
+        <LogOut className="size-3.5" /> {evacuating ? "Stop evacuating" : "Evacuate"}
       </Pressed>
+    </>
+  );
+}
+
+/** A node's credentials and installer, for the head's "More actions". */
+function NodeMore({ r, c }: { r: Resource; c: Collection; reload: () => void }) {
+  return (
+    <>
       <JoinTokenButton r={r} c={c} />
+      <JoinMediaButtons node={idOf(r)} />
       <InstallMediumButton node={idOf(r)} />
     </>
   );
@@ -312,7 +352,7 @@ function PublicIp({ r }: { r: Resource }) {
         await call("create:floatingips", "POST", basePath(fips, project), undefined, { meta: { name }, spec: { instance: nameOf(r) } });
         toast(`A public address is being given to ${idOf(r)}.`); look();
       } catch (e) { toast.error((e as Error).message); }
-    }}>Get a public IP</Pressed>
+    }}><Globe className="size-3.5" /> Get a public IP</Pressed>
   );
   return (
     <>
@@ -321,7 +361,7 @@ function PublicIp({ r }: { r: Resource }) {
           if (!(await ask({ title: `Release ${f.spec?.address ?? idOf(f)}?`, body: `Anything that reached the guest by it stops doing so.`, confirmLabel: "Release", tone: "danger" }))) return;
           try { await call("delete:floatingips", "DELETE", `${basePath(fips, project)}/${encodeURIComponent(idOf(f))}`); toast("Address is being released."); look(); }
           catch (e) { toast.error((e as Error).message); }
-        }}>Release {f.spec?.address ?? f.status?.address ?? idOf(f)}</Pressed>
+        }}><Globe className="size-3.5" /> Release {f.spec?.address ?? f.status?.address ?? idOf(f)}</Pressed>
       ))}
     </>
   );
@@ -334,7 +374,7 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
   const project = useProjectOf(r);
   const [guests, setGuests] = useState<Resource[] | null>(null);
   const holder = guests?.find((g) => ((g.spec?.volumes ?? []) as string[]).includes(nameOf(r)));
-  const inst = coll("instances"); const backups = coll("backups");
+  const inst = coll("instances");
   const [guestError, setGuestError] = useState("");
   useEffect(() => {
     let current = true;
@@ -348,7 +388,7 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
       {guestError && <span role="alert" className="text-xs text-destructive">{guestError}</span>}
       {guests && !holder && (
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Hang this volume on a guest of the project" />}>Attach to a guest ▾</DropdownMenuTrigger>
+          <DropdownMenuTrigger render={<Button size="sm" variant="outline" title="Hang this volume on a guest of the project" />}><Plug className="size-3.5" /> Attach to a guest<ChevronDownIcon /></DropdownMenuTrigger>
           <DropdownMenuContent align="start">
             {guests.length === 0 && <DropdownMenuItem disabled>No guests in {project} yet.</DropdownMenuItem>}
             {guests.map((g) => (
@@ -361,12 +401,22 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
         </DropdownMenu>
       )}
       {holder && (
-        <Pressed size="sm" variant="secondary" title={`Take it off ${idOf(holder)}; unmount it inside first`} onPress={async () => {
+        <Pressed size="sm" variant="outline" title={`Take it off ${idOf(holder)}; unmount it inside first`} onPress={async () => {
           if (!(await ask({ title: `Detach ${idOf(r)} from ${idOf(holder)}?`, body: `Unmount it inside the guest first, or what is being written is lost.`, confirmLabel: "Detach", tone: "danger" }))) return;
           try { await patch(project, holder, inst, { volumes: ((holder.spec?.volumes ?? []) as string[]).filter((v) => v !== nameOf(r)) }); toast(`${idOf(r)} is being detached.`); reload(); }
           catch (e) { toast.error((e as Error).message); }
-        }}>Detach from {idOf(holder)}</Pressed>
+        }}><Unplug className="size-3.5" /> Detach from {idOf(holder)}</Pressed>
       )}
+    </>
+  );
+}
+
+/** A volume's backup, for the head's "More actions". */
+function VolumeMore({ r, reload }: { r: Resource; c: Collection; reload: () => void }) {
+  const project = useProjectOf(r);
+  const backups = coll("backups");
+  return (
+    <>
       <Pressed size="sm" variant="secondary" title="Create a backup using an available destination" onPress={async () => {
         try {
           const name = await freeName(project, "backups", `${idOf(r)}-${stamp()}`);
@@ -374,7 +424,7 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
           toast("Backup queued."); reload();
           go({ view: "board", coll: "backups", id: `${project}/${name.split("/").pop()!}` });
         } catch (e) { toast.error((e as Error).message); }
-      }}>Back up now</Pressed>
+      }}><Archive className="size-3.5" /> Back up now</Pressed>
     </>
   );
 }
@@ -422,4 +472,12 @@ export function Connect({ r }: { r: Resource }) {
       )}
     </div>
   );
+}
+
+/** The head's "More actions" edits for whichever collection has them. */
+export function QuickMore({ r, c, reload }: { r: Resource; c: Collection; reload: () => void }) {
+  if (c.id === "instances") return <InstanceMore r={r} c={c} reload={reload} />;
+  if (c.id === "nodes") return <NodeMore r={r} c={c} reload={reload} />;
+  if (c.id === "volumes") return <VolumeMore r={r} c={c} reload={reload} />;
+  return null;
 }
