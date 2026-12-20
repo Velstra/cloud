@@ -102,14 +102,28 @@ face of every other console.
   action on the right.
 - **Overview.** The overview is tiles, then a two-column grid: capacity or
   quota, attention and recent instances on the left; facts and recent
-  activity on the right.
+  activity on the right. Tiles fill their row for any count (`.tile-row`):
+  three tiles never leave a fourth slot empty.
 - **Board.** A board is one sheet: toolbar, table and footer. The footer reads
   "Showing n of m · watch stream · revision N". The detail opens beside the
   board in a resizable split, and on a phone it takes the full width with a
-  back link.
+  back link. Beside a detail, and on a phone, the board is a master list: one
+  toolbar row (filter, status, Refresh as an icon, and a Board options popover
+  with the label filter, collection actions and "Show every column"), and
+  only the name (project under it in all projects) and the status. The full
+  table returns when the detail closes. The split handle is a 1px line that
+  takes the accent and shows its grip on hover, drag and keyboard focus;
+  arrow keys, Home and End move it.
 - **Detail.** The detail has a header sheet (name, status, actions, summary
   facts), then line tabs: Overview, Diagnostics, Activity, Related and
-  Technical.
+  Technical. The head's actions are one row from md up; the title truncates
+  before they wrap. The head shows only what the state asks for first: the
+  verdict's primary (Inspect placement for a refused object, for operators),
+  the registry's `quick` edits (Start/Stop/Reboot, Cordon/Evacuate, a move
+  under way), Edit, and "More". Everything else is in the More menu: the
+  registry's `more` edits, the API's verbs, and Delete last, in red, through
+  Ask. One Refresh per screen: beside the board it is the board's, and it
+  re-reads the open detail too; on a phone the detail has its own icon.
 - **Scrolling.** Tables scroll inside their sheet, so the page never scrolls
   sideways.
 
@@ -177,6 +191,19 @@ the shared `components/ui` primitives.
   and `Ask` owns confirmation.
 - **Detail parts:** `Pane` and `DetailParts` hold the header sheet, the
   verdict banner and the comparison table.
+- **Action menu:** `.action-list` (index.css) makes every row of a popover
+  menu the same — full width, left aligned, one icon column — whatever button
+  the action brings; groups are divided by a hairline, `data-tone="danger"`
+  is red. Submenus open to the side with a chevron right, never a "▾" glyph.
+- **Native selects** share the Base UI trigger's height, border, radius,
+  chevron and focus ring (base layer in index.css); they stay native where
+  the contract says so.
+- **Disclosures:** every `<summary>` gets the same chevron that turns a
+  quarter on open; a summary that draws its own `.chevron` keeps it.
+- **Loading:** the overview ships with the page. The workspace (board,
+  detail, forms), the map, the account pages and the palette are fetched when
+  first needed, behind a skeleton of the page's shape; the palette is
+  prefetched once the page is idle.
 
 ## Do's and Don'ts
 
