@@ -1,6 +1,6 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
@@ -52,7 +52,7 @@ function DialogContent({
       <DialogPrimitive.Popup
         data-slot="dialog-content"
         className={cn(
-          "overlay-dialog fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto overscroll-contain rounded-[8px] border border-transparent bg-[var(--overlay)] p-5 text-sm text-[var(--text-primary)] shadow-[var(--shadow-overlay)] outline-none sm:max-w-md",
+          "overlay-dialog fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto overscroll-contain rounded-[8px] border border-transparent bg-[var(--overlay)] p-5 text-sm text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-none sm:max-w-md",
           className
         )}
         {...props}

@@ -76,7 +76,7 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
           <code className="break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{bare}</code>
         </div>
       )}
-      {setup && <div className="grid gap-1"><div className="subhead">Pool agent configuration</div><pre className="overflow-x-auto rounded bg-background p-2 font-mono text-xs">{setup}</pre></div>}
+      {setup && <div className="grid gap-1"><div className="subhead">Pool agent configuration</div><pre className="overflow-x-auto rounded bg-canvas p-2 font-mono text-xs">{setup}</pre></div>}
     </div>
   );
 }

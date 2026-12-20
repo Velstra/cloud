@@ -1,7 +1,7 @@
 "use client"
 
 import { Checkbox as CheckboxPrimitive } from "@base-ui/react/checkbox"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 import { CheckIcon, MinusIcon } from "lucide-react"
 
 // 16px box, 3:1 boundary, and a pseudo-element that widens the hit area to

@@ -1,4 +1,4 @@
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 import * as ResizablePrimitive from "react-resizable-panels"
 
 function ResizablePanelGroup({
@@ -42,7 +42,7 @@ function ResizableHandle({
       {...props}
     >
       {withHandle && (
-        <div aria-hidden="true" className="z-10 h-8 w-1.5 shrink-0 rounded-full border border-[var(--border-strong)] bg-[var(--sheet)] opacity-0 shadow-[var(--shadow-raised)] transition-opacity duration-[var(--dur-fast)] group-hover/handle:opacity-100 group-focus-visible/handle:opacity-100 group-focus-visible/handle:outline-2 group-focus-visible/handle:outline-offset-2 group-focus-visible/handle:outline-[var(--focus-ring)] group-data-[separator=active]/handle:opacity-100" />
+        <div aria-hidden="true" className="z-10 h-8 w-1.5 shrink-0 rounded-full border border-[var(--border-strong)] bg-[var(--sheet)] opacity-0 shadow-[var(--elevation-raised)] transition-opacity duration-[var(--dur-fast)] group-hover/handle:opacity-100 group-focus-visible/handle:opacity-100 group-focus-visible/handle:outline-2 group-focus-visible/handle:outline-offset-2 group-focus-visible/handle:outline-[var(--focus-ring)] group-data-[separator=active]/handle:opacity-100" />
       )}
     </ResizablePrimitive.Separator>
   )

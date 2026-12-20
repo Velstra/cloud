@@ -445,10 +445,10 @@ function Row({ label, help, error, children }: {
   const control = direct ? cloneElement(children as React.ReactElement<Record<string, unknown>>, {
     id, "aria-invalid": !!error || undefined, "aria-describedby": description,
   }) : children;
-  const helpButton = help && <Popover><PopoverTrigger render={<button type="button" className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" aria-label={`Help with ${label.replace(" *", "").toLowerCase()}`} />}><InfoIcon className="size-3.5" aria-hidden="true" /></PopoverTrigger><PopoverContent side="right" align="start" className="max-w-72 text-xs leading-relaxed">{help.replace(/\*\*(.+?)\*\*/g, "$1").replace(/`(.+?)`/g, "$1")}</PopoverContent></Popover>;
-  const errorContent = error && <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>;
-  return direct ? <div className="grid gap-1.5"><div className="flex items-center gap-1"><Label htmlFor={id} className="text-[13px] text-foreground">{label}</Label>{helpButton}</div>{control}{errorContent}</div>
-    : <fieldset aria-invalid={!!error || undefined} aria-describedby={description} className="grid min-w-0 gap-1.5"><legend className="mb-1.5 text-[13px] font-medium text-foreground"><span className="inline-flex items-center gap-1">{label}{helpButton}</span></legend>{children}{errorContent}</fieldset>;
+  const helpButton = help && <Popover><PopoverTrigger render={<button type="button" className="inline-flex size-5 items-center justify-center rounded text-muted hover:bg-sheet-subtle hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-text" aria-label={`Help with ${label.replace(" *", "").toLowerCase()}`} />}><InfoIcon className="size-3.5" aria-hidden="true" /></PopoverTrigger><PopoverContent side="right" align="start" className="max-w-72 text-xs leading-relaxed">{help.replace(/\*\*(.+?)\*\*/g, "$1").replace(/`(.+?)`/g, "$1")}</PopoverContent></Popover>;
+  const errorContent = error && <p id={`${id}-error`} className="text-xs text-err">{error}</p>;
+  return direct ? <div className="grid gap-1.5"><div className="flex items-center gap-1"><Label htmlFor={id} className="text-[13px] text-primary">{label}</Label>{helpButton}</div>{control}{errorContent}</div>
+    : <fieldset aria-invalid={!!error || undefined} aria-describedby={description} className="grid min-w-0 gap-1.5"><legend className="mb-1.5 text-[13px] font-medium text-primary"><span className="inline-flex items-center gap-1">{label}{helpButton}</span></legend>{children}{errorContent}</fieldset>;
 }
 
 function FieldRow({ f, coll, existing, value, onChange, error, locked }: {
@@ -562,7 +562,7 @@ function ChoiceList({ f, value, onChange, disabled }: {
         const chosen = selected.includes(option.value);
         return (
           <label key={option.value}
-            className="flex min-h-12 cursor-pointer items-center gap-3 px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring/50"
+            className="flex min-h-12 cursor-pointer items-center gap-3 px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-text/50"
             style={{ background: chosen ? "var(--surface-hover)" : "var(--surface)" }}>
             <Checkbox checked={chosen} disabled={disabled} aria-label={option.label}
               onCheckedChange={(checked) => onChange(checked

@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 
 function Popover({ ...props }: PopoverPrimitive.Root.Props) {
   return <PopoverPrimitive.Root data-slot="popover" {...props} />
@@ -39,7 +39,7 @@ function PopoverContent({
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
-            "overlay-pop z-50 flex w-72 max-h-(--available-height) flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-2.5 text-sm text-[var(--text-primary)] shadow-[var(--shadow-overlay)] outline-hidden",
+            "overlay-pop z-50 flex w-72 max-h-(--available-height) flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-2.5 text-sm text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-hidden",
             className
           )}
           {...props}

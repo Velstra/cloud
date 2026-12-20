@@ -1,6 +1,6 @@
 import * as React from "react"
 import { Input as InputPrimitive } from "@base-ui/react/input"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 
 // The control boundary is 3:1 against its sheet (`--border-control`), so the
 // field is findable without its placeholder. 16px text below `md` stops iOS

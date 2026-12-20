@@ -1,6 +1,6 @@
 import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 
 // One button, five voices. Primary fills with the accent and is used once per
 // region; outline is the everyday action; ghost sits in toolbars; destructive

@@ -105,7 +105,7 @@ export function PoolList({ value, onChange, disabled, existing }: { value: Row[]
         const set = (patch: Row) => onChange(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
         const removing = row.delete === true;
         const removed = removing && !!existing && !((existing.status?.poolsPresent ?? []) as string[]).includes(String(row.pool));
-        return <div key={`${row.pool}-${i}`} className="grid items-end gap-2 rounded-md border border-border p-2"
+        return <div key={`${row.pool}-${i}`} className="grid items-end gap-2 rounded-md border border-default p-2"
           style={{ gridTemplateColumns: "minmax(0,1.4fr) minmax(0,0.8fr) minmax(0,0.8fr) auto" }}>
           <Cell label="Pool"><Input disabled={disabled || removing} className="font-mono text-sm" placeholder="velstra-volumes" value={row.pool ?? ""} onChange={(e) => set({ pool: e.target.value })} /></Cell>
           <Cell label="Copies"><Input disabled={disabled || removing} type="number" className="text-sm" value={row.size ?? ""} onChange={(e) => set({ size: num(e.target.value) })} /></Cell>

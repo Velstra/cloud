@@ -68,7 +68,7 @@ function SummaryTile({ id, title, Icon }: Tile) {
   const unsettled = resources.length - ready;
   const known = sweptAt > 0 && !missing[id];
   return (
-    <a href={href({ view: "board", coll: id })} className="resource-tile overview-panel group grid gap-3 p-4 transition-[border-color,box-shadow] duration-[var(--dur-fast)] hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-raised)]">
+    <a href={href({ view: "board", coll: id })} className="resource-tile overview-panel group grid gap-3 p-4 transition-[border-color,box-shadow] duration-[var(--dur-fast)] hover:border-[var(--border-strong)] hover:shadow-[var(--elevation-raised)]">
       <span className="flex items-center justify-between gap-2 text-[13px] text-[var(--text-secondary)]">
         <span className="inline-flex items-center gap-2"><span className="grid size-7 place-items-center rounded-[4px] bg-[var(--accent-soft)] text-[var(--accent-text)]"><Icon className="size-4" aria-hidden="true" /></span>{title}</span>
         {known && unsettled > 0 && coll.condition !== "" && <span className="count-pip" data-tone="drifting" title={`${unsettled} not settled`}>{unsettled}</span>}

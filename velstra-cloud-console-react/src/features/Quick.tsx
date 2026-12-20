@@ -404,7 +404,7 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
 
   return (
     <>
-      {guestError && <span role="alert" className="text-xs text-destructive">{guestError}</span>}
+      {guestError && <span role="alert" className="text-xs text-err">{guestError}</span>}
       {guests && !holder && (
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button size="sm" variant="outline" title="Hang this volume on a guest of the project" />}><Plug className="size-3.5" /> Attach to a guest<ChevronDown /></DropdownMenuTrigger>
@@ -489,11 +489,11 @@ export function Connect({ r }: { r: Resource }) {
       {publicIps.map((ip) => <Line key={ip} label="Public IP" value={ip} />)}
       {privateIps.map((ip) => <Line key={ip} label="Private IP" value={ip} />)}
       {!privateIps.length && !publicIps.length && <p className="text-xs" style={{ color: "var(--text-faint)" }}>No address yet — it comes with the first lease once the guest is running.</p>}
-      {reach && <label className="flex items-center gap-2 text-xs text-muted-foreground">
+      {reach && <label className="flex items-center gap-2 text-xs text-muted">
         <span className="w-24 shrink-0">SSH user</span><Input className="h-8 max-w-44" value={user} placeholder="Image login username" onChange={(e) => setChosenUser(e.target.value)} />
       </label>}
       {line && <Line label="SSH" value={line} />}
-      {!!r.spec?.ports?.length && <div className="mt-2 flex flex-wrap gap-2">{(r.spec.ports as string[]).map((port, i) => <a key={port} href={href({ view: "board", coll: "ports", id: `${project}/${port.split("/").pop()}` })} className="rounded-md border border-border px-2 py-1 text-xs text-primary hover:bg-accent">Interface {i + 1} · firewall & limits →</a>)}</div>}
+      {!!r.spec?.ports?.length && <div className="mt-2 flex flex-wrap gap-2">{(r.spec.ports as string[]).map((port, i) => <a key={port} href={href({ view: "board", coll: "ports", id: `${project}/${port.split("/").pop()}` })} className="rounded-md border border-default px-2 py-1 text-xs text-accent hover:bg-sheet-hover">Interface {i + 1} · firewall & limits →</a>)}</div>}
       {line && !(r.spec?.sshKeys ?? []).length && !r.spec?.userData && (
         <p className="text-xs" style={{ color: "var(--drifting)" }}>No SSH key configured. Use the console or your image's login credentials.</p>
       )}

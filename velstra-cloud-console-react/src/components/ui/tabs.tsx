@@ -2,7 +2,7 @@
 
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
 import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 
 // Two shapes. `line` is the page-level tab bar (underline, sliding
 // indicator); `default` is a segmented control for switching a view in place

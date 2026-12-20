@@ -47,7 +47,7 @@ export function Sider({ census, open, onClose }: { census: Census; open: boolean
       data-open={open}
       data-compact={compact}
       aria-label="Navigation"
-      className={`drawer flex shrink-0 flex-col overflow-hidden bg-[var(--sider)] text-[var(--sider-text)] max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(var(--sider-w),85vw)] max-md:-translate-x-full max-md:data-[open=true]:translate-x-0 max-md:data-[open=true]:shadow-[var(--shadow-overlay)] md:transition-[width] md:duration-[var(--dur-base)] md:ease-[var(--ease-settle)] ${compact ? "sider-compact md:w-[var(--sider-w-compact)]" : "md:w-[var(--sider-w)]"}`}
+      className={`drawer flex shrink-0 flex-col overflow-hidden bg-[var(--sider)] text-[var(--sider-text)] max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(var(--sider-w),85vw)] max-md:-translate-x-full max-md:data-[open=true]:translate-x-0 max-md:data-[open=true]:shadow-[var(--elevation-overlay)] md:transition-[width] md:duration-[var(--dur-base)] md:ease-[var(--ease-settle)] ${compact ? "sider-compact md:w-[var(--sider-w-compact)]" : "md:w-[var(--sider-w)]"}`}
     >
       <div className="flex h-[var(--header-h)] shrink-0 items-center gap-2 border-b border-[var(--sider-border)] pr-2 pl-4">
         <a href={href({ view: "overview" })} className="flex min-w-0 items-center gap-2.5 overflow-hidden whitespace-nowrap text-white" aria-label="Velstra Cloud, overview">

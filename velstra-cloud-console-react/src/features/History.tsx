@@ -120,8 +120,8 @@ export function History({ r }: { r: Resource }) {
 
   if (problem && !entries?.length) {
     return (
-      <div className="grid gap-2"><p role="alert" className="text-xs text-destructive">The history could not be read: {problem}</p>
-        <button className="w-fit text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Retry activity</button></div>
+      <div className="grid gap-2"><p role="alert" className="text-xs text-err">The history could not be read: {problem}</p>
+        <button className="w-fit text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Retry activity</button></div>
     );
   }
   if (!entries) {
@@ -133,16 +133,16 @@ export function History({ r }: { r: Resource }) {
   }
   if (entries.length === 0) {
     return (
-      <div className="grid gap-2"><p className="text-xs text-muted-foreground">Nothing has been asked of this object since it was created.</p>
-        <button className="w-fit text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button></div>
+      <div className="grid gap-2"><p className="text-xs text-muted">Nothing has been asked of this object since it was created.</p>
+        <button className="w-fit text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button></div>
     );
   }
 
   return (
     <div className="grid gap-2">
       <div className="flex items-center justify-between gap-2">
-        {problem ? <p role="alert" className="text-xs text-destructive">Some activity is unavailable: {problem}</p> : <span />}
-        <button className="shrink-0 text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button>
+        {problem ? <p role="alert" className="text-xs text-err">Some activity is unavailable: {problem}</p> : <span />}
+        <button className="shrink-0 text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button>
       </div>
       <ol className="grid gap-0" aria-label="What has happened to this object">
       {entries.map((e, i) => (

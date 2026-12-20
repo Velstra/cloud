@@ -34,7 +34,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
       }
       toastOptions={{
         classNames: {
-          toast: "!shadow-[var(--shadow-overlay)] !text-[13px] !gap-2.5 !py-3 !px-4",
+          toast: "!shadow-[var(--elevation-overlay)] !text-[13px] !gap-2.5 !py-3 !px-4",
           description: "!text-[var(--text-secondary)] !text-[12.5px] whitespace-pre-line",
           title: "!font-medium",
         },

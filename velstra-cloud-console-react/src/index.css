@@ -14,7 +14,7 @@
   --font-sans: "IBM Plex Sans Variable", "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-xs: 2px;
+  --radius-xs: 3px;
   --radius-sm: 4px;
   --radius-md: 4px;
   --radius-lg: 6px;
@@ -47,6 +47,11 @@
   --sider-active: #ffffff;
   --sider-border: rgba(255, 255, 255, 0.08);
   --sider-field: rgba(255, 255, 255, 0.06);
+  --sider-control: rgba(255, 255, 255, 0.22);
+  --sider-selected: color-mix(in srgb, var(--accent) 28%, transparent);
+  --sider-failing: #ff8a95;
+  --sider-drifting: #f6b45c;
+  --terminal: #080c11;
   --mark-base: #eeebe3;
 
   /* Four text tiers */
@@ -83,9 +88,9 @@
   --danger-fill: #c42336;
   --danger-hover: #a51b2b;
 
-  --shadow-sheet: 0 1px 2px rgba(18, 26, 38, 0.04);
-  --shadow-raised: 0 3px 10px rgba(18, 26, 38, 0.08);
-  --shadow-overlay: 0 12px 32px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --elevation-sheet: 0 1px 2px rgba(18, 26, 38, 0.04);
+  --elevation-raised: 0 3px 10px rgba(18, 26, 38, 0.08);
+  --elevation-overlay: 0 12px 32px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
   --scrim: rgba(15, 23, 42, 0.38);
 
   --header-h: 48px;
@@ -150,9 +155,9 @@
   --err-soft: rgba(239, 68, 68, 0.14);
   --neutral-dot: #6b7686;
 
-  --shadow-sheet: 0 0 0 0 transparent;
-  --shadow-raised: 0 4px 14px rgba(0, 0, 0, 0.35);
-  --shadow-overlay: 0 16px 40px -6px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --elevation-sheet: 0 0 0 0 transparent;
+  --elevation-raised: 0 4px 14px rgba(0, 0, 0, 0.35);
+  --elevation-overlay: 0 16px 40px -6px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.09);
   --scrim: rgba(3, 6, 10, 0.6);
 }
 
@@ -187,25 +192,165 @@
   --dot-muted: var(--neutral-dot);
 }
 
+/* ---- the tokens as Tailwind utilities ---------------------------------------
+   The values live once, in :root and [data-theme="dark"] above; these names
+   only point at them, so a theme switch needs no class change. Colours are
+   split by what they colour: `--background-color-*` gives bg-*,
+   `--border-color-*` gives border-*, `--text-color-*` gives text-*, and
+   `--color-*` gives every colour utility.
+     text   text-primary · text-secondary · text-muted · text-disabled ·
+            text-on-accent (and fg, the primary text colour, for ring-/fill-)
+     fill   bg-canvas · bg-sheet · bg-sheet-subtle · bg-sheet-hover ·
+            bg-sheet-selected · bg-overlay · bg-header · bg-input · bg-scrim ·
+            bg-terminal
+     lines  border-subtle · border-default · border-strong · border-control,
+            and line / line-subtle / line-strong for bg-, ring-, divide-
+     accent accent · accent-hover · accent-soft · accent-text · accent-border
+     signal ok / warn / err with -dot and -soft; settled · drifting ·
+            failing; neutral-dot · danger-fill · danger-hover · focus-ring
+     sider  sider · sider-sub · sider-hover · sider-text · sider-muted ·
+            sider-active · sider-selected · sider-border · sider-field ·
+            sider-control · sider-failing · sider-drifting
+     type   text-2xs 10 · text-kbd 10.5 · text-pip 11 · text-tag 11.5 ·
+            text-xs 12 · text-ui 13 · text-sm 14 · text-title 15 ·
+            text-lead 17 · text-heading 19 · text-page 21 · text-display 28.
+            Each carries its line-height except text-ui, which takes its
+            parent's: it sits in tables and heads that set their own.
+            leading-title / leading-subhead; tracking-sheet / -title /
+            -wordmark / -figure; font-book (450)
+     shape  rounded-xs 3 · rounded-sm/md 4 · rounded-lg 6 · rounded-xl 8
+     motion duration-press/fast/base/slow/exit · ease-enter/exit/settle ·
+            animate-arrive-up/-right · animate-tick · animate-shimmer ·
+            animate-noticed · animate-meter-fill · animate-ring-fill; the
+            still: variant for the reduced-motion equivalents
+     depth  shadow-sheet · shadow-raised · shadow-overlay · shadow-thumb ·
+            inset-shadow-rule / -cursor / -changed / -hairline
+     size   h-header · w-sider · w-sider-compact */
 @theme inline {
-  --color-background: var(--canvas);
-  --color-foreground: var(--text-primary);
-  --color-card: var(--sheet);
-  --color-card-foreground: var(--text-primary);
-  --color-popover: var(--overlay);
-  --color-popover-foreground: var(--text-primary);
-  --color-primary: var(--accent);
-  --color-primary-foreground: var(--on-accent);
-  --color-secondary: var(--sheet-subtle);
-  --color-secondary-foreground: var(--text-primary);
-  --color-muted: var(--sheet-subtle);
-  --color-muted-foreground: var(--text-muted);
-  --color-accent: var(--sheet-hover);
-  --color-accent-foreground: var(--text-primary);
-  --color-destructive: var(--err);
-  --color-border: var(--border);
-  --color-input: var(--border-control);
-  --color-ring: var(--accent-text);
+  --text-color-primary: var(--text-primary);
+  --text-color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --text-color-disabled: var(--text-disabled);
+  --color-on-accent: var(--on-accent);
+  /* `fg` is the primary text colour for the utilities that have no text
+     namespace (ring-fg/10, outline, fill). */
+  --color-fg: var(--text-primary);
+
+  --background-color-sheet-subtle: var(--sheet-subtle);
+  --background-color-sheet-hover: var(--sheet-hover);
+  --background-color-sheet-selected: var(--sheet-selected);
+  --background-color-overlay: var(--overlay);
+  --background-color-input: var(--input-bg);
+  --background-color-scrim: var(--scrim);
+  --color-ring-track: var(--ring-track);
+  --color-terminal: var(--terminal);
+  --color-sheet: var(--sheet);
+  --color-canvas: var(--canvas);
+  --color-header: var(--header);
+
+  --border-color-subtle: var(--border-subtle);
+  --border-color-default: var(--border);
+  --border-color-strong: var(--border-strong);
+  --border-color-control: var(--border-control);
+  --color-line: var(--border);
+  --color-line-subtle: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+  --color-line-control: var(--border-control);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+  --color-focus-ring: var(--focus-ring);
+
+  --color-ok: var(--ok);
+  --color-ok-dot: var(--ok-dot);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-dot: var(--warn-dot);
+  --color-warn-soft: var(--warn-soft);
+  --color-err: var(--err);
+  --color-err-dot: var(--err-dot);
+  --color-err-soft: var(--err-soft);
+  --color-neutral-dot: var(--neutral-dot);
+  --color-settled: var(--settled);
+  --color-drifting: var(--drifting);
+  --color-failing: var(--failing);
+  --color-danger-fill: var(--danger-fill);
+  --color-danger-hover: var(--danger-hover);
+
+  --color-sider: var(--sider);
+  --color-sider-sub: var(--sider-sub);
+  --color-sider-hover: var(--sider-hover);
+  --color-sider-text: var(--sider-text);
+  --color-sider-muted: var(--sider-muted);
+  --color-sider-active: var(--sider-active);
+  --color-sider-border: var(--sider-border);
+  --color-sider-field: var(--sider-field);
+  --color-sider-control: var(--sider-control);
+  --color-sider-selected: var(--sider-selected);
+  --color-sider-failing: var(--sider-failing);
+  --color-sider-drifting: var(--sider-drifting);
+
+  --text-2xs: 10px;
+  --text-2xs--line-height: 1.5;
+  --text-kbd: 10.5px;
+  --text-kbd--line-height: 1.5;
+  --text-pip: 11px;
+  --text-pip--line-height: 1.5;
+  --text-tag: 11.5px;
+  --text-tag--line-height: 1.5;
+  --text-ui: 13px;
+  --text-title: 15px;
+  --text-title--line-height: 1.5;
+  --text-lead: 17px;
+  --text-lead--line-height: 1.5;
+  --text-heading: 19px;
+  --text-heading--line-height: 1.5;
+  --text-page: 21px;
+  --text-page--line-height: 1.25;
+  --text-page--letter-spacing: -0.012em;
+  --text-display: 28px;
+  --text-display--line-height: 1.5;
+  --leading-title: 1.35;
+  --leading-subhead: 1.4;
+
+  --animate-arrive-up: fade-up var(--dur-base) var(--ease-out) 1 both;
+  --animate-arrive-right: slide-in-right var(--dur-base) var(--ease-out) 1 both;
+  --animate-tick: tick var(--dur-slow) var(--ease-settle) 1;
+  --animate-shimmer: shimmer 1.4s linear infinite;
+  --animate-pulse-ring: pulse-ring 1.8s var(--ease-out) infinite;
+  --animate-noticed: noticed 1200ms var(--ease-out) 1;
+  --animate-meter-fill: meter-fill 700ms var(--ease-settle) 1 both;
+  --animate-ring-fill: ring-fill 900ms var(--ease-settle) 1 both;
+  --tracking-title: -0.01em;
+  --tracking-sheet: -0.005em;
+  --tracking-wordmark: -0.015em;
+  --tracking-figure: -0.02em;
+
+  --transition-duration-press: var(--dur-press);
+  --transition-duration-fast: var(--dur-fast);
+  --transition-duration-base: var(--dur-base);
+  --transition-duration-slow: var(--dur-slow);
+  --transition-duration-exit: var(--dur-exit);
+  --ease-enter: var(--ease-out);
+  --ease-exit: var(--ease-in);
+
+  --shadow-sheet: var(--elevation-sheet);
+  --shadow-raised: var(--elevation-raised);
+  --shadow-overlay: var(--elevation-overlay);
+  --shadow-thumb: 0 1px 2px rgba(18, 26, 38, 0.08);
+  --inset-shadow-rule: inset 3px 0 0 var(--accent);
+  --inset-shadow-cursor: inset 2px 0 0 var(--border-control);
+  --inset-shadow-changed: inset 2px 0 0 var(--accent);
+  --inset-shadow-hairline: inset 0 -1px 0 var(--border-subtle);
+  --font-weight-book: 450;
+  --color-mark-base: var(--mark-base);
+
+  --spacing-header: var(--header-h);
+  --spacing-sider: var(--sider-w);
+  --spacing-sider-compact: var(--sider-w-compact);
   --radius: 4px;
 }
 
@@ -291,7 +436,7 @@ details[open] > summary:not(:has(.chevron))::before { transform: rotate(90deg); 
     background: var(--sheet);
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--elevation-sheet);
     min-width: 0;
   }
   .overview-panel { overflow: hidden; }
@@ -502,7 +647,7 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   --xy-controls-button-color-default: var(--text-secondary);
   --xy-controls-button-color-hover-default: var(--text-primary);
   --xy-controls-button-border-color-default: var(--border-subtle);
-  --xy-controls-box-shadow-default: var(--shadow-raised);
+  --xy-controls-box-shadow-default: var(--elevation-raised);
   --xy-minimap-background-color-default: var(--sheet);
   --xy-minimap-mask-stroke-color-default: var(--border-strong);
 }

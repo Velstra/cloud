@@ -14,7 +14,7 @@ export function CommandDialog({ open, onOpenChange, title, description, children
       <DialogPrimitive.Portal>
         <DialogPrimitive.Backdrop className="overlay-scrim fixed inset-0 z-50 bg-[var(--scrim)]" />
         <DialogPrimitive.Popup data-slot="dialog-content"
-          className="overlay-palette fixed top-[max(1rem,12vh)] left-1/2 z-50 w-[min(560px,calc(100vw-2rem))] -translate-x-1/2 overflow-hidden rounded-[8px] border border-transparent bg-[var(--overlay)] text-[var(--text-primary)] shadow-[var(--shadow-overlay)] outline-none">
+          className="overlay-palette fixed top-[max(1rem,12vh)] left-1/2 z-50 w-[min(560px,calc(100vw-2rem))] -translate-x-1/2 overflow-hidden rounded-[8px] border border-transparent bg-[var(--overlay)] text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-none">
           <DialogPrimitive.Title className="sr-only">{title}</DialogPrimitive.Title>
           <DialogPrimitive.Description className="sr-only">{description}</DialogPrimitive.Description>
           <Cmdk label={title} className="flex flex-col">{children}</Cmdk>

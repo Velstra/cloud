@@ -19,7 +19,7 @@ function Frame({ children }: { children: React.ReactNode }) {
           <Mark className="size-8 text-[var(--text-primary)]" />
           <span className="text-[19px] tracking-[-0.015em]"><span className="font-semibold">Velstra</span> <span className="text-[var(--text-secondary)]">Cloud</span></span>
         </div>
-        <div className="sheet px-7 py-7 shadow-[var(--shadow-raised)]">{children}</div>
+        <div className="sheet px-7 py-7 shadow-[var(--elevation-raised)]">{children}</div>
       </div>
     </div>
   );

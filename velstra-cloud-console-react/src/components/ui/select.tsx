@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
 const Select = SelectPrimitive.Root
@@ -83,7 +83,7 @@ function SelectContent({
         <SelectPrimitive.Popup
           data-slot="select-content"
           data-align-trigger={alignItemWithTrigger}
-          className={cn("overlay-pop relative isolate z-50 max-h-(--available-height) w-(--anchor-width) min-w-36 overflow-x-hidden overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-1 text-[var(--text-primary)] shadow-[var(--shadow-overlay)]", className)}
+          className={cn("overlay-pop relative isolate z-50 max-h-(--available-height) w-(--anchor-width) min-w-36 overflow-x-hidden overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-1 text-[var(--text-primary)] shadow-[var(--elevation-overlay)]", className)}
           {...props}
         >
           <SelectScrollUpButton />

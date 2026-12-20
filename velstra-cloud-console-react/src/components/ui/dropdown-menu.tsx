@@ -1,6 +1,6 @@
 import * as React from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 
 function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
@@ -38,7 +38,7 @@ function DropdownMenuContent({
       >
         <MenuPrimitive.Popup
           data-slot="dropdown-menu-content"
-          className={cn("overlay-pop z-50 max-h-(--available-height) min-w-(--anchor-width) w-max max-w-[min(24rem,calc(100vw-1rem))] overflow-x-hidden overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-1 text-[var(--text-primary)] shadow-[var(--shadow-overlay)] outline-none", className)}
+          className={cn("overlay-pop z-50 max-h-(--available-height) min-w-(--anchor-width) w-max max-w-[min(24rem,calc(100vw-1rem))] overflow-x-hidden overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-1 text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-none", className)}
           {...props}
         />
       </MenuPrimitive.Positioner>
@@ -238,7 +238,7 @@ function DropdownMenuShortcut({
     <span
       data-slot="dropdown-menu-shortcut"
       className={cn(
-        "ml-auto text-xs tracking-widest text-muted-foreground group-focus/dropdown-menu-item:text-accent-foreground",
+        "ml-auto text-xs tracking-widest text-muted group-focus/dropdown-menu-item:text-primary",
         className
       )}
       {...props}
