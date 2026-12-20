@@ -32,7 +32,7 @@ export function Overview({ onRefresh }: { onRefresh: () => Promise<void> }) {
     <div className="arrive-up mx-auto grid max-w-[1480px] gap-5 px-4 py-5 md:px-6 md:py-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <p className="crumbs mb-1">{platform ? "Platform" : "Project"} / <span className="font-mono">{project === ALL ? "all projects" : project}</span></p>
+          <nav aria-label="Breadcrumb" className="crumbs mb-1"><span>{platform ? "Platform" : "Project"}</span><span aria-hidden="true">/</span><span>{project === ALL ? "All projects" : project}</span></nav>
           <h1 className="page-title">{platform ? "Platform overview" : "Project overview"}</h1>
         </div>
         <div className="flex items-center gap-2">
@@ -41,7 +41,7 @@ export function Overview({ onRefresh }: { onRefresh: () => Promise<void> }) {
         </div>
       </header>
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">{tiles.map((t) => <SummaryTile key={t.id} {...t} />)}</div>
+      <div className="tile-row">{tiles.map((t) => <SummaryTile key={t.id} {...t} />)}</div>
 
       <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(19rem,1fr)]">
         <div className="grid min-w-0 gap-5">

@@ -65,7 +65,7 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
               <td className="py-1.5 font-mono">{x.member}{x.member === who?.subject ? <span style={{ color: "var(--text-faint)" }}> · you</span> : null}</td>
               <td className="py-1.5">
                 <select disabled={!may} value={x.role} onChange={(e) => setList(list.map((y, j) => (j === i ? { ...y, role: e.target.value } : y)))}
-                  className="h-7 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+                  className="h-7 text-xs">
                   {RUNGS.map((g) => <option key={g.rung} value={g.rung}>{g.rung}</option>)}
                   {Object.keys(roles).map((k) => <option key={k} value={k}>{label(k)}</option>)}
                   {!RUNGS.some((g) => g.rung === x.role) && !roles[x.role] && <option value={x.role}>{x.role}</option>}
@@ -82,7 +82,7 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
         <form noValidate className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (!member.trim()) return; setList([...list, { member: member.trim(), role }]); setMember(""); }}>
           <Input list="velstra-users" value={member} onChange={(e) => setMember(e.target.value)} placeholder="user id or subject, as the sign-in reports it" className="h-8 w-72 font-mono text-xs" />
           <datalist id="velstra-users">{users.map((u) => <option key={u} value={u} />)}</datalist>
-          <select value={role} onChange={(e) => setRole(e.target.value)} className="h-8 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+          <select value={role} onChange={(e) => setRole(e.target.value)} className="h-8">
             {RUNGS.map((g) => <option key={g.rung} value={g.rung}>{g.rung}</option>)}
             {Object.keys(roles).map((k) => <option key={k} value={k}>{label(k)}</option>)}
           </select>
@@ -130,7 +130,7 @@ export function GrantsEditor({ value, onChange, disabled }: { value: { verb: str
         <div key={i} className="grid gap-2 rounded-[4px] border p-3" style={{ borderColor: "var(--border-subtle)" }}>
           <div className="flex items-center gap-2 text-xs">
             <span style={{ color: "var(--text-muted)" }}>May</span>
-            <select disabled={disabled} value={g.verb} onChange={(e) => set(i, { ...g, verb: e.target.value })} className="h-7 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+            <select disabled={disabled} value={g.verb} onChange={(e) => set(i, { ...g, verb: e.target.value })} className="h-7 text-xs">
               <option value="read">read</option><option value="operate">operate — run what is there</option><option value="write">write — create and delete</option><option value="administer">administer — change who may</option>
             </select>
             <span style={{ color: "var(--text-muted)" }}>these:</span>

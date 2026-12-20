@@ -98,7 +98,7 @@ export function Spend() {
       <label className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
         Month
         <select value={month} onChange={(e) => setMonth(e.target.value)}
-          className="h-8 rounded-[4px] border border-[var(--border-control)] bg-[var(--input-bg)] px-2 font-mono text-[13px] tabular-nums text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]">
+          className="font-mono tabular-nums">
           {choices.map((m) => <option key={m} value={m}>{m}</option>)}
         </select>
       </label>

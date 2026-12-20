@@ -34,7 +34,7 @@ export function CommandInput(props: React.ComponentProps<typeof Cmdk.Input>) {
   return (
     <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5">
       <Search className="size-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-      <Cmdk.Input {...props} className="h-12 w-full bg-transparent text-base text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus-visible:outline-none md:text-[14px]" />
+      <Cmdk.Input {...props} className="h-12 w-full bg-transparent text-base text-[var(--text-primary)] caret-[var(--accent)] outline-none placeholder:text-[var(--text-muted)] focus-visible:outline-none md:text-[14px]" />
     </div>
   );
 }

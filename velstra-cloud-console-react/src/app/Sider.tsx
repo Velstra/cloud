@@ -75,7 +75,7 @@ export function Sider({ census, open, onClose }: { census: Census; open: boolean
       {/* A link followed from in here closes the drawer, on the click that
           caused it rather than on the route it produced — and a *link* rather
           than any click, because folding a group open is not leaving. */}
-      <nav className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain pb-6 [scrollbar-color:rgba(255,255,255,0.18)_transparent]"
+      <nav className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain pb-6 sider-scroll"
         onClick={(e) => { if ((e.target as HTMLElement).closest("a")) onClose(); }}>
         <TopLink compact={compact} icon={pageIcons.overview} active={route.view === "overview"} to={href({ view: "overview" })} label="Overview"
           badge={attention.length ? <Count n={attention.length} tone={failing ? "failing" : "drifting"} onAccent={route.view === "overview"} /> : null} />

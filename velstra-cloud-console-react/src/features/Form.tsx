@@ -367,7 +367,7 @@ export function Form({ coll, existing: received, defaults, initialProject, onDon
       {!existing && !initialProject && storeProject === ALL && coll.scope === "project" && (
         <Row label="Project" help="Every project is on the board; this one gets the new object." error={!project && problem ? "Still needed." : undefined}>
           <select value={project} onChange={(e) => setFormProject(e.target.value)} autoFocus
-            className="h-9 rounded-[4px] border px-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+            className="w-full">
             <option value="">Choose…</option>
             {names.map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
@@ -476,7 +476,7 @@ function FieldRow({ f, coll, existing, value, onChange, error, locked }: {
       return (
         <Row label={label} help={help} error={error}>
           <Select value={value || ""} onValueChange={onChange} disabled={locked}>
-            <SelectTrigger aria-label={f.label} aria-invalid={!!error || undefined}><SelectValue placeholder={f.whenEmpty || "Choose…"} /></SelectTrigger>
+            <SelectTrigger className="w-full" aria-label={f.label} aria-invalid={!!error || undefined}><SelectValue placeholder={f.whenEmpty || "Choose…"} /></SelectTrigger>
             <SelectContent>
               {(f.options ?? []).map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
             </SelectContent>
@@ -687,7 +687,7 @@ function RefPicker({ f, value, onChange, disabled, multiple }: {
   }
   return (
     <Select value={value || ""} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger aria-label={f.label}>
+      <SelectTrigger className="w-full" aria-label={f.label}>
         <SelectValue placeholder={
           filterBy && !want ? `Choose a ${filterBy} first…`
             : loadingOptions ? "Loading…" : optionError || (target?.scope === "project" && (!project || project === ALL) ? "Choose a project first…" : !offered.length ? `No ${target?.title.toLowerCase() ?? "options"} available` : `Choose a ${target?.singular ?? "value"}…`)

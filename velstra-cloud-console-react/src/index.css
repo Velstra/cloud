@@ -25,6 +25,7 @@
 
 :root {
   color-scheme: light;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235f6b7c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   /* Surfaces */
   --canvas: #eff3f8;
@@ -104,6 +105,7 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238f9aaa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   --canvas: #101318;
   --sheet: #171b22;
@@ -171,6 +173,7 @@
   --brand-hover: var(--accent-hover);
   --on-brand: var(--on-accent);
   --focus-ring: var(--accent-text);
+  --chevron-right: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
   --product: var(--accent-text);
   --wash-signal: var(--accent-soft);
   --settled: var(--ok);
@@ -207,6 +210,9 @@
 }
 
 /* ---- base ----------------------------------------------------------------- */
+/* In the base layer, so a component's own utility (a palette input that needs
+   no ring, a sider with its own scrollbar) wins over these defaults. */
+@layer base {
 html, body, #root { height: 100%; }
 html {
   -webkit-font-smoothing: antialiased;
@@ -240,6 +246,42 @@ button:not(:disabled), a, summary, [role="button"]:not([aria-disabled="true"]) {
 textarea { resize: none; }
 ::selection { background: color-mix(in srgb, var(--accent) 24%, transparent); }
 @media (forced-colors: active) { * { scrollbar-color: auto; } }
+
+/* A native select looks like every other field: same height, border, radius,
+   focus ring and chevron. It stays native — the UX contract keeps project,
+   membership and structured-row selectors native for the keyboard and the
+   phone's own picker. */
+select:not([multiple]) {
+  appearance: none;
+  height: 2rem;
+  padding: 0 2rem 0 0.625rem;
+  border: 1px solid var(--border-control);
+  border-radius: 4px;
+  background-color: var(--input-bg);
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 0.5rem center;
+  background-size: 16px 16px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+select:not([multiple]):focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+select:not([multiple]):disabled { opacity: 0.55; cursor: not-allowed; }
+select[aria-invalid="true"] { border-color: var(--err); }
+@media (max-width: 767px) { select:not([multiple]) { font-size: 16px; } }
+
+/* Every disclosure opens the same way: one chevron that turns. */
+summary { list-style: none; display: flex; align-items: center; gap: 0.375rem; }
+summary::-webkit-details-marker { display: none; }
+summary:not(:has(.chevron))::before {
+  content: ""; flex: none; width: 14px; height: 14px; background: currentColor; opacity: 0.7;
+  mask: var(--chevron-right) center / 14px 14px no-repeat;
+  transition: transform var(--dur-base) var(--ease-settle);
+}
+details[open] > summary:not(:has(.chevron))::before { transform: rotate(90deg); }
+}
 
 /* ---- the frame ------------------------------------------------------------ */
 @layer components {
@@ -414,10 +456,44 @@ tr[data-changed="true"] > td { animation: noticed 1200ms var(--ease-out) 1; }
 }
 
 /* A disclosure says it opens: the chevron turns with it. */
-details > summary:has(.chevron) { list-style: none; }
-details > summary:has(.chevron)::-webkit-details-marker { display: none; }
 details > summary .chevron { transition: transform var(--dur-base) var(--ease-settle); }
 details[open] > summary .chevron { transform: rotate(90deg); }
+
+/* The overview's tiles fill their row whatever their count: as many as fit at
+   10.5rem side by side, each row stretched to the edge, so three tiles never
+   leave a fourth slot empty and an odd last tile takes the whole row. */
+.tile-row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.tile-row > * { flex: 1 1 10.5rem; min-width: 0; }
+
+/* A menu of actions inside a popover: every row the same — full width, left
+   aligned, an icon in the same column, whatever button variant the action
+   brings with it. Groups are divided by a hairline; the danger row is red. */
+.action-list > [role="group"] + [role="group"] { border-top: 1px solid var(--border-subtle); margin-top: 4px; padding-top: 4px; }
+.action-list button {
+  width: 100%; height: 2rem; justify-content: flex-start; gap: 0.5rem;
+  padding: 0 0.625rem; border: 0; border-radius: 4px; box-shadow: none;
+  background: transparent; color: var(--text-primary); font-weight: 450; text-align: left;
+}
+.action-list button > span { place-items: center start; }
+.action-list button > span > span:first-child { gap: 0.5rem; }
+.action-list button svg { width: 15px; height: 15px; color: var(--text-muted); flex: none; }
+.action-list button svg:last-child:not(:first-child) { margin-left: auto; }
+.action-list button:hover:not(:disabled), .action-list button[data-popup-open] { background: var(--sheet-hover); }
+.action-list button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.action-list button[data-tone="danger"] { color: var(--err); }
+.action-list button[data-tone="danger"] svg { color: currentColor; }
+.action-list button[data-tone="danger"]:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 10%, transparent); }
+.action-list button:disabled { opacity: 0.5; }
+
+/* The sider's scrollbar: thin, graphite-on-graphite, and only there while the
+   pointer is over the sider or it is being scrolled. */
+.sider-scroll { scrollbar-width: thin; scrollbar-color: transparent transparent; transition: scrollbar-color var(--dur-fast) var(--ease-out); }
+.sider-scroll:hover, .sider-scroll:focus-within { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
+.sider-scroll::-webkit-scrollbar { width: 8px; }
+.sider-scroll::-webkit-scrollbar-thumb { background: transparent; border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
+.sider-scroll:hover::-webkit-scrollbar-thumb, .sider-scroll:focus-within::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); background-clip: padding-box; }
+.sider-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.36); background-clip: padding-box; }
+@media (hover: none) { .sider-scroll { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; } }
 
 /* The map's own controls take the console's tokens, so they follow the theme. */
 .react-flow {

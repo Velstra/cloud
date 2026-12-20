@@ -65,6 +65,7 @@ export function Header({ projects, railOpen, onOpenRail, onPalette, onSweep }: {
           <span className="flex-1 truncate text-left">Search</span>
           <kbd className="rounded-[3px] border border-[var(--border)] bg-[var(--sheet)] px-1.5 text-xs leading-[18px] text-[var(--text-secondary)]">⌘K</kbd>
         </button>
+        <Button size="icon" variant="ghost" className="md:hidden" aria-label="Search" aria-haspopup="dialog" onClick={onPalette}><Search className="size-[18px]" /></Button>
         <Inbox onSweep={onSweep} />
         <Tooltip>
           <TooltipTrigger render={<Button size="icon" variant="ghost" className="hidden md:inline-flex" aria-label="Toggle appearance" onClick={() => setState({ theme: THEME_NEXT[theme] })} />}>

@@ -19,7 +19,7 @@ const Cell = ({ label, children }: { label: string; children: React.ReactNode })
 );
 const Select = ({ value, onChange, disabled, options }: { value: string; onChange: (v: string) => void; disabled?: boolean; options: [string, string][] }) => (
   <select disabled={disabled} value={value} onChange={(e) => onChange(e.target.value)}
-    className="h-9 rounded-[4px] border px-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+    className="w-full">
     {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
   </select>
 );
