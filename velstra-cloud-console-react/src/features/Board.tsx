@@ -1,6 +1,10 @@
 // The board: every object in a collection, as a table that sorts, filters,
 // selects, hides columns, scrolls a thousand rows without stutter, and answers
 // the keyboard — j/k to move, Enter to open, Space to pick, Escape to clear.
+//
+// One sheet: the toolbar (what you do to the selection on the left, how you
+// narrow the list on the right), the table, and a footer that says how much
+// of the collection is on screen and whether it is keeping itself current.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -8,17 +12,19 @@ import {
   getCoreRowModel, getFilteredRowModel, getSortedRowModel, useReactTable,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, Columns3, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Columns3, Keyboard, RefreshCw, Search, Tag, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "sonner";
 import { call } from "@/api/transport";
-import { cellText, idOf, nameOf, verdict, VERDICT_ORDER, VERDICT_WORD, type Resource, type Verdict } from "@/lib/model";
+import { cellText, disagreements, idOf, nameOf, verdict, VERDICT_ORDER, VERDICT_WORD, type Resource, type Verdict } from "@/lib/model";
 import { ALL, at, basePath, projectOf, routeId, type Collection } from "@/lib/schema";
 import { entry, collectionActions } from "@/registry";
 import { getState, setState, useStore } from "@/app/store";
@@ -26,10 +32,16 @@ import { useCan } from "@/lib/iam";
 import { go } from "@/app/router";
 import { useCollection } from "@/hooks/useCollection";
 import { Pressed } from "./Pressed";
-import { State } from "./State";
+import { State, Sync } from "./State";
 import { Named, useAsk } from "@/features/Ask";
 import { UpgradeButton } from "@/features/Upgrade";
 import type { WatchState } from "@/api/transport";
+
+const PHONE = "(max-width: 640px)";
+const ROW_COMPACT = 38;
+const ROW_COMFORTABLE = 48;
+const SKELETON_ROWS = 6;
+const ANY = "any";
 
 export function Board({ coll, selectedId, narrow }: { coll: Collection; selectedId?: string; narrow?: boolean }) {
   const ask = useAsk();
@@ -53,20 +65,19 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
   const [cursor, setCursor] = useState(0);
   useEffect(() => { setSelection({}); setCursor(0); }, [coll.id, project]);
   // Beside an open detail the board is a list, not a table: the name, the
-  // verdict and one column that tells rows apart. Ten columns in the width
-  // that is left were an ellipsis in every cell — and the person reading the
-  // detail was not reading them anyway. Every column comes back the moment the
-  // detail closes, or on the switch for whoever wants it now.
+  // verdict and one column that tells rows apart. Every column comes back the
+  // moment the detail closes, or on the switch for whoever wants it now.
   const [full, setFull] = useState(false);
-  const [mobile, setMobile] = useState(() => matchMedia("(max-width: 640px)").matches);
+  const [mobile, setMobile] = useState(() => matchMedia(PHONE).matches);
   useEffect(() => {
-    const query = matchMedia("(max-width: 640px)");
+    const query = matchMedia(PHONE);
     const changed = () => setMobile(query.matches);
     query.addEventListener("change", changed);
     return () => query.removeEventListener("change", changed);
   }, []);
   const asList = (!!narrow || mobile) && !full;
   const custom = entry(coll.id);
+  const converges = coll.condition !== "";
 
   const rows = useMemo(() => {
     const base = kind ? loaded.rows.filter((r) => verdict(r, coll).kind === kind) : loaded.rows;
@@ -75,13 +86,12 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
       nameOf(a).localeCompare(nameOf(b)));
   }, [loaded.rows, kind, coll]);
 
-  const unsettled = loaded.rows.filter((r) => verdict(r, coll).kind !== "settled");
-  const counts = unsettled.reduce<Partial<Record<Verdict, number>>>(
-    (m, r) => { const k = verdict(r, coll).kind; m[k] = (m[k] ?? 0) + 1; return m; }, {});
+  const counts = useMemo(() => loaded.rows.reduce<Partial<Record<Verdict, number>>>(
+    (m, r) => { const k = verdict(r, coll).kind; m[k] = (m[k] ?? 0) + 1; return m; }, {}), [loaded.rows, coll]);
 
   const columns = useMemo<ColumnDef<Resource>[]>(() => [
     {
-      id: "pick", size: mobile && asList ? 32 : 36, enableSorting: false, enableHiding: false,
+      id: "pick", size: 44, enableSorting: false, enableHiding: false,
       header: ({ table }) => (
         table.getRowModel().rows.some((row) => row.getCanSelect()) ? <Checkbox aria-label="Select every row"
           checked={table.getIsAllRowsSelected()} indeterminate={!table.getIsAllRowsSelected() && table.getIsSomeRowsSelected()}
@@ -94,16 +104,27 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
       ),
     },
     {
-      id: "name", accessorFn: (r) => custom.name?.(r) ?? idOf(r), header: custom.nameLabel ?? (coll.singular === "project" ? "Project" : "Name"), size: mobile && asList ? 165 : 240,
-      cell: ({ row }) => <span className="flex min-w-0 flex-col" style={{ color: "var(--text-strong)" }}><span className="truncate font-medium">{custom.name?.(row.original) ?? idOf(row.original)}</span>{mobile && asList && project === ALL && coll.scope === "project" && <span className="truncate font-mono text-[11px] text-muted-foreground">{projectOf(nameOf(row.original))}</span>}</span>,
+      id: "name", accessorFn: (r) => custom.name?.(r) ?? idOf(r), header: custom.nameLabel ?? (coll.singular === "project" ? "Project" : "Name"), size: mobile && asList ? 165 : 230,
+      cell: ({ row }) => (
+        <span className="flex min-w-0 flex-col leading-tight">
+          <span className="truncate text-[13.5px] font-medium text-[var(--accent-text)]">{custom.name?.(row.original) ?? idOf(row.original)}</span>
+          {mobile && asList && project === ALL && coll.scope === "project" && <span className="truncate font-mono text-xs text-[var(--text-muted)]">{projectOf(nameOf(row.original))}</span>}
+        </span>
+      ),
     },
     ...(project === ALL && coll.scope === "project" && !(mobile && asList) ? [{
-      id: "project", accessorFn: (r: Resource) => projectOf(nameOf(r)) ?? "", header: "Project", size: 140,
-      cell: (x: { getValue: () => unknown }) => <span className="font-mono text-xs" style={{ color: "var(--text-muted)" }}>{String(x.getValue() ?? "")}</span>,
+      id: "project", accessorFn: (r: Resource) => projectOf(nameOf(r)) ?? "", header: "Project", size: 130,
+      cell: (x: { getValue: () => unknown }) => <span className="font-mono text-[12.5px] text-[var(--text-secondary)]">{String(x.getValue() ?? "")}</span>,
     }] : []),
-    ...(coll.condition !== "" ? [{
-      id: "verdict", accessorFn: (r: Resource) => VERDICT_ORDER[verdict(r, coll).kind], header: "Status", size: mobile && asList ? 130 : 160,
+    ...(converges ? [{
+      id: "verdict", accessorFn: (r: Resource) => VERDICT_ORDER[verdict(r, coll).kind], header: "Status", size: mobile && asList ? 130 : 150,
       cell: ({ row }: { row: { original: Resource } }) => <State of={row.original} coll={coll} />,
+    }] : []),
+    // Whether the system has caught up with the request — generation against
+    // observed generation, and the collection's own agreements.
+    ...(converges && !asList ? [{
+      id: "sync", accessorFn: (r: Resource) => disagreements(r, coll).length, header: "Spec / observed", size: 168,
+      cell: ({ row }: { row: { original: Resource } }) => <Sync of={row.original} disagree={disagreements(row.original, coll).length} />,
     }] : []),
     // The one column that tells rows apart: the first that carries a word or
     // a name, not a yes/no or a count.
@@ -113,16 +134,16 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
         const override = custom.cells?.[c.path];
         if (override) return override(row.original);
         const v = at(row.original, c.path);
+        const numeric = c.cell === "number" || c.cell === "count";
         return (
-          <span className={c.cell === "mono" ? "font-mono text-xs" : ""}
-            title={c.cell === "mono" ? String(v ?? "") : undefined}
-            style={{ color: c.cell === "number" || c.cell === "count" ? "var(--text-body)" : "var(--text-muted)" }}>
+          <span className={c.cell === "mono" ? "font-mono text-[12.5px] text-[var(--text-secondary)]" : numeric ? "tabular-nums text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}
+            title={c.cell === "mono" ? String(v ?? "") : undefined}>
             {cellText(c, v)}
           </span>
         );
       },
     })),
-  ], [coll, custom, asList, mobile, project]);
+  ], [coll, custom, asList, mobile, project, converges]);
 
   const maySelect = (r: Resource) => {
     const here = projectOf(nameOf(r)) ?? project;
@@ -142,7 +163,7 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
   const visible = table.getRowModel().rows;
 
   const scroller = useRef<HTMLDivElement>(null);
-  const rowH = density === "compact" ? 36 : 46;
+  const rowH = density === "compact" ? ROW_COMPACT : ROW_COMFORTABLE;
   const [paneW, setPaneW] = useState(0);
   useEffect(() => {
     const el = scroller.current; if (!el) return;
@@ -189,17 +210,14 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
       tone: "danger",
     }))) return;
     // The revision each row is showing, so a bulk write cannot land on a
-    // version that moved while the confirmation was open. Every PATCH
-    // elsewhere in this console says it; these two did not, and a bulk delete
-    // is the worst place to lose that check.
+    // version that moved while the confirmation was open.
     const revision: Record<string, string> = {};
     for (const r of loaded.rows) {
       if (r.meta?.revision) revision[nameOf(r)] = String(r.meta.revision);
     }
     let ok = 0; const bad: string[] = [];
     // What did not work, by name — because a second press should retry the
-    // failures and nothing else. Partial success is the normal case here, not
-    // an error path: half of these refusals are "something still holds it".
+    // failures and nothing else. Partial success is the normal case here.
     const refused: Record<string, boolean> = {};
     for (const name of picked) {
       const id = name.split("/").pop()!;
@@ -219,32 +237,53 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
     setSelection(refused); loaded.refresh();
   };
 
+  const kinds = (Object.keys(counts) as Verdict[]).sort((a, b) => VERDICT_ORDER[a] - VERDICT_ORDER[b]);
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap items-center gap-2 pb-3">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2" style={{ color: "var(--text-faint)" }} />
-          <Input id="boardfilter" aria-label="Filter rows" placeholder="Filter rows  /" className="h-8 w-56 pl-7 pr-8 text-xs"
-            value={globalFilter} onChange={(e) => setGlobalFilter(e.target.value)} />
-          {globalFilter && <button aria-label="Clear row filter" className="absolute right-2 top-2" onClick={() => { setGlobalFilter(""); document.getElementById("boardfilter")?.focus(); }}><X className="size-4" /></button>}
-        </div>
-        <Input aria-label="Filter by labels" placeholder="labels: env=prod, tier=web" className="h-8 w-56 text-xs" value={labels}
-          onChange={(e) => setLabels(e.target.value)} />
-        {unsettled.length > 0 && (
-          <div className="ml-1 flex items-center gap-1.5">
-            {(Object.keys(counts) as Verdict[]).sort((a, b) => VERDICT_ORDER[a] - VERDICT_ORDER[b]).map((k) => (
-              <button key={k} aria-pressed={kind === k} onClick={() => setKind(kind === k ? null : k)}
-                className="inline-flex items-center gap-1.5 rounded-[3px] border px-2 py-0.5 text-xs font-medium"
-                style={{ background: "var(--surface-sunken)", borderColor: kind === k ? "var(--focus-ring)" : "var(--border)", color: kind === k ? "var(--text-strong)" : "var(--text-body)" }}>
-                <span className="size-[7px] rounded-full" style={{ background: `var(--dot-${k === "unreported" ? "muted" : k})` }} />
-                {counts[k]} {VERDICT_WORD[k].toLowerCase()}
-              </button>
-            ))}
+    <section className="sheet flex h-full min-h-0 flex-col overflow-hidden" aria-label={`${coll.title} list`}>
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
+        {picked.length > 0 && (
+          <div className="arrive-up flex flex-wrap items-center gap-2 border-r border-[var(--border-subtle)] pr-2" role="group" aria-label="Selected rows">
+            <span className="rounded-[4px] bg-[var(--accent-soft)] px-2 py-1 text-[12.5px] font-medium tabular-nums text-[var(--accent-text)]">{picked.length} selected</span>
+            {coll.id === "instances" && <>
+              <Button size="sm" variant="outline" onClick={() => bulk("Start", { spec: { desiredState: "Running" } })}>Start</Button>
+              <Button size="sm" variant="outline" onClick={() => bulk("Stop", { spec: { desiredState: "Stopped" } })}>Stop</Button>
+            </>}
+            {coll.id === "nodes" && <UpgradeButton picked={picked} onDone={() => { setSelection({}); loaded.refresh(); }} />}
+            {coll.deletable && pickedCanWrite && <Button size="sm" variant="destructive" onClick={() => bulk("Delete", null, true)}>Delete</Button>}
+            <Button size="sm" variant="ghost" onClick={() => setSelection({})}>Clear</Button>
           </div>
         )}
-        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2 max-sm:ml-0 max-sm:w-full max-sm:justify-start">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
+          <Input id="boardfilter" aria-label="Filter rows" placeholder="Filter rows" className="h-7 w-[min(15rem,60vw)] pr-12 pl-8"
+            value={globalFilter} onChange={(e) => setGlobalFilter(e.target.value)} />
+          {globalFilter
+            ? <button aria-label="Clear row filter" className="absolute top-1/2 right-1 grid size-6 -translate-y-1/2 place-items-center rounded-[3px] text-[var(--text-muted)] hover:text-[var(--text-primary)]" onClick={() => { setGlobalFilter(""); document.getElementById("boardfilter")?.focus(); }}><X className="size-3.5" /></button>
+            : <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded-[3px] border border-[var(--border)] px-1 text-[10.5px] leading-4 text-[var(--text-muted)]" aria-hidden="true">/</kbd>}
+        </div>
+        <div className="relative">
+          <Tag className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" aria-hidden="true" />
+          <Input aria-label="Filter by labels" placeholder="env=prod, tier=web" className="h-7 w-[min(13rem,60vw)] pl-8 font-mono text-[12.5px]" value={labels}
+            onChange={(e) => setLabels(e.target.value)} />
+        </div>
+        {converges && kinds.length > 0 && (
+          <Select value={kind ?? ANY} onValueChange={(v) => setKind(!v || v === ANY ? null : v as Verdict)}>
+            <SelectTrigger size="sm" aria-label="Filter by status" className="min-w-36"><SelectValue>{(v: string) => v === ANY || !v ? "All statuses" : VERDICT_WORD[v as Verdict]}</SelectValue></SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ANY}>All statuses <span className="ml-auto pl-3 tabular-nums text-[var(--text-muted)]">{loaded.rows.length}</span></SelectItem>
+              {kinds.map((k) => (
+                <SelectItem key={k} value={k}>
+                  <span className="size-[7px] shrink-0 rounded-full" style={{ background: k === "settled" ? "var(--ok-dot)" : k === "failing" ? "var(--err-dot)" : k === "unreported" || k === "deleting" ? "var(--neutral-dot)" : "var(--warn-dot)" }} aria-hidden="true" />
+                  {VERDICT_WORD[k]} <span className="ml-auto pl-3 tabular-nums text-[var(--text-muted)]">{counts[k]}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5 max-sm:ml-0 max-sm:w-full max-sm:justify-start">
           {collectionActions(coll.id, !!who?.cellAdmin).filter(() => can("operate", coll)).map((a) => (
-            <Pressed key={a.id} size="sm" title={a.summary} variant="secondary" onPress={async () => {
+            <Pressed key={a.id} size="sm" title={a.summary} variant="outline" onPress={async () => {
               try {
                 const r = await call(a.id, a.method, a.path.replace("{project}", project), undefined, a.needsBody ? {} : undefined);
                 toast(a.label, { description: typeof r === "string" ? r : JSON.stringify(r).slice(0, 300) });
@@ -257,7 +296,7 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
             </Button>
           )}
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="sm" variant="ghost" />}><Columns3 className="size-4" /> Columns</DropdownMenuTrigger>
+            <DropdownMenuTrigger render={<Button size="sm" variant="ghost" />}><Columns3 /> Columns</DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {table.getAllLeafColumns().filter((c) => c.getCanHide()).map((c) => (
                 <DropdownMenuCheckboxItem key={c.id} checked={c.getIsVisible()} onCheckedChange={(v) => c.toggleVisibility(!!v)}>
@@ -266,38 +305,22 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Pressed size="sm" variant="secondary" onPress={loaded.refresh}>Refresh</Pressed>
-          {coll.creatable && can("write", coll) && <Button size="sm" onClick={() => go({ view: "board", coll: coll.id, mode: "new" })}>New {coll.singular}</Button>}
+          <Pressed size="sm" variant="outline" onPress={loaded.refresh}><RefreshCw className={loaded.busy ? "animate-spin" : ""} />Refresh</Pressed>
         </div>
       </div>
 
-      {picked.length > 0 && (
-        <div className="mb-2 flex items-center gap-2 rounded-[4px] border px-3 py-1.5 text-xs"
-          style={{ background: "var(--surface-sunken)", borderColor: "var(--border)" }}>
-          <span style={{ color: "var(--text-strong)" }}>{picked.length} selected</span>
-          {coll.id === "instances" && <>
-            <Button size="sm" variant="secondary" onClick={() => bulk("Start", { spec: { desiredState: "Running" } })}>Start</Button>
-            <Button size="sm" variant="secondary" onClick={() => bulk("Stop", { spec: { desiredState: "Stopped" } })}>Stop</Button>
-          </>}
-          {coll.id === "nodes" && <UpgradeButton picked={picked} onDone={() => { setSelection({}); loaded.refresh(); }} />}
-          {coll.deletable && pickedCanWrite && <Button size="sm" variant="destructive" onClick={() => bulk("Delete", null, true)}>Delete</Button>}
-          <Button size="sm" variant="ghost" className="ml-auto" onClick={() => setSelection({})}>Clear</Button>
-        </div>
-      )}
+      {loaded.error && <p className="banner m-3 mb-0" data-tone="failing" role="alert">{loaded.error}</p>}
 
-      {loaded.error && <p className="mb-2 text-sm" role="alert" style={{ color: "var(--failing)" }}>{loaded.error}</p>}
-
-      <div ref={scroller} className="min-h-0 flex-1 overflow-auto rounded-[6px] border"
-        style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
+      <div ref={scroller} className="min-h-0 flex-1 overflow-auto overscroll-contain">
         <table className="border-collapse text-[13px]" style={{ tableLayout: "fixed", width: tableW }}>
-          <thead className="sticky top-0 z-10" style={{ background: "var(--surface-sunken)" }}>
+          <thead className="sticky top-0 z-10 bg-[var(--sheet-subtle)]">
             {table.getHeaderGroups().map((hg) => (
               <tr key={hg.id}>
                 {hg.headers.map((h) => (
-                  <th key={h.id} style={{ width: h.getSize(), borderColor: "var(--border)" }}
-                    className="border-b px-4 py-2.5 text-left text-[12px] font-medium"
+                  <th key={h.id} style={{ width: h.getSize() }}
+                    className="h-9 border-b border-[var(--border-subtle)] px-3 text-left text-xs font-medium whitespace-nowrap text-[var(--text-muted)] first:pl-4"
                     aria-sort={h.column.getCanSort() ? h.column.getIsSorted() === "asc" ? "ascending" : h.column.getIsSorted() === "desc" ? "descending" : "none" : undefined}>
-                    {h.column.getCanSort() ? <button className="inline-flex select-none items-center gap-1 text-muted-foreground" onClick={h.column.getToggleSortingHandler()}>
+                    {h.column.getCanSort() ? <button className="-mx-1 inline-flex min-h-6 items-center gap-1 rounded-[3px] px-1 select-none hover:text-[var(--text-primary)]" onClick={h.column.getToggleSortingHandler()}>
                       {flexRender(h.column.columnDef.header, h.getContext())}
                       {h.column.getIsSorted() === "asc" && <ArrowUp className="size-3" />}
                       {h.column.getIsSorted() === "desc" && <ArrowDown className="size-3" />}
@@ -308,27 +331,29 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
             ))}
           </thead>
           <tbody style={{ height: virt.getTotalSize(), width: tableW }} className="relative block">
-            {loaded.loading && !visible.length && [0, 1, 2, 3].map((i) => (
-              <tr key={i} className="absolute left-0 flex w-full" style={{ top: i * rowH, height: rowH }}>
-                <td className="px-3 py-3"><Skeleton className="h-3 w-[60%]" /></td>
+            {loaded.loading && !visible.length && Array.from({ length: SKELETON_ROWS }, (_, i) => (
+              <tr key={i} className="absolute left-0 flex w-full items-center gap-6 border-b border-[var(--border-subtle)] px-4" style={{ top: i * rowH, height: rowH }} aria-hidden="true">
+                <td className="w-4"><Skeleton className="size-4" /></td>
+                <td className="w-[28%]"><Skeleton className="h-3" style={{ width: `${70 - (i % 3) * 12}%` }} /></td>
+                <td className="w-[18%]"><Skeleton className="h-3 w-2/3" /></td>
+                <td className="flex-1"><Skeleton className="h-3 w-1/3" /></td>
               </tr>
             ))}
             {virt.getVirtualItems().map((vi) => {
               const row = visible[vi.index]; const r = row.original;
               const selected = selectedId === routeId(coll, r, project) || selectedId === routeId(coll, r, ALL);
+              const isCursor = vi.index === cursor;
               const open = () => go({ view: "board", coll: coll.id, id: routeId(coll, r, project) });
               return (
                 <tr key={row.id} aria-selected={selected} data-changed={loaded.changed.has(nameOf(r)) || undefined}
-                  className="absolute left-0 table cursor-pointer border-b"
+                  className={`absolute left-0 table cursor-pointer border-b border-[var(--border-subtle)] transition-colors duration-[var(--dur-fast)] ${selected ? "bg-[var(--sheet-selected)]" : row.getIsSelected() ? "bg-[color-mix(in_srgb,var(--accent-soft)_60%,transparent)]" : isCursor ? "bg-[var(--sheet-hover)]" : "hover:bg-[var(--sheet-hover)]"}`}
                   style={{
                     top: vi.start, height: rowH, tableLayout: "fixed", width: tableW,
-                    borderColor: "var(--border-subtle)",
-                    background: selected ? "var(--surface-hover)" : vi.index === cursor ? "color-mix(in srgb, var(--surface-hover) 55%, transparent)" : undefined,
-                    boxShadow: vi.index === cursor ? "inset 2px 0 0 var(--brand)" : undefined,
+                    boxShadow: selected ? "inset 3px 0 0 var(--accent)" : isCursor ? "inset 2px 0 0 var(--border-control)" : undefined,
                   }}
                   onClick={open} onMouseEnter={() => setCursor(vi.index)}>
                   {row.getVisibleCells().map((cell) => (
-                    <td key={cell.id} style={{ width: cell.column.getSize() }} className="truncate px-4 align-middle">
+                    <td key={cell.id} style={{ width: cell.column.getSize() }} className="truncate px-3 align-middle first:pl-4">
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
                   ))}
@@ -338,16 +363,27 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
           </tbody>
         </table>
         {!loaded.loading && !visible.length && !loaded.error && (
-          <p className="p-6 text-sm" style={{ color: "var(--text-muted)" }}>
-            {globalFilter || kind || labels ? "Nothing matches." : `No ${coll.title.toLowerCase()} here yet.${coll.creatable && can("write", coll) ? " Create the first one above." : ""}`}
-          </p>
+          <div className="grid place-items-center px-6 py-14 text-center">
+            <p className="text-[14px] font-medium text-[var(--text-primary)]">{globalFilter || kind || labels ? "Nothing matches these filters." : emptyLine(coll.title)}</p>
+            <p className="mt-1 max-w-sm text-[13px] text-[var(--text-muted)]">
+              {globalFilter || kind || labels ? "Clear a filter to see more." : coll.creatable && can("write", coll) ? `Use New ${coll.singular} to create the first one.` : "Nothing has been created here."}
+            </p>
+          </div>
         )}
       </div>
-      <p className="pt-2 text-[11px]" style={{ color: "var(--text-faint)" }}>
-        {visible.length} of {loaded.rows.length} · <Live state={loaded.live} /><span className="float-right hidden lg:inline" title="j/k move · Enter opens · Space selects · / filters">Keyboard shortcuts ⌨</span>
-        {loaded.truncated && <span style={{ color: "var(--drifting)" }}> · this list did not finish — narrow it with a filter or labels</span>}
-      </p>
-    </div>
+      <footer className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[var(--border-subtle)] bg-[var(--sheet-subtle)] px-4 py-2 text-xs text-[var(--text-muted)]">
+        <span className="tabular-nums">Showing {visible.length} of {loaded.rows.length}</span>
+        <span aria-hidden="true">·</span><Live state={loaded.live} />
+        {loaded.revision && <><span aria-hidden="true">·</span><span className="tabular-nums" title="The list revision this board was read at">revision <span className="font-mono">{loaded.revision}</span></span></>}
+        {loaded.truncated && <span className="w-full text-[var(--warn)]" role="status">This list did not finish loading. Narrow it with a filter or labels.</span>}
+        <Tooltip>
+          <TooltipTrigger render={<span tabIndex={0} className="ml-auto hidden items-center gap-1.5 rounded-[3px] lg:inline-flex" />}>
+            <Keyboard className="size-3.5" aria-hidden="true" />Keyboard shortcuts
+          </TooltipTrigger>
+          <TooltipContent>j / k move · Enter opens · Space selects · / filters · Esc clears</TooltipContent>
+        </Tooltip>
+      </footer>
+    </section>
   );
 }
 
@@ -359,10 +395,19 @@ export function Board({ coll, selectedId, narrow }: { coll: Collection; selected
  * otherwise they find out by waiting.
  */
 function Live({ state }: { state: WatchState }) {
-  const [label, tone, why] =
-    state === "live" ? ["live", "var(--dot-settled)", "changes arrive as they happen"]
-    : state === "connecting" ? ["connecting…", "var(--text-faint)", "opening the stream"]
-    : state === "dropped" ? ["reconnecting…", "var(--dot-drifting)", "the stream dropped; it is being reopened"]
-    : ["no live updates", "var(--text-faint)", "this board re-reads on its own clock and when you press Refresh"];
-  return <span style={{ color: tone }} title={why}>{label}</span>;
+  const [label, dot, why, busy] =
+    state === "live" ? ["watch stream connected", "var(--ok-dot)", "changes arrive as they happen", false]
+    : state === "connecting" ? ["connecting…", "var(--neutral-dot)", "opening the stream", true]
+    : state === "dropped" ? ["reconnecting…", "var(--warn-dot)", "the stream dropped; it is being reopened", true]
+    : ["no live updates", "var(--neutral-dot)", "this board re-reads on its own clock and when you press Refresh", false];
+  return (
+    <span className="inline-flex items-center gap-1.5" title={why} role="status">
+      <span className={`size-1.5 rounded-full ${busy ? "breathing" : ""}`} style={{ background: dot }} aria-hidden="true" />{label}
+    </span>
+  );
+}
+
+/** "No volumes yet." for a plural, "Nothing in Ceph yet." for a name. */
+function emptyLine(title: string): string {
+  return /s$/.test(title) ? `No ${title.toLowerCase()} yet.` : `Nothing in ${title} yet.`;
 }
