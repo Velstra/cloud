@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { bytes, humanise } from "@/lib/model";
 import { useStore } from "@/app/store";
+import { levelOf, share } from "@/lib/level";
+import { Legend, Meter, Ring } from "./Gauge";
 
 type Dim = { name: string; used: number; limit: number; left: number | null; unlimited: boolean; exhausted: boolean };
 type Largest = { none: boolean; vcpus?: number; memoryMib?: number; memoryLimitedBy?: string; vcpusLimitedBy?: string };
@@ -36,35 +38,43 @@ export function useQuota(project: string) {
   };
 }
 
+/** The three a person sizes a guest by, drawn as rings; the rest as meters. */
+const RINGS = ["instances", "vcpus", "memoryMib"];
+const COMPACT_METERS = ["volumeGib"];
+
 export function QuotaBars({ q, compact }: { q: Answer; compact?: boolean }) {
-  const dims = compact ? q.dimensions.filter((d) => ["instances", "vcpus", "memoryMib", "volumeGib"].includes(d.name)) : q.dimensions;
+  const project = useStore((s) => s.project);
+  const rings = q.dimensions.filter((d) => RINGS.includes(d.name));
+  const meters = q.dimensions.filter((d) => !RINGS.includes(d.name) && (!compact || COMPACT_METERS.includes(d.name)));
   const l = q.largestStartable;
+  const value = (d: Dim) => d.unlimited ? `${fmt(d.name, d.used)} · no limit` : `${fmt(d.name, d.used)} / ${fmt(d.name, d.limit)}`;
   return (
-    <div className="grid gap-3">
-      <div className={`grid gap-x-6 gap-y-2 ${compact ? "grid-cols-2 min-[2000px]:grid-cols-4" : "grid-cols-1 md:grid-cols-2"}`}>
-        {dims.map((d) => {
-          const p = d.unlimited || !d.limit ? null : Math.min(100, Math.round((d.used / d.limit) * 100));
-          const colour = d.exhausted ? "var(--failing)" : p != null && p >= 80 ? "var(--drifting)" : "var(--brand)";
-          return (
-            <div key={d.name} className="grid gap-1 text-xs">
-              <div className="flex flex-wrap items-baseline justify-between gap-x-2">
-                <span style={{ color: "var(--text-muted)" }}>{label(d.name)}</span>
-                <span className="font-mono tabular-nums" style={{ color: d.exhausted ? "var(--failing)" : "var(--text-body)" }}>
-                  {fmt(d.name, d.used)}{d.unlimited ? <span style={{ color: "var(--text-faint)" }}> · no limit</span> : <span style={{ color: "var(--text-faint)" }}> / {fmt(d.name, d.limit)}{p != null ? ` · ${p}%` : ""}</span>}
-                </span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full" style={{ background: "var(--border-strong)" }}>
-                <div className="h-full rounded-full" style={{ width: `${p ?? (d.used ? 8 : 0)}%`, background: d.unlimited ? "var(--text-faint)" : colour }} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      {l && (
-        <p className="text-xs" style={{ color: l.none ? "var(--failing)" : "var(--text-muted)" }}>
-          {l.none ? "Nothing more could start right now." : <>Largest guest that could start now: <span className="font-mono" style={{ color: "var(--text-body)" }}>{l.vcpus} vCPU · {bytes((l.memoryMib ?? 0) * 1024 * 1024)}</span>{l.memoryLimitedBy ? ` — memory limited by the ${l.memoryLimitedBy}` : ""}{l.vcpusLimitedBy && l.vcpusLimitedBy !== l.memoryLimitedBy ? `, vCPU by the ${l.vcpusLimitedBy}` : ""}.</>}
-        </p>
+    <div className="grid gap-5">
+      {rings.length > 0 && (
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(12.5rem,1fr))] gap-5">
+          {rings.map((d) => {
+            const pct = share(d.used, d.limit, d.unlimited);
+            return <Ring key={d.name} id={`${project}:${d.name}`} label={label(d.name)} pct={pct} level={levelOf(pct, d.exhausted)} value={value(d)}
+              caption={d.unlimited ? "No limit set" : d.exhausted ? "Limit reached" : d.left != null ? `${fmt(d.name, d.left)} left` : ""} />;
+          })}
+        </div>
       )}
+      {meters.length > 0 && (
+        <div className="grid grid-cols-1 gap-x-8 gap-y-3.5 md:grid-cols-2">
+          {meters.map((d) => {
+            const pct = share(d.used, d.limit, d.unlimited);
+            return <Meter key={d.name} id={`${project}:${d.name}`} label={label(d.name)} pct={pct} level={levelOf(pct, d.exhausted)} value={value(d)} />;
+          })}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
+        {l ? (
+          <p className={`text-[13px] ${l.none ? "font-medium text-[var(--err)]" : "text-[var(--text-secondary)]"}`}>
+            {l.none ? "Nothing more could start right now." : <>Largest guest that could start now: <span className="font-mono font-medium text-[var(--text-primary)]">{l.vcpus} vCPU · {bytes((l.memoryMib ?? 0) * 1024 * 1024)}</span>{l.memoryLimitedBy ? ` — memory limited by the ${l.memoryLimitedBy}` : ""}{l.vcpusLimitedBy && l.vcpusLimitedBy !== l.memoryLimitedBy ? `, vCPU by the ${l.vcpusLimitedBy}` : ""}.</>}
+          </p>
+        ) : <span />}
+        <Legend />
+      </div>
     </div>
   );
 }
@@ -72,12 +82,12 @@ export function QuotaBars({ q, compact }: { q: Answer; compact?: boolean }) {
 export function Quota({ project }: { project: string }) {
   const who = useStore((s) => s.who);
   const { q, err } = useQuota(project);
-  if (err) return <p className="text-xs" style={{ color: "var(--failing)" }}>{err}</p>;
-  if (!q) return <p className="text-xs" style={{ color: "var(--text-faint)" }}>Reading…</p>;
+  if (err) return <p className="banner" data-tone="failing">{err}</p>;
+  if (!q) return <p className="text-[13px] text-[var(--text-muted)]" role="status">Reading…</p>;
   return (
     <div className="grid gap-3">
       <QuotaBars q={q} />
-      <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>
+      <p className="text-xs text-[var(--text-muted)]">
         {who?.cellAdmin ? "Limits are set under Edit; zero means no limit." : "Limits are the cell's to set — ask your operator for more room."}
       </p>
     </div>
