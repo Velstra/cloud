@@ -14,11 +14,32 @@ import { getState, setState, useStore } from "@/app/store";
 import { Shell, type Census } from "@/app/Shell";
 import { SessionGate, SignIn } from "@/app/SignIn";
 import { setCensus as setCensusStore, type CensusRows } from "@/app/census";
-import { Workspace, type MintedHold } from "@/features/Workspace";
+import type { MintedHold } from "@/features/Workspace";
 import { Overview } from "@/features/Overview";
-import { Me } from "@/features/Me";
-import { Spend } from "@/features/Spend";
+import { Skeleton } from "@/components/ui/skeleton";
+// The overview is the first screen and comes with the page. Everything else
+// is fetched when it is first opened: the board and its table, the forms and
+// their validation, the map, and the two account pages. The first screen
+// carries none of their weight.
+const Workspace = lazy(() => import("@/features/Workspace").then((m) => ({ default: m.Workspace })));
+const Me = lazy(() => import("@/features/Me").then((m) => ({ default: m.Me })));
+const Spend = lazy(() => import("@/features/Spend").then((m) => ({ default: m.Spend })));
 const Topology = lazy(() => import("@/features/Topology").then((m) => ({ default: m.Topology })));
+
+/** The shape of a page while its code arrives: a title and a sheet of rows,
+ *  so the frame does not jump when the page lands. */
+function PageSkeleton({ label }: { label: string }) {
+  return (
+    <div className="grid content-start gap-4 px-4 py-4 md:px-6 md:py-5" aria-busy="true">
+      <p className="sr-only" role="status">{label}</p>
+      <div className="grid gap-2"><Skeleton className="h-3 w-24" /><Skeleton className="h-6 w-48" /></div>
+      <div className="sheet grid gap-3 p-4">
+        <Skeleton className="h-7 w-64" />
+        {[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-4" style={{ width: `${92 - i * 9}%` }} />)}
+      </div>
+    </div>
+  );
+}
 
 /** How often the inventory behind the sider, the inbox and the overview is
  *  re-read while the tab is visible. */
@@ -152,15 +173,17 @@ export default function App() {
       <AskProvider>
       <Shell census={census} onSweep={sweep}>
         {route.view === "spend" ? (
-          <div className="h-full overflow-y-auto"><Spend /></div>
+          <div className="h-full overflow-y-auto"><Suspense fallback={<PageSkeleton label="Loading spend…" />}><Spend /></Suspense></div>
         ) : route.view === "me" ? (
-          <div className="h-full overflow-y-auto"><Me /></div>
+          <div className="h-full overflow-y-auto"><Suspense fallback={<PageSkeleton label="Loading your account…" />}><Me /></Suspense></div>
         ) : route.view === "map" ? (
           <Suspense fallback={<p className="p-8 text-sm text-[var(--text-muted)]" role="status">Drawing the map…</p>}><Topology /></Suspense>
         ) : route.view !== "board" || !coll ? (
           <div className="h-full overflow-y-auto"><Overview onRefresh={sweep} /></div>
         ) : (
-          <Workspace coll={coll} route={route} onChanged={sweep} minted={minted} setMinted={setMinted} />
+          <Suspense fallback={<PageSkeleton label={`Loading ${coll.title.toLowerCase()}…`} />}>
+            <Workspace coll={coll} route={route} onChanged={sweep} minted={minted} setMinted={setMinted} />
+          </Suspense>
         )}
       </Shell>
       <Toaster position="bottom-right" />

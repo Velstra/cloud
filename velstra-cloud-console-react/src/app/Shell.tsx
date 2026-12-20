@@ -6,7 +6,7 @@
 // The shell owns navigation: the sider, the palette (⌘K), the project and the
 // view (project console or platform admin) are all chosen here.
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { idOf, type Resource } from "@/lib/model";
 import { ALL } from "@/lib/schema";
@@ -14,7 +14,11 @@ import { useStore } from "@/app/store";
 import { routeLinks } from "@/app/router";
 import { Sider } from "@/app/Sider";
 import { Header } from "@/app/Header";
-import { Palette } from "@/app/Palette";
+// The palette (cmdk and its dialog) is fetched once the page is idle, and
+// mounted the first time it is opened — never on the first screen's path.
+const loadPalette = () => import("@/app/Palette");
+const Palette = lazy(() => loadPalette().then((m) => ({ default: m.Palette })));
+const IDLE_PREFETCH_MS = 1500;
 
 export type Census = Record<string, { total: number; unsettled: Resource[] }>;
 
@@ -25,7 +29,16 @@ export function Shell({ census, onSweep, children }: {
 }) {
   const who = useStore((s) => s.who);
   const project = useStore((s) => s.project);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteOpen, setPaletteOpenState] = useState(false);
+  const [paletteUsed, setPaletteUsed] = useState(false);
+  const setPaletteOpen = (next: boolean | ((was: boolean) => boolean)) => {
+    setPaletteUsed(true);
+    setPaletteOpenState(next);
+  };
+  useEffect(() => {
+    const t = window.setTimeout(() => { loadPalette().catch(() => { /* fetched again when opened */ }); }, IDLE_PREFETCH_MS);
+    return () => window.clearTimeout(t);
+  }, []);
   // Not persisted: which way the drawer was left on a phone is not a
   // preference, it is where the last tap put it.
   const [railOpen, setRailOpen] = useState(false);
@@ -65,7 +78,7 @@ export function Shell({ census, onSweep, children }: {
           onPalette={() => setPaletteOpen(true)} onSweep={onSweep} />
         <main className="view-main min-h-0 flex-1 overflow-hidden">{children}</main>
       </div>
-      <Palette open={paletteOpen} onOpenChange={setPaletteOpen} census={census} />
+      {paletteUsed && <Suspense fallback={null}><Palette open={paletteOpen} onOpenChange={setPaletteOpen} census={census} /></Suspense>}
     </div>
   );
 }
