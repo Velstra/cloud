@@ -248,7 +248,7 @@ register("migrations", {
 register("networks", {
   panels: [{
     id: "map", title: "Map", sub: "this network among the others",
-    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline" style={{ color: "var(--brand)" }}>Open the map →</a>,
+    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline" style={{ color: "var(--accent-text)" }}>Open the map →</a>,
   }],
 });
 

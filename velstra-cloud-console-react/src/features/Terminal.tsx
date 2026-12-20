@@ -63,7 +63,9 @@ export function Terminal({ r, coll }: { r: Resource; coll: Collection }) {
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       socket.current = ws;
-      ws.onopen = () => { setState("open"); term.current?.focus(); };
+      // Brought into view on attach: what the guest prints is the point, and
+      // a terminal scrolled off the pane neither shows it nor draws it.
+      ws.onopen = () => { setState("open"); host.current?.scrollIntoView({ block: "nearest" }); term.current?.focus(); };
       ws.onmessage = (e) => term.current?.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
       ws.onclose = () => setState("gone");
       ws.onerror = () => { setWhy("The stream did not open."); setState("gone"); };
@@ -90,7 +92,7 @@ export function Terminal({ r, coll }: { r: Resource; coll: Collection }) {
       {String(r.status?.consoleTail ?? "") ? (
         <details className="rounded-md border border-border p-2 text-xs">
           <summary className="cursor-pointer font-medium">Raw boot log · {Number(r.status?.consoleBytes ?? 0).toLocaleString()} bytes</summary>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-black p-3 font-mono text-[11px] text-zinc-100">{String(r.status?.consoleTail)}</pre>
+          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-black p-3 font-mono text-xs text-zinc-100">{String(r.status?.consoleTail)}</pre>
         </details>
       ) : state === "closed" && available ? (
         <p className="text-xs text-muted-foreground">No captured output yet. Attach for the live serial console; enable Console while editing the VM to retain a tail.</p>
