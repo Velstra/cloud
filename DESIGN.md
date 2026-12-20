@@ -67,9 +67,34 @@ Every text pair meets WCAG 2.2 AA (4.5:1), and control boundaries meet 3:1, in
 both themes. The muted tier is the lowest text colour allowed. Signals always
 pair colour with a word (Running, Failed, Updating) and a dot.
 
-Older screens still use the legacy names (`--surface`, `--brand`, `--failing`,
-`--text-faint`, and so on). These are aliases of the Skyline tokens, so a
-screen has one palette whichever names it uses.
+### Tokens as Tailwind utilities
+
+The values live once, as CSS variables in `:root` and
+`:root[data-theme="dark"]`. Tailwind's `@theme inline` block in index.css
+only names them, so every utility follows the theme without a class change.
+Components use these utilities; an arbitrary value (`text-[13px]`,
+`bg-[var(--sheet)]`) is a token that is missing, not a shortcut. Inline
+`style` is left for values that are computed: widths, percentages, ring
+offsets, positions, grid templates built from data.
+
+| Group | Utilities |
+|---|---|
+| Text | `text-primary` · `text-secondary` · `text-muted` · `text-disabled` · `text-on-accent` |
+| Fills | `bg-canvas` · `bg-sheet` · `bg-sheet-subtle` · `bg-sheet-hover` · `bg-sheet-selected` · `bg-overlay` · `bg-header` · `bg-input` · `bg-scrim` · `bg-terminal` |
+| Lines | `border-subtle` · `border-default` · `border-strong` · `border-control`; `line`, `line-subtle`, `line-strong` for `bg-` / `ring-` / `divide-` |
+| Accent | `accent` · `accent-hover` · `accent-soft` · `accent-text` · `accent-border` · `focus-ring` (any colour utility) |
+| Signals | `ok` / `warn` / `err`, each with `-dot` and `-soft`; `settled` · `drifting` · `failing`; `neutral-dot`; `danger-fill` / `danger-hover` |
+| Sider | `sider` · `sider-sub` · `sider-hover` · `sider-text` · `sider-muted` · `sider-active` · `sider-selected` · `sider-border` · `sider-field` · `sider-control` · `sider-failing` · `sider-drifting` |
+| Type | `text-2xs` 10 · `text-kbd` 10.5 · `text-pip` 11 · `text-tag` 11.5 · `text-xs` 12 · `text-ui` 13 · `text-sm` 14 · `text-title` 15 · `text-lead` 17 · `text-heading` 19 · `text-page` 21 · `text-display` 28; `leading-title`, `leading-subhead`; `tracking-sheet` / `-title` / `-wordmark` / `-figure`; `font-book` (450) |
+| Shape | `rounded-xs` 3 · `rounded-sm` 4 · `rounded-lg` 6 · `rounded-xl` 8 |
+| Depth | `shadow-sheet` · `shadow-raised` · `shadow-overlay` · `shadow-thumb`; `inset-shadow-rule` (selected row) · `-cursor` · `-changed` · `-hairline` |
+| Motion | `duration-press` / `-fast` / `-base` / `-slow` / `-exit` · `ease-enter` / `-exit` / `-settle` · `animate-arrive-up` / `-right` · `animate-tick` · `animate-shimmer` · `animate-noticed` · `animate-meter-fill` / `-ring-fill`; the `still:` variant |
+| Frame | `h-header` · `w-sider` · `w-sider-compact` |
+
+Every size but `text-ui` carries its line-height. `text-ui` takes its parent's,
+because it sits in tables and heads that set their own. `cn()` (`lib/cn.ts`)
+is the stock class merger taught these names, so `cn("text-ui", "text-muted")`
+keeps both a size and a colour.
 
 ## Typography
 
@@ -102,7 +127,8 @@ face of every other console.
   action on the right.
 - **Overview.** The overview is tiles, then a two-column grid: capacity or
   quota, attention and recent instances on the left; facts and recent
-  activity on the right. Tiles fill their row for any count (`.tile-row`):
+  activity on the right. Tiles fill their row for any count (a wrapping
+  flex row whose tiles grow from 10.5rem):
   three tiles never leave a fourth slot empty.
 - **Board.** A board is one sheet: toolbar, table and footer. The footer reads
   "Showing n of m · watch stream · revision N". The detail opens beside the
@@ -144,18 +170,25 @@ face of every other console.
 
 ## Motion
 
-Tokens (index.css):
+Tokens (index.css), with the utility that uses each:
 
-| Token | Value | Use |
-|---|---|---|
-| `--dur-press` | 100ms | button press scale (0.97) |
-| `--dur-fast` | 140ms | hover, colour, chevrons, badges |
-| `--dur-base` | 220ms | overlays, sider width, group fold, tab indicator, arrivals |
-| `--dur-slow` | 320ms | meter and ring fill |
-| `--dur-exit` | 120ms | every exit (exits are faster than entrances) |
-| `--ease-out` | cubic-bezier(0.23, 1, 0.32, 1) | entrances |
-| `--ease-in` | cubic-bezier(0.55, 0, 1, 0.45) | exits |
-| `--ease-settle` | as before | position and size changes |
+| Token | Utility | Value | Use |
+|---|---|---|---|
+| `--dur-press` | `duration-press` | 100ms | button press scale (0.97) |
+| `--dur-fast` | `duration-fast` | 140ms | hover, colour, chevrons, badges |
+| `--dur-base` | `duration-base` | 220ms | overlays, sider width, group fold, tab indicator, arrivals |
+| `--dur-slow` | `duration-slow` | 320ms | meter and ring fill |
+| `--dur-exit` | `duration-exit` | 120ms | every exit (exits are faster than entrances) |
+| `--ease-out` | `ease-enter` | cubic-bezier(0.23, 1, 0.32, 1) | entrances |
+| `--ease-in` | `ease-exit` | cubic-bezier(0.55, 0, 1, 0.45) | exits |
+| `--ease-settle` | `ease-settle` | cubic-bezier(0.32, 0.72, 0, 1) | position and size changes |
+
+The motions several components share are Tailwind `@utility` rules in
+index.css: `press`, `breathing`, `overlay-pop`, `overlay-dialog`,
+`overlay-palette` and `overlay-scrim`. They need a separate timing per
+property, or a `transform` that composes with a centred dialog's `translate`,
+which plain utilities cannot say. The one-off animations are `animate-*`
+theme tokens, used where they happen.
 
 - **Route changes** cross-fade the main area through the View Transitions
   API, after the new screen has drawn. A second navigation that interrupts one
@@ -171,17 +204,23 @@ Tokens (index.css):
   keyframe that must finish.
 - **No bounce and no layout shift.**
 - **Reduced motion:** both `prefers-reduced-motion` and the app's
-  `data-motion="reduced"` set every duration to 0.01ms. The pulse becomes a
-  static ring, and a changed row becomes an inset accent rule. The check is
-  recorded in the browser test and in the review shots.
+  `data-motion="reduced"` set every duration to 0.01ms. The `still:` variant
+  matches either one, and components use it for their still equivalents:
+  the pulse becomes a static ring, and a changed row becomes an inset accent
+  rule. The check is recorded in the browser test and in the review shots.
 
 ## Components
 
-Tokens flow from index.css through Tailwind's `@theme inline` aliases into
-the shared `components/ui` primitives.
+Tokens flow from index.css through Tailwind's `@theme inline` names into
+the shared `components/ui` primitives. index.css holds only what is global:
+tokens, the base layer, keyframes, the shared motion utilities, view
+transitions, scrollbars, the xyflow overrides and reduced motion.
 
-- **Shared surfaces** (index.css): `.sheet`, `.banner[data-tone]`, `.kv`,
-  `.count-pip` and `.subhead`.
+- **Shared surfaces** (`components/ui/surface.ts`, imported as `surface`):
+  `sheet`, `sheetHead`, `sheetTitle`, `sheetBody`, `pageTitle`, `crumbs`,
+  `link`, `subhead`, `kv`, `metaKey` / `metaValue`, `shimmer`, and the cva
+  variants `banner({ tone })` and `countPip({ tone })`. Components compose
+  them with `cn()`.
 - **Frame** (`app/`): `Shell` frames the page. `Sider` and `Header` own
   navigation, `Palette` owns search, and `Inbox` with `app/attention.ts` owns
   the attention inbox.
@@ -191,7 +230,7 @@ the shared `components/ui` primitives.
   and `Ask` owns confirmation.
 - **Detail parts:** `Pane` and `DetailParts` hold the header sheet, the
   verdict banner and the comparison table.
-- **Action menu:** `.action-list` (index.css) makes every row of a popover
+- **Action menu:** `surface.actionList` makes every row of a popover
   menu the same — full width, left aligned, one icon column — whatever button
   the action brings; groups are divided by a hairline, `data-tone="danger"`
   is red. Submenus open to the side with a chevron right, never a "▾" glyph.
