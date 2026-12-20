@@ -50,7 +50,7 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
       </div>
       {join && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>
+          <div className="flex items-center gap-2 subhead">
             Join token
             <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>
               — paste into the installer, or <code className="font-mono">velstra-cloud-node setup --join …</code>
@@ -62,7 +62,7 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
       )}
       {bare && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>
+          <div className="flex items-center gap-2 subhead">
             {minted.nodeToken ? "Node token" : "Pool token"}
             <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>— the bare credential, for a seed file or <code className="font-mono">VELSTRA_TOKEN</code></span>
             <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy the token" onClick={() => copy(bare)}><Copy className="size-3" /></Button>
@@ -70,7 +70,7 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
           <code className="break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{bare}</code>
         </div>
       )}
-      {setup && <div className="grid gap-1"><div className="text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>Pool agent configuration</div><pre className="overflow-x-auto rounded bg-background p-2 font-mono text-xs">{setup}</pre></div>}
+      {setup && <div className="grid gap-1"><div className="subhead">Pool agent configuration</div><pre className="overflow-x-auto rounded bg-background p-2 font-mono text-xs">{setup}</pre></div>}
     </div>
   );
 }

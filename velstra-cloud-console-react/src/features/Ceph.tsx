@@ -50,7 +50,7 @@ function Fill({ used, total }: { used?: number; total?: number }) {
 }
 
 const Heading = ({ children }: { children: React.ReactNode }) => (
-  <div className="mb-1 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>{children}</div>
+  <div className="mb-1 subhead">{children}</div>
 );
 const Th = ({ children, right }: { children?: React.ReactNode; right?: boolean }) => (
   <th className={`pb-1 font-medium ${right ? "text-right" : "text-left"}`}>{children}</th>
@@ -98,7 +98,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
           <span className="inline-flex items-center gap-2 text-sm font-medium" style={{ color: health?.colour ?? "var(--text-faint)" }}>
             <span className="size-2.5 rounded-full" style={{ background: health?.colour ?? "var(--border-strong)" }} />
             {health?.word ?? "Not read yet"}
-            {st.health && <span className="font-mono text-[11px] font-normal" style={{ color: "var(--text-faint)" }}>{st.health}</span>}
+            {st.health && <span className="font-mono text-xs font-normal" style={{ color: "var(--text-faint)" }}>{st.health}</span>}
           </span>
           {st.totalBytes ? <span><Fill used={st.usedBytes} total={st.totalBytes} /></span> : null}
           {st.pgsTotal ? (
@@ -112,7 +112,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
               ↓ {bytes(st.readBps ?? 0)}/s · {st.readOps ?? 0} op/s &nbsp; ↑ {bytes(st.writeBps ?? 0)}/s · {st.writeOps ?? 0} op/s
             </span>
           ) : null}
-          <span className="ml-auto text-[11px]" style={{ color: stale ? "var(--drifting)" : "var(--text-faint)" }} title={st.at ? new Date(st.at).toLocaleString() : undefined}>
+          <span className="ml-auto text-xs" style={{ color: stale ? "var(--drifting)" : "var(--text-faint)" }} title={st.at ? new Date(st.at).toLocaleString() : undefined}>
             {st.at ? `read on ${st.seenBy ?? "?"} ${ago(st.at)}${stale ? " — stale" : ""}` : "no node with the admin keyring has reported yet"}
           </span>
         </div>
@@ -120,7 +120,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
           <ul className="grid gap-1 text-xs">
             {warnings.map((w) => (
               <li key={w.code} className="flex gap-2">
-                <span className="font-mono text-[11px]" style={{ color: w.severity === "HEALTH_ERR" ? "var(--failing)" : "var(--drifting)" }}>{w.code}</span>
+                <span className="font-mono text-xs" style={{ color: w.severity === "HEALTH_ERR" ? "var(--failing)" : "var(--drifting)" }}>{w.code}</span>
                 <span style={{ color: "var(--text-body)" }}>{w.message}</span>
               </li>
             ))}
@@ -159,7 +159,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
                 const colour = gone ? "var(--text-faint)" : s ? (s.up && s.in ? "var(--settled)" : "var(--drifting)") : isUp ? "var(--settled)" : "var(--drifting)";
                 return (
                   <tr key={o.node + o.device} className="border-t" style={{ borderColor: "var(--border-subtle)", color: gone ? "var(--text-faint)" : undefined }}>
-                    <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(o.node)}`} style={{ color: "var(--brand)" }}>{o.node}</a></td>
+                    <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(o.node)}`} style={{ color: "var(--accent-text)" }}>{o.node}</a></td>
                     <td className="py-1.5 font-mono whitespace-nowrap">
                       {o.device}
                       {s ? <span style={{ color: "var(--text-faint)" }}> · osd.{s.id}</span> : null}

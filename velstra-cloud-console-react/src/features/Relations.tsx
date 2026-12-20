@@ -43,7 +43,7 @@ export function Relations({ r }: { r: Resource; coll: Collection }) {
         <Strip title="Used by" edges={users} pick={(e) => e.from} g={g} empty={nothingPointsHere} />
       </div>
       {!complete && (
-        <p className="text-[11px]" style={{ color: "var(--drifting)" }} title={why}>
+        <p className="text-xs" style={{ color: "var(--drifting)" }} title={why}>
           This neighbourhood is drawn from an incomplete sweep. {why}
         </p>
       )}

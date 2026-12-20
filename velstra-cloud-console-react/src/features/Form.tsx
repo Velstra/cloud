@@ -610,7 +610,7 @@ function Stepper({ f, value, onChange, disabled }: {
           onClick={() => nudge(1)} className="h-8 w-8 shrink-0 p-0">+</Button>
         {f.unit && <span className="shrink-0 text-xs" style={{ color: "var(--text-muted)" }}>{f.unit}</span>}
       </div>
-      <p className="mt-1 text-[11px]" style={{ color: "var(--text-faint)" }}>
+      <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>
         {second ? `${second} · ` : ""}{number(f.min)}–{number(f.max)}{f.unit ? " " + f.unit : ""}
       </p>
     </div>

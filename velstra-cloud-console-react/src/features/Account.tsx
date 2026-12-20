@@ -46,20 +46,20 @@ export function Account({ r }: { r: Resource }) {
   return (
     <div className="grid gap-5">
       <div>
-        <div className="mb-1 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>Bound in</div>
+        <div className="mb-1 subhead">Bound in</div>
         {where == null ? <p className="text-xs" style={{ color: "var(--text-faint)" }}>Reading…</p>
           : where.length === 0 ? <p className="text-xs" style={{ color: "var(--text-faint)" }}>{r.spec?.cellAdmin ? "Everywhere — a cell operator." : "No project yet. Add them under a project's Members."}</p>
-          : <ul className="grid gap-1 text-xs">{where.map((w) => <li key={w.project + w.role}><a href={`#/c/projects/${encodeURIComponent(w.project)}`} className="font-mono" style={{ color: "var(--brand)" }}>{w.project}</a> <span style={{ color: "var(--text-muted)" }}>· {w.role}</span></li>)}</ul>}
-        {r.spec?.cellAdmin && where && where.length > 0 && <p className="mt-1 text-[11px]" style={{ color: "var(--text-faint)" }}>Also a cell operator, so the bindings above are moot.</p>}
+          : <ul className="grid gap-1 text-xs">{where.map((w) => <li key={w.project + w.role}><a href={`#/c/projects/${encodeURIComponent(w.project)}`} className="font-mono" style={{ color: "var(--accent-text)" }}>{w.project}</a> <span style={{ color: "var(--text-muted)" }}>· {w.role}</span></li>)}</ul>}
+        {r.spec?.cellAdmin && where && where.length > 0 && <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>Also a cell operator, so the bindings above are moot.</p>}
       </div>
 
       {!r.spec?.service && (
         <form noValidate className="grid gap-2" onSubmit={(e) => e.preventDefault()}>
-          <div className="text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>Password</div>
+          <div className="subhead">Password</div>
           <div className="flex flex-wrap items-center gap-2">
-            {me && <Input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} placeholder="current password" className="h-8 w-52 text-xs" autoComplete="current-password" />}
-            <Input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="new password" className="h-8 w-52 text-xs" autoComplete="new-password" />
-            <Input type="password" value={again} onChange={(e) => setAgain(e.target.value)} placeholder="again" className="h-8 w-52 text-xs" autoComplete="new-password"
+            {me && <Input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} placeholder="current password" className="h-8 w-52" autoComplete="current-password" />}
+            <Input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="new password" className="h-8 w-52" autoComplete="new-password" />
+            <Input type="password" value={again} onChange={(e) => setAgain(e.target.value)} placeholder="again" className="h-8 w-52" autoComplete="new-password"
               aria-invalid={mismatch} style={mismatch ? { borderColor: "var(--failing)" } : undefined} />
             <Pressed size="sm" variant="secondary" disabled={pw.length < 8 || again !== pw || (me && !current)} onPress={async () => {
               try {
@@ -74,7 +74,7 @@ export function Account({ r }: { r: Resource }) {
               } catch (e) { toast.error((e as Error).message); }
             }}>Set password</Pressed>
           </div>
-          <p className="text-[11px]" style={{ color: mismatch ? "var(--failing)" : "var(--text-faint)" }}>
+          <p className="text-xs" style={{ color: mismatch ? "var(--failing)" : "var(--text-faint)" }}>
             {mismatch ? "The two do not match." : `At least 8 characters, typed twice. ${me ? "Your current one is needed." : "As a cell operator, no current one is needed."}`}
           </p>
         </form>
@@ -82,9 +82,9 @@ export function Account({ r }: { r: Resource }) {
 
       {r.spec?.service && (
         <div className="grid gap-2">
-          <div className="text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>Tokens</div>
+          <div className="subhead">Tokens</div>
           <div className="flex flex-wrap items-center gap-2">
-            <Input value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="what this token is for — ci, backup-runner…" className="h-8 w-72 text-xs" />
+            <Input value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="what this token is for — ci, backup-runner…" className="h-8 w-72" />
             <Pressed size="sm" variant="secondary" onPress={async () => {
               try { setMinted(await call("mint-token", "POST", `/api/v1/users/${encodeURIComponent(idOf(r))}/tokens`, undefined, { purpose: purpose || undefined })); toast("Token minted — copy it now."); setPurpose(""); listTokens(); }
               catch (e) { toast.error((e as Error).message); }
@@ -117,7 +117,7 @@ export function Account({ r }: { r: Resource }) {
               {tokens?.length === 0 && <tr><td colSpan={3} className="py-2" style={{ color: "var(--text-faint)" }}>No tokens yet.</td></tr>}
             </tbody>
           </table>
-          <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>Several may exist at once, so a rotation has no gap. A token cannot be read back — a lost one is revoked and replaced.</p>
+          <p className="text-xs" style={{ color: "var(--text-faint)" }}>Several may exist at once, so a rotation has no gap. A token cannot be read back — a lost one is revoked and replaced.</p>
         </div>
       )}
     </div>

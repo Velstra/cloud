@@ -147,7 +147,7 @@ export function GrantsEditor({ value, onChange, disabled }: { value: { verb: str
         </div>
       ))}
       <div><Button type="button" size="sm" variant="secondary" disabled={disabled} onClick={() => onChange([...grants, { verb: "operate", collections: [] }])}>Add a grant</Button></div>
-      <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>Read is implied by every other verb on the same collection. No wildcard: a role names what it covers.</p>
+      <p className="text-xs" style={{ color: "var(--text-faint)" }}>Read is implied by every other verb on the same collection. No wildcard: a role names what it covers.</p>
     </div>
   );
 }

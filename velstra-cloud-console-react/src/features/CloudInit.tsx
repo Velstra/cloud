@@ -60,7 +60,7 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
           <TabsTrigger value="raw">The file</TabsTrigger>
           <TabsTrigger value="upload">From disk</TabsTrigger>
         </TabsList>
-        <span className="ml-auto text-[11px]" style={{ color: "var(--text-faint)" }}>{size ? `${size.toLocaleString()} bytes` : "nothing yet"}</span>
+        <span className="ml-auto text-xs" style={{ color: "var(--text-faint)" }}>{size ? `${size.toLocaleString()} bytes` : "nothing yet"}</span>
       </div>
 
       <TabsContent value="basics">
@@ -89,7 +89,7 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
         <div className="grid gap-2 pt-3">
           <Textarea disabled={disabled} rows={14} className="resize-none font-mono text-xs" value={value ?? ""} onChange={(e) => onChange(e.target.value)}
             placeholder={"#cloud-config\nhostname: web-4\n…"} spellCheck={false} />
-          <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--text-faint)" }}>
+          <div className="flex items-center gap-2 text-xs" style={{ color: "var(--text-faint)" }}>
             {value && !/^#cloud-config|^#!|^Content-Type: multipart/.test(value.trimStart()) && <span style={{ color: "var(--drifting)" }}>Does not start with <code>#cloud-config</code> or <code>#!</code> — cloud-init will ignore it.</span>}
             {value && value !== generated && tab === "raw" && <span>Edited by hand; the Basics tab no longer describes it.</span>}
             <Button type="button" size="sm" variant="ghost" className="ml-auto" disabled={disabled} onClick={() => onChange("")}>Clear</Button>
@@ -106,7 +106,7 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
           }} />
           <div className="flex items-center gap-3">
             <Button type="button" variant="secondary" disabled={disabled} onClick={() => file.current?.click()}>Choose a file…</Button>
-            <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>Up to 16 KiB is what most images accept.</span>
+            <span className="text-xs" style={{ color: "var(--text-faint)" }}>Up to 16 KiB is what most images accept.</span>
           </div>
           <div className="rounded-[4px] border border-dashed p-6 text-center text-xs" style={{ borderColor: "var(--border-strong)", color: "var(--text-faint)" }}
             onDragOver={(e) => e.preventDefault()}
@@ -124,7 +124,7 @@ function Field({ label, help, children }: { label: string; help?: string; childr
     <div className="grid gap-1.5">
       <Label className="text-xs" style={{ color: "var(--text-strong)" }}>{label}</Label>
       {children}
-      {help && <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>{help}</p>}
+      {help && <p className="text-xs" style={{ color: "var(--text-faint)" }}>{help}</p>}
     </div>
   );
 }

@@ -213,7 +213,7 @@ function Migrate({ r, reload }: { r: Resource; reload: () => void }) {
                 <span className="grid gap-0.5">
                   <span><span className="font-mono">{o.node}</span>
                     <span style={{ color: o.mode === "Live" ? "var(--settled)" : o.mode ? "var(--drifting)" : "var(--text-faint)" }}> · {o.mode === "Live" ? "live, brief pause" : o.mode ? "with a reboot — stopped here, started there" : "cannot take it"}</span></span>
-                  {o.why && <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>{o.mode ? "not live: " : ""}{o.why}</span>}
+                  {o.why && <span className="text-xs" style={{ color: "var(--text-faint)" }}>{o.mode ? "not live: " : ""}{o.why}</span>}
                 </span>
               </DropdownMenuItem>
             ))}
@@ -418,7 +418,7 @@ export function Connect({ r }: { r: Resource }) {
       {line && <Line label="SSH" value={line} />}
       {!!r.spec?.ports?.length && <div className="mt-2 flex flex-wrap gap-2">{(r.spec.ports as string[]).map((port, i) => <a key={port} href={href({ view: "board", coll: "ports", id: `${project}/${port.split("/").pop()}` })} className="rounded-md border border-border px-2 py-1 text-xs text-primary hover:bg-accent">Interface {i + 1} · firewall & limits →</a>)}</div>}
       {line && !(r.spec?.sshKeys ?? []).length && !r.spec?.userData && (
-        <p className="text-[11px]" style={{ color: "var(--drifting)" }}>No SSH key configured. Use the console or your image's login credentials.</p>
+        <p className="text-xs" style={{ color: "var(--drifting)" }}>No SSH key configured. Use the console or your image's login credentials.</p>
       )}
     </div>
   );

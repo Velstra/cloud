@@ -106,13 +106,13 @@ export function DiskList({ f, value, onChange, disabled }: {
     <div className="grid gap-3">
       {/* Above the list, not under it. A warning below a row of buttons is a
           warning read after the click. */}
-      <p className="rounded-[4px] border px-2.5 py-1.5 text-[11px]"
+      <p className="rounded-[4px] border px-2.5 py-1.5 text-xs"
         style={{ borderColor: "var(--drifting)", color: "var(--drifting)", background: "var(--surface-sunken)" }}>
         {f.warning}
       </p>
 
       {twice.length > 0 && (
-        <p className="text-[11px]" style={{ color: "var(--failing)" }}>
+        <p className="text-xs" style={{ color: "var(--failing)" }}>
           {twice[0].device} on {twice[0].node} is listed twice, and one disk makes one OSD.
         </p>
       )}
@@ -131,7 +131,7 @@ export function DiskList({ f, value, onChange, disabled }: {
           <div key={node} className="rounded-[4px] border" style={{ borderColor: "var(--border)" }}>
             <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
               <span className="font-mono text-xs" style={{ color: "var(--text-strong)" }}>{node}</span>
-              {!devices.length && <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>reports no disks</span>}
+              {!devices.length && <span className="text-xs" style={{ color: "var(--text-faint)" }}>reports no disks</span>}
             </div>
             <ul>
               {devices.map((d) => {
@@ -164,7 +164,7 @@ export function DiskList({ f, value, onChange, disabled }: {
                     ) : (
                       <span className="ml-auto flex items-center gap-2">
                         {taken && held?.evenIfUnsuitable && (
-                          <button type="button" disabled={disabled} className="text-[11px] underline"
+                          <button type="button" disabled={disabled} className="text-xs underline"
                             style={{ color: "var(--drifting)" }} onClick={() => waive(node, device, false)}>
                             taken against its refusal
                           </button>
@@ -188,7 +188,7 @@ export function DiskList({ f, value, onChange, disabled }: {
         <div className="rounded-[4px] border" style={{ borderColor: "var(--drifting)" }}>
           <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
             <span className="text-xs" style={{ color: "var(--text-strong)" }}>Not reported</span>
-            <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>
+            <span className="text-xs" style={{ color: "var(--text-faint)" }}>
               asked for, and no node is reporting the disk — a node that is down looks like this
             </span>
           </div>

@@ -13,7 +13,7 @@ import type { Resource } from "@/lib/model";
 type Row = Record<string, any>;
 const Cell = ({ label, children }: { label: string; children: React.ReactNode }) => (
   <label className="grid gap-1">
-    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>{label}</span>
+    <span className="text-xs" style={{ color: "var(--text-muted)" }}>{label}</span>
     {children}
   </label>
 );
@@ -72,7 +72,7 @@ export function RuleList({ value, onChange, disabled }: { value: Row[]; onChange
             </>
           );
         }} />
-      <p className="mt-1 text-[11px]" style={{ color: "var(--text-faint)" }}>
+      <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>
         The datapath programs each rule as written: <code>any</code>, and tcp/udp without a port range, are accepted here and refused when the port is programmed. Give a protocol and a range.
       </p>
     </>

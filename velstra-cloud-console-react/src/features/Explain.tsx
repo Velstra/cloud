@@ -28,7 +28,7 @@ export function Explain({ answer }: { answer: unknown }) {
             <tbody>
               {rejected.map((x) => (
                 <tr key={x.node} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                  <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(x.node)}`} style={{ color: "var(--brand)" }}>{x.node}</a></td>
+                  <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(x.node)}`} style={{ color: "var(--accent-text)" }}>{x.node}</a></td>
                   <td className="py-1.5" style={{ color: "var(--failing)" }}>{humanise(x.why)}</td>
                   <td className="py-1.5" style={{ color: "var(--text-muted)" }}>{x.detail ?? ""}</td>
                 </tr>

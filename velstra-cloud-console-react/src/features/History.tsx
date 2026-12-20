@@ -162,7 +162,7 @@ export function History({ r }: { r: Resource }) {
               {e.detail}
             </p>
           )}
-          <p className="font-mono text-[11px]" style={{ color: "var(--text-faint)" }}>
+          <p className="font-mono text-xs" style={{ color: "var(--text-faint)" }}>
             {e.who} · {e.at ? ago(e.at) : "—"}
           </p>
         </li>
