@@ -15,6 +15,8 @@ export type Resource = {
     deletedAt?: number | null;
     labels?: Record<string, string>;
     finalizers?: string[];
+    /** Where the object lives: the region and cell the API placed it in. */
+    placement?: { region?: string; cell?: string };
   };
   spec?: Record<string, any>;
   status?: Record<string, any> & {

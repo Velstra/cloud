@@ -18,6 +18,9 @@ type State = {
   views: Record<string, { sorting: unknown; visibility: Record<string, boolean>; filter: string; labels: string }>;
   railCollapsed: Record<string, boolean>;
   railCompact: boolean;
+  /** The project the project console last showed, so switching back from
+   *  the platform view returns to it rather than to the first in the list. */
+  lastProject: string;
 };
 
 import { ALL } from "@/lib/schema";
@@ -42,6 +45,7 @@ let state: State = {
   views: {},
   railCollapsed: {},
   railCompact: false,
+  lastProject: "",
   ...load(),
 };
 state.who = null;
@@ -53,8 +57,9 @@ export const getState = () => state;
 
 export function setState(patch: Partial<State>) {
   state = { ...state, ...patch };
-  const { project, theme, density, motion, recents, views, railCollapsed, railCompact } = state;
-  try { localStorage.setItem(KEY, JSON.stringify({ project, theme, density, motion, recents, views, railCollapsed, railCompact })); } catch { /* private mode */ }
+  if (patch.project && patch.project !== ALL) state = { ...state, lastProject: patch.project };
+  const { project, theme, density, motion, recents, views, railCollapsed, railCompact, lastProject } = state;
+  try { localStorage.setItem(KEY, JSON.stringify({ project, theme, density, motion, recents, views, railCollapsed, railCompact, lastProject })); } catch { /* private mode */ }
   applyTheme(state.theme);
   document.documentElement.dataset.density = state.density;
   document.documentElement.dataset.motion = state.motion;
