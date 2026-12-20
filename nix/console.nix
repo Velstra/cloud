@@ -9,7 +9,7 @@
 # is a build that fetches the wrong tree and says nothing.
 #
 # The output is the Vite build's `dist/` and nothing else: an `index.html`, the
-# hashed files under `assets/`, and two svgs. It is shipped as files rather
+# hashed files under `assets/` (fonts among them), and the favicon. It is shipped as files rather
 # than compiled into the API binary, because `dist/` is not in git and every
 # `cargo build` in this repository — CI's own gate among them — would otherwise
 # need node and a network to compile a Rust crate.
@@ -64,7 +64,7 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
     runHook postInstall
   '';
 
-  # Nothing to strip or patch: it is JavaScript, CSS and two svgs.
+  # Nothing to strip or patch: it is JavaScript, CSS, fonts and one svg.
   dontFixup = true;
 
   meta = {

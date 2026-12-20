@@ -1,223 +1,475 @@
 @import "tailwindcss";
-@import "@fontsource-variable/geist";
+@import "@fontsource-variable/ibm-plex-sans/wght.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
 
-/* The Velstra Cloud tokens, carried over unchanged from
-   velstra-cloud-console/src/assets/tokens.css and light.css — including
-   today's corrections. The point of this spike is to compare the stack, not
-   the palette: both consoles must look like the same product. */
+/* ---- Velstra Cloud: the Skyline tokens --------------------------------------
+   A calm operator console: a graphite sider, white sheets on a cool canvas,
+   one blue accent for what can be acted on, and three desaturated signals for
+   what the cell says. Every value below is measured for WCAG 2.2 AA in both
+   themes (text 4.5:1, control boundaries 3:1); the measurements are in
+   DESIGN.md. Type is IBM Plex Sans with IBM Plex Mono for identifiers and
+   aligned figures — self-hosted, nothing is fetched from elsewhere. */
 @theme {
-  --color-ink-950: #080c11;
-  --color-ink-900: #0b0f14;
-  --color-ink-850: #10161d;
-  --color-ink-800: #141a22;
-  --color-ink-700: #19212b;
-  --color-ink-600: #1d2630;
-  --color-ink-500: #2a3441;
-  --color-ink-400: #3a4658;
-  --color-slate-400: #8b9bb0;
-  --color-slate-300: #7b8a9e;
-  --color-slate-100: #e8edf2;
-  --color-signal-400: #4fb2dc;
-  --color-signal-500: #2e96c4;
-  --color-signal-600: #2179a1;
+  --font-sans: "IBM Plex Sans Variable", "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --font-sans: "Geist Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-
-  --radius-xs: 3px;
+  --radius-xs: 2px;
   --radius-sm: 4px;
+  --radius-md: 4px;
   --radius-lg: 6px;
+  --radius-xl: 8px;
 
   --ease-settle: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 :root {
-  color-scheme: dark;
-  --bg-app: #0b0f14;
-  --surface: #141a22;
-  --surface-raised: #19212b;
-  --surface-sunken: #10161d;
-  --surface-hover: #1d2630;
-  --sidebar-bg: #080c11;
-  --text-strong: #f4f8fb;
-  --text-body: #e8edf2;
-  --text-muted: #8b9bb0;
-  --text-faint: #7b8a9e;
-  --border: #2a3441;
-  --border-strong: #3a4658;
-  --border-subtle: #1d2630;
-  --brand: #2e96c4;
-  --brand-hover: #4fb2dc;
-  --on-brand: #080c11;
-  --focus-ring: #2e96c4;
-  --glow-focus: 0 0 0 3px rgba(46, 150, 196, 0.32);
-  --settled: #34d399;
-  --drifting: #fbbf24;
-  --action: #fbbf24;
-  --failing: #f87171;
-  --dot-settled: #10b981;
-  --dot-drifting: #f59e0b;
-  --dot-action: #f59e0b;
-  --dot-failing: #ef4444;
-  --wash-signal: rgba(46, 150, 196, 0.1);
-  --product: #2e96c4;
-}
-
-:root[data-theme="light"] {
   color-scheme: light;
-  --bg-app: #f4f6fa;
-  --surface: #ffffff;
-  --surface-raised: #ffffff;
-  --surface-sunken: #f2f5fa;
-  --surface-hover: #e9eef7;
-  --sidebar-bg: #edf1f8;
-  --text-strong: #0b0e14;
-  --text-body: #1d2431;
-  --text-muted: #535f70;
-  --text-faint: #5f6c7e;
-  --border: #dde3ec;
-  --border-strong: #c6cfdc;
-  --border-subtle: #e8edf4;
-  --brand: #2179a1;
-  --brand-hover: #2e96c4;
-  --on-brand: #ffffff;
-  --focus-ring: #2179a1;
-  --glow-focus: 0 0 0 3px rgba(33, 121, 161, 0.22);
-  --settled: #146c2e;
-  --drifting: #805500;
-  --action: #805500;
-  --failing: #b3202b;
-  --dot-settled: #1a7f37;
-  --dot-drifting: #9a6700;
-  --dot-action: #9a6700;
-  --dot-failing: #cf222e;
-  --wash-signal: rgba(33, 121, 161, 0.09);
-  --product: #1b6c8e;
+
+  /* Surfaces */
+  --canvas: #eff3f8;
+  --sheet: #ffffff;
+  --sheet-subtle: #f7f9fc;
+  --sheet-hover: #f1f5fa;
+  --sheet-selected: #eaf2fe;
+  --overlay: #ffffff;
+  --header: #ffffff;
+  --input-bg: #ffffff;
+  --ring-track: #e4e9f0;
+
+  /* The sider is graphite in both themes: navigation recedes. */
+  --sider: #1f2329;
+  --sider-sub: #171a1f;
+  --sider-hover: rgba(255, 255, 255, 0.06);
+  --sider-text: rgba(255, 255, 255, 0.74);
+  --sider-muted: rgba(255, 255, 255, 0.56);
+  --sider-active: #ffffff;
+  --sider-border: rgba(255, 255, 255, 0.08);
+  --sider-field: rgba(255, 255, 255, 0.06);
+  --mark-base: #eeebe3;
+
+  /* Four text tiers */
+  --text-primary: #141923;
+  --text-secondary: #3c4656;
+  --text-muted: #5f6b7c;
+  --text-disabled: #9aa4b2;
+
+  /* Lines: structure, then the 3:1 boundary of a control */
+  --border-subtle: #e5e9f0;
+  --border: #dce2ea;
+  --border-strong: #c9d1dc;
+  --border-control: #8a94a4;
+
+  /* One accent. `--accent` fills, `--accent-text` is the same blue as text. */
+  --accent: #1668dc;
+  --accent-hover: #1154b5;
+  --accent-text: #1668dc;
+  --accent-soft: #eaf2fe;
+  --accent-border: #b9d4fa;
+  --on-accent: #ffffff;
+
+  /* Signals: settled, drifting, failing — text, dot and soft fill */
+  --ok: #17803d;
+  --ok-dot: #1f9d55;
+  --ok-soft: #eaf7ef;
+  --warn: #b45309;
+  --warn-dot: #e08214;
+  --warn-soft: #fef4e6;
+  --err: #c42336;
+  --err-dot: #dc2626;
+  --err-soft: #fdecee;
+  --neutral-dot: #9aa4b2;
+  --danger-fill: #c42336;
+  --danger-hover: #a51b2b;
+
+  --shadow-sheet: 0 1px 2px rgba(18, 26, 38, 0.04);
+  --shadow-raised: 0 3px 10px rgba(18, 26, 38, 0.08);
+  --shadow-overlay: 0 12px 32px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --scrim: rgba(15, 23, 42, 0.38);
+
+  --header-h: 48px;
+  --sider-w: 220px;
+  --sider-w-compact: 56px;
+
+  /* Motion. Enter on the out-curve, leave faster on the in-curve, settle
+     layout on the settle curve. Nothing bounces. */
+  --dur-press: 100ms;
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 320ms;
+  --dur-exit: 120ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
 
-/* shadcn's primitives are written against its own variable names. Pointing
-   those at the Velstra tokens is what keeps the spike a comparison of stacks
-   rather than of palettes: the same button, drawn in the same colours. */
+  --canvas: #101318;
+  --sheet: #171b22;
+  --sheet-subtle: #1c212a;
+  --sheet-hover: #212733;
+  --sheet-selected: #1a283d;
+  --overlay: #1c212a;
+  --header: #171b22;
+  --input-bg: #12161c;
+  --ring-track: #262d38;
+
+  --sider: #13171d;
+  --sider-sub: #0f1217;
+  --sider-hover: rgba(255, 255, 255, 0.06);
+  --sider-border: rgba(255, 255, 255, 0.07);
+
+  --text-primary: #eef2f6;
+  --text-secondary: #c1c8d4;
+  --text-muted: #8f9aaa;
+  --text-disabled: #586374;
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-control: rgba(255, 255, 255, 0.36);
+
+  --accent: #2f6fd6;
+  --accent-hover: #3b7de4;
+  --accent-text: #5a9bf8;
+  --accent-soft: rgba(59, 135, 245, 0.14);
+  --accent-border: rgba(59, 135, 245, 0.38);
+  --on-accent: #ffffff;
+
+  --ok: #4cc38a;
+  --ok-dot: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #f0a442;
+  --warn-dot: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.13);
+  --err: #f46b78;
+  --err-dot: #ef4444;
+  --err-soft: rgba(239, 68, 68, 0.14);
+  --neutral-dot: #6b7686;
+
+  --shadow-sheet: 0 0 0 0 transparent;
+  --shadow-raised: 0 4px 14px rgba(0, 0, 0, 0.35);
+  --shadow-overlay: 0 16px 40px -6px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --scrim: rgba(3, 6, 10, 0.6);
+}
+
+/* The names the feature screens were written against, pointed at the tokens
+   above. A screen that says `--surface` or `--failing` gets the Skyline value
+   without being rewritten. */
+:root {
+  --bg-app: var(--canvas);
+  --surface: var(--sheet);
+  --surface-raised: var(--overlay);
+  --surface-sunken: var(--sheet-subtle);
+  --surface-hover: var(--sheet-hover);
+  --sidebar-bg: var(--sider);
+  --text-strong: var(--text-primary);
+  --text-body: var(--text-primary);
+  --text-faint: var(--text-muted);
+  --brand: var(--accent);
+  --brand-hover: var(--accent-hover);
+  --on-brand: var(--on-accent);
+  --focus-ring: var(--accent-text);
+  --product: var(--accent-text);
+  --wash-signal: var(--accent-soft);
+  --settled: var(--ok);
+  --drifting: var(--warn);
+  --action: var(--warn);
+  --failing: var(--err);
+  --dot-settled: var(--ok-dot);
+  --dot-drifting: var(--warn-dot);
+  --dot-action: var(--warn-dot);
+  --dot-failing: var(--err-dot);
+  --dot-muted: var(--neutral-dot);
+}
+
 @theme inline {
-  --color-background: var(--bg-app);
-  --color-foreground: var(--text-body);
-  --color-card: var(--surface);
-  --color-card-foreground: var(--text-body);
-  --color-popover: var(--surface-raised);
-  --color-popover-foreground: var(--text-body);
-  --color-primary: var(--brand);
-  --color-primary-foreground: var(--on-brand);
-  --color-secondary: var(--surface-raised);
-  --color-secondary-foreground: var(--text-body);
-  --color-muted: var(--surface-sunken);
+  --color-background: var(--canvas);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--sheet);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--overlay);
+  --color-popover-foreground: var(--text-primary);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--on-accent);
+  --color-secondary: var(--sheet-subtle);
+  --color-secondary-foreground: var(--text-primary);
+  --color-muted: var(--sheet-subtle);
   --color-muted-foreground: var(--text-muted);
-  --color-accent: var(--surface-hover);
-  --color-accent-foreground: var(--text-strong);
-  --color-destructive: var(--failing);
+  --color-accent: var(--sheet-hover);
+  --color-accent-foreground: var(--text-primary);
+  --color-destructive: var(--err);
   --color-border: var(--border);
-  --color-input: var(--border-strong);
-  --color-ring: var(--focus-ring);
+  --color-input: var(--border-control);
+  --color-ring: var(--accent-text);
   --radius: 4px;
 }
 
+/* ---- base ----------------------------------------------------------------- */
 html, body, #root { height: 100%; }
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 body {
   margin: 0;
-  background: var(--bg-app);
-  color: var(--text-body);
+  background: var(--canvas);
+  color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14px;
-  -webkit-font-smoothing: antialiased;
+  line-height: 1.5;
+  -webkit-tap-highlight-color: transparent;
+}
+h1, h2, h3 { text-wrap: balance; }
+p, li, dd { text-wrap: pretty; }
+.font-mono { font-variant-numeric: tabular-nums; letter-spacing: 0; }
+table, .tabular { font-variant-numeric: tabular-nums; }
+kbd { font-family: var(--font-mono); }
+
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: var(--border-strong); border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
+*::-webkit-scrollbar-thumb:active { background: var(--accent); background-clip: padding-box; }
+@media (hover: hover) {
+  *::-webkit-scrollbar-thumb:hover { background: var(--text-muted); background-clip: padding-box; }
+}
+button:not(:disabled), a, summary, [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+textarea { resize: none; }
+::selection { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+@media (forced-colors: active) { * { scrollbar-color: auto; } }
+
+/* ---- the frame ------------------------------------------------------------ */
+@layer components {
+  /* A sheet: the one surface data sits on. Border for structure, shadow only
+     a breath, so a sheet never pretends to float. */
+  .sheet, .overview-panel {
+    background: var(--sheet);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    box-shadow: var(--shadow-sheet);
+    min-width: 0;
+  }
+  .overview-panel { overflow: hidden; }
+  .sheet-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-height: 52px; padding: 12px 20px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .sheet-title, .overview-panel h2 {
+    margin: 0; font-size: 15px; font-weight: 600; line-height: 1.35;
+    color: var(--text-primary); letter-spacing: -0.005em;
+  }
+  .sheet-body { padding: 18px 20px; }
+
+  .page-title {
+    margin: 0; font-size: 21px; font-weight: 600; line-height: 1.25;
+    letter-spacing: -0.012em; color: var(--text-primary);
+  }
+  .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+  .crumbs a { color: var(--text-muted); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  .crumbs [aria-current] { color: var(--text-primary); font-weight: 500; }
+
+  .link { color: var(--accent-text); font-weight: 500; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+
+  /* Key–value lists: label column then value, both at reading size. */
+  /* A heading inside a sheet: sentence case, never tracked-out capitals. */
+  .subhead { font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--text-primary); }
+  .kv { display: grid; grid-template-columns: minmax(104px, 150px) minmax(0, 1fr); column-gap: 16px; row-gap: 10px; font-size: 13px; }
+  .kv dt { color: var(--text-muted); }
+  .kv dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+
+  /* A field the overview and the detail's summary share. */
+  .meta-k { display: block; font-size: 12px; color: var(--text-muted); }
+  .meta-v { display: block; font-size: 13.5px; font-weight: 500; color: var(--text-primary); overflow-wrap: anywhere; }
+
+  /* Counts in the rail and on tabs. */
+  .count-pip {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 6px; border-radius: 99px;
+    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1;
+    background: var(--sheet-subtle); color: var(--text-secondary);
+  }
+  .count-pip[data-tone="failing"] { background: var(--err-soft); color: var(--err); }
+  .count-pip[data-tone="drifting"] { background: var(--warn-soft); color: var(--warn); }
+
+  /* Verdict banners: a soft fill and a 3px rule on the reading edge. */
+  .banner {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px;
+    padding: 12px 16px; border-radius: 4px; font-size: 13px; line-height: 1.5;
+    background: var(--sheet-subtle); border-left: 3px solid var(--neutral-dot); color: var(--text-primary);
+  }
+  .banner[data-tone="failing"] { background: var(--err-soft); border-left-color: var(--err-dot); }
+  .banner[data-tone="drifting"], .banner[data-tone="action"] { background: var(--warn-soft); border-left-color: var(--warn-dot); }
+  .banner[data-tone="settled"] { background: var(--ok-soft); border-left-color: var(--ok-dot); }
+  .banner[data-tone="info"] { background: var(--accent-soft); border-left-color: var(--accent); }
+
+  /* Rows in a requested-versus-observed table carry the verdict as a tint. */
+  tr[data-tint="failing"] > td { background: var(--err-soft); }
+  tr[data-tint="drifting"] > td { background: var(--warn-soft); }
+
+  /* The sider: graphite, grouped, the active collection filled. */
+  .sider-link {
+    position: relative; display: flex; align-items: center; gap: 10px;
+    min-height: 34px; padding: 0 14px 0 42px; font-size: 13px; color: var(--sider-text);
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+  .sider-link[aria-current="page"] { color: var(--sider-active); background: color-mix(in srgb, var(--accent) 28%, transparent); font-weight: 500; }
+  .sider-link[aria-current="page"]::after { content: ""; position: absolute; inset-block: 0; right: 0; width: 3px; background: var(--accent-text); }
+  .sider-top {
+    display: flex; width: 100%; align-items: center; gap: 10px; min-height: 38px; padding: 0 14px 0 16px;
+    font-size: 13.5px; font-weight: 500; color: var(--sider-text); text-align: left;
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+  .sider-top[aria-current="page"] { background: var(--accent); color: var(--sider-active); }
+  .sider-compact .sider-link, .sider-compact .sider-top { justify-content: center; padding: 0; min-height: 40px; }
+  .sider-compact .sider-link[aria-current="page"]::after { width: 2px; }
+  @media (hover: hover) {
+    .sider-link:hover:not([aria-current="page"]), .sider-top:hover:not([aria-current="page"]) { background: var(--sider-hover); color: var(--sider-active); }
+  }
 }
 
-* { scrollbar-width: thin; scrollbar-color: var(--border-strong) var(--surface-sunken); }
-*::-webkit-scrollbar { width: 10px; height: 10px; }
-*::-webkit-scrollbar-track { background: var(--surface-sunken); }
-*::-webkit-scrollbar-thumb { background: var(--border-strong); border: 2px solid var(--surface-sunken); border-radius: 8px; }
-*::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
-*::-webkit-scrollbar-thumb:active { background: var(--brand); }
-button:not(:disabled), a, summary, [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
-:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
-textarea { resize: none; }
-.overview-panel { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; overflow: hidden; }
-.overview-panel h2 { font-size: 14px; font-weight: 600; color: var(--text-strong); }
-.resource-tile { transition: border-color var(--dur-fast), background-color var(--dur-fast); }
-.resource-tile:hover { border-color: var(--brand); background: var(--surface-hover); }
-@media (forced-colors: active) { * { scrollbar-color: auto; } }
+/* ---- motion ---------------------------------------------------------------
+   Every movement answers one of three questions: where did this come from,
+   what just changed, or is it still working. Nothing moves to look alive.
+   Each has a still equivalent, chosen by the system (`prefers-reduced-motion`)
+   or by the person (`data-motion="reduced"` on the root, from the account menu
+   or the palette); both switch every duration below to instant. */
+@keyframes fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: none; } }
+@keyframes tick { 0% { transform: scale(1); } 40% { transform: scale(1.12); } 100% { transform: scale(1); } }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@keyframes pulse-ring { 0% { transform: scale(1); opacity: 0.55; } 70%, 100% { transform: scale(2.6); opacity: 0; } }
+@keyframes noticed { from { background-color: var(--accent-soft); } to { background-color: transparent; } }
+@keyframes meter-fill { from { transform: scaleX(0); } }
+@keyframes ring-fill { from { stroke-dashoffset: var(--ring-c); } }
+
+/* Arrivals: once, on mount — never on every re-render. */
+.arrive-up { animation: fade-up var(--dur-base) var(--ease-out) 1 both; }
+.arrive-right { animation: slide-in-right var(--dur-base) var(--ease-out) 1 both; }
+/* A count that changed says so with a small tick, not a colour. */
+.ticked { animation: tick var(--dur-slow) var(--ease-settle) 1; }
+/* Something is being worked on: a soft ring leaves the dot. Only for work in
+   progress — a settled or failed object holds still. */
+.breathing { position: relative; }
+.breathing::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; background: inherit;
+  animation: pulse-ring 1.8s var(--ease-out) infinite; pointer-events: none;
+}
+/* Still reading: a sheen crosses the placeholder, so waiting is told apart
+   from empty. */
+.shimmer {
+  background: linear-gradient(90deg, var(--sheet-subtle) 0%, var(--sheet-hover) 40%, var(--sheet-subtle) 80%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+/* The press: a small squash on the press, not the release. */
+.press { transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+.press:active:not(:disabled):not([aria-haspopup]) { transform: scale(0.97); }
+/* A group folds by its rows, so the list is seen to go. */
+.fold { display: grid; grid-template-rows: 1fr; transition: grid-template-rows var(--dur-base) var(--ease-settle); }
+.fold[data-closed="true"] { grid-template-rows: 0fr; }
+.fold > * { overflow: hidden; min-height: 0; }
+.chevron { transition: transform var(--dur-base) var(--ease-settle); }
+[aria-expanded="true"] > .chevron { transform: rotate(90deg); }
+/* Meters and rings fill once, on first arrival; a refresh moves them
+   without replaying the fill. */
+.meter-fill { transform-origin: left center; }
+.meter-fill[data-arrive="true"] { animation: meter-fill 700ms var(--ease-settle) 1 both; }
+.ring-arc { transition: stroke-dashoffset var(--dur-slow) var(--ease-settle); }
+.ring-arc[data-arrive="true"] { animation: ring-fill 900ms var(--ease-settle) 1 both; }
+/* A row whose verdict changed on the last refresh, said once. */
+tr[data-changed="true"] > td { animation: noticed 1200ms var(--ease-out) 1; }
+/* Table rows answer the pointer with colour, quickly. */
+.row-hover > td { transition: background-color var(--dur-fast) var(--ease-out); }
+
+/* Overlays enter from their trigger and leave faster than they came. Base UI
+   marks the first and last frame; transitions keep them interruptible.
+   Tailwind's translate utilities use the `translate` property, so these
+   transforms compose with a centred dialog instead of fighting it. */
+.overlay-pop {
+  transform-origin: var(--transform-origin, center);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.overlay-pop[data-starting-style] { opacity: 0; transform: scale(0.97) translateY(-2px); }
+.overlay-pop[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
+.overlay-dialog { transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); }
+.overlay-dialog[data-starting-style] { opacity: 0; transform: translateY(8px) scale(0.97); }
+.overlay-dialog[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
+.overlay-palette { transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); }
+.overlay-palette[data-starting-style] { opacity: 0; transform: translateY(-6px) scale(0.98); }
+.overlay-palette[data-ending-style] { opacity: 0; transform: scale(0.99); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
+.overlay-scrim { transition: opacity var(--dur-base) var(--ease-out); }
+.overlay-scrim[data-starting-style], .overlay-scrim[data-ending-style] { opacity: 0; }
+.overlay-scrim[data-ending-style] { transition-duration: var(--dur-exit); }
+
+/* The tab indicator slides between tabs rather than blinking from one to the
+   next. */
+.tab-indicator {
+  position: absolute; bottom: 0; left: 0; height: 2px; background: var(--accent-text);
+  width: var(--active-tab-width); transform: translateX(var(--active-tab-left));
+  transition: transform var(--dur-base) var(--ease-settle), width var(--dur-base) var(--ease-settle);
+}
+
+/* A disclosure says it opens: the chevron turns with it. */
+details > summary:has(.chevron) { list-style: none; }
+details > summary:has(.chevron)::-webkit-details-marker { display: none; }
+details > summary .chevron { transition: transform var(--dur-base) var(--ease-settle); }
+details[open] > summary .chevron { transform: rotate(90deg); }
+
+/* The map's own controls take the console's tokens, so they follow the theme. */
+.react-flow {
+  --xy-controls-button-background-color-default: var(--sheet);
+  --xy-controls-button-background-color-hover-default: var(--sheet-hover);
+  --xy-controls-button-color-default: var(--text-secondary);
+  --xy-controls-button-color-hover-default: var(--text-primary);
+  --xy-controls-button-border-color-default: var(--border-subtle);
+  --xy-controls-box-shadow-default: var(--shadow-raised);
+  --xy-minimap-background-color-default: var(--sheet);
+  --xy-minimap-mask-stroke-color-default: var(--border-strong);
+}
+.react-flow__controls { border-radius: 6px; overflow: hidden; border: 1px solid var(--border-subtle); }
+.react-flow__minimap { border-radius: 6px; border: 1px solid var(--border-subtle); }
+
+/* The sider drawer on a phone. */
+.drawer { transition: transform var(--dur-base) var(--ease-settle); }
+.drawer-scrim { transition: opacity var(--dur-base) var(--ease-out); }
+
+/* Route changes cross-fade the content, never the frame: the sider and the
+   header stay put while the page under them changes. */
+.view-main { view-transition-name: main; }
+::view-transition-group(root) { animation: none; }
+::view-transition-old(root), ::view-transition-new(root) { animation: none; }
+::view-transition-old(main) { animation: var(--dur-exit) var(--ease-in) both vt-out; }
+::view-transition-new(main) { animation: var(--dur-base) var(--ease-out) both vt-in; }
+@keyframes vt-out { to { opacity: 0; } }
+@keyframes vt-in { from { opacity: 0; transform: translateY(4px); } }
+
+/* ---- the still equivalents -------------------------------------------------
+   Both switches make every animation and transition instant. The facts the
+   motion carried stay: a busy dot gets a static ring, a changed row a rule. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; animation-delay: 0ms !important; transition-delay: 0ms !important;
+  }
+  .breathing::after { animation: none; }
+  .breathing { outline: 1px solid currentColor; outline-offset: 1px; }
+  tr[data-changed="true"] > td { animation: none; }
+  tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+}
+:root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; animation-delay: 0ms !important; transition-delay: 0ms !important;
+}
+:root[data-motion="reduced"] .breathing::after { animation: none; }
+:root[data-motion="reduced"] .breathing { outline: 1px solid currentColor; outline-offset: 1px; }
+:root[data-motion="reduced"] tr[data-changed="true"] > td { animation: none; }
+:root[data-motion="reduced"] tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+
+/* ---- layout rules the resizable split needs -------------------------------- */
 @media (max-width: 767px) {
   .resource-workspace[data-detail="true"] > [data-slot="resizable-panel"]:first-child,
   .resource-workspace[data-detail="true"] > [data-slot="resizable-handle"] { display: none !important; }
   .resource-workspace[data-detail="true"] > [data-slot="resizable-panel"]:last-child { flex: 1 1 100% !important; }
-}
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-}
-:root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-
-/* ---- motion ---------------------------------------------------------------
-   Every movement here answers one of three questions: where did this come
-   from, what just changed, or is it still working. Nothing moves to look
-   alive. Durations and the settle curve are the console's own tokens; every
-   animation has a still equivalent that carries the same fact, chosen by the
-   system (`prefers-reduced-motion`) or by the person (`data-motion="reduced"`
-   on the root, from the palette). */
-:root {
-  --dur-press: 100ms; --dur-fast: 140ms; --dur-base: 220ms; --dur-slow: 320ms;
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-}
-@keyframes fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@keyframes slide-in-right { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
-@keyframes pop { 0% { transform: scale(1); } 35% { transform: scale(1.28); } 100% { transform: scale(1); } }
-@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
-@keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-
-/* Arrivals: a pane that slides in says which edge it belongs to; a screen
-   that fades up says it is new rather than the old one re-drawn. Once, on
-   mount — never on every re-render. */
-.arrive-up   { animation: fade-up var(--dur-base) var(--ease-settle) 1 both; }
-.arrive-right { animation: slide-in-right var(--dur-base) var(--ease-settle) 1 both; }
-/* A count that changed says so with a tick, not a colour. */
-.ticked { animation: pop var(--dur-slow) var(--ease-settle) 1; }
-/* Something is being worked on: the dot breathes. */
-.breathing { animation: breathe 1.2s var(--ease-out) infinite; }
-/* Still reading: a sheen moves across the placeholder, so a page that is
-   waiting is told apart from a page that is empty. */
-.shimmer {
-  background: linear-gradient(90deg, var(--surface-sunken) 0%, var(--surface-hover) 40%, var(--surface-sunken) 80%);
-  background-size: 200% 100%;
-  animation: shimmer 1.4s linear infinite;
-}
-/* The press: a squash under the finger, on the press and not the release. */
-.press { transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
-.press:active { transform: scale(.97); }
-/* A rail group folds: height, not display, so the list is seen to go. */
-.fold { display: grid; grid-template-rows: 1fr; transition: grid-template-rows var(--dur-base) var(--ease-settle); }
-.fold[data-closed="true"] { grid-template-rows: 0fr; }
-.fold > * { overflow: hidden; min-height: 0; }
-/* Route changes cross-fade through the View Transitions API, when the
-   browser has it; the old screen is not yanked out from under the pointer. */
-::view-transition-old(root), ::view-transition-new(root) { animation-duration: var(--dur-base); animation-timing-function: var(--ease-settle); }
-
-/* The still equivalents. */
-@media (prefers-reduced-motion: reduce) {
-  .arrive-up, .arrive-right, .ticked, .shimmer { animation: none; }
-  .breathing { animation: none; outline: 1px solid currentColor; outline-offset: 1px; }
-  .press, .fold { transition: none; }
-  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
-}
-:root[data-motion="reduced"] .arrive-up, :root[data-motion="reduced"] .arrive-right,
-:root[data-motion="reduced"] .ticked, :root[data-motion="reduced"] .shimmer { animation: none; }
-:root[data-motion="reduced"] .breathing { animation: none; outline: 1px solid currentColor; outline-offset: 1px; }
-:root[data-motion="reduced"] .press, :root[data-motion="reduced"] .fold { transition: none; }
-:root[data-motion="reduced"] tr[data-changed="true"] > td { animation: none; }
-:root[data-motion="reduced"] tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--brand); }
-
-/* A row whose verdict changed on the last refresh, said once. Same rule as the
-   console it is being compared with, including the still equivalent. */
-@keyframes noticed { from { background: var(--wash-signal); } to { background: transparent; } }
-tr[data-changed="true"] > td { animation: noticed 900ms var(--ease-settle) 1; }
-@media (prefers-reduced-motion: reduce) {
-  tr[data-changed="true"] > td { animation: none; }
-  tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--brand); }
 }
