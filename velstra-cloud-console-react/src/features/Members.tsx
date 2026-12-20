@@ -3,6 +3,7 @@
 // words. Saved as the set it is, with the revision the page was read at, so a
 // colleague's change in between is refused rather than overwritten.
 
+import { cn } from "@/lib/cn";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -58,14 +59,14 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
   return (
     <div className="grid gap-4">
       <table className="w-full text-xs">
-        <thead><tr style={{ color: "var(--text-faint)" }}><th className="pb-1 text-left font-medium">Member</th><th className="pb-1 text-left font-medium">May</th><th /></tr></thead>
+        <thead><tr className="text-muted"><th className="pb-1 text-left font-medium">Member</th><th className="pb-1 text-left font-medium">May</th><th /></tr></thead>
         <tbody>
           {list.map((x, i) => (
-            <tr key={i} className="border-t" style={{ borderColor: "var(--border-subtle)", background: x.member === who?.subject ? "var(--surface-sunken)" : undefined }}>
-              <td className="py-1.5 font-mono">{x.member}{x.member === who?.subject ? <span style={{ color: "var(--text-faint)" }}> · you</span> : null}</td>
+            <tr key={i} className={cn("border-t border-subtle", x.member === who?.subject && "bg-sheet-subtle")}>
+              <td className="py-1.5 font-mono">{x.member}{x.member === who?.subject ? <span className="text-muted"> · you</span> : null}</td>
               <td className="py-1.5">
                 <select disabled={!may} value={x.role} onChange={(e) => setList(list.map((y, j) => (j === i ? { ...y, role: e.target.value } : y)))}
-                  className="h-7 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+                  className="h-7 text-xs">
                   {RUNGS.map((g) => <option key={g.rung} value={g.rung}>{g.rung}</option>)}
                   {Object.keys(roles).map((k) => <option key={k} value={k}>{label(k)}</option>)}
                   {!RUNGS.some((g) => g.rung === x.role) && !roles[x.role] && <option value={x.role}>{x.role}</option>}
@@ -74,7 +75,7 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
               <td className="py-1.5 text-right">{may && <Button size="sm" variant="ghost" onClick={() => setList(list.filter((_, j) => j !== i))}>Remove</Button>}</td>
             </tr>
           ))}
-          {!list.length && <tr><td colSpan={3} className="py-2" style={{ color: "var(--text-faint)" }}>Nobody is bound here yet; only cell operators can reach it.</td></tr>}
+          {!list.length && <tr><td colSpan={3} className="py-2 text-muted">Nobody is bound here yet; only cell operators can reach it.</td></tr>}
         </tbody>
       </table>
 
@@ -82,7 +83,7 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
         <form noValidate className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (!member.trim()) return; setList([...list, { member: member.trim(), role }]); setMember(""); }}>
           <Input list="velstra-users" value={member} onChange={(e) => setMember(e.target.value)} placeholder="user id or subject, as the sign-in reports it" className="h-8 w-72 font-mono text-xs" />
           <datalist id="velstra-users">{users.map((u) => <option key={u} value={u} />)}</datalist>
-          <select value={role} onChange={(e) => setRole(e.target.value)} className="h-8 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+          <select value={role} onChange={(e) => setRole(e.target.value)} className="h-8">
             {RUNGS.map((g) => <option key={g.rung} value={g.rung}>{g.rung}</option>)}
             {Object.keys(roles).map((k) => <option key={k} value={k}>{label(k)}</option>)}
           </select>
@@ -93,27 +94,27 @@ export function Members({ r, coll, reload }: { r: Resource; coll: Collection; re
           </span>
         </form>
       )}
-      {!may && <p className="text-xs" style={{ color: "var(--text-faint)" }}>Changing who may is a project admin's or a cell operator's.</p>}
+      {!may && <p className="text-xs text-muted">Changing who may is a project admin's or a cell operator's.</p>}
 
       <details className="text-xs">
-        <summary className="cursor-pointer" style={{ color: "var(--text-muted)" }}>The four rungs, and what each may</summary>
+        <summary className="cursor-pointer text-muted">The four rungs, and what each may</summary>
         <table className="mt-2 w-full">
           <tbody>
             {RUNGS.map((g) => (
-              <tr key={g.rung} className="border-t align-top" style={{ borderColor: "var(--border-subtle)" }}>
-                <td className="py-1 pr-3 font-mono">{g.rung}</td><td className="py-1 pr-3" style={{ color: "var(--text-body)" }}>{g.may}</td><td className="py-1" style={{ color: "var(--text-faint)" }}>not: {g.cannot}</td>
+              <tr key={g.rung} className="border-t align-top border-subtle">
+                <td className="py-1 pr-3 font-mono">{g.rung}</td><td className="py-1 pr-3 text-primary">{g.may}</td><td className="py-1 text-muted">not: {g.cannot}</td>
               </tr>
             ))}
             {Object.entries(roles).map(([k, v]) => (
-              <tr key={k} className="border-t align-top" style={{ borderColor: "var(--border-subtle)" }}>
+              <tr key={k} className="border-t align-top border-subtle">
                 <td className="py-1 pr-3 font-mono">{k}</td>
-                <td className="py-1 pr-3" style={{ color: "var(--text-body)" }}>{v.displayName}{v.description ? ` — ${v.description}` : ""}</td>
-                <td className="py-1" style={{ color: "var(--text-faint)" }}>{v.grants.map((g) => `${g.verb} ${g.collections.join(", ")}`).join("; ")}</td>
+                <td className="py-1 pr-3 text-primary">{v.displayName}{v.description ? ` — ${v.description}` : ""}</td>
+                <td className="py-1 text-muted">{v.grants.map((g) => `${g.verb} ${g.collections.join(", ")}`).join("; ")}</td>
               </tr>
             ))}
           </tbody>
         </table>
-        <p className="mt-2" style={{ color: "var(--text-faint)" }}>A project admin is not a cell operator: the cell's operators are named in its configuration and may do anything anywhere, and only they raise a project's limits.</p>
+        <p className="mt-2 text-muted">A project admin is not a cell operator: the cell's operators are named in its configuration and may do anything anywhere, and only they raise a project's limits.</p>
       </details>
     </div>
   );
@@ -127,13 +128,13 @@ export function GrantsEditor({ value, onChange, disabled }: { value: { verb: str
   return (
     <div className="grid gap-3">
       {grants.map((g, i) => (
-        <div key={i} className="grid gap-2 rounded-[4px] border p-3" style={{ borderColor: "var(--border-subtle)" }}>
+        <div key={i} className="grid gap-2 rounded-sm border p-3 border-subtle">
           <div className="flex items-center gap-2 text-xs">
-            <span style={{ color: "var(--text-muted)" }}>May</span>
-            <select disabled={disabled} value={g.verb} onChange={(e) => set(i, { ...g, verb: e.target.value })} className="h-7 rounded-[4px] border px-1.5 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+            <span className="text-muted">May</span>
+            <select disabled={disabled} value={g.verb} onChange={(e) => set(i, { ...g, verb: e.target.value })} className="h-7 text-xs">
               <option value="read">read</option><option value="operate">operate — run what is there</option><option value="write">write — create and delete</option><option value="administer">administer — change who may</option>
             </select>
-            <span style={{ color: "var(--text-muted)" }}>these:</span>
+            <span className="text-muted">these:</span>
             {!disabled && <Button type="button" size="sm" variant="ghost" className="ml-auto" onClick={() => onChange(grants.filter((_, j) => j !== i))}>Remove</Button>}
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs">
@@ -147,7 +148,7 @@ export function GrantsEditor({ value, onChange, disabled }: { value: { verb: str
         </div>
       ))}
       <div><Button type="button" size="sm" variant="secondary" disabled={disabled} onClick={() => onChange([...grants, { verb: "operate", collections: [] }])}>Add a grant</Button></div>
-      <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>Read is implied by every other verb on the same collection. No wildcard: a role names what it covers.</p>
+      <p className="text-xs text-muted">Read is implied by every other verb on the same collection. No wildcard: a role names what it covers.</p>
     </div>
   );
 }

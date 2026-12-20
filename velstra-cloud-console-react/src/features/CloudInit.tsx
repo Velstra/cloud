@@ -60,19 +60,19 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
           <TabsTrigger value="raw">The file</TabsTrigger>
           <TabsTrigger value="upload">From disk</TabsTrigger>
         </TabsList>
-        <span className="ml-auto text-[11px]" style={{ color: "var(--text-faint)" }}>{size ? `${size.toLocaleString()} bytes` : "nothing yet"}</span>
+        <span className="ml-auto text-xs text-muted">{size ? `${size.toLocaleString()} bytes` : "nothing yet"}</span>
       </div>
 
       <TabsContent value="basics">
         <div className="grid gap-4 pt-3">
-          <p className="text-xs" style={{ color: "var(--text-muted)" }}>Answer what you know; the file is written as you type and can be read under <em>The file</em>.</p>
+          <p className="text-xs text-muted">Answer what you know; the file is written as you type and can be read under <em>The file</em>.</p>
           <div className="grid grid-cols-2 gap-4">
             <Field label="Hostname"><Input disabled={disabled} value={b.hostname} onChange={(e) => set("hostname", e.target.value)} placeholder="web-4" /></Field>
             <Field label="Time zone"><Input disabled={disabled} value={b.timezone} onChange={(e) => set("timezone", e.target.value)} placeholder="Europe/Berlin" /></Field>
             <Field label="User"><Input disabled={disabled} value={b.user} onChange={(e) => set("user", e.target.value)} placeholder="admin" /></Field>
             <Field label="Password" help="Sent in clear in the file; prefer a key."><Input disabled={disabled} type="password" value={b.password} onChange={(e) => set("password", e.target.value)} /></Field>
           </div>
-          <div className="flex items-center gap-3 text-xs" style={{ color: "var(--text-muted)" }}>
+          <div className="flex items-center gap-3 text-xs text-muted">
             <Switch checked={b.sudo} onCheckedChange={(v) => set("sudo", !!v)} disabled={disabled || !b.user} /> may use sudo without a password
             <span className="mx-2" />
             <Switch checked={b.updates} onCheckedChange={(v) => set("updates", !!v)} disabled={disabled} /> update and upgrade packages on first boot
@@ -89,8 +89,8 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
         <div className="grid gap-2 pt-3">
           <Textarea disabled={disabled} rows={14} className="resize-none font-mono text-xs" value={value ?? ""} onChange={(e) => onChange(e.target.value)}
             placeholder={"#cloud-config\nhostname: web-4\n…"} spellCheck={false} />
-          <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--text-faint)" }}>
-            {value && !/^#cloud-config|^#!|^Content-Type: multipart/.test(value.trimStart()) && <span style={{ color: "var(--drifting)" }}>Does not start with <code>#cloud-config</code> or <code>#!</code> — cloud-init will ignore it.</span>}
+          <div className="flex items-center gap-2 text-xs text-muted">
+            {value && !/^#cloud-config|^#!|^Content-Type: multipart/.test(value.trimStart()) && <span className="text-drifting">Does not start with <code>#cloud-config</code> or <code>#!</code> — cloud-init will ignore it.</span>}
             {value && value !== generated && tab === "raw" && <span>Edited by hand; the Basics tab no longer describes it.</span>}
             <Button type="button" size="sm" variant="ghost" className="ml-auto" disabled={disabled} onClick={() => onChange("")}>Clear</Button>
           </div>
@@ -99,16 +99,16 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
 
       <TabsContent value="upload">
         <div className="grid gap-3 pt-3">
-          <p className="text-xs" style={{ color: "var(--text-muted)" }}>A <code>#cloud-config</code>, a shell script, or a MIME multipart. Read into the file above; nothing is sent until you create the {"guest"}.</p>
+          <p className="text-xs text-muted">A <code>#cloud-config</code>, a shell script, or a MIME multipart. Read into the file above; nothing is sent until you create the {"guest"}.</p>
           <input ref={file} type="file" accept=".yaml,.yml,.txt,.sh,.cfg,text/*" className="hidden" onChange={async (e) => {
             const f = e.target.files?.[0]; if (!f) return;
             onChange(await f.text()); setTab("raw"); e.target.value = "";
           }} />
           <div className="flex items-center gap-3">
             <Button type="button" variant="secondary" disabled={disabled} onClick={() => file.current?.click()}>Choose a file…</Button>
-            <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>Up to 16 KiB is what most images accept.</span>
+            <span className="text-xs text-muted">Up to 16 KiB is what most images accept.</span>
           </div>
-          <div className="rounded-[4px] border border-dashed p-6 text-center text-xs" style={{ borderColor: "var(--border-strong)", color: "var(--text-faint)" }}
+          <div className="rounded-sm border border-dashed p-6 text-center text-xs border-strong text-muted"
             onDragOver={(e) => e.preventDefault()}
             onDrop={async (e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0]; if (f) { onChange(await f.text()); setTab("raw"); } }}>
             …or drop it here
@@ -122,9 +122,9 @@ export function CloudInit({ value, onChange, disabled }: { value: string; onChan
 function Field({ label, help, children }: { label: string; help?: string; children: React.ReactNode }) {
   return (
     <div className="grid gap-1.5">
-      <Label className="text-xs" style={{ color: "var(--text-strong)" }}>{label}</Label>
+      <Label className="text-xs text-primary">{label}</Label>
       {children}
-      {help && <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>{help}</p>}
+      {help && <p className="text-xs text-muted">{help}</p>}
     </div>
   );
 }

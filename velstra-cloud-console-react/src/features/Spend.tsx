@@ -12,6 +12,8 @@
 // readings, and those hours are missing from the sum rather than invented. Two
 // unrelated rows in a table hide exactly that.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { useEffect, useState } from "react";
 import { call, ApiError } from "@/api/transport";
 import { useStore } from "@/app/store";
@@ -64,7 +66,14 @@ export function Spend() {
   }, [project, month]);
 
   if (!project || project === ALL) {
-    return <p className="text-sm" style={{ color: "var(--text-muted)" }}>Choose one project at the top; a bill is per project.</p>;
+    return (
+      <SpendFrame project={null}>
+        <div className={surface.sheet}><div className={cn(surface.sheetBody, "grid justify-items-center gap-1 py-12 text-center")}>
+          <p className="text-sm font-medium text-primary">Choose a project to see its spend</p>
+          <p className="text-ui text-muted">A bill is per project. Pick one in the project selector at the top.</p>
+        </div></div>
+      </SpendFrame>
+    );
   }
 
   // Every hour the month has held so far that took no reading. The gap is the
@@ -87,56 +96,65 @@ export function Spend() {
   ] : [];
 
   return (
-    <div className="grid gap-4">
-      <div className="flex flex-wrap items-baseline gap-3">
-        <h1 className="text-[26px] font-bold leading-tight" style={{ color: "var(--text-strong)" }}>Spend</h1>
-        <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-          What <span className="font-mono">{project}</span> used, summed from the hourly readings.
-        </p>
-        <label className="ml-auto flex items-center gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
-          Month
-          <select value={month} onChange={(e) => setMonth(e.target.value)}
-            className="rounded-[3px] border px-2 py-1 text-xs"
-            style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
-            {choices.map((m) => <option key={m} value={m}>{m}</option>)}
-          </select>
-        </label>
-      </div>
-
-      {loading && <p className="text-sm" style={{ color: "var(--text-muted)" }}>Adding it up…</p>}
-      {error && <p className="text-sm" style={{ color: "var(--failing)" }}>{error}</p>}
+    <SpendFrame project={project} aside={
+      <label className="flex items-center gap-2 text-ui text-secondary">
+        Month
+        <select value={month} onChange={(e) => setMonth(e.target.value)}
+          className="font-mono tabular-nums">
+          {choices.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </label>
+    }>
+      {loading && <p className={cn(surface.shimmer, "rounded-sm px-3 py-2 text-ui text-muted")}>Adding it up…</p>}
+      {error && <p className={surface.banner({ tone: "failing" })}>{error}</p>}
 
       {u && (
         <>
-          <div className="rounded-[4px] border px-4 py-3"
-            style={{ borderColor: complete ? "var(--border)" : "var(--drifting)", background: "var(--surface-sunken)" }}>
-            <p className="text-xs" style={{ color: complete ? "var(--text-muted)" : "var(--drifting)" }}>
-              {complete
-                ? `${number(u.hours)} of ${number(u.hoursInMonthSoFar)} hours read — the month is complete so far.`
-                : `${number(u.hours)} of ${number(u.hoursInMonthSoFar)} hours read. ${number(missing)} ${missing === 1 ? "hour" : "hours"} took no reading, so those are missing from every number below rather than estimated.`}
-            </p>
-          </div>
-
-          <table className="w-full text-sm">
-            <tbody>
-              {lines.map(([label, value, note]) => (
-                <tr key={label} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                  <td className="py-2 pr-4 align-top" style={{ color: "var(--text-body)" }}>
-                    {label}
-                    {note && <div className="text-[11px]" style={{ color: "var(--text-faint)" }}>{note}</div>}
-                  </td>
-                  <td className="py-2 text-right align-top font-mono tabular-nums" style={{ color: "var(--text-strong)" }}>{value}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-
-          <p className="text-[11px]" style={{ color: "var(--text-faint)" }}>
-            Each reading is one hour at what the reading says — the same arithmetic a bill uses.
-            The readings themselves are on the Usage board.
+          <p className={surface.banner({ tone: complete ? "settled" : "drifting" })}>
+            {complete
+              ? `${number(u.hours)} of ${number(u.hoursInMonthSoFar)} hours read — the month is complete so far.`
+              : `${number(u.hours)} of ${number(u.hoursInMonthSoFar)} hours read. ${number(missing)} ${missing === 1 ? "hour" : "hours"} took no reading, so those are missing from every number below rather than estimated.`}
           </p>
+
+          <section className={surface.sheet} aria-labelledby="spend-lines">
+            <div className={surface.sheetHead}><h2 id="spend-lines" className={surface.sheetTitle}>Usage for <span className="font-mono">{month}</span></h2></div>
+            <table className="w-full text-ui">
+              <tbody>
+                {lines.map(([label, value, note]) => (
+                  <tr key={label} className="border-t border-subtle first:border-t-0">
+                    <td className="px-5 py-2.5 align-top text-primary">
+                      {label}
+                      {note && <div className="text-xs text-pretty text-muted">{note}</div>}
+                    </td>
+                    <td className="px-5 py-2.5 text-right align-top font-mono tabular-nums text-primary">{value}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="border-t border-subtle bg-sheet-subtle px-5 py-3 text-xs text-pretty text-muted">
+              Each reading is one hour at what the reading says — the same arithmetic a bill uses.
+              The readings themselves are on the Usage board.
+            </p>
+          </section>
         </>
       )}
+    </SpendFrame>
+  );
+}
+
+/** The page around the bill: crumbs, title, and the month picker beside it. */
+function SpendFrame({ project, aside, children }: { project: string | null; aside?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="animate-arrive-up mx-auto grid max-w-3xl gap-4 px-4 py-5 md:px-6 md:py-6">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <p className={cn(surface.crumbs, "mb-1")}>{project ? <>Project / <span className="font-mono">{project}</span></> : "Usage"}</p>
+          <h1 className={surface.pageTitle}>Spend</h1>
+          {project && <p className="mt-1 text-ui text-pretty text-secondary">What <span className="font-mono">{project}</span> used, summed from the hourly readings.</p>}
+        </div>
+        {aside}
+      </header>
+      {children}
     </div>
   );
 }

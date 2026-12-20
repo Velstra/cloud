@@ -9,6 +9,8 @@
 // (it is an operator collection), and the password change does not need it:
 // the PUT is addressed by subject, which the session already knows.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { useStore } from "@/app/store";
@@ -39,24 +41,22 @@ export function Me() {
   } as unknown as Resource;
 
   return (
-    <div className="mx-auto grid max-w-3xl gap-5 px-8 py-6">
+    <div className="animate-arrive-up mx-auto grid max-w-3xl gap-5 px-4 py-5 md:px-6 md:py-6">
       <div>
-        <h1 className="text-[26px] font-bold leading-tight" style={{ color: "var(--text-strong)" }}>
-          {who.displayName || who.subject}
-        </h1>
-        <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+        <p className={cn(surface.crumbs, "mb-1")}>Account</p>
+        <h1 className={surface.pageTitle}>{who.displayName || who.subject}</h1>
+        <p className="mt-1 text-ui text-secondary">
           Signed in as <span className="font-mono">{who.subject}</span>
           {who.cellAdmin ? " · cell operator" : ""}
         </p>
       </div>
       {looked && !r && (
-        <p className="rounded-[4px] border px-3 py-2 text-xs"
-          style={{ borderColor: "var(--border)", color: "var(--text-faint)", background: "var(--surface-sunken)" }}>
+        <p className={surface.banner({ tone: "info" })}>
           Your account object is not readable from here, which is ordinary for a project member.
           Changing your password below does not need it.
         </p>
       )}
-      <Account r={stand} />
+      <section className={surface.sheet} aria-label="Your account"><div className={surface.sheetBody}><Account r={stand} /></div></section>
     </div>
   );
 }

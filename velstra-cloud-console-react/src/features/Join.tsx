@@ -11,10 +11,13 @@
 // operation, target, nodeToken }`, and nothing read the third field, so the
 // token shown once was shown to nobody.
 
-import { useState } from "react";
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
+import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { Copy } from "lucide-react";
+import { Copy, FileDown, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { call, token } from "@/api/transport";
 import { idOf, type Resource } from "@/lib/model";
 import type { Collection } from "@/lib/schema";
@@ -27,7 +30,12 @@ export function hasMinted(a: unknown): a is Minted {
   return !!a && typeof a === "object" && ("joinToken" in a || "nodeToken" in a || "poolToken" in a);
 }
 
-const copy = (value: string) => navigator.clipboard?.writeText(value).then(() => toast("Copied."));
+const COPY_FAILED = "Could not copy. Select the text and copy it by hand.";
+export const copyText = (value: string) => {
+  if (!navigator.clipboard) { toast.error(COPY_FAILED); return; }
+  navigator.clipboard.writeText(value).then(() => toast("Copied."), () => toast.error(COPY_FAILED));
+};
+const copy = copyText;
 
 /** What a freshly registered machine is told, laid out to be copied. */
 export function MintedBox({ minted, what, resource }: { minted: Minted; what: string; resource?: Resource }) {
@@ -44,33 +52,33 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
           : "# Keep the backend already configured for this agent",
   ].join("\n") : "";
   return (
-    <div className="grid gap-2 rounded-[4px] border p-3" style={{ borderColor: "var(--drifting)", background: "var(--surface-sunken)" }}>
-      <div className="text-xs" style={{ color: "var(--drifting)" }}>
+    <div className="grid gap-2 rounded-sm border p-3 border-drifting bg-sheet-subtle">
+      <div className="text-xs text-drifting">
         Shown once. Copy it now — the cell keeps only a digest and cannot show it again. If it is lost, mint another from {what}'s page; the old one keeps working until you revoke it.
       </div>
       {join && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>
+          <div className={cn(surface.subhead, "flex items-center gap-2")}>
             Join token
-            <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>
+            <span className="font-normal normal-case tracking-normal text-muted">
               — paste into the installer, or <code className="font-mono">velstra-cloud-node setup --join …</code>
             </span>
             <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy the join token" onClick={() => copy(join)}><Copy className="size-3" /></Button>
           </div>
-          <code className="max-h-24 overflow-y-auto break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{join}</code>
+          <code className="max-h-24 overflow-y-auto break-all font-mono text-xs text-primary">{join}</code>
         </div>
       )}
       {bare && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>
+          <div className={cn(surface.subhead, "flex items-center gap-2")}>
             {minted.nodeToken ? "Node token" : "Pool token"}
-            <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>— the bare credential, for a seed file or <code className="font-mono">VELSTRA_TOKEN</code></span>
+            <span className="font-normal normal-case tracking-normal text-muted">— the bare credential, for a seed file or <code className="font-mono">VELSTRA_TOKEN</code></span>
             <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy the token" onClick={() => copy(bare)}><Copy className="size-3" /></Button>
           </div>
-          <code className="break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{bare}</code>
+          <code className="break-all font-mono text-xs text-primary">{bare}</code>
         </div>
       )}
-      {setup && <div className="grid gap-1"><div className="text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-muted)" }}>Pool agent configuration</div><pre className="overflow-x-auto rounded bg-background p-2 font-mono text-xs">{setup}</pre></div>}
+      {setup && <div className="grid gap-1"><div className={surface.subhead}>Pool agent configuration</div><pre className="overflow-x-auto rounded bg-canvas p-2 font-mono text-xs">{setup}</pre></div>}
     </div>
   );
 }
@@ -146,44 +154,77 @@ function MediumButton({
         }
       }}
     >
-      {label}
+      <FileDown className="size-3.5" /> {label}
     </Pressed>
   );
 }
 
-export function JoinTokenButton({ r, c }: { r: Resource; c: Collection }) {
-  const [minted, setMinted] = useState<Minted | null>(null);
-  const noun = c.id === "pools" ? "pool" : "node";
+/** The node's join token as files for a medium: the installer's join file and
+ *  a #cloud-config. */
+export function JoinMediaButtons({ node }: { node: string }) {
   return (
     <>
-      <Pressed size="sm" variant="secondary"
-        title={`Mint a join token for this ${noun}. The one it has keeps working until revoked.`}
-        onPress={async () => {
-          try {
-            const a = await call(`issue:${c.id}`, "POST", `/api/v1/${c.id}/${encodeURIComponent(idOf(r))}:issueCredential`, undefined, {});
-            if (hasMinted(a)) { setMinted(a); toast("Minted — copy it now."); }
-            else toast.error("The cell answered without a token.");
-          } catch (e) { toast.error((e as Error).message); }
-        }}>Join token</Pressed>
-      {c.id === "nodes" && (
-        <>
-          <MediumButton
-            node={idOf(r)}
-            verb="joinFile"
-            filename={`${idOf(r)}.join`}
-            label="Join file"
-            title="The token as the file the installer looks for. Put it at velstra/join on any medium you plug into the machine and it offers it by name — no typing."
-          />
-          <MediumButton
-            node={idOf(r)}
-            verb="cloudInit"
-            filename={`${idOf(r)}-cloud-init.yaml`}
-            label="cloud-init"
-            title="The same token as a #cloud-config, for a machine that boots Debian or Ubuntu: it writes the join file, runs the installer against it, and shreds it."
-          />
-        </>
-      )}
-      {minted && <div className="basis-full"><MintedBox minted={minted} what={`the ${noun}`} resource={r} /></div>}
+      <MediumButton
+        node={node}
+        verb="joinFile"
+        filename={`${node}.join`}
+        label="Join file"
+        title="The token as the file the installer looks for. Put it at velstra/join on any medium you plug into the machine and it offers it by name — no typing."
+      />
+      <MediumButton
+        node={node}
+        verb="cloudInit"
+        filename={`${node}-cloud-init.yaml`}
+        label="cloud-init"
+        title="The same token as a #cloud-config, for a machine that boots Debian or Ubuntu: it writes the join file, runs the installer against it, and shreds it."
+      />
     </>
+  );
+}
+
+/** A token minted from a node's or pool's page, held outside the button that
+ *  minted it. The button may sit in a menu that closes and unmounts; the
+ *  token is shown once by the API, so it must outlive the menu. */
+type Shown = { minted: Minted; noun: string; resource: Resource };
+let shown: Shown | null = null;
+const watchers = new Set<() => void>();
+const setShown = (next: Shown | null) => { shown = next; watchers.forEach((w) => w()); };
+const watch = (w: () => void) => { watchers.add(w); return () => { watchers.delete(w); }; };
+
+export function JoinTokenButton({ r, c }: { r: Resource; c: Collection }) {
+  const noun = c.id === "pools" ? "pool" : "node";
+  return (
+    <Pressed size="sm" variant="secondary"
+      title={`Mint a join token for this ${noun}. The one it has keeps working until revoked.`}
+      onPress={async () => {
+        try {
+          const a = await call(`issue:${c.id}`, "POST", `/api/v1/${c.id}/${encodeURIComponent(idOf(r))}:issueCredential`, undefined, {});
+          // Snapshot the object with the token, so the dialog names the one
+          // it was minted for whatever the page shows next.
+          if (hasMinted(a)) { setShown({ minted: a, noun, resource: r }); toast("Minted — copy it now."); }
+          else toast.error("The cell answered without a token.");
+        } catch (e) { toast.error((e as Error).message); }
+      }}><KeyRound className="size-3.5" /> Join token</Pressed>
+  );
+}
+
+/** The minted token, in a dialog only its acknowledgement closes: no Escape,
+ *  no outside press, no close button — the UX contract keeps a once-shown
+ *  credential until somebody says they have it. Mounted once by the page,
+ *  outside any menu. */
+export function MintedDialog() {
+  const current = useSyncExternalStore(watch, () => shown);
+  return (
+    <Dialog open={!!current} onOpenChange={() => { /* closed by the acknowledgement only */ }} disablePointerDismissal>
+      <DialogContent className="sm:max-w-xl" showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>Join token for {current ? idOf(current.resource) : ""}</DialogTitle>
+        </DialogHeader>
+        {current && <MintedBox minted={current.minted} what={`the ${current.noun}`} resource={current.resource} />}
+        <DialogFooter>
+          <Button size="sm" onClick={() => setShown(null)}>I have copied it</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

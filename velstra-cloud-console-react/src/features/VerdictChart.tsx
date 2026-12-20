@@ -15,14 +15,14 @@ export function VerdictChart({ census }: { census: Record<string, { rows: Resour
   });
   if (!data.length) {
     return (
-      <p className="px-5 py-4 text-xs" style={{ color: "var(--text-faint)" }}>
+      <p className="px-5 py-4 text-xs text-muted">
         Nothing here yet — this fills in as soon as there is something to draw.
       </p>
     );
   }
   const tone = (k: string) => k === "failing" ? "var(--dot-failing)" : k === "drifting" || k === "action" ? "var(--dot-drifting)" : k === "settled" ? "var(--dot-settled)" : "var(--border-strong)";
   return (
-    <div className="h-[220px] px-3 py-3">
+    <div className="h-55 px-3 py-3">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} layout="vertical" barCategoryGap={4} margin={{ left: 8, right: 16, top: 4, bottom: 4 }}>
           <CartesianGrid horizontal={false} stroke="var(--border-subtle)" />

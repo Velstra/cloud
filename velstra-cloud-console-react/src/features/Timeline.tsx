@@ -2,8 +2,18 @@
 // what has been observed, and what each condition said and when. Read left
 // to right, it is the object's story so far.
 
-import { ago, verdict, type Resource } from "@/lib/model";
+import { cn } from "@/lib/cn";
+import { ago, verdict, type Resource, type Verdict } from "@/lib/model";
 import type { Collection } from "@/lib/schema";
+
+// What the timeline concludes, in the verdict's colours. `deleting` has no
+// colour of its own: it inherits the text and shows no dot.
+const VERDICT_TEXT: Record<Verdict, string> = {
+  settled: "text-settled", drifting: "text-drifting", failing: "text-failing", action: "text-warn", unreported: "text-muted", deleting: "",
+};
+const VERDICT_DOT: Record<Verdict, string> = {
+  settled: "bg-ok-dot", drifting: "bg-warn-dot", failing: "bg-err-dot", action: "bg-warn-dot", unreported: "bg-line-strong", deleting: "",
+};
 
 export function Timeline({ r, coll }: { r: Resource; coll: Collection }) {
   const v = verdict(r, coll);
@@ -11,32 +21,32 @@ export function Timeline({ r, coll }: { r: Resource; coll: Collection }) {
   const obs = Number(r.status?.observedGeneration ?? 0);
   const conds = (r.status?.conditions ?? []) as { kind: string; status: string; reason?: string; message?: string; lastTransition?: number; observedGeneration?: number }[];
 
-  const steps: { label: string; sub?: string; tone: string; when?: number; filled: boolean }[] = [
-    { label: `Asked · generation ${gen}`, sub: r.meta.createdAt ? `created ${ago(r.meta.createdAt)}` : undefined, tone: "var(--brand)", filled: true },
+  // `dot` is the step's marker: a ring in the tone, filled unless nothing was seen.
+  const steps: { label: string; sub?: string; dot: string; when?: number }[] = [
+    { label: `Asked · generation ${gen}`, sub: r.meta.createdAt ? `created ${ago(r.meta.createdAt)}` : undefined, dot: "border-accent bg-accent" },
     obs
-      ? { label: `Observed · generation ${obs}`, sub: obs < gen ? `${gen - obs} behind` : "caught up", tone: obs < gen ? "var(--dot-drifting)" : "var(--text-faint)", filled: true }
-      : { label: "Observed · nothing yet", sub: "no agent has reported", tone: "var(--border-strong)", filled: false },
+      ? { label: `Observed · generation ${obs}`, sub: obs < gen ? `${gen - obs} behind` : "caught up", dot: obs < gen ? "border-warn-dot bg-warn-dot" : "border-muted bg-muted" }
+      : { label: "Observed · nothing yet", sub: "no agent has reported", dot: "border-line-strong bg-sheet" },
     ...conds.map((c) => ({
       label: `${c.kind} · ${c.status}`,
       sub: [c.reason, c.lastTransition ? ago(c.lastTransition) : ""].filter(Boolean).join(" · "),
-      tone: c.status === "True" ? "var(--dot-settled)" : c.status === "False" ? "var(--dot-failing)" : "var(--dot-drifting)",
-      when: c.lastTransition, filled: true,
+      dot: c.status === "True" ? "border-ok-dot bg-ok-dot" : c.status === "False" ? "border-err-dot bg-err-dot" : "border-warn-dot bg-warn-dot",
+      when: c.lastTransition,
     })),
   ];
 
   return (
     <ol className="relative grid gap-0 pl-4" aria-label="Convergence so far">
-      <span className="absolute left-[5px] top-2 bottom-2 w-px" style={{ background: "var(--border)" }} aria-hidden />
+      <span className="absolute left-1.25 top-2 bottom-2 w-px bg-line" aria-hidden />
       {steps.map((s, i) => (
         <li key={i} className="relative py-1.5 text-xs">
-          <span className="absolute -left-4 top-[9px] size-[11px] rounded-full border-2"
-            style={{ borderColor: s.tone, background: s.filled ? s.tone : "var(--surface)" }} aria-hidden />
-          <div style={{ color: "var(--text-body)" }}>{s.label}</div>
-          {s.sub && <div style={{ color: "var(--text-faint)" }}>{s.sub}</div>}
+          <span className={cn("absolute -left-4 top-2.25 size-2.75 rounded-full border-2", s.dot)} aria-hidden />
+          <div className="text-primary">{s.label}</div>
+          {s.sub && <div className="text-muted">{s.sub}</div>}
         </li>
       ))}
-      <li className="relative py-1.5 text-xs font-medium" style={{ color: v.kind === "unreported" ? "var(--text-muted)" : `var(--${v.kind})` }}>
-        <span className="absolute -left-4 top-[9px] size-[11px] rounded-full" style={{ background: v.kind === "unreported" ? "var(--border-strong)" : `var(--dot-${v.kind})` }} aria-hidden />
+      <li className={cn("relative py-1.5 text-xs font-medium", VERDICT_TEXT[v.kind])}>
+        <span className={cn("absolute -left-4 top-2.25 size-2.75 rounded-full", VERDICT_DOT[v.kind])} aria-hidden />
         So: {v.word.toLowerCase()}{v.reason ? ` — ${v.reason}` : ""}
       </li>
     </ol>

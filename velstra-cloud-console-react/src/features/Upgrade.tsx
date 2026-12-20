@@ -7,6 +7,7 @@
 
 import { useRef } from "react";
 import { toast } from "sonner";
+import { Disc3 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { call } from "@/api/transport";
 import { idOf, nameOf, type Resource } from "@/lib/model";
@@ -35,8 +36,7 @@ async function releases(): Promise<Release[]> {
 function ReleasePick({ options, chosen }: { options: Release[]; chosen: React.MutableRefObject<string> }) {
   return (
     <select
-      className="ml-2 rounded-[4px] border px-2 py-1 text-sm"
-      style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text-strong)" }}
+      className="ml-2"
       defaultValue={chosen.current}
       onChange={(e) => { chosen.current = e.target.value; }}
     >
@@ -119,6 +119,6 @@ export function InstallMediumButton({ node }: { node: string }) {
           window.location.assign(cut.url);
           toast(`${cut.filename} — write it to a stick with dd or Etcher and boot the machine from it; it joins as ${node}. The link works once.`);
         } catch (e) { toast.error((e as Error).message); }
-      }}>Install medium…</Pressed>
+      }}><Disc3 className="size-3.5" /> Install medium…</Pressed>
   );
 }

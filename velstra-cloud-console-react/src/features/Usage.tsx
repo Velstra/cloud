@@ -19,14 +19,14 @@ export function Usage({ r }: { r: Resource }) {
     ["Backups", value(used.backups)], ["Backup storage", value(used.backupGib, "GiB")],
     ["Traffic in", traffic(totals.rxBytes)], ["Traffic out", traffic(totals.txBytes)],
   ];
-  const readings = (items: string[][]) => <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
+  const readings = (items: string[][], label: string) => <dl aria-label={label} className="grid grid-cols-2 gap-x-6 gap-y-3 text-ui">
     {items.map(([label, amount]) => <div key={label} className="min-w-0">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dt className="text-xs text-muted">{label}</dt>
       <dd className="mt-1 break-words font-medium tabular-nums">{amount}</dd>
     </div>)}
   </dl>;
   return <div className="grid gap-4">
-    {readings(primary)}
-    <details className="text-sm"><summary>More usage</summary><div className="mt-3">{readings(additional)}</div></details>
+    {readings(primary, "Usage readings")}
+    <details className="text-ui"><summary className="cursor-pointer text-secondary">More usage</summary><div className="mt-3">{readings(additional, "More usage readings")}</div></details>
   </div>;
 }

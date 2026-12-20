@@ -22,13 +22,15 @@ All component paths below are relative to velstra-cloud-console-react/src.
 | Capability | Canonical owner | Source of truth | Allowed variants | Verification |
 |---|---|---|---|---|
 | Table Selection | features/Board.tsx | TanStack selection state | loaded rows | Browser selection |
-| Select/Listbox | components/ui/select.tsx | Base UI | authored resource choices; native project, membership and structured-row selectors | Keyboard and popup |
+| Select/Listbox | components/ui/select.tsx | Base UI | authored resource choices; native project, membership and structured-row selectors, styled like the trigger in index.css | Keyboard and popup |
 | Date | features/Form.tsx | API epoch milliseconds | native datetime-local | Local timezone round trip |
 | Form | features/Form.tsx | schema.json and API | create/edit | Validation and live CRUD |
 | Scrollbar | index.css | DESIGN.md | stable table gutters | Computed style |
 | Toast | components/ui/sonner.tsx | App.tsx | success/error/info | Live regions |
 | CRUD | App.tsx and features/Detail.tsx | REST contract | create-to-detail/edit-to-detail | Live browser |
-| Attention inbox | app/Shell.tsx and app/census.ts | complete shared inventory | loading, unavailable, partial, complete | Browser failure/recovery tests |
+| Object actions | features/Detail.tsx (head and More menu), registry `quick`/`more` | OpenAPI verbs and registry edits | head primaries, More menu, Delete last via Ask | Browser CRUD and viewer tests |
+| Attention inbox | app/Inbox.tsx, app/attention.ts and app/census.ts | complete shared inventory | loading, unavailable, partial, complete | Browser failure/recovery tests |
+| Navigation | app/Sider.tsx and app/Header.tsx (framed by app/Shell.tsx) | schema groups and caller permissions | platform/project view, compact rail, phone drawer | Browser navigation and permission tests |
 | Console transport | features/ConsoleTransport.tsx | page protocol and console grant | serial and VNC | Browser console tests |
 
 ## Behavior
@@ -38,6 +40,11 @@ acknowledged. Editing returns to detail. Deletion requires the shared Ask dialog
 and returns to the board after acceptance. HTTP acceptance is not convergence.
 Use If-Match for updates/deletion. Preserve form values on errors; never retry a
 mutation automatically. Buttons reject duplicate activation until completion.
+
+A detail head never wraps its actions on a desktop: what the state asks for
+first is a button, the rest is in the More menu, and Delete is the menu's last
+entry. A screen has one Refresh; the board's re-reads the open detail.
+Viewers are offered no More menu at all.
 
 Extended help is collapsed by default; disk erasure warnings remain visible.
 Form errors use associated text and focus the first invalid control. Product

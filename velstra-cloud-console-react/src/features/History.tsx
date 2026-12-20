@@ -10,6 +10,7 @@
 // and the refusal is the answer. So both are here, in one column, newest
 // first.
 
+import { cn } from "@/lib/cn";
 import { useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { ago, nameOf, type Resource } from "@/lib/model";
@@ -81,11 +82,12 @@ async function historyOf(name: string): Promise<{ entries: Entry[]; warning: str
   return { entries: out.sort((a, b) => b.at - a.at), warning: problems.join(" · ") };
 }
 
+/** The entry's left rule. */
 const TONE: Record<Entry["kind"], string> = {
-  accepted: "var(--dot-settled)",
-  failed: "var(--dot-failing)",
-  changed: "var(--brand)",
-  refused: "var(--dot-failing)",
+  accepted: "border-l-ok-dot",
+  failed: "border-l-err-dot",
+  changed: "border-l-accent",
+  refused: "border-l-err-dot",
 };
 
 const WORD: Record<Entry["kind"], string> = {
@@ -120,49 +122,48 @@ export function History({ r }: { r: Resource }) {
 
   if (problem && !entries?.length) {
     return (
-      <div className="grid gap-2"><p role="alert" className="text-xs text-destructive">The history could not be read: {problem}</p>
-        <button className="w-fit text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Retry activity</button></div>
+      <div className="grid gap-2"><p role="alert" className="text-xs text-err">The history could not be read: {problem}</p>
+        <button className="w-fit text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Retry activity</button></div>
     );
   }
   if (!entries) {
     return (
-      <p className="text-xs" style={{ color: "var(--text-faint)" }}>
+      <p className="text-xs text-muted">
         Reading what has happened…
       </p>
     );
   }
   if (entries.length === 0) {
     return (
-      <div className="grid gap-2"><p className="text-xs text-muted-foreground">Nothing has been asked of this object since it was created.</p>
-        <button className="w-fit text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button></div>
+      <div className="grid gap-2"><p className="text-xs text-muted">Nothing has been asked of this object since it was created.</p>
+        <button className="w-fit text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button></div>
     );
   }
 
   return (
     <div className="grid gap-2">
       <div className="flex items-center justify-between gap-2">
-        {problem ? <p role="alert" className="text-xs text-destructive">Some activity is unavailable: {problem}</p> : <span />}
-        <button className="shrink-0 text-xs text-primary hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button>
+        {problem ? <p role="alert" className="text-xs text-err">Some activity is unavailable: {problem}</p> : <span />}
+        <button className="shrink-0 text-xs text-accent hover:underline" onClick={() => setRefresh((n) => n + 1)}>Refresh activity</button>
       </div>
       <ol className="grid gap-0" aria-label="What has happened to this object">
       {entries.map((e, i) => (
         <li
           key={`${e.at}-${i}`}
-          className="grid gap-0.5 border-t py-2 pl-3"
-          style={{ borderColor: "var(--border-subtle)", borderLeft: `3px solid ${TONE[e.kind]}` }}
+          className={cn("grid gap-0.5 border-t border-l-3 border-subtle py-2 pl-3", TONE[e.kind])}
         >
-          <p className="text-sm" style={{ color: "var(--text-body)" }}>
+          <p className="text-sm text-primary">
             <span className="font-medium">{readable(e.what)}</span>{" "}
-            <span style={{ color: e.kind === "refused" || e.kind === "failed" ? "var(--failing)" : "var(--text-faint)" }}>
+            <span className={e.kind === "refused" || e.kind === "failed" ? "text-failing" : "text-muted"}>
               · {WORD[e.kind]}
             </span>
           </p>
           {e.detail && (
-            <p className="text-xs" style={{ color: "var(--text-faint)" }}>
+            <p className="text-xs text-muted">
               {e.detail}
             </p>
           )}
-          <p className="font-mono text-[11px]" style={{ color: "var(--text-faint)" }}>
+          <p className="font-mono text-xs text-muted">
             {e.who} · {e.at ? ago(e.at) : "—"}
           </p>
         </li>

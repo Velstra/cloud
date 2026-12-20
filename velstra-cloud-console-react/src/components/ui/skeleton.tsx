@@ -1,10 +1,12 @@
-import { cn } from "cn"
+import { cn } from "@/lib/cn"
+import { shimmer } from "@/components/ui/surface"
 
 function Skeleton({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="skeleton"
-      className={cn("shimmer rounded-md", className)}
+      aria-hidden="true"
+      className={cn(shimmer, "rounded-sm", className)}
       {...props}
     />
   )

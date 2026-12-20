@@ -23,6 +23,8 @@ const InstanceQuick = lazy(() => import("@/features/Quick").then((m) => ({ defau
 const VolumeQuick = lazy(() => import("@/features/Quick").then((m) => ({ default: m.VolumeQuick })));
 const Connect = lazy(() => import("@/features/Quick").then((m) => ({ default: m.Connect })));
 const NodeQuick = lazy(() => import("@/features/Quick").then((m) => ({ default: m.NodeQuick })));
+const QuickMore = lazy(() => import("@/features/Quick").then((m) => ({ default: m.QuickMore })));
+const more: Entry["more"] = (r, c, reload) => <Suspense fallback={null}><QuickMore r={r} c={c} reload={reload} /></Suspense>;
 const PoolQuick = lazy(() => import("@/features/Quick").then((m) => ({ default: m.PoolQuick })));
 const Members = lazy(() => import("@/features/Members").then((m) => ({ default: m.Members })));
 const RuleList = lazy(() => import("@/features/Structured").then((m) => ({ default: m.RuleList })));
@@ -78,6 +80,10 @@ type Entry = {
    *  somebody reaches for first (start, stop, attach, back up), which are
    *  spec changes rather than verbs and so cannot be found in the OpenAPI. */
   quick?: (r: Resource, c: Collection, reload: () => void) => ReactNode;
+  /** The rest of those edits — the ones reached for less often. They live in
+   *  the head's "More actions" menu, above the API's verbs and Delete, so the
+   *  head stays one row whatever the object can do. */
+  more?: (r: Resource, c: Collection, reload: () => void) => ReactNode;
 };
 
 const custom: Record<string, Entry> = {};
@@ -93,9 +99,15 @@ export const entry = (coll: string): Entry => custom[coll] ?? {};
 
 type Op = { id: string; method: string; path: string; summary: string; tags: string[]; body: boolean };
 
+/** Words a verb keeps in capitals when it is put in sentence case. */
+const ACRONYMS: Record<string, string> = { cpu: "CPU", ip: "IP", vnc: "VNC" };
+
+/** An API verb as a button says it, in sentence case: `explainCpu` →
+ *  "Explain CPU", `issueCredential` → "Issue credential". */
 const verb = (id: string) => {
   const m = /:([a-zA-Z]+)$/.exec(id) ?? /([a-zA-Z]+)$/.exec(id);
-  const w = (m?.[1] ?? id).replace(/([a-z])([A-Z])/g, "$1 $2");
+  const words = (m?.[1] ?? id).replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(" ").map((w) => ACRONYMS[w] ?? w);
+  const w = words.join(" ");
   return w.charAt(0).toUpperCase() + w.slice(1);
 };
 
@@ -121,8 +133,11 @@ const collectionOf = (path: string): string | null => {
  * * `:installMedium` answers a one-time download link for two gigabytes of
  *   installer. The node's page has a button that follows it; a grey button
  *   that showed the link as JSON would be a link somebody copies.
+ * * `:joinFile` and `:cloudInit` answer the join token as a file. The node's
+ *   page has buttons that save them as the files they are; run as a verb they
+ *   only toasted the credential's text — and listed each a second time.
  */
-const NOT_A_BUTTON = /:(reportStatus|issueCredential|installMedium|console|consoleStream)$/;
+const NOT_A_BUTTON = /:(reportStatus|issueCredential|installMedium|joinFile|cloudInit|console|consoleStream)$/;
 
 /** Verbs only a cell operator may ask. The API says so; this keeps the console
  *  from offering what it would refuse. */
@@ -150,10 +165,11 @@ export function collectionActions(coll: string, cellAdmin = true): Action[] {
 
 // ---- the bespoke surfaces, declared honestly ----------------------------
 
-const loading = (what: string) => <p className="text-xs" style={{ color: "var(--text-faint)" }}>Loading {what}…</p>;
+const loading = (what: string) => <p className="text-xs text-muted">Loading {what}…</p>;
 
 register("instances", {
   quick: (r, c, reload) => <Suspense fallback={null}><InstanceQuick r={r} c={c} reload={reload} /></Suspense>,
+  more,
   panels: [
     {
       id: "access", title: "Access", sub: "console, display and network",
@@ -161,7 +177,7 @@ register("instances", {
     },
   ],
   fieldEditors: {
-    userData: (p) => <details className="rounded-lg border border-border p-3"><summary className="text-sm">Customize first boot{p.value ? " · configured" : " (optional)"}</summary><div className="mt-3"><Suspense fallback={loading("the editor")}><CloudInit {...p} /></Suspense></div></details>,
+    userData: (p) => <details className="rounded-sm border border-control bg-input"><summary className="min-h-8 px-2.5 text-ui text-primary">Customize first boot<span className="text-muted">{p.value ? " · configured" : " (optional)"}</span></summary><div className="border-t border-subtle p-3"><Suspense fallback={loading("the editor")}><CloudInit {...p} /></Suspense></div></details>,
   },
 });
 
@@ -215,6 +231,7 @@ register("ceph-clusters", {
 
 register("nodes", {
   quick: (r, c, reload) => <Suspense fallback={null}><NodeQuick r={r} c={c} reload={reload} /></Suspense>,
+  more,
 });
 
 register("pools", {
@@ -224,6 +241,7 @@ register("pools", {
 register("volumes", {
   panels: [{ id: "volume", title: "Storage", render: (r) => <Volume r={r} /> }],
   quick: (r, c, reload) => <Suspense fallback={null}><VolumeQuick r={r} c={c} reload={reload} /></Suspense>,
+  more,
 });
 
 register("ceph-clusters", {
@@ -237,8 +255,8 @@ register("migrations", {
   panels: [{
     id: "transfer", title: "Transfer", sub: "what was copied",
     render: (r) => (
-      <pre className="overflow-x-auto rounded-[4px] p-3 font-mono text-xs"
-        style={{ background: "var(--surface-sunken)" }}>
+      <pre className="overflow-x-auto rounded-sm p-3 font-mono text-xs bg-sheet-subtle"
+       >
         {JSON.stringify(r.status?.transfer ?? r.status ?? {}, null, 1)}
       </pre>
     ),
@@ -248,7 +266,7 @@ register("migrations", {
 register("networks", {
   panels: [{
     id: "map", title: "Map", sub: "this network among the others",
-    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline" style={{ color: "var(--brand)" }}>Open the map →</a>,
+    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline text-accent-text">Open the map →</a>,
   }],
 });
 

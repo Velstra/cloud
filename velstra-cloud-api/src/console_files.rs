@@ -58,6 +58,7 @@ fn content_type(name: &str) -> Option<&'static str> {
         "png" => "image/png",
         "ico" => "image/vnd.microsoft.icon",
         "woff2" => "font/woff2",
+        "woff" => "font/woff",
         "map" => "application/json",
         _ => return None,
     })
@@ -201,6 +202,32 @@ mod tests {
             Some("image/svg+xml")
         );
         assert_eq!(console.index().bytes, b"<!doctype html>");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The self-hosted fonts are served as fonts, in both formats the build
+    /// emits. An unknown extension is skipped when the tree is read, so a
+    /// `.woff` without its type was a 404 for every browser that asked for it.
+    #[test]
+    fn both_font_formats_are_served_as_fonts() {
+        let dir = scratch("fonts");
+        write(&dir, "index.html", "<!doctype html>");
+        write(&dir, "assets/plex-400-abc.woff2", "w2");
+        write(&dir, "assets/plex-400-abc.woff", "w1");
+
+        let console = Console::read(&dir).expect("a console");
+        assert_eq!(
+            console
+                .get("/assets/plex-400-abc.woff2")
+                .map(|f| f.content_type),
+            Some("font/woff2")
+        );
+        assert_eq!(
+            console
+                .get("/assets/plex-400-abc.woff")
+                .map(|f| f.content_type),
+            Some("font/woff")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

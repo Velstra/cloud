@@ -3,6 +3,7 @@
 // a row editor over their JSON shape rather than a bespoke mask each, which
 // is honest about what this build knows and keeps them editable.
 
+import { cn } from "@/lib/cn";
 import { cloneElement, isValidElement, createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -367,7 +368,7 @@ export function Form({ coll, existing: received, defaults, initialProject, onDon
       {!existing && !initialProject && storeProject === ALL && coll.scope === "project" && (
         <Row label="Project" help="Every project is on the board; this one gets the new object." error={!project && problem ? "Still needed." : undefined}>
           <select value={project} onChange={(e) => setFormProject(e.target.value)} autoFocus
-            className="h-9 rounded-[4px] border px-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-body)" }}>
+            className="w-full">
             <option value="">Choose…</option>
             {names.map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
@@ -387,8 +388,8 @@ export function Form({ coll, existing: received, defaults, initialProject, onDon
       </Row>
       {advanced.length > 0 && (
         <div>
-          <button type="button" className="text-xs underline-offset-2 hover:underline"
-            style={{ color: "var(--text-muted)" }} onClick={() => setShowAdvanced((s) => !s)}>
+          <button type="button" className="text-xs underline-offset-2 hover:underline text-muted"
+            onClick={() => setShowAdvanced((s) => !s)}>
             {showAdvanced ? "Hide" : "Show"} {advanced.length} advanced {advanced.length === 1 ? "setting" : "settings"}
           </button>
           {showAdvanced && (
@@ -401,7 +402,7 @@ export function Form({ coll, existing: received, defaults, initialProject, onDon
           )}
         </div>
       )}
-      {problem && <p className="text-sm" role="alert" style={{ color: "var(--failing)" }}>{problem}</p>}
+      {problem && <p className="text-sm text-failing" role="alert">{problem}</p>}
       <div className="flex justify-end gap-2 pt-2">
         <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>
         <Pressed type="submit" onPress={submit}>{existing ? "Save" : "Create"}</Pressed>
@@ -445,10 +446,10 @@ function Row({ label, help, error, children }: {
   const control = direct ? cloneElement(children as React.ReactElement<Record<string, unknown>>, {
     id, "aria-invalid": !!error || undefined, "aria-describedby": description,
   }) : children;
-  const helpButton = help && <Popover><PopoverTrigger render={<button type="button" className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" aria-label={`Help with ${label.replace(" *", "").toLowerCase()}`} />}><InfoIcon className="size-3.5" aria-hidden="true" /></PopoverTrigger><PopoverContent side="right" align="start" className="max-w-72 text-xs leading-relaxed">{help.replace(/\*\*(.+?)\*\*/g, "$1").replace(/`(.+?)`/g, "$1")}</PopoverContent></Popover>;
-  const errorContent = error && <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>;
-  return direct ? <div className="grid gap-1.5"><div className="flex items-center gap-1"><Label htmlFor={id} className="text-[13px] text-foreground">{label}</Label>{helpButton}</div>{control}{errorContent}</div>
-    : <fieldset aria-invalid={!!error || undefined} aria-describedby={description} className="grid min-w-0 gap-1.5"><legend className="mb-1.5 text-[13px] font-medium text-foreground"><span className="inline-flex items-center gap-1">{label}{helpButton}</span></legend>{children}{errorContent}</fieldset>;
+  const helpButton = help && <Popover><PopoverTrigger render={<button type="button" className="inline-flex size-5 items-center justify-center rounded text-muted hover:bg-sheet-subtle hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-text" aria-label={`Help with ${label.replace(" *", "").toLowerCase()}`} />}><InfoIcon className="size-3.5" aria-hidden="true" /></PopoverTrigger><PopoverContent side="right" align="start" className="max-w-72 text-xs leading-relaxed">{help.replace(/\*\*(.+?)\*\*/g, "$1").replace(/`(.+?)`/g, "$1")}</PopoverContent></Popover>;
+  const errorContent = error && <p id={`${id}-error`} className="text-xs text-err">{error}</p>;
+  return direct ? <div className="grid gap-1.5"><div className="flex items-center gap-1"><Label htmlFor={id} className="text-ui text-primary">{label}</Label>{helpButton}</div>{control}{errorContent}</div>
+    : <fieldset aria-invalid={!!error || undefined} aria-describedby={description} className="grid min-w-0 gap-1.5"><legend className="mb-1.5 text-ui font-medium text-primary"><span className="inline-flex items-center gap-1">{label}{helpButton}</span></legend>{children}{errorContent}</fieldset>;
 }
 
 function FieldRow({ f, coll, existing, value, onChange, error, locked }: {
@@ -468,7 +469,7 @@ function FieldRow({ f, coll, existing, value, onChange, error, locked }: {
         <Row label={label} help={help} error={error}>
           <div className="flex items-center gap-3">
             <Switch aria-label={f.label} checked={!!value} onCheckedChange={onChange} disabled={locked} />
-            <span className="text-xs" style={{ color: "var(--text-muted)" }}>{value ? "on" : "off"}</span>
+            <span className="text-xs text-muted">{value ? "on" : "off"}</span>
           </div>
         </Row>
       );
@@ -476,7 +477,7 @@ function FieldRow({ f, coll, existing, value, onChange, error, locked }: {
       return (
         <Row label={label} help={help} error={error}>
           <Select value={value || ""} onValueChange={onChange} disabled={locked}>
-            <SelectTrigger aria-label={f.label} aria-invalid={!!error || undefined}><SelectValue placeholder={f.whenEmpty || "Choose…"} /></SelectTrigger>
+            <SelectTrigger className="w-full" aria-label={f.label} aria-invalid={!!error || undefined}><SelectValue placeholder={f.whenEmpty || "Choose…"} /></SelectTrigger>
             <SelectContent>
               {(f.options ?? []).map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
             </SelectContent>
@@ -557,20 +558,19 @@ function ChoiceList({ f, value, onChange, disabled }: {
 }) {
   const selected: string[] = Array.isArray(value) ? value : [];
   return (
-    <div className="divide-y overflow-hidden rounded-[4px] border" style={{ borderColor: "var(--border)" }}>
+    <div className="divide-y overflow-hidden rounded-sm border border-default">
       {f.options.map((option) => {
         const chosen = selected.includes(option.value);
         return (
           <label key={option.value}
-            className="flex min-h-12 cursor-pointer items-center gap-3 px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring/50"
-            style={{ background: chosen ? "var(--surface-hover)" : "var(--surface)" }}>
+            className={cn("flex min-h-12 cursor-pointer items-center gap-3 px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-text/50", chosen ? "bg-sheet-hover" : "bg-sheet")}>
             <Checkbox checked={chosen} disabled={disabled} aria-label={option.label}
               onCheckedChange={(checked) => onChange(checked
                 ? [...selected, option.value]
                 : selected.filter((item) => item !== option.value))} />
             <span className="min-w-0">
               <span className="block text-sm font-medium">{option.label}</span>
-              <span className="block text-xs" style={{ color: "var(--text-muted)" }}>
+              <span className="block text-xs text-muted">
                 {CHOICE_HELP[option.value] ?? "Assigned to this machine."}
               </span>
             </span>
@@ -608,9 +608,9 @@ function Stepper({ f, value, onChange, disabled }: {
           value={value ?? ""} onChange={(e) => onChange(e.target.value)} className="text-right" />
         <Button type="button" variant="outline" size="sm" disabled={disabled} aria-label="More"
           onClick={() => nudge(1)} className="h-8 w-8 shrink-0 p-0">+</Button>
-        {f.unit && <span className="shrink-0 text-xs" style={{ color: "var(--text-muted)" }}>{f.unit}</span>}
+        {f.unit && <span className="shrink-0 text-xs text-muted">{f.unit}</span>}
       </div>
-      <p className="mt-1 text-[11px]" style={{ color: "var(--text-faint)" }}>
+      <p className="mt-1 text-xs text-muted">
         {second ? `${second} · ` : ""}{number(f.min)}–{number(f.max)}{f.unit ? " " + f.unit : ""}
       </p>
     </div>
@@ -671,14 +671,13 @@ function RefPicker({ f, value, onChange, disabled, multiple }: {
           return (
             <button key={o.id} type="button" disabled={disabled} aria-pressed={on}
               onClick={() => onChange(on ? chosen.filter((x) => x !== v) : [...chosen, v])}
-              className="rounded-[3px] border px-2 py-0.5 text-xs"
-              style={{ borderColor: on ? "var(--focus-ring)" : "var(--border)", background: on ? "var(--surface-hover)" : "var(--surface-sunken)" }}>
+              className={cn("rounded-xs border px-2 py-0.5 text-xs", on ? "border-focus-ring bg-sheet-hover" : "border-default bg-sheet-subtle")}>
               {o.id}
             </button>
           );
         })}
         {!offered.length && (
-          <span className="text-xs" style={{ color: "var(--text-faint)" }}>
+          <span className="text-xs text-muted">
             {loadingOptions ? "Loading…" : optionError || (filterBy && !want ? `Choose a ${filterBy} first.` : "Nothing to pick from yet.")}
           </span>
         )}
@@ -687,7 +686,7 @@ function RefPicker({ f, value, onChange, disabled, multiple }: {
   }
   return (
     <Select value={value || ""} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger aria-label={f.label}>
+      <SelectTrigger className="w-full" aria-label={f.label}>
         <SelectValue placeholder={
           filterBy && !want ? `Choose a ${filterBy} first…`
             : loadingOptions ? "Loading…" : optionError || (target?.scope === "project" && (!project || project === ALL) ? "Choose a project first…" : !offered.length ? `No ${target?.title.toLowerCase() ?? "options"} available` : `Choose a ${target?.singular ?? "value"}…`)
@@ -715,7 +714,7 @@ function ListEditor({ kind, value, onChange, disabled }: {
     onChange(value.map((row, j) => (j === i ? { ...row, [k]: coerce(v) } : row)));
   if (!keys.length) {
     return (
-      <p className="text-xs" style={{ color: "var(--drifting)" }}>
+      <p className="text-xs text-drifting">
         This list has no editor in the console yet, and guessing its field names would write fields the API silently drops. Set it through the API, or ask for an editor.
       </p>
     );

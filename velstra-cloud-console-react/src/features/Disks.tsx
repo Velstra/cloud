@@ -15,6 +15,7 @@
 // held ("Choosing a disk for an OSD erases it") over two free-text boxes: the
 // drift the doc comment was written to prevent, already happened.
 
+import { cn } from "@/lib/cn";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { call } from "@/api/transport";
@@ -106,20 +107,20 @@ export function DiskList({ f, value, onChange, disabled }: {
     <div className="grid gap-3">
       {/* Above the list, not under it. A warning below a row of buttons is a
           warning read after the click. */}
-      <p className="rounded-[4px] border px-2.5 py-1.5 text-[11px]"
-        style={{ borderColor: "var(--drifting)", color: "var(--drifting)", background: "var(--surface-sunken)" }}>
+      <p className="rounded-sm border px-2.5 py-1.5 text-xs border-drifting text-drifting bg-sheet-subtle"
+       >
         {f.warning}
       </p>
 
       {twice.length > 0 && (
-        <p className="text-[11px]" style={{ color: "var(--failing)" }}>
+        <p className="text-xs text-failing">
           {twice[0].device} on {twice[0].node} is listed twice, and one disk makes one OSD.
         </p>
       )}
 
-      {nodes === null && <p className="text-xs" style={{ color: "var(--text-faint)" }}>Reading what the nodes can see…</p>}
+      {nodes === null && <p className="text-xs text-muted">Reading what the nodes can see…</p>}
       {unreadable && (
-        <p className="text-xs" style={{ color: "var(--failing)" }}>
+        <p className="text-xs text-failing">
           The nodes could not be read, so no disk can be offered: {unreadable}
         </p>
       )}
@@ -128,10 +129,10 @@ export function DiskList({ f, value, onChange, disabled }: {
         const node = idOf(n);
         const devices = (at(n, "status.devices") as Device[] | undefined) ?? [];
         return (
-          <div key={node} className="rounded-[4px] border" style={{ borderColor: "var(--border)" }}>
-            <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
-              <span className="font-mono text-xs" style={{ color: "var(--text-strong)" }}>{node}</span>
-              {!devices.length && <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>reports no disks</span>}
+          <div key={node} className="rounded-sm border border-default">
+            <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5 border-subtle">
+              <span className="font-mono text-xs text-primary">{node}</span>
+              {!devices.length && <span className="text-xs text-muted">reports no disks</span>}
             </div>
             <ul>
               {devices.map((d) => {
@@ -145,13 +146,12 @@ export function DiskList({ f, value, onChange, disabled }: {
                 const why = taken ? "" : refusalFor(f, d);
                 const held = chosen.find((o) => same(o, node, device));
                 return (
-                  <li key={device} className="flex flex-wrap items-center gap-2 border-t px-2.5 py-1.5 text-xs"
-                    style={{ borderColor: "var(--border-subtle)", background: taken ? "var(--surface-hover)" : undefined }}
+                  <li key={device} className={cn("flex flex-wrap items-center gap-2 border-t border-subtle px-2.5 py-1.5 text-xs", taken && "bg-sheet-hover")}
                     data-node={node} data-device={device}>
-                    <span className="font-mono" style={{ color: "var(--text-body)" }}>{device}</span>
-                    <span style={{ color: "var(--text-faint)" }}>{note(d)}</span>
+                    <span className="font-mono text-primary">{device}</span>
+                    <span className="text-muted">{note(d)}</span>
                     {why ? (
-                      <span className="ml-auto flex items-center gap-2 text-right" style={{ color: "var(--text-muted)" }}>
+                      <span className="ml-auto flex items-center gap-2 text-right text-muted">
                         <span>Not offered: {why}</span>
                         {/* The waiver is an explicit choice on a refused disk,
                             not a column on every row. */}
@@ -164,8 +164,8 @@ export function DiskList({ f, value, onChange, disabled }: {
                     ) : (
                       <span className="ml-auto flex items-center gap-2">
                         {taken && held?.evenIfUnsuitable && (
-                          <button type="button" disabled={disabled} className="text-[11px] underline"
-                            style={{ color: "var(--drifting)" }} onClick={() => waive(node, device, false)}>
+                          <button type="button" disabled={disabled} className="text-xs underline text-drifting"
+                            onClick={() => waive(node, device, false)}>
                             taken against its refusal
                           </button>
                         )}
@@ -185,19 +185,19 @@ export function DiskList({ f, value, onChange, disabled }: {
       })}
 
       {stray.length > 0 && (
-        <div className="rounded-[4px] border" style={{ borderColor: "var(--drifting)" }}>
-          <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
-            <span className="text-xs" style={{ color: "var(--text-strong)" }}>Not reported</span>
-            <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>
+        <div className="rounded-sm border border-drifting">
+          <div className="flex items-baseline gap-2 border-b px-2.5 py-1.5 border-subtle">
+            <span className="text-xs text-primary">Not reported</span>
+            <span className="text-xs text-muted">
               asked for, and no node is reporting the disk — a node that is down looks like this
             </span>
           </div>
           <ul>
             {stray.map((o) => (
-              <li key={`${o.node}/${o.device}`} className="flex items-center gap-2 border-t px-2.5 py-1.5 text-xs"
-                style={{ borderColor: "var(--border-subtle)" }} data-node={o.node} data-device={o.device}>
-                <span className="font-mono" style={{ color: "var(--text-body)" }}>{o.device}</span>
-                <span style={{ color: "var(--text-faint)" }}>on {o.node}</span>
+              <li key={`${o.node}/${o.device}`} className="flex items-center gap-2 border-t px-2.5 py-1.5 text-xs border-subtle"
+                data-node={o.node} data-device={o.device}>
+                <span className="font-mono text-primary">{o.device}</span>
+                <span className="text-muted">on {o.node}</span>
                 <Button type="button" size="sm" variant="ghost" className="ml-auto" disabled={disabled}
                   data-disk="remove" onClick={() => drop(o.node, o.device)}>Remove</Button>
               </li>
@@ -207,7 +207,7 @@ export function DiskList({ f, value, onChange, disabled }: {
       )}
 
       {nodes !== null && !nodes.length && !unreadable && (
-        <p className="text-xs" style={{ color: "var(--text-faint)" }}>No node has reported its disks yet.</p>
+        <p className="text-xs text-muted">No node has reported its disks yet.</p>
       )}
     </div>
   );
