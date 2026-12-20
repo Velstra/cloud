@@ -68,16 +68,16 @@ export function Shell({ census, onSweep, children }: {
   const known = (projects.length ? projects : [project]).filter((p) => p && p !== ALL);
 
   return (
-    <div className="flex h-full bg-[var(--canvas)]">
+    <div className="flex h-full bg-canvas">
       {/* The scrim: only under `md`, and only while the drawer is open.
           Tapping beside a drawer closes it, as everywhere else. */}
       <div aria-hidden="true" onClick={() => setRailOpen(false)} data-open={railOpen}
-        className="drawer-scrim fixed inset-0 z-30 bg-[var(--scrim)] opacity-0 pointer-events-none data-[open=true]:pointer-events-auto data-[open=true]:opacity-100 md:hidden" />
+        className="fixed inset-0 transition-opacity duration-base ease-enter z-30 bg-scrim opacity-0 pointer-events-none data-[open=true]:pointer-events-auto data-[open=true]:opacity-100 md:hidden" />
       <Sider census={census} open={railOpen} onClose={() => setRailOpen(false)} />
       <div className="flex min-w-0 flex-1 flex-col">
         <Header projects={known} railOpen={railOpen} onOpenRail={() => setRailOpen(true)}
           onPalette={() => setPaletteOpen(true)} onSweep={onSweep} />
-        <main className="view-main min-h-0 flex-1 overflow-hidden"><ChunkBoundary>{children}</ChunkBoundary></main>
+        <main className="min-h-0 [view-transition-name:main] flex-1 overflow-hidden"><ChunkBoundary>{children}</ChunkBoundary></main>
       </div>
       {paletteUsed && <ChunkBoundary quiet><Suspense fallback={null}><Palette open={paletteOpen} onOpenChange={setPaletteOpen} census={census} /></Suspense></ChunkBoundary>}
     </div>

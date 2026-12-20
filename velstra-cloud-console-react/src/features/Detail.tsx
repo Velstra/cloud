@@ -3,6 +3,8 @@
 // API has for it, its activity, what it is tied to, and the raw record. A
 // pane you can keep open while you move through the rows.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, MapPinned, Pencil, RefreshCw, Trash2, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -99,12 +101,12 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
 
   if (err && !r) return (
     <Pane coll={coll} title={id} onClose={close}>
-      <div className="banner" data-tone="failing" role="alert"><span>{err}</span><Pressed size="sm" variant="outline" onPress={load}>Retry</Pressed></div>
+      <div className={surface.banner({ tone: "failing" })} role="alert"><span>{err}</span><Pressed size="sm" variant="outline" onPress={load}>Retry</Pressed></div>
     </Pane>
   );
   if (!r) return (
     <Pane coll={coll} title={id} onClose={close}>
-      <div className="sheet grid gap-3 p-5" aria-busy="true"><p className="sr-only" role="status">Reading…</p>
+      <div className={cn(surface.sheet, "grid gap-3 p-5")} aria-busy="true"><p className="sr-only" role="status">Reading…</p>
         <Skeleton className="h-4 w-1/3" /><Skeleton className="h-3 w-2/3" /><Skeleton className="h-3 w-1/2" />
       </div>
     </Pane>
@@ -129,8 +131,8 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
     return (
       <Pane coll={coll} title={`Edit ${idOf(r)}`} sub={nameOf(r)} onClose={toDetail}>
         {!editable
-          ? <p role="alert" className="banner">You do not have permission to edit this {coll.singular}.</p>
-          : <div className="sheet px-5 py-5">
+          ? <p role="alert" className={surface.banner()}>You do not have permission to edit this {coll.singular}.</p>
+          : <div className={cn(surface.sheet, "px-5 py-5")}>
             <ResourceForm coll={coll} existing={r}
               onDone={(saved) => {
                 toast.success(`${idOf(saved)} saved.`);
@@ -181,10 +183,10 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
         {editable && <Button size="sm" variant={refused && !placement ? "default" : "outline"} onClick={edit}><Pencil /> Edit</Button>}
         {((mayOperate && (actions.length > 0 || custom.more)) || (coll.deletable && mayWrite)) && (
           <Popover open={moreOpen} onOpenChange={setMoreOpen}>
-            <PopoverTrigger render={<Button ref={moreTrigger} size="sm" variant="outline" aria-label="More actions" />}>More<ChevronDown className="size-3.5 transition-transform duration-[var(--dur-fast)] ease-[var(--ease-settle)] in-data-[popup-open]:rotate-180" aria-hidden="true" /></PopoverTrigger>
+            <PopoverTrigger render={<Button ref={moreTrigger} size="sm" variant="outline" aria-label="More actions" />}>More<ChevronDown className="size-3.5 transition-transform duration-fast ease-settle in-data-[popup-open]:rotate-180" aria-hidden="true" /></PopoverTrigger>
             {/* Focus lands on the first edit, never on Delete; while the
                 menu's own parts are still arriving, on the menu itself. */}
-            <PopoverContent align="end" className="action-list w-72 gap-0 p-1" data-more-menu=""
+            <PopoverContent align="end" className={cn(surface.actionList, "w-72 gap-0 p-1")} data-more-menu=""
               initialFocus={firstEdit}>
               {mayOperate && custom.more && <div role="group" aria-label="Edits" className="grid">{custom.more(r, coll, load)}</div>}
               {mayOperate && actions.length > 0 && (
@@ -205,7 +207,7 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
       </>}
       summary={<Summary r={r} coll={coll} />}>
       {err && (
-        <div role="alert" className="banner" data-tone="failing">
+        <div role="alert" className={surface.banner({ tone: "failing" })}>
           <span className="min-w-0 flex-1">Update failed. Displaying the last known state. {err}</span>
           <Pressed size="sm" variant="outline" onPress={load}><RefreshCw /> Retry</Pressed>
         </div>
@@ -213,7 +215,7 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
 
       <Tabs value={tab} onValueChange={(v) => setTab(String(v))} className="gap-4">
         <TabsList variant="line" className="w-full">
-          <TabsTrigger value="overview">Overview{differing > 0 && <span className="count-pip" data-tone="drifting">{differing}</span>}</TabsTrigger>
+          <TabsTrigger value="overview">Overview{differing > 0 && <span className={surface.countPip({ tone: "drifting" })}>{differing}</span>}</TabsTrigger>
           {diagnostics.length > 0 && <TabsTrigger value="diagnostics">Diagnostics</TabsTrigger>}
           <TabsTrigger value="activity">Activity</TabsTrigger>
           <TabsTrigger value="related">Related</TabsTrigger>
@@ -225,9 +227,9 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
         <TabsContent value="overview" keepMounted className="grid gap-4 [&[hidden]]:hidden">
           {converges && <VerdictBanner r={r} coll={coll} onEdit={editable ? edit : undefined} />}
           {converges && (
-            <details className="group sheet">
-              <summary className="flex min-h-11 items-center gap-2 px-5 text-[13.5px] font-medium"><ChevronRight className="chevron size-4 text-[var(--text-muted)]" aria-hidden="true" />Deployment details</summary>
-              <div className="border-t border-[var(--border-subtle)] px-5 py-4"><Timeline r={r} coll={coll} /></div>
+            <details className={cn(surface.sheet, "group")}>
+              <summary className="flex min-h-11 items-center gap-2 px-5 text-sm font-medium"><ChevronRight data-chevron className="size-4 text-muted transition-transform duration-base ease-settle group-open:rotate-90" aria-hidden="true" />Deployment details</summary>
+              <div className="border-t border-subtle px-5 py-4"><Timeline r={r} coll={coll} /></div>
             </details>
           )}
           <Agreements r={r} coll={coll} />
@@ -252,7 +254,7 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
         <TabsContent value="activity"><Section label="Activity history"><History r={r} /></Section></TabsContent>
         <TabsContent value="related">
           <Section label="Related resources">
-            <Suspense fallback={<p className="text-[13px] text-[var(--text-muted)]" role="status">Loading related resources…</p>}><Relations r={r} coll={coll} /></Suspense>
+            <Suspense fallback={<p className="text-ui text-muted" role="status">Loading related resources…</p>}><Relations r={r} coll={coll} /></Suspense>
           </Section>
         </TabsContent>
         <TabsContent value="technical">

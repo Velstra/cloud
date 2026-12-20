@@ -134,7 +134,7 @@ function InstanceMore({ r, c, reload }: { r: Resource; c: Collection; reload: ()
               try { await patch(project, r, c, { volumes: [...attached, nameOf(v)] }); toast(`${idOf(v)} is being attached.`); setVolumes(null); reload(); }
               catch (e) { toast.error((e as Error).message); }
             }}>
-              <span className="font-mono">{idOf(v)}</span><span style={{ color: "var(--text-faint)" }}>{v.spec?.sizeGib ? ` · ${v.spec.sizeGib} GiB` : ""}</span>
+              <span className="font-mono">{idOf(v)}</span><span className="text-muted">{v.spec?.sizeGib ? ` · ${v.spec.sizeGib} GiB` : ""}</span>
             </DropdownMenuItem>
           ))}
         </DropdownMenuContent>
@@ -199,7 +199,7 @@ export function MoveInProgress({ r, reload }: { r: Resource; reload: () => void 
         try { await call("delete:migrations", "DELETE", `${basePath(migs, project)}/${encodeURIComponent(idOf(m))}`); toast("Move abandoned."); look(); reload(); }
         catch (e) { toast.error((e as Error).message); }
       }}>
-      <span className="breathing size-1.5 shrink-0 rounded-full bg-[var(--warn-dot)]" aria-hidden="true" /> Abandon move<span className="sr-only"> to {m.spec?.toNode}, {progress}</span>
+      <span className="breathing size-1.5 shrink-0 rounded-full bg-warn-dot" aria-hidden="true" /> Abandon move<span className="sr-only"> to {m.spec?.toNode}, {progress}</span>
     </Pressed>;
   })}</>;
 }
@@ -262,8 +262,8 @@ function Migrate({ r, reload }: { r: Resource; reload: () => void }) {
               <DropdownMenuItem key={o.node} disabled={!o.mode} onClick={() => o.mode && start(o.node, o.mode)}>
                 <span className="grid gap-0.5">
                   <span><span className="font-mono">{o.node}</span>
-                    <span style={{ color: o.mode === "Live" ? "var(--settled)" : o.mode ? "var(--drifting)" : "var(--text-faint)" }}> · {o.mode === "Live" ? "live, brief pause" : o.mode ? "with a reboot — stopped here, started there" : "cannot take it"}</span></span>
-                  {o.why && <span className="text-xs" style={{ color: "var(--text-faint)" }}>{o.mode ? "not live: " : ""}{o.why}</span>}
+                    <span className={o.mode === "Live" ? "text-settled" : o.mode ? "text-drifting" : "text-muted"}> · {o.mode === "Live" ? "live, brief pause" : o.mode ? "with a reboot — stopped here, started there" : "cannot take it"}</span></span>
+                  {o.why && <span className="text-xs text-muted">{o.mode ? "not live: " : ""}{o.why}</span>}
                 </span>
               </DropdownMenuItem>
             ))}
@@ -414,7 +414,7 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
               <DropdownMenuItem key={nameOf(g)} onClick={async () => {
                 try { await patch(project, g, inst, { volumes: [...((g.spec?.volumes ?? []) as string[]), nameOf(r)] }); toast(`${idOf(r)} is being attached to ${idOf(g)}.`); reload(); }
                 catch (e) { toast.error((e as Error).message); }
-              }}><span className="font-mono">{idOf(g)}</span><span style={{ color: "var(--text-faint)" }}> · {g.status?.state ?? "unreported"}</span></DropdownMenuItem>
+              }}><span className="font-mono">{idOf(g)}</span><span className="text-muted"> · {g.status?.state ?? "unreported"}</span></DropdownMenuItem>
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
@@ -462,8 +462,8 @@ const loginUser = (image: string) => {
 function Line({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center gap-2 text-xs">
-      <span className="w-24 shrink-0" style={{ color: "var(--text-muted)" }}>{label}</span>
-      <code className="font-mono" style={{ color: "var(--text-body)" }}>{value}</code>
+      <span className="w-24 shrink-0 text-muted">{label}</span>
+      <code className="font-mono text-primary">{value}</code>
       <Button size="icon-xs" variant="ghost" title="Copy" aria-label={`Copy ${label}`} onClick={() => copyText(value)}><Copy className="size-3" /></Button>
     </div>
   );
@@ -488,14 +488,14 @@ export function Connect({ r }: { r: Resource }) {
     <div className="grid gap-1.5">
       {publicIps.map((ip) => <Line key={ip} label="Public IP" value={ip} />)}
       {privateIps.map((ip) => <Line key={ip} label="Private IP" value={ip} />)}
-      {!privateIps.length && !publicIps.length && <p className="text-xs" style={{ color: "var(--text-faint)" }}>No address yet — it comes with the first lease once the guest is running.</p>}
+      {!privateIps.length && !publicIps.length && <p className="text-xs text-muted">No address yet — it comes with the first lease once the guest is running.</p>}
       {reach && <label className="flex items-center gap-2 text-xs text-muted">
         <span className="w-24 shrink-0">SSH user</span><Input className="h-8 max-w-44" value={user} placeholder="Image login username" onChange={(e) => setChosenUser(e.target.value)} />
       </label>}
       {line && <Line label="SSH" value={line} />}
       {!!r.spec?.ports?.length && <div className="mt-2 flex flex-wrap gap-2">{(r.spec.ports as string[]).map((port, i) => <a key={port} href={href({ view: "board", coll: "ports", id: `${project}/${port.split("/").pop()}` })} className="rounded-md border border-default px-2 py-1 text-xs text-accent hover:bg-sheet-hover">Interface {i + 1} · firewall & limits →</a>)}</div>}
       {line && !(r.spec?.sshKeys ?? []).length && !r.spec?.userData && (
-        <p className="text-xs" style={{ color: "var(--drifting)" }}>No SSH key configured. Use the console or your image's login credentials.</p>
+        <p className="text-xs text-drifting">No SSH key configured. Use the console or your image's login credentials.</p>
       )}
     </div>
   );

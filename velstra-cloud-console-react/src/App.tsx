@@ -1,6 +1,8 @@
 // Wiring: sign in, sweep the census the rail and the inbox are drawn from,
 // and route between the overview and a board with its detail pane beside it.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { listEvery, projectNames } from "@/lib/listing";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Toaster } from "@/components/ui/sonner";
@@ -33,7 +35,7 @@ function PageSkeleton({ label }: { label: string }) {
     <div className="grid content-start gap-4 px-4 py-4 md:px-6 md:py-5" aria-busy="true">
       <p className="sr-only" role="status">{label}</p>
       <div className="grid gap-2"><Skeleton className="h-3 w-24" /><Skeleton className="h-6 w-48" /></div>
-      <div className="sheet grid gap-3 p-4">
+      <div className={cn(surface.sheet, "grid gap-3 p-4")}>
         <Skeleton className="h-7 w-64" />
         {[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-4" style={{ width: `${92 - i * 9}%` }} />)}
       </div>
@@ -177,7 +179,7 @@ export default function App() {
         ) : route.view === "me" ? (
           <div className="h-full overflow-y-auto"><Suspense fallback={<PageSkeleton label="Loading your account…" />}><Me /></Suspense></div>
         ) : route.view === "map" ? (
-          <Suspense fallback={<p className="p-8 text-sm text-[var(--text-muted)]" role="status">Drawing the map…</p>}><Topology /></Suspense>
+          <Suspense fallback={<p className="p-8 text-sm text-muted" role="status">Drawing the map…</p>}><Topology /></Suspense>
         ) : route.view !== "board" || !coll ? (
           <div className="h-full overflow-y-auto"><Overview onRefresh={sweep} /></div>
         ) : (

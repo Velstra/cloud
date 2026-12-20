@@ -2,6 +2,7 @@
 // which also says the one thing a limit table never does: the largest guest
 // that could actually start now, and what bounds it.
 
+import * as surface from "@/components/ui/surface";
 import { useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { bytes, humanise } from "@/lib/model";
@@ -67,10 +68,10 @@ export function QuotaBars({ q, compact }: { q: Answer; compact?: boolean }) {
           })}
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-subtle pt-3.5">
         {l ? (
-          <p className={`text-[13px] ${l.none ? "font-medium text-[var(--err)]" : "text-[var(--text-secondary)]"}`}>
-            {l.none ? "Nothing more could start right now." : <>Largest guest that could start now: <span className="font-mono font-medium text-[var(--text-primary)]">{l.vcpus} vCPU · {bytes((l.memoryMib ?? 0) * 1024 * 1024)}</span>{l.memoryLimitedBy ? ` — memory limited by the ${l.memoryLimitedBy}` : ""}{l.vcpusLimitedBy && l.vcpusLimitedBy !== l.memoryLimitedBy ? `, vCPU by the ${l.vcpusLimitedBy}` : ""}.</>}
+          <p className={`text-ui ${l.none ? "font-medium text-err" : "text-secondary"}`}>
+            {l.none ? "Nothing more could start right now." : <>Largest guest that could start now: <span className="font-mono font-medium text-primary">{l.vcpus} vCPU · {bytes((l.memoryMib ?? 0) * 1024 * 1024)}</span>{l.memoryLimitedBy ? ` — memory limited by the ${l.memoryLimitedBy}` : ""}{l.vcpusLimitedBy && l.vcpusLimitedBy !== l.memoryLimitedBy ? `, vCPU by the ${l.vcpusLimitedBy}` : ""}.</>}
           </p>
         ) : <span />}
         <Legend />
@@ -82,12 +83,12 @@ export function QuotaBars({ q, compact }: { q: Answer; compact?: boolean }) {
 export function Quota({ project }: { project: string }) {
   const who = useStore((s) => s.who);
   const { q, err } = useQuota(project);
-  if (err) return <p className="banner" data-tone="failing">{err}</p>;
-  if (!q) return <p className="text-[13px] text-[var(--text-muted)]" role="status">Reading…</p>;
+  if (err) return <p className={surface.banner({ tone: "failing" })}>{err}</p>;
+  if (!q) return <p className="text-ui text-muted" role="status">Reading…</p>;
   return (
     <div className="grid gap-3">
       <QuotaBars q={q} />
-      <p className="text-xs text-[var(--text-muted)]">
+      <p className="text-xs text-muted">
         {who?.cellAdmin ? "Limits are set under Edit; zero means no limit." : "Limits are the cell's to set — ask your operator for more room."}
       </p>
     </div>

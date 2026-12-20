@@ -3,6 +3,7 @@
 // instead of taking the whole console down with it. Every lazily loaded part
 // sits under one of these.
 
+import * as surface from "@/components/ui/surface";
 import { Component, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 
@@ -21,7 +22,7 @@ export class ChunkBoundary extends Component<Props, State> {
     if (this.props.quiet) return null;
     return (
       <div className="grid content-start gap-3 p-6" role="alert">
-        <p className="banner" data-tone="failing">
+        <p className={surface.banner({ tone: "failing" })}>
           <span className="min-w-0 flex-1">{this.props.label ?? "This page"} could not be loaded. The console may have been updated, or the connection dropped.</span>
         </p>
         <div className="flex gap-2">

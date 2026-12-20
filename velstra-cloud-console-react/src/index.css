@@ -50,8 +50,8 @@
   --sider-control: rgba(255, 255, 255, 0.22);
   --sider-selected: color-mix(in srgb, var(--accent) 28%, transparent);
   --sider-failing: #ff8a95;
-  --sider-drifting: #f6b45c;
   --terminal: #080c11;
+  --sider-drifting: #f6b45c;
   --mark-base: #eeebe3;
 
   /* Four text tiers */
@@ -420,102 +420,12 @@ select[aria-invalid="true"] { border-color: var(--err); }
 /* Every disclosure opens the same way: one chevron that turns. */
 summary { list-style: none; display: flex; align-items: center; gap: 0.375rem; }
 summary::-webkit-details-marker { display: none; }
-summary:not(:has(.chevron))::before {
+summary:not(:has([data-chevron]))::before {
   content: ""; flex: none; width: 14px; height: 14px; background: currentColor; opacity: 0.7;
   mask: var(--chevron-right) center / 14px 14px no-repeat;
   transition: transform var(--dur-base) var(--ease-settle);
 }
-details[open] > summary:not(:has(.chevron))::before { transform: rotate(90deg); }
-}
-
-/* ---- the frame ------------------------------------------------------------ */
-@layer components {
-  /* A sheet: the one surface data sits on. Border for structure, shadow only
-     a breath, so a sheet never pretends to float. */
-  .sheet, .overview-panel {
-    background: var(--sheet);
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    box-shadow: var(--elevation-sheet);
-    min-width: 0;
-  }
-  .overview-panel { overflow: hidden; }
-  .sheet-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    min-height: 52px; padding: 12px 20px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-  .sheet-title, .overview-panel h2 {
-    margin: 0; font-size: 15px; font-weight: 600; line-height: 1.35;
-    color: var(--text-primary); letter-spacing: -0.005em;
-  }
-  .sheet-body { padding: 18px 20px; }
-
-  .page-title {
-    margin: 0; font-size: 21px; font-weight: 600; line-height: 1.25;
-    letter-spacing: -0.012em; color: var(--text-primary);
-  }
-  .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
-  .crumbs a { color: var(--text-muted); text-decoration-thickness: 1px; text-underline-offset: 2px; }
-  .crumbs [aria-current] { color: var(--text-primary); font-weight: 500; }
-
-  .link { color: var(--accent-text); font-weight: 500; text-underline-offset: 2px; text-decoration-thickness: 1px; }
-
-  /* Key–value lists: label column then value, both at reading size. */
-  /* A heading inside a sheet: sentence case, never tracked-out capitals. */
-  .subhead { font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--text-primary); }
-  .kv { display: grid; grid-template-columns: minmax(104px, 150px) minmax(0, 1fr); column-gap: 16px; row-gap: 10px; font-size: 13px; }
-  .kv dt { color: var(--text-muted); }
-  .kv dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
-
-  /* A field the overview and the detail's summary share. */
-  .meta-k { display: block; font-size: 12px; color: var(--text-muted); }
-  .meta-v { display: block; font-size: 13.5px; font-weight: 500; color: var(--text-primary); overflow-wrap: anywhere; }
-
-  /* Counts in the rail and on tabs. */
-  .count-pip {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 18px; height: 18px; padding: 0 6px; border-radius: 99px;
-    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1;
-    background: var(--sheet-subtle); color: var(--text-secondary);
-  }
-  .count-pip[data-tone="failing"] { background: var(--err-soft); color: var(--err); }
-  .count-pip[data-tone="drifting"] { background: var(--warn-soft); color: var(--warn); }
-
-  /* Verdict banners: a soft fill and a 3px rule on the reading edge. */
-  .banner {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px;
-    padding: 12px 16px; border-radius: 4px; font-size: 13px; line-height: 1.5;
-    background: var(--sheet-subtle); border-left: 3px solid var(--neutral-dot); color: var(--text-primary);
-  }
-  .banner[data-tone="failing"] { background: var(--err-soft); border-left-color: var(--err-dot); }
-  .banner[data-tone="drifting"], .banner[data-tone="action"] { background: var(--warn-soft); border-left-color: var(--warn-dot); }
-  .banner[data-tone="settled"] { background: var(--ok-soft); border-left-color: var(--ok-dot); }
-  .banner[data-tone="info"] { background: var(--accent-soft); border-left-color: var(--accent); }
-
-  /* Rows in a requested-versus-observed table carry the verdict as a tint. */
-  tr[data-tint="failing"] > td { background: var(--err-soft); }
-  tr[data-tint="drifting"] > td { background: var(--warn-soft); }
-
-  /* The sider: graphite, grouped, the active collection filled. */
-  .sider-link {
-    position: relative; display: flex; align-items: center; gap: 10px;
-    min-height: 34px; padding: 0 14px 0 42px; font-size: 13px; color: var(--sider-text);
-    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-  }
-  .sider-link[aria-current="page"] { color: var(--sider-active); background: color-mix(in srgb, var(--accent) 28%, transparent); font-weight: 500; }
-  .sider-link[aria-current="page"]::after { content: ""; position: absolute; inset-block: 0; right: 0; width: 3px; background: var(--accent-text); }
-  .sider-top {
-    display: flex; width: 100%; align-items: center; gap: 10px; min-height: 38px; padding: 0 14px 0 16px;
-    font-size: 13.5px; font-weight: 500; color: var(--sider-text); text-align: left;
-    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-  }
-  .sider-top[aria-current="page"] { background: var(--accent); color: var(--sider-active); }
-  .sider-compact .sider-link, .sider-compact .sider-top { justify-content: center; padding: 0; min-height: 40px; }
-  .sider-compact .sider-link[aria-current="page"]::after { width: 2px; }
-  @media (hover: hover) {
-    .sider-link:hover:not([aria-current="page"]), .sider-top:hover:not([aria-current="page"]) { background: var(--sider-hover); color: var(--sider-active); }
-  }
+details[open] > summary:not(:has([data-chevron]))::before { transform: rotate(90deg); }
 }
 
 /* ---- motion ---------------------------------------------------------------
@@ -533,112 +443,75 @@ details[open] > summary:not(:has(.chevron))::before { transform: rotate(90deg); 
 @keyframes meter-fill { from { transform: scaleX(0); } }
 @keyframes ring-fill { from { stroke-dashoffset: var(--ring-c); } }
 
-/* Arrivals: once, on mount — never on every re-render. */
-.arrive-up { animation: fade-up var(--dur-base) var(--ease-out) 1 both; }
-.arrive-right { animation: slide-in-right var(--dur-base) var(--ease-out) 1 both; }
-/* A count that changed says so with a small tick, not a colour. */
-.ticked { animation: tick var(--dur-slow) var(--ease-settle) 1; }
+/* A still variant: what the motion says, said without moving, under either
+   switch. `still:after:animate-none` and friends live with their components. */
+@custom-variant still {
+  @media (prefers-reduced-motion: reduce) { @slot; }
+  :root[data-motion="reduced"] & { @slot; }
+}
+
+/* The motion primitives several components share. The one-off animations are
+   `animate-*` tokens in the theme above, used where they happen. */
+
+/* The press: a small squash on the press, not the release. The squash is
+   quicker than the colour change, which a single duration cannot say. */
+@utility press {
+  transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+  &:active:not(:disabled):not([aria-haspopup]) { transform: scale(0.97); }
+}
+
 /* Something is being worked on: a soft ring leaves the dot. Only for work in
-   progress — a settled or failed object holds still. */
-.breathing { position: relative; }
-.breathing::after {
-  content: ""; position: absolute; inset: 0; border-radius: inherit; background: inherit;
-  animation: pulse-ring 1.8s var(--ease-out) infinite; pointer-events: none;
+   progress — a settled or failed object holds still; held still, the ring
+   stays as an outline. */
+@utility breathing {
+  position: relative;
+  &::after {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; background: inherit;
+    animation: var(--animate-pulse-ring); pointer-events: none;
+  }
+  @variant still {
+    outline: 1px solid currentColor; outline-offset: 1px;
+    &::after { animation: none; }
+  }
 }
-/* Still reading: a sheen crosses the placeholder, so waiting is told apart
-   from empty. */
-.shimmer {
-  background: linear-gradient(90deg, var(--sheet-subtle) 0%, var(--sheet-hover) 40%, var(--sheet-subtle) 80%);
-  background-size: 200% 100%;
-  animation: shimmer 1.4s linear infinite;
-}
-/* The press: a small squash on the press, not the release. */
-.press { transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
-.press:active:not(:disabled):not([aria-haspopup]) { transform: scale(0.97); }
-/* A group folds by its rows, so the list is seen to go. */
-.fold { display: grid; grid-template-rows: 1fr; transition: grid-template-rows var(--dur-base) var(--ease-settle); }
-.fold[data-closed="true"] { grid-template-rows: 0fr; }
-.fold > * { overflow: hidden; min-height: 0; }
-.chevron { transition: transform var(--dur-base) var(--ease-settle); }
-[aria-expanded="true"] > .chevron { transform: rotate(90deg); }
-/* Meters and rings fill once, on first arrival; a refresh moves them
-   without replaying the fill. */
-.meter-fill { transform-origin: left center; }
-.meter-fill[data-arrive="true"] { animation: meter-fill 700ms var(--ease-settle) 1 both; }
-.ring-arc { transition: stroke-dashoffset var(--dur-slow) var(--ease-settle); }
-.ring-arc[data-arrive="true"] { animation: ring-fill 900ms var(--ease-settle) 1 both; }
-/* A row whose verdict changed on the last refresh, said once. */
-tr[data-changed="true"] > td { animation: noticed 1200ms var(--ease-out) 1; }
-/* Table rows answer the pointer with colour, quickly. */
-.row-hover > td { transition: background-color var(--dur-fast) var(--ease-out); }
 
 /* Overlays enter from their trigger and leave faster than they came. Base UI
-   marks the first and last frame; transitions keep them interruptible.
-   Tailwind's translate utilities use the `translate` property, so these
-   transforms compose with a centred dialog instead of fighting it. */
-.overlay-pop {
+   marks the first and last frame; transitions keep them interruptible. These
+   use `transform`, while Tailwind's translate utilities use `translate`, so
+   the entrance composes with a centred dialog instead of fighting it. */
+@utility overlay-pop {
   transform-origin: var(--transform-origin, center);
   transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+  &[data-starting-style] { opacity: 0; transform: scale(0.97) translateY(-2px); }
+  &[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
 }
-.overlay-pop[data-starting-style] { opacity: 0; transform: scale(0.97) translateY(-2px); }
-.overlay-pop[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
-.overlay-dialog { transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); }
-.overlay-dialog[data-starting-style] { opacity: 0; transform: translateY(8px) scale(0.97); }
-.overlay-dialog[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
-.overlay-palette { transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); }
-.overlay-palette[data-starting-style] { opacity: 0; transform: translateY(-6px) scale(0.98); }
-.overlay-palette[data-ending-style] { opacity: 0; transform: scale(0.99); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
-.overlay-scrim { transition: opacity var(--dur-base) var(--ease-out); }
-.overlay-scrim[data-starting-style], .overlay-scrim[data-ending-style] { opacity: 0; }
-.overlay-scrim[data-ending-style] { transition-duration: var(--dur-exit); }
-
-/* The tab indicator slides between tabs rather than blinking from one to the
-   next. */
-.tab-indicator {
-  position: absolute; bottom: 0; left: 0; height: 2px; background: var(--accent-text);
-  width: var(--active-tab-width); transform: translateX(var(--active-tab-left));
-  transition: transform var(--dur-base) var(--ease-settle), width var(--dur-base) var(--ease-settle);
+@utility overlay-dialog {
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+  &[data-starting-style] { opacity: 0; transform: translateY(8px) scale(0.97); }
+  &[data-ending-style] { opacity: 0; transform: scale(0.98); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
 }
-
-/* A disclosure says it opens: the chevron turns with it. */
-details > summary .chevron { transition: transform var(--dur-base) var(--ease-settle); }
-details[open] > summary .chevron { transform: rotate(90deg); }
-
-/* The overview's tiles fill their row whatever their count: as many as fit at
-   10.5rem side by side, each row stretched to the edge, so three tiles never
-   leave a fourth slot empty and an odd last tile takes the whole row. */
-.tile-row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
-.tile-row > * { flex: 1 1 10.5rem; min-width: 0; }
-
-/* A menu of actions inside a popover: every row the same — full width, left
-   aligned, an icon in the same column, whatever button variant the action
-   brings with it. Groups are divided by a hairline; the danger row is red. */
-.action-list > [role="group"] + [role="group"] { border-top: 1px solid var(--border-subtle); margin-top: 4px; padding-top: 4px; }
-.action-list button {
-  width: 100%; height: 2rem; justify-content: flex-start; gap: 0.5rem;
-  padding: 0 0.625rem; border: 0; border-radius: 4px; box-shadow: none;
-  background: transparent; color: var(--text-primary); font-weight: 450; text-align: left;
+@utility overlay-palette {
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+  &[data-starting-style] { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  &[data-ending-style] { opacity: 0; transform: scale(0.99); transition-duration: var(--dur-exit); transition-timing-function: var(--ease-in); }
 }
-.action-list button > span { place-items: center start; }
-.action-list button > span > span:first-child { gap: 0.5rem; }
-.action-list button svg { width: 15px; height: 15px; color: var(--text-muted); flex: none; }
-.action-list button svg:last-child:not(:first-child) { margin-left: auto; }
-.action-list button:hover:not(:disabled), .action-list button[data-popup-open] { background: var(--sheet-hover); }
-.action-list button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
-.action-list button[data-tone="danger"] { color: var(--err); }
-.action-list button[data-tone="danger"] svg { color: currentColor; }
-.action-list button[data-tone="danger"]:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 10%, transparent); }
-.action-list button:disabled { opacity: 0.5; }
+@utility overlay-scrim {
+  transition: opacity var(--dur-base) var(--ease-out);
+  &[data-starting-style], &[data-ending-style] { opacity: 0; }
+  &[data-ending-style] { transition-duration: var(--dur-exit); }
+}
 
 /* The sider's scrollbar: thin, graphite-on-graphite, and only there while the
    pointer is over the sider or it is being scrolled. */
-.sider-scroll { scrollbar-width: thin; scrollbar-color: transparent transparent; transition: scrollbar-color var(--dur-fast) var(--ease-out); }
-.sider-scroll:hover, .sider-scroll:focus-within { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
-.sider-scroll::-webkit-scrollbar { width: 8px; }
-.sider-scroll::-webkit-scrollbar-thumb { background: transparent; border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
-.sider-scroll:hover::-webkit-scrollbar-thumb, .sider-scroll:focus-within::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); background-clip: padding-box; }
-.sider-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.36); background-clip: padding-box; }
-@media (hover: none) { .sider-scroll { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; } }
+@utility sider-scroll {
+  scrollbar-width: thin; scrollbar-color: transparent transparent; transition: scrollbar-color var(--dur-fast) var(--ease-out);
+  &:hover, &:focus-within { scrollbar-color: var(--sider-control) transparent; }
+  &::-webkit-scrollbar { width: 8px; }
+  &::-webkit-scrollbar-thumb { background: transparent; border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
+  &:hover::-webkit-scrollbar-thumb, &:focus-within::-webkit-scrollbar-thumb { background: var(--sider-control); background-clip: padding-box; }
+  &::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.36); background-clip: padding-box; }
+  @media (hover: none) { scrollbar-color: var(--sider-control) transparent; }
+}
 
 /* The map's own controls take the console's tokens, so they follow the theme. */
 .react-flow {
@@ -654,13 +527,8 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .react-flow__controls { border-radius: 6px; overflow: hidden; border: 1px solid var(--border-subtle); }
 .react-flow__minimap { border-radius: 6px; border: 1px solid var(--border-subtle); }
 
-/* The sider drawer on a phone. */
-.drawer { transition: transform var(--dur-base) var(--ease-settle); }
-.drawer-scrim { transition: opacity var(--dur-base) var(--ease-out); }
-
 /* Route changes cross-fade the content, never the frame: the sider and the
    header stay put while the page under them changes. */
-.view-main { view-transition-name: main; }
 ::view-transition-group(root) { animation: none; }
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
 ::view-transition-old(main) { animation: var(--dur-exit) var(--ease-in) both vt-out; }
@@ -670,27 +538,13 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 
 /* ---- the still equivalents -------------------------------------------------
    Both switches make every animation and transition instant. The facts the
-   motion carried stay: a busy dot gets a static ring, a changed row a rule. */
+   motion carried stay, through the `still:` variant where they are used: a
+   busy dot keeps a static ring, a changed row a rule. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; animation-delay: 0ms !important; transition-delay: 0ms !important;
   }
-  .breathing::after { animation: none; }
-  .breathing { outline: 1px solid currentColor; outline-offset: 1px; }
-  tr[data-changed="true"] > td { animation: none; }
-  tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 }
 :root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after {
   animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; animation-delay: 0ms !important; transition-delay: 0ms !important;
-}
-:root[data-motion="reduced"] .breathing::after { animation: none; }
-:root[data-motion="reduced"] .breathing { outline: 1px solid currentColor; outline-offset: 1px; }
-:root[data-motion="reduced"] tr[data-changed="true"] > td { animation: none; }
-:root[data-motion="reduced"] tr[data-changed="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
-
-/* ---- layout rules the resizable split needs -------------------------------- */
-@media (max-width: 767px) {
-  .resource-workspace[data-detail="true"] > [data-slot="resizable-panel"]:first-child,
-  .resource-workspace[data-detail="true"] > [data-slot="resizable-handle"] { display: none !important; }
-  .resource-workspace[data-detail="true"] > [data-slot="resizable-panel"]:last-child { flex: 1 1 100% !important; }
 }

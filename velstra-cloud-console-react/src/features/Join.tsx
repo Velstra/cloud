@@ -11,6 +11,8 @@
 // operation, target, nodeToken }`, and nothing read the third field, so the
 // token shown once was shown to nobody.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Copy, FileDown, KeyRound } from "lucide-react";
@@ -50,33 +52,33 @@ export function MintedBox({ minted, what, resource }: { minted: Minted; what: st
           : "# Keep the backend already configured for this agent",
   ].join("\n") : "";
   return (
-    <div className="grid gap-2 rounded-[4px] border p-3" style={{ borderColor: "var(--drifting)", background: "var(--surface-sunken)" }}>
-      <div className="text-xs" style={{ color: "var(--drifting)" }}>
+    <div className="grid gap-2 rounded-sm border p-3 border-drifting bg-sheet-subtle">
+      <div className="text-xs text-drifting">
         Shown once. Copy it now — the cell keeps only a digest and cannot show it again. If it is lost, mint another from {what}'s page; the old one keeps working until you revoke it.
       </div>
       {join && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 subhead">
+          <div className={cn(surface.subhead, "flex items-center gap-2")}>
             Join token
-            <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>
+            <span className="font-normal normal-case tracking-normal text-muted">
               — paste into the installer, or <code className="font-mono">velstra-cloud-node setup --join …</code>
             </span>
             <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy the join token" onClick={() => copy(join)}><Copy className="size-3" /></Button>
           </div>
-          <code className="max-h-24 overflow-y-auto break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{join}</code>
+          <code className="max-h-24 overflow-y-auto break-all font-mono text-xs text-primary">{join}</code>
         </div>
       )}
       {bare && (
         <div className="grid gap-1">
-          <div className="flex items-center gap-2 subhead">
+          <div className={cn(surface.subhead, "flex items-center gap-2")}>
             {minted.nodeToken ? "Node token" : "Pool token"}
-            <span className="font-normal normal-case tracking-normal" style={{ color: "var(--text-faint)" }}>— the bare credential, for a seed file or <code className="font-mono">VELSTRA_TOKEN</code></span>
+            <span className="font-normal normal-case tracking-normal text-muted">— the bare credential, for a seed file or <code className="font-mono">VELSTRA_TOKEN</code></span>
             <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy the token" onClick={() => copy(bare)}><Copy className="size-3" /></Button>
           </div>
-          <code className="break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{bare}</code>
+          <code className="break-all font-mono text-xs text-primary">{bare}</code>
         </div>
       )}
-      {setup && <div className="grid gap-1"><div className="subhead">Pool agent configuration</div><pre className="overflow-x-auto rounded bg-canvas p-2 font-mono text-xs">{setup}</pre></div>}
+      {setup && <div className="grid gap-1"><div className={surface.subhead}>Pool agent configuration</div><pre className="overflow-x-auto rounded bg-canvas p-2 font-mono text-xs">{setup}</pre></div>}
     </div>
   );
 }

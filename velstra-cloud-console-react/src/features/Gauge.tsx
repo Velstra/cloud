@@ -4,6 +4,7 @@
 // "re-read". Colour follows the share used — accent, then warning from 80 %,
 // then full — and the number beside it always says the same in words.
 
+import { cn } from "@/lib/cn";
 import { useState } from "react";
 import { WARN_AT, type Level } from "@/lib/level";
 
@@ -25,8 +26,11 @@ function useFirstArrival(key: string) {
   return first;
 }
 
-const COLOUR: Record<Level, string> = {
-  normal: "var(--accent)", warning: "var(--warn-dot)", full: "var(--err-dot)", none: "var(--neutral-dot)",
+const FILL: Record<Level, string> = {
+  normal: "bg-accent", warning: "bg-warn-dot", full: "bg-err-dot", none: "bg-neutral-dot",
+};
+const STROKE: Record<Level, string> = {
+  normal: "stroke-accent", warning: "stroke-warn-dot", full: "stroke-err-dot", none: "stroke-neutral-dot",
 };
 
 export function Ring({ id, label, pct, level, value, caption }: {
@@ -40,22 +44,22 @@ export function Ring({ id, label, pct, level, value, caption }: {
       <div role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}
         aria-valuetext={pct == null ? "No limit" : `${Math.round(shown)} percent`} className="relative shrink-0" style={{ width: size, height: size }}>
         <svg viewBox={`0 0 ${size} ${size}`} className="-rotate-90" width={size} height={size} aria-hidden="true">
-          <circle cx={size / 2} cy={size / 2} r={RING_R} fill="none" stroke="var(--ring-track)" strokeWidth={RING_STROKE} />
+          <circle className="stroke-ring-track" cx={size / 2} cy={size / 2} r={RING_R} fill="none" strokeWidth={RING_STROKE} />
           {pct != null && (
-            <circle className="ring-arc" data-arrive={first || undefined} cx={size / 2} cy={size / 2} r={RING_R} fill="none"
-              stroke={COLOUR[level]} strokeWidth={RING_STROKE} strokeLinecap="round"
+            <circle className={cn("transition-[stroke-dashoffset] duration-slow ease-settle data-arrive:animate-ring-fill", STROKE[level])} data-arrive={first || undefined} cx={size / 2} cy={size / 2} r={RING_R} fill="none"
+              strokeWidth={RING_STROKE} strokeLinecap="round"
               strokeDasharray={RING_C} strokeDashoffset={RING_C * (1 - shown / 100)}
               style={{ "--ring-c": `${RING_C}` } as React.CSSProperties} />
           )}
         </svg>
-        <span className="absolute inset-0 grid place-items-center text-[13px] font-semibold tabular-nums text-[var(--text-primary)]">
+        <span className="absolute inset-0 grid place-items-center text-ui font-semibold tabular-nums text-primary">
           {pct == null ? "∞" : `${Math.round(shown)}%`}
         </span>
       </div>
       <div className="min-w-0">
-        <p className="text-[13px] font-medium text-[var(--text-secondary)]">{label}</p>
-        <p className="font-mono text-[13px] whitespace-nowrap text-[var(--text-primary)]">{value}</p>
-        <p className="text-xs text-[var(--text-muted)]">{caption}</p>
+        <p className="text-ui font-medium text-secondary">{label}</p>
+        <p className="font-mono text-ui whitespace-nowrap text-primary">{value}</p>
+        <p className="text-xs text-muted">{caption}</p>
       </div>
     </div>
   );
@@ -68,15 +72,15 @@ export function Meter({ id, label, pct, level, value, hideLabel }: {
   const shown = Math.max(0, Math.min(100, pct ?? 0));
   return (
     <div className="grid min-w-0 gap-1.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-[13px]">
-        <span className={hideLabel ? "sr-only" : "text-[var(--text-secondary)]"}>{label}</span>
-        <span className={`font-mono text-[12.5px] ${level === "full" ? "text-[var(--err)]" : "text-[var(--text-primary)]"}`}>{value}</span>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-ui">
+        <span className={hideLabel ? "sr-only" : "text-secondary"}>{label}</span>
+        <span className={`font-mono text-ui ${level === "full" ? "text-err" : "text-primary"}`}>{value}</span>
       </div>
       <div role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}
         aria-valuetext={pct == null ? "No limit" : `${Math.round(shown)} percent`}
-        className="h-1.5 overflow-hidden rounded-full bg-[var(--ring-track)]">
-        {pct != null && <div className="meter-fill h-full rounded-full transition-[width] duration-[var(--dur-slow)] ease-[var(--ease-settle)]" data-arrive={first || undefined}
-          style={{ width: `${shown}%`, background: COLOUR[level] }} />}
+        className="h-1.5 overflow-hidden rounded-full bg-ring-track">
+        {pct != null && <div className={cn("h-full origin-left rounded-full transition-[width] duration-slow ease-settle data-arrive:animate-meter-fill", FILL[level])} data-arrive={first || undefined}
+          style={{ width: `${shown}%` }} />}
       </div>
     </div>
   );
@@ -84,9 +88,9 @@ export function Meter({ id, label, pct, level, value, hideLabel }: {
 
 export function Legend() {
   return (
-    <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]" aria-label="Legend">
+    <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted" aria-label="Legend">
       {([["normal", "Normal"], ["warning", `Warning ≥ ${WARN_AT}%`], ["full", "Full"]] as const).map(([k, word]) => (
-        <li key={k} className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: COLOUR[k] }} aria-hidden="true" />{word}</li>
+        <li key={k} className="inline-flex items-center gap-1.5"><span className={cn("size-2 rounded-full", FILL[k])} aria-hidden="true" />{word}</li>
       ))}
     </ul>
   );

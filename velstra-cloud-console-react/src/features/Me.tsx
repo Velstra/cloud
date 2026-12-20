@@ -9,6 +9,8 @@
 // (it is an operator collection), and the password change does not need it:
 // the PUT is addressed by subject, which the session already knows.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { useEffect, useState } from "react";
 import { call } from "@/api/transport";
 import { useStore } from "@/app/store";
@@ -39,22 +41,22 @@ export function Me() {
   } as unknown as Resource;
 
   return (
-    <div className="arrive-up mx-auto grid max-w-3xl gap-5 px-4 py-5 md:px-6 md:py-6">
+    <div className="animate-arrive-up mx-auto grid max-w-3xl gap-5 px-4 py-5 md:px-6 md:py-6">
       <div>
-        <p className="crumbs mb-1">Account</p>
-        <h1 className="page-title">{who.displayName || who.subject}</h1>
-        <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+        <p className={cn(surface.crumbs, "mb-1")}>Account</p>
+        <h1 className={surface.pageTitle}>{who.displayName || who.subject}</h1>
+        <p className="mt-1 text-ui text-secondary">
           Signed in as <span className="font-mono">{who.subject}</span>
           {who.cellAdmin ? " · cell operator" : ""}
         </p>
       </div>
       {looked && !r && (
-        <p className="banner" data-tone="info">
+        <p className={surface.banner({ tone: "info" })}>
           Your account object is not readable from here, which is ordinary for a project member.
           Changing your password below does not need it.
         </p>
       )}
-      <section className="sheet" aria-label="Your account"><div className="sheet-body"><Account r={stand} /></div></section>
+      <section className={surface.sheet} aria-label="Your account"><div className={surface.sheetBody}><Account r={stand} /></div></section>
     </div>
   );
 }

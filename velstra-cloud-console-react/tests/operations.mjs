@@ -370,7 +370,7 @@ try {
   assert.ok(await b.evaluate(`document.body.innerText.includes('Console available when running')`), 'console availability must be explained in user terms');
   await b.goto(url + '#/c/projects/p1');
   await b.emulate({'prefers-reduced-motion':'reduce'});
-  assert.ok(Number.parseFloat(await b.evaluate('getComputedStyle(document.querySelector(".arrive-up") || document.querySelector(".arrive-right")).animationDuration')) < 0.01);
+  assert.ok(Number.parseFloat(await b.evaluate('getComputedStyle(document.querySelector("[class*=animate-arrive]")).animationDuration')) < 0.01);
   refuseAudit = true;
   await b.goto(url + '#/c/instances/p1%2Fweb-1');
   await wait(b, `!![...document.querySelectorAll('[role=tab]')].find(x=>x.textContent.trim()==='Activity')`);
@@ -397,7 +397,7 @@ try {
   await mobile.evaluate(`[...document.querySelectorAll('tbody tr')].find(x=>x.innerText.includes('web-1')).click()`);
   await wait(mobile, '!!document.querySelector("[data-detail=true]")');
   assert.equal(await mobile.evaluate(`[...document.querySelectorAll('summary, button')].some(x=>x.textContent.trim()==='More actions' || x.getAttribute('aria-label')==='More actions')`), false, 'viewer must not be offered mutating actions');
-  assert.equal(await mobile.evaluate('getComputedStyle(document.querySelector(".resource-workspace [data-slot=resizable-panel]")).display'), 'none', 'phone detail owns available width');
+  assert.equal(await mobile.evaluate('getComputedStyle(document.querySelector("[data-slot=resizable-panel-group] > [data-slot=resizable-panel]")).display'), 'none', 'phone detail owns available width');
   await wait(mobile, `[...document.querySelectorAll('button')].some(x=>x.innerText==='Attach')`);
   await click(mobile, 'Attach');
   await wait(mobile, `document.body.innerText.includes('Read-only session') && document.querySelector('.xterm-rows')?.innerText.includes('Binary console ready')`);
@@ -446,7 +446,7 @@ try {
   await wait(volumeWriter, `document.body.innerText.includes('Project overview')`);
   assert.equal(await volumeWriter.evaluate('!!document.querySelector("#rail a[href=\\"#/c/instances\\"]")'), false, 'unreadable collection is absent from navigation');
   assert.equal(await volumeWriter.evaluate('!!document.querySelector("#rail a[href=\\"#/c/volumes\\"]")'), true, 'readable collection stays in navigation');
-  assert.equal(await volumeWriter.evaluate(`[...document.querySelectorAll('section.overview-panel h2')].some(x=>x.innerText==='Instances')`), false, 'overview does not advertise unreadable instances');
+  assert.equal(await volumeWriter.evaluate(`[...document.querySelectorAll('main section h2')].some(x=>x.innerText==='Instances')`), false, 'overview does not advertise unreadable instances');
   await volumeWriter.goto(url + '#/c/volumes/new');
   await wait(volumeWriter, '!!document.querySelector("form")');
   assert.equal(await volumeWriter.evaluate(`document.body.innerText.includes('Could not load options')`), false, 'tenant volume form does not fetch operator-only pools');

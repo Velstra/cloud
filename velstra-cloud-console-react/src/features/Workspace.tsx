@@ -3,6 +3,8 @@
 // on screen with the open row selected, so moving through the rows is one
 // click each, not back-and-forth.
 
+import { cn } from "@/lib/cn";
+import * as surface from "@/components/ui/surface";
 import { useState } from "react";
 import { Info, Plus } from "lucide-react";
 import { toast } from "sonner";
@@ -28,6 +30,13 @@ type BoardRoute = Extract<Route, { view: "board" }>;
  *  only copy there will ever be. */
 export type MintedHold = { coll: string; id: string; minted: Minted; resource: Resource };
 
+// On a phone an open detail takes the whole width: the list and the handle go.
+const PHONE_SPLIT = [
+  "h-full",
+  "max-md:data-[detail=true]:[&>[data-slot=resizable-panel]:first-child]:hidden! max-md:data-[detail=true]:[&>[data-slot=resizable-handle]]:hidden!",
+  "max-md:data-[detail=true]:[&>[data-slot=resizable-panel]:last-child]:flex-[1_1_100%]!",
+].join(" ");
+
 export function Workspace({ coll, route, onChanged, minted, setMinted }: {
   coll: Collection; route: BoardRoute; onChanged: () => void; minted: MintedHold | null; setMinted: (m: MintedHold | null) => void;
 }) {
@@ -35,7 +44,7 @@ export function Workspace({ coll, route, onChanged, minted, setMinted }: {
   const [refreshed, setRefreshed] = useState(0);
   return (
     <>
-    <ResizablePanelGroup orientation="horizontal" className="resource-workspace h-full" data-detail={open}>
+    <ResizablePanelGroup orientation="horizontal" className={PHONE_SPLIT} data-detail={open}>
       <ResizablePanel id="list" defaultSize={open ? "40%" : "100%"} minSize="28%">
         <div className="flex h-full min-w-0 flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
           <PageHead coll={coll} />
@@ -66,16 +75,16 @@ function PageHead({ coll }: { coll: Collection }) {
   const project = useStore((s) => s.project);
   return (
     <div className="grid gap-1">
-      <nav aria-label="Breadcrumb" className="crumbs">
+      <nav aria-label="Breadcrumb" className={surface.crumbs}>
         <a href={href({ view: "overview" })}>{coll.scope === "project" ? project === ALL ? "All projects" : project : "Cell"}</a>
         <span aria-hidden="true">/</span><span>{coll.group}</span>
       </nav>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <h1 className="page-title">{coll.title}</h1>
+        <h1 className={surface.pageTitle}>{coll.title}</h1>
         {coll.blurb && (
           <Popover>
             <PopoverTrigger render={<Button size="icon-sm" variant="ghost" aria-label={`About ${coll.title.toLowerCase()}`} />}><Info /></PopoverTrigger>
-            <PopoverContent align="start" className="w-80 p-3.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">{coll.blurb}</PopoverContent>
+            <PopoverContent align="start" className="w-80 p-3.5 text-ui leading-relaxed text-secondary">{coll.blurb}</PopoverContent>
           </Popover>
         )}
         {coll.creatable && can("write", coll) && (
@@ -96,9 +105,9 @@ function NewPane({ coll, onChanged, minted, setMinted }: { coll: Collection; onC
   return (
     <Pane coll={coll} title={`New ${coll.singular}`} onClose={back}>
       {minted ? (
-        <div className="sheet grid gap-3 px-5 py-5">
-          <p className="text-[13.5px] text-[var(--text-secondary)]">
-            <span className="font-medium text-[var(--text-primary)]">{minted.id}</span> is registered. This is what the machine joins with.
+        <div className={cn(surface.sheet, "grid gap-3 px-5 py-5")}>
+          <p className="text-sm text-secondary">
+            <span className="font-medium text-primary">{minted.id}</span> is registered. This is what the machine joins with.
           </p>
           <MintedBox minted={minted.minted} what={`the ${coll.singular}`} resource={minted.resource} />
           <div>
@@ -106,9 +115,9 @@ function NewPane({ coll, onChanged, minted, setMinted }: { coll: Collection; onC
           </div>
         </div>
       ) : !coll.creatable || !can("write", coll) ? (
-        <p role="alert" className="banner">You do not have permission to create {coll.title.toLowerCase()} here.</p>
+        <p role="alert" className={surface.banner()}>You do not have permission to create {coll.title.toLowerCase()} here.</p>
       ) : (
-        <div className="sheet px-5 py-5">
+        <div className={cn(surface.sheet, "px-5 py-5")}>
           <ResourceForm coll={coll}
             onDone={(r, answer) => {
               const id = r.meta.name.split("/").pop()!;

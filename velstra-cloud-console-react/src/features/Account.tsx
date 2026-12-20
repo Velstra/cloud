@@ -2,6 +2,8 @@
 // its password, and — for a service account — the tokens it signs in with.
 // A token is shown exactly once, the way the API hands it out.
 
+import * as surface from "@/components/ui/surface";
+import { cn } from "@/lib/cn";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Copy } from "lucide-react";
@@ -46,16 +48,16 @@ export function Account({ r }: { r: Resource }) {
   return (
     <div className="grid gap-5">
       <div>
-        <div className="mb-1 subhead">Bound in</div>
-        {where == null ? <p className="text-xs" style={{ color: "var(--text-faint)" }}>Reading…</p>
-          : where.length === 0 ? <p className="text-xs" style={{ color: "var(--text-faint)" }}>{r.spec?.cellAdmin ? "Everywhere — a cell operator." : "No project yet. Add them under a project's Members."}</p>
-          : <ul className="grid gap-1 text-xs">{where.map((w) => <li key={w.project + w.role}><a href={`#/c/projects/${encodeURIComponent(w.project)}`} className="font-mono" style={{ color: "var(--accent-text)" }}>{w.project}</a> <span style={{ color: "var(--text-muted)" }}>· {w.role}</span></li>)}</ul>}
-        {r.spec?.cellAdmin && where && where.length > 0 && <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>Also a cell operator, so the bindings above are moot.</p>}
+        <div className={cn(surface.subhead, "mb-1")}>Bound in</div>
+        {where == null ? <p className="text-xs text-muted">Reading…</p>
+          : where.length === 0 ? <p className="text-xs text-muted">{r.spec?.cellAdmin ? "Everywhere — a cell operator." : "No project yet. Add them under a project's Members."}</p>
+          : <ul className="grid gap-1 text-xs">{where.map((w) => <li key={w.project + w.role}><a href={`#/c/projects/${encodeURIComponent(w.project)}`} className="font-mono text-accent-text">{w.project}</a> <span className="text-muted">· {w.role}</span></li>)}</ul>}
+        {r.spec?.cellAdmin && where && where.length > 0 && <p className="mt-1 text-xs text-muted">Also a cell operator, so the bindings above are moot.</p>}
       </div>
 
       {!r.spec?.service && (
         <form noValidate className="grid gap-2" onSubmit={(e) => e.preventDefault()}>
-          <div className="subhead">Password</div>
+          <div className={surface.subhead}>Password</div>
           <div className="flex flex-wrap items-center gap-2">
             {me && <Input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} placeholder="current password" className="h-8 w-52" autoComplete="current-password" />}
             <Input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="new password" className="h-8 w-52" autoComplete="new-password" />
@@ -74,7 +76,7 @@ export function Account({ r }: { r: Resource }) {
               } catch (e) { toast.error((e as Error).message); }
             }}>Set password</Pressed>
           </div>
-          <p className="text-xs" style={{ color: mismatch ? "var(--failing)" : "var(--text-faint)" }}>
+          <p className={cn("text-xs", mismatch ? "text-failing" : "text-muted")}>
             {mismatch ? "The two do not match." : `At least 8 characters, typed twice. ${me ? "Your current one is needed." : "As a cell operator, no current one is needed."}`}
           </p>
         </form>
@@ -82,7 +84,7 @@ export function Account({ r }: { r: Resource }) {
 
       {r.spec?.service && (
         <div className="grid gap-2">
-          <div className="subhead">Tokens</div>
+          <div className={surface.subhead}>Tokens</div>
           <div className="flex flex-wrap items-center gap-2">
             <Input value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="what this token is for — ci, backup-runner…" className="h-8 w-72" />
             <Pressed size="sm" variant="secondary" onPress={async () => {
@@ -91,20 +93,20 @@ export function Account({ r }: { r: Resource }) {
             }}>Mint a token</Pressed>
           </div>
           {minted && (
-            <div className="grid gap-1 rounded-[4px] border p-3" style={{ borderColor: "var(--drifting)", background: "var(--surface-sunken)" }}>
-              <div className="flex items-center gap-2 text-xs" style={{ color: "var(--drifting)" }}>Shown once. Copy it now; it cannot be read back.
+            <div className="grid gap-1 rounded-sm border p-3 border-drifting bg-sheet-subtle">
+              <div className="flex items-center gap-2 text-xs text-drifting">Shown once. Copy it now; it cannot be read back.
                 <Button size="icon-xs" variant="ghost" className="ml-auto" title="Copy" onClick={() => navigator.clipboard?.writeText(minted.token).then(() => toast("Copied."))}><Copy className="size-3" /></Button>
               </div>
-              <code className="break-all font-mono text-xs" style={{ color: "var(--text-body)" }}>{minted.token}</code>
+              <code className="break-all font-mono text-xs text-primary">{minted.token}</code>
             </div>
           )}
           <table className="w-full text-xs">
-            <thead><tr style={{ color: "var(--text-faint)" }}><th className="pb-1 text-left font-medium">What it is for</th><th className="pb-1 text-left font-medium">Minted</th><th /></tr></thead>
+            <thead><tr className="text-muted"><th className="pb-1 text-left font-medium">What it is for</th><th className="pb-1 text-left font-medium">Minted</th><th /></tr></thead>
             <tbody>
               {tokens?.map((t) => (
-                <tr key={t.id} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                  <td className="py-1.5">{t.purpose || <span style={{ color: "var(--text-faint)" }}>no purpose given</span>}</td>
-                  <td className="py-1.5" style={{ color: "var(--text-muted)" }}>{t.issuedAt ? ago(t.issuedAt) : "—"}</td>
+                <tr key={t.id} className="border-t border-subtle">
+                  <td className="py-1.5">{t.purpose || <span className="text-muted">no purpose given</span>}</td>
+                  <td className="py-1.5 text-muted">{t.issuedAt ? ago(t.issuedAt) : "—"}</td>
                   <td className="py-1.5 text-right">
                     <Pressed size="sm" variant="destructive" title="This token stops working immediately" onPress={async () => {
                       if (!(await ask({ title: `Revoke this token${t.purpose ? ` (${t.purpose})` : ""}?`, body: `Whatever is using it stops being able to sign in at once.`, confirmLabel: "Revoke", tone: "danger" }))) return;
@@ -114,10 +116,10 @@ export function Account({ r }: { r: Resource }) {
                   </td>
                 </tr>
               ))}
-              {tokens?.length === 0 && <tr><td colSpan={3} className="py-2" style={{ color: "var(--text-faint)" }}>No tokens yet.</td></tr>}
+              {tokens?.length === 0 && <tr><td colSpan={3} className="py-2 text-muted">No tokens yet.</td></tr>}
             </tbody>
           </table>
-          <p className="text-xs" style={{ color: "var(--text-faint)" }}>Several may exist at once, so a rotation has no gap. A token cannot be read back — a lost one is revoked and replaced.</p>
+          <p className="text-xs text-muted">Several may exist at once, so a rotation has no gap. A token cannot be read back — a lost one is revoked and replaced.</p>
         </div>
       )}
     </div>

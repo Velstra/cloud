@@ -25,13 +25,13 @@ function Tabs({
 }
 
 const tabsListVariants = cva(
-  "group/tabs-list relative inline-flex w-fit items-center text-[var(--text-secondary)]",
+  "group/tabs-list relative inline-flex w-fit items-center text-secondary",
   {
     variants: {
       variant: {
         // outer 6px = inner 4px + 2px inset
-        default: "h-8 rounded-[6px] border border-[var(--border)] bg-[var(--sheet-subtle)] p-[2px]",
-        line: "max-w-full gap-6 overflow-x-auto overflow-y-hidden shadow-[inset_0_-1px_0_var(--border-subtle)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        default: "h-8 rounded-lg border border-default bg-sheet-subtle p-0.5",
+        line: "max-w-full gap-6 overflow-x-auto overflow-y-hidden inset-shadow-hairline [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       },
     },
     defaultVariants: {
@@ -54,8 +54,8 @@ function TabsList({
       {...props}
     >
       {variant === "line"
-        ? <TabsPrimitive.Indicator className="tab-indicator" />
-        : <TabsPrimitive.Indicator className="absolute top-[var(--active-tab-top)] left-0 h-[var(--active-tab-height)] w-[var(--active-tab-width)] translate-x-[var(--active-tab-left)] rounded-[4px] bg-[var(--sheet)] shadow-[0_1px_2px_rgba(18,26,38,0.08)] ring-1 ring-[var(--border-subtle)] transition-[translate,width] duration-[var(--dur-base)] ease-[var(--ease-settle)]" />}
+        ? <TabsPrimitive.Indicator className="absolute bottom-0 left-0 h-0.5 w-(--active-tab-width) translate-x-(--active-tab-left) bg-accent-text transition-[translate,width] duration-base ease-settle" />
+        : <TabsPrimitive.Indicator className="absolute top-(--active-tab-top) left-0 h-(--active-tab-height) w-(--active-tab-width) translate-x-(--active-tab-left) rounded-sm bg-sheet shadow-thumb ring-1 ring-line-subtle transition-[translate,width] duration-base ease-settle" />}
       {children}
     </TabsPrimitive.List>
   )
@@ -66,9 +66,9 @@ function TabsTrigger({ className, ...props }: TabsPrimitive.Tab.Props) {
     <TabsPrimitive.Tab
       data-slot="tabs-trigger"
       className={cn(
-        "relative z-[1] inline-flex shrink-0 items-center justify-center gap-1.5 font-medium whitespace-nowrap outline-none transition-colors duration-[var(--dur-fast)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)] disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 hover:text-[var(--text-primary)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-        "group-data-[variant=default]/tabs-list:h-full group-data-[variant=default]/tabs-list:rounded-[4px] group-data-[variant=default]/tabs-list:px-2.5 group-data-[variant=default]/tabs-list:text-[12.5px] group-data-[variant=default]/tabs-list:data-active:text-[var(--text-primary)]",
-        "group-data-[variant=line]/tabs-list:h-11 group-data-[variant=line]/tabs-list:px-0.5 group-data-[variant=line]/tabs-list:text-[13.5px] group-data-[variant=line]/tabs-list:data-active:text-[var(--accent-text)]",
+        "relative z-1 inline-flex shrink-0 items-center justify-center gap-1.5 font-medium whitespace-nowrap outline-none transition-colors duration-fast focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 hover:text-primary [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "group-data-[variant=default]/tabs-list:h-full group-data-[variant=default]/tabs-list:rounded-sm group-data-[variant=default]/tabs-list:px-2.5 group-data-[variant=default]/tabs-list:text-ui group-data-[variant=default]/tabs-list:data-active:text-primary",
+        "group-data-[variant=line]/tabs-list:h-11 group-data-[variant=line]/tabs-list:px-0.5 group-data-[variant=line]/tabs-list:text-sm group-data-[variant=line]/tabs-list:data-active:text-accent-text",
         className
       )}
       {...props}
@@ -80,7 +80,7 @@ function TabsContent({ className, ...props }: TabsPrimitive.Panel.Props) {
   return (
     <TabsPrimitive.Panel
       data-slot="tabs-content"
-      className={cn("flex-1 text-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--focus-ring)]", className)}
+      className={cn("flex-1 text-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-focus-ring", className)}
       {...props}
     />
   )

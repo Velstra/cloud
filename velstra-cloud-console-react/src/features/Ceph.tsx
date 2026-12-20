@@ -7,7 +7,9 @@
 // disagreement it is. Two things are done here: taking a disk out and putting
 // it back.
 
+import * as surface from "@/components/ui/surface";
 import { useState } from "react";
+import { cn } from "@/lib/cn";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { call } from "@/api/transport";
@@ -27,30 +29,30 @@ type Pg = { state: string; count: number };
 const same = (a: { node?: string; host?: string; device?: string }, b: { node?: string; host?: string; device?: string }) =>
   (a.node ?? a.host) === (b.node ?? b.host) && a.device === b.device;
 
-const HEALTH: Record<string, { word: string; colour: string }> = {
-  HEALTH_OK: { word: "Healthy", colour: "var(--settled)" },
-  HEALTH_WARN: { word: "Warning", colour: "var(--drifting)" },
-  HEALTH_ERR: { word: "Error", colour: "var(--failing)" },
+const HEALTH: Record<string, { word: string; text: string; dot: string }> = {
+  HEALTH_OK: { word: "Healthy", text: "text-settled", dot: "bg-settled" },
+  HEALTH_WARN: { word: "Warning", text: "text-drifting", dot: "bg-drifting" },
+  HEALTH_ERR: { word: "Error", text: "text-failing", dot: "bg-failing" },
 };
 
 const pct = (used?: number, total?: number) => (total ? Math.round(((used ?? 0) / total) * 1000) / 10 : null);
 
 function Fill({ used, total }: { used?: number; total?: number }) {
   const p = pct(used, total);
-  if (p == null) return <span style={{ color: "var(--text-faint)" }}>—</span>;
-  const colour = p >= 85 ? "var(--failing)" : p >= 70 ? "var(--drifting)" : "var(--brand)";
+  if (p == null) return <span className="text-muted">—</span>;
+  const colour = p >= 85 ? "bg-failing" : p >= 70 ? "bg-drifting" : "bg-accent";
   return (
     <span className="inline-flex items-center gap-2">
-      <span className="inline-block h-1.5 w-12 shrink-0 overflow-hidden rounded-full" style={{ background: "var(--border-strong)" }}>
-        <span className="block h-full rounded-full" style={{ width: `${Math.max(1, Math.min(100, p))}%`, background: colour }} />
+      <span className="inline-block h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-line-strong">
+        <span className={cn("block h-full rounded-full", colour)} style={{ width: `${Math.max(1, Math.min(100, p))}%` }} />
       </span>
-      <span className="whitespace-nowrap font-mono tabular-nums">{bytes(used)} <span style={{ color: "var(--text-faint)" }}>/ {bytes(total)} · {p}%</span></span>
+      <span className="whitespace-nowrap font-mono tabular-nums">{bytes(used)} <span className="text-muted">/ {bytes(total)} · {p}%</span></span>
     </span>
   );
 }
 
 const Heading = ({ children }: { children: React.ReactNode }) => (
-  <div className="mb-1 subhead">{children}</div>
+  <div className={cn(surface.subhead, "mb-1")}>{children}</div>
 );
 const Th = ({ children, right }: { children?: React.ReactNode; right?: boolean }) => (
   <th className={`pb-1 font-medium ${right ? "text-right" : "text-left"}`}>{children}</th>
@@ -91,28 +93,28 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
   // row and push everything, strip included, past the pane's edge. The
   // tables scroll inside their own wrappers instead.
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
+    <div className="grid grid-cols-1 gap-5">
       {/* What Ceph says, in one strip. */}
-      <div className="grid gap-3 rounded-[4px] border p-3" style={{ borderColor: "var(--border-subtle)", background: "var(--surface-sunken)" }}>
+      <div className="grid gap-3 rounded-sm border p-3 border-subtle bg-sheet-subtle">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
-          <span className="inline-flex items-center gap-2 text-sm font-medium" style={{ color: health?.colour ?? "var(--text-faint)" }}>
-            <span className="size-2.5 rounded-full" style={{ background: health?.colour ?? "var(--border-strong)" }} />
+          <span className={cn("inline-flex items-center gap-2 text-sm font-medium", health?.text ?? "text-muted")}>
+            <span className={cn("size-2.5 rounded-full", health?.dot ?? "bg-line-strong")} />
             {health?.word ?? "Not read yet"}
-            {st.health && <span className="font-mono text-xs font-normal" style={{ color: "var(--text-faint)" }}>{st.health}</span>}
+            {st.health && <span className="font-mono text-xs font-normal text-muted">{st.health}</span>}
           </span>
           {st.totalBytes ? <span><Fill used={st.usedBytes} total={st.totalBytes} /></span> : null}
           {st.pgsTotal ? (
-            <span style={{ color: unclean.length ? "var(--drifting)" : "var(--text-body)" }}>
+            <span className={unclean.length ? "text-drifting" : "text-primary"}>
               {clean}/{st.pgsTotal} PGs clean{unclean.length ? ` · ${unclean.map((p) => `${p.count} ${p.state}`).join(", ")}` : ""}
             </span>
           ) : null}
-          {st.objects ? <span style={{ color: "var(--text-muted)" }}>{Number(st.objects).toLocaleString()} objects</span> : null}
+          {st.objects ? <span className="text-muted">{Number(st.objects).toLocaleString()} objects</span> : null}
           {st.at ? (
-            <span className="font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
+            <span className="font-mono tabular-nums text-muted">
               ↓ {bytes(st.readBps ?? 0)}/s · {st.readOps ?? 0} op/s &nbsp; ↑ {bytes(st.writeBps ?? 0)}/s · {st.writeOps ?? 0} op/s
             </span>
           ) : null}
-          <span className="ml-auto text-xs" style={{ color: stale ? "var(--drifting)" : "var(--text-faint)" }} title={st.at ? new Date(st.at).toLocaleString() : undefined}>
+          <span className={cn("ml-auto text-xs", stale ? "text-drifting" : "text-muted")} title={st.at ? new Date(st.at).toLocaleString() : undefined}>
             {st.at ? `read on ${st.seenBy ?? "?"} ${ago(st.at)}${stale ? " — stale" : ""}` : "no node with the admin keyring has reported yet"}
           </span>
         </div>
@@ -120,8 +122,8 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
           <ul className="grid gap-1 text-xs">
             {warnings.map((w) => (
               <li key={w.code} className="flex gap-2">
-                <span className="font-mono text-xs" style={{ color: w.severity === "HEALTH_ERR" ? "var(--failing)" : "var(--drifting)" }}>{w.code}</span>
-                <span style={{ color: "var(--text-body)" }}>{w.message}</span>
+                <span className={cn("font-mono text-xs", w.severity === "HEALTH_ERR" ? "text-failing" : "text-drifting")}>{w.code}</span>
+                <span className="text-primary">{w.message}</span>
               </li>
             ))}
           </ul>
@@ -132,12 +134,12 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
         <div>
           <Heading>Monitors · {monsUp.length}/{mons.length} up</Heading>
           {mons.map((m) => <Dot key={m} ok={monsUp.includes(m)} label={m} sub={monsUp.includes(m) ? "in quorum" : "asked for, not up"} />)}
-          {!mons.length && <p className="text-xs" style={{ color: "var(--text-faint)" }}>None asked for.</p>}
+          {!mons.length && <p className="text-xs text-muted">None asked for.</p>}
         </div>
         <div>
           <Heading>Managers · {mgrsUp.length} up</Heading>
           {mgrsUp.map((m) => <Dot key={m} ok label={m} />)}
-          {!mgrsUp.length && <p className="text-xs" style={{ color: "var(--text-faint)" }}>None reported.</p>}
+          {!mgrsUp.length && <p className="text-xs text-muted">None reported.</p>}
         </div>
       </div>
 
@@ -145,7 +147,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
         <Heading>OSDs · {seen.length ? `${seen.filter((s) => s.up).length}/${seen.length} up · ${seen.filter((s) => s.in).length} in` : `${up.length}/${asked.length} up`}</Heading>
         <div className="min-w-0 overflow-x-auto">
           <table className="w-full text-xs">
-            <thead><tr style={{ color: "var(--text-faint)" }}><Th>Node</Th><Th>Disk</Th><Th>State</Th><Th>Used</Th><Th right>PGs</Th><Th /></tr></thead>
+            <thead><tr className="text-muted"><Th>Node</Th><Th>Disk</Th><Th>State</Th><Th>Used</Th><Th right>PGs</Th><Th /></tr></thead>
             <tbody>
               {rows.map((o) => {
                 const isAsked = asked.some((a) => same(a, o));
@@ -156,20 +158,20 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
                 const state = s
                   ? [s.up ? "up" : "down", s.in ? "in" : "out"].join(" · ")
                   : isUp ? "up" : gone ? "gone" : "asked for, not up";
-                const colour = gone ? "var(--text-faint)" : s ? (s.up && s.in ? "var(--settled)" : "var(--drifting)") : isUp ? "var(--settled)" : "var(--drifting)";
+                const colour = gone ? "text-muted" : s ? (s.up && s.in ? "text-settled" : "text-drifting") : isUp ? "text-settled" : "text-drifting";
                 return (
-                  <tr key={o.node + o.device} className="border-t" style={{ borderColor: "var(--border-subtle)", color: gone ? "var(--text-faint)" : undefined }}>
-                    <td className="py-1.5 font-mono"><a href={`#/c/nodes/${encodeURIComponent(o.node)}`} style={{ color: "var(--accent-text)" }}>{o.node}</a></td>
+                  <tr key={o.node + o.device} className={cn("border-t border-subtle", gone && "text-muted")}>
+                    <td className="py-1.5 font-mono"><a className="text-accent-text" href={`#/c/nodes/${encodeURIComponent(o.node)}`}>{o.node}</a></td>
                     <td className="py-1.5 font-mono whitespace-nowrap">
                       {o.device}
-                      {s ? <span style={{ color: "var(--text-faint)" }}> · osd.{s.id}</span> : null}
-                      {spec?.evenIfUnsuitable ? <span title="Taken although the platform called it unsuitable" style={{ color: "var(--text-faint)" }}> · forced</span> : null}
+                      {s ? <span className="text-muted"> · osd.{s.id}</span> : null}
+                      {spec?.evenIfUnsuitable ? <span className="text-muted" title="Taken although the platform called it unsuitable"> · forced</span> : null}
                     </td>
-                    <td className="py-1.5 whitespace-nowrap" style={{ color: colour }}>
-                      {state}{s?.class ? <span style={{ color: "var(--text-faint)" }}> · {s.class}</span> : null}
-                      {!isAsked && !gone ? <span style={{ color: "var(--drifting)" }}> — no longer asked for, draining</span> : null}
+                    <td className={cn("py-1.5 whitespace-nowrap", colour)}>
+                      {state}{s?.class ? <span className="text-muted"> · {s.class}</span> : null}
+                      {!isAsked && !gone ? <span className="text-drifting"> — no longer asked for, draining</span> : null}
                     </td>
-                    <td className="py-1.5">{s ? <Fill used={s.usedBytes} total={s.totalBytes} /> : <span style={{ color: "var(--text-faint)" }}>—</span>}</td>
+                    <td className="py-1.5">{s ? <Fill used={s.usedBytes} total={s.totalBytes} /> : <span className="text-muted">—</span>}</td>
                     <td className="py-1.5 text-right font-mono tabular-nums">{s?.pgs ?? "—"}</td>
                     <td className="py-1.5 text-right">
                       {isAsked ? (
@@ -188,7 +190,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
                   </tr>
                 );
               })}
-              {!rows.length && <tr><td colSpan={6} className="py-2 text-xs" style={{ color: "var(--text-faint)" }}>No disks yet — edit the cluster and pick some.</td></tr>}
+              {!rows.length && <tr><td colSpan={6} className="py-2 text-xs text-muted">No disks yet — edit the cluster and pick some.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -198,22 +200,22 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
         <Heading>Pools · {pools.filter((p) => present.includes(p.pool)).length}/{pools.length} managed</Heading>
         <div className="min-w-0 overflow-x-auto">
           <table className="w-full text-xs">
-            <thead><tr style={{ color: "var(--text-faint)" }}><Th>Pool</Th><Th>Replicas</Th><Th right>PGs</Th><Th right>Stored</Th><Th right>Objects</Th><Th right>Room left</Th></tr></thead>
+            <thead><tr className="text-muted"><Th>Pool</Th><Th>Replicas</Th><Th right>PGs</Th><Th right>Stored</Th><Th right>Objects</Th><Th right>Room left</Th></tr></thead>
             <tbody>
               {[...pools.map((p) => p.pool), ...poolSeen.map((p) => p.pool).filter((n) => !pools.some((p) => p.pool === n))].map((name) => {
                 const p = pools.find((x) => x.pool === name); const s = poolSeen.find((x) => x.pool === name);
                 const is = present.includes(name) || !!s;
                 const sizeDiffers = p?.size != null && s?.size != null && p.size !== s.size;
                 return (
-                  <tr key={name} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                  <tr key={name} className="border-t border-subtle">
                     <td className="py-1.5 font-mono">
-                      <span className="mr-2 inline-block size-2 rounded-full align-middle" style={{ background: is ? "var(--dot-settled)" : "var(--dot-failing)" }} />
-                      {name}{!p && <span style={{ color: "var(--text-faint)" }}> · unmanaged</span>}{p && !is && <span style={{ color: "var(--text-faint)" }}> · asked for, not present</span>}
+                      <span className={cn("mr-2 inline-block size-2 rounded-full align-middle", is ? "bg-ok-dot" : "bg-err-dot")} />
+                      {name}{!p && <span className="text-muted"> · unmanaged</span>}{p && !is && <span className="text-muted"> · asked for, not present</span>}
                     </td>
-                    <td className="py-1.5" style={{ color: (s?.size ?? p?.size ?? 1) <= 1 ? "var(--drifting)" : undefined }}>
+                    <td className={cn("py-1.5", (s?.size ?? p?.size ?? 1) <= 1 && "text-drifting")}>
                       {s?.size ?? p?.size ?? "—"}× · min {s?.minSize ?? p?.minSize ?? "—"}
                       {(s?.size ?? p?.size ?? 1) <= 1 ? " · no redundancy" : ""}
-                      {sizeDiffers ? <span style={{ color: "var(--drifting)" }}> · asked for {p!.size}×</span> : null}
+                      {sizeDiffers ? <span className="text-drifting"> · asked for {p!.size}×</span> : null}
                     </td>
                     <td className="py-1.5 text-right font-mono tabular-nums">{s?.pgNum ?? "—"}</td>
                     <td className="py-1.5 text-right font-mono tabular-nums">{s ? bytes(s.storedBytes ?? 0) : "—"}</td>
@@ -222,7 +224,7 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
                   </tr>
                 );
               })}
-              {!pools.length && !poolSeen.length && <tr><td colSpan={6} className="py-2" style={{ color: "var(--text-faint)" }}>No pools.</td></tr>}
+              {!pools.length && !poolSeen.length && <tr><td colSpan={6} className="py-2 text-muted">No pools.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -234,9 +236,9 @@ export function Ceph({ r, coll, reload }: { r: Resource; coll: Collection; reloa
 function Dot({ ok, label, sub }: { ok: boolean; label: string; sub?: string }) {
   return (
     <div className="flex items-center gap-2 py-1 text-xs">
-      <span className="size-2 rounded-full" style={{ background: ok ? "var(--dot-settled)" : "var(--dot-failing)" }} />
-      <span className="font-mono" style={{ color: "var(--text-body)" }}>{label}</span>
-      {sub && <span style={{ color: "var(--text-faint)" }}>{sub}</span>}
+      <span className={cn("size-2 rounded-full", ok ? "bg-ok-dot" : "bg-err-dot")} />
+      <span className="font-mono text-primary">{label}</span>
+      {sub && <span className="text-muted">{sub}</span>}
     </div>
   );
 }
