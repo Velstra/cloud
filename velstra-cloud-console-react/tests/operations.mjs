@@ -145,10 +145,14 @@ try {
   assert.deepEqual(inventory.thrown, [], 'inventory failure/recovery has no browser exceptions');
   inventory.close(); inventoryMode = null;
   const b = await browser({width: 1440, height: 1000}); pages.push(b); await login(b);
-  await wait(b, 'document.body.innerText.includes("Cloud overview")');
+  await wait(b, 'document.body.innerText.includes("Platform overview")');
   await wait(b, '!document.body.innerText.includes("Checking resources")');
   assert.ok(projectLists <= 3, `concurrent first inventory reads must share their project lookup (got ${projectLists})`);
+  // Section entries carry their icon where the label is gone: in the compact rail.
+  await b.evaluate(`document.querySelector('button[aria-label="Collapse navigation"]').click()`);
+  await wait(b, `!!document.querySelector('#rail a[href="#/c/networks"] svg')`);
   assert.ok(await b.evaluate(`(()=>{const networks=document.querySelector('#rail a[href="#/c/networks"] svg');const subnets=document.querySelector('#rail a[href="#/c/subnets"] svg');return !!networks && !!subnets && networks.innerHTML!==subnets.innerHTML})()`), 'collections in one section use distinct icons');
+  await b.evaluate(`document.querySelector('button[aria-label="Expand navigation"]').click()`);
   projectEditor = true;
   const scheduleEditor = await browser(); pages.push(scheduleEditor);
   await login(scheduleEditor);
@@ -161,7 +165,7 @@ try {
   await scheduleEditor.goto(url + '#/c/usage/1791691200000');
   await wait(scheduleEditor, 'document.body.innerText.includes("Resource usage")');
   assert.ok(await scheduleEditor.evaluate(`[...document.querySelectorAll('h2')].some(x=>x.textContent.includes('2026-10-11 04:00 UTC'))`), 'usage detail identifies a human-readable recording time');
-  assert.deepEqual(await scheduleEditor.evaluate(`[...document.querySelectorAll('dt')].map(x=>[x.textContent,x.nextElementSibling.textContent]).slice(0,6)`), [['Instances','4'],['vCPUs','8'],['Memory','4,096 MiB'],['Volumes','3'],['Storage','14 GiB'],['Public IPs','0']]);
+  assert.deepEqual(await scheduleEditor.evaluate(`[...document.querySelectorAll('dl[aria-label="Usage readings"] dt')].map(x=>[x.textContent,x.nextElementSibling.textContent]).slice(0,6)`), [['Instances','4'],['vCPUs','8'],['Memory','4,096 MiB'],['Volumes','3'],['Storage','14 GiB'],['Public IPs','0']]);
   assert.equal(await scheduleEditor.evaluate(`[...document.querySelectorAll('button')].some(x=>['Edit','Delete'].includes(x.textContent.trim()))`), false, 'a usage record is immutable');
   await scheduleEditor.evaluate(`[...document.querySelectorAll('summary')].find(x=>x.textContent==='More usage').click()`);
   assert.ok(await scheduleEditor.evaluate(`[...document.querySelectorAll('dt')].some(x=>x.textContent==='Backups' && x.nextElementSibling.textContent==='2')`));
@@ -351,8 +355,8 @@ try {
   assert.ok(Number.parseFloat(await b.evaluate('getComputedStyle(document.querySelector(".arrive-up") || document.querySelector(".arrive-right")).animationDuration')) < 0.01);
   refuseAudit = true;
   await b.goto(url + '#/c/instances/p1%2Fweb-1');
-  await wait(b, `!![...document.querySelectorAll('summary')].find(x=>x.textContent.trim()==='Activity history')`);
-  await b.evaluate(`[...document.querySelectorAll('summary')].find(x=>x.textContent.trim()==='Activity history').click()`);
+  await wait(b, `!![...document.querySelectorAll('[role=tab]')].find(x=>x.textContent.trim()==='Activity')`);
+  await b.evaluate(`[...document.querySelectorAll('[role=tab]')].find(x=>x.textContent.trim()==='Activity').click()`);
   await wait(b, `document.body.innerText.includes('Some activity is unavailable')`);
   assert.ok(await b.evaluate(`document.body.innerText.includes('Created')`), 'an audit outage must not hide available operations');
   assert.ok(await b.evaluate(`document.body.innerText.includes('the node refused the change')`), 'a failed operation must show its stored error in activity history');
@@ -363,7 +367,7 @@ try {
   assert.deepEqual(b.thrown, [], 'no browser exceptions');
   viewer = true;
   const mobile = await browser({width: 390, height: 844}); pages.push(mobile); await login(mobile);
-  await wait(mobile, 'document.body.innerText.includes("Your workspace")');
+  await wait(mobile, 'document.body.innerText.includes("Project overview")');
   assert.equal(await mobile.evaluate('!!document.querySelector("a[href=\\"#/c/instances/new\\"]")'), false, 'viewer has no create affordance');
   assert.ok(await mobile.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'overview fits phone');
   await mobile.goto(url + '#/c/backups/safe-copy');
@@ -374,7 +378,7 @@ try {
   assert.equal(await mobile.evaluate(`document.querySelectorAll('[aria-label^="Select "]').length`), 0, 'viewer must not be offered bulk selection');
   await mobile.evaluate(`[...document.querySelectorAll('tbody tr')].find(x=>x.innerText.includes('web-1')).click()`);
   await wait(mobile, '!!document.querySelector("[data-detail=true]")');
-  assert.equal(await mobile.evaluate(`[...document.querySelectorAll('summary')].some(x=>x.textContent.trim()==='More actions')`), false, 'viewer must not be offered mutating actions');
+  assert.equal(await mobile.evaluate(`[...document.querySelectorAll('summary, button')].some(x=>x.textContent.trim()==='More actions' || x.getAttribute('aria-label')==='More actions')`), false, 'viewer must not be offered mutating actions');
   assert.equal(await mobile.evaluate('getComputedStyle(document.querySelector(".resource-workspace [data-slot=resizable-panel]")).display'), 'none', 'phone detail owns available width');
   await wait(mobile, `[...document.querySelectorAll('button')].some(x=>x.innerText==='Attach')`);
   await click(mobile, 'Attach');
@@ -406,7 +410,7 @@ try {
   assert.deepEqual(memberAdmin.thrown, [], 'no project-admin browser exceptions');
   projectAdmin = false; customOperator = true;
   const custom = await browser({width: 1440, height: 900}); pages.push(custom); await login(custom);
-  await wait(custom, 'document.body.innerText.includes("Your workspace")');
+  await wait(custom, 'document.body.innerText.includes("Project overview")');
   assert.equal(await custom.evaluate('!!document.querySelector("a[href=\\"#/c/instances/new\\"]")'), false, 'custom operator cannot create instances');
   await custom.goto(url + '#/c/volumes'); await wait(custom, '!!document.querySelector("#rail")');
   await wait(custom, `[...document.querySelectorAll('button')].some(x=>x.innerText==='New volume')`);
@@ -421,7 +425,7 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 500));
   volumeOnly = true;
   const volumeWriter = await browser({width: 1440, height: 900}); pages.push(volumeWriter); await login(volumeWriter);
-  await wait(volumeWriter, `document.body.innerText.includes('Your workspace')`);
+  await wait(volumeWriter, `document.body.innerText.includes('Project overview')`);
   assert.equal(await volumeWriter.evaluate('!!document.querySelector("#rail a[href=\\"#/c/instances\\"]")'), false, 'unreadable collection is absent from navigation');
   assert.equal(await volumeWriter.evaluate('!!document.querySelector("#rail a[href=\\"#/c/volumes\\"]")'), true, 'readable collection stays in navigation');
   assert.equal(await volumeWriter.evaluate(`[...document.querySelectorAll('section.overview-panel h2')].some(x=>x.innerText==='Instances')`), false, 'overview does not advertise unreadable instances');
