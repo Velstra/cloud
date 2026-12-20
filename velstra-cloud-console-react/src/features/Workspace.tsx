@@ -18,7 +18,7 @@ import { collectionChanged } from "@/hooks/useCollection";
 import { Board } from "./Board";
 import { Detail } from "./Detail";
 import { Form as ResourceForm } from "./Form";
-import { MintedBox, hasMinted, type Minted } from "./Join";
+import { MintedBox, MintedDialog, hasMinted, type Minted } from "./Join";
 import { Pane } from "./Pane";
 import { Pressed } from "./Pressed";
 
@@ -34,17 +34,18 @@ export function Workspace({ coll, route, onChanged, minted, setMinted }: {
   const open = !!(route.id || route.mode === "new");
   const [refreshed, setRefreshed] = useState(0);
   return (
+    <>
     <ResizablePanelGroup orientation="horizontal" className="resource-workspace h-full" data-detail={open}>
-      <ResizablePanel defaultSize={open ? "40%" : "100%"} minSize="28%">
+      <ResizablePanel id="list" defaultSize={open ? "40%" : "100%"} minSize="28%">
         <div className="flex h-full min-w-0 flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
           <PageHead coll={coll} />
-          <div className="min-h-0 flex-1"><Board coll={coll} selectedId={route.id} narrow={open} onRefreshed={() => setRefreshed((n) => n + 1)} /></div>
+          <div className="min-h-0 flex-1"><Board key={coll.id} coll={coll} selectedId={route.id} narrow={open} onRefreshed={() => setRefreshed((n) => n + 1)} /></div>
         </div>
       </ResizablePanel>
       {open && (
         <>
           <ResizableHandle withHandle aria-label="Resize the list and the detail" />
-          <ResizablePanel defaultSize="60%" minSize="40%">
+          <ResizablePanel id="detail" defaultSize="60%" minSize="40%">
             <div className="h-full">
               {route.mode === "new"
                 ? <NewPane coll={coll} onChanged={onChanged} minted={minted?.coll === coll.id ? minted : null} setMinted={setMinted} />
@@ -54,6 +55,9 @@ export function Workspace({ coll, route, onChanged, minted, setMinted }: {
         </>
       )}
     </ResizablePanelGroup>
+    {/* Outside any menu, so a token minted from one outlives the menu. */}
+    <MintedDialog />
+    </>
   );
 }
 

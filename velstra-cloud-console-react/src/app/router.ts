@@ -15,8 +15,12 @@ export type Route =
   | { view: "spend" }
   | { view: "board"; coll: string; id?: string; mode?: "edit" | "new" };
 
+/** A malformed escape (`%E0%A4%A`) is read as written rather than thrown
+ *  from inside a render. */
+const decode = (part: string) => { try { return decodeURIComponent(part); } catch { return part; } };
+
 export function parse(hash: string): Route {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decode);
   if (parts[0] === "c" && parts[1]) {
     const coll = parts[1];
     if (parts[2] === "new") return { view: "board", coll, mode: "new" };
@@ -70,8 +74,12 @@ export function routeLinks() {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     const a = (e.target as Element | null)?.closest?.("a[href^='#/']");
     if (!a || a.getAttribute("target")) return;
+    // Only a link that names a route of this console; anything else under
+    // "#/" keeps the browser's own behaviour instead of becoming the overview.
+    const to = parse(a.getAttribute("href") ?? "");
+    if (to.view === "overview" && !/^#\/?(overview)?$/.test(a.getAttribute("href") ?? "")) return;
     e.preventDefault();
-    go(parse(a.getAttribute("href")!));
+    go(to);
   };
   addEventListener("click", on);
   return () => removeEventListener("click", on);

@@ -11,7 +11,7 @@
 // operation, target, nodeToken }`, and nothing read the third field, so the
 // token shown once was shown to nobody.
 
-import { useState } from "react";
+import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Copy, FileDown, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,7 +28,12 @@ export function hasMinted(a: unknown): a is Minted {
   return !!a && typeof a === "object" && ("joinToken" in a || "nodeToken" in a || "poolToken" in a);
 }
 
-const copy = (value: string) => navigator.clipboard?.writeText(value).then(() => toast("Copied."));
+const COPY_FAILED = "Could not copy. Select the text and copy it by hand.";
+export const copyText = (value: string) => {
+  if (!navigator.clipboard) { toast.error(COPY_FAILED); return; }
+  navigator.clipboard.writeText(value).then(() => toast("Copied."), () => toast.error(COPY_FAILED));
+};
+const copy = copyText;
 
 /** What a freshly registered machine is told, laid out to be copied. */
 export function MintedBox({ minted, what, resource }: { minted: Minted; what: string; resource?: Resource }) {
@@ -175,37 +180,49 @@ export function JoinMediaButtons({ node }: { node: string }) {
   );
 }
 
+/** A token minted from a node's or pool's page, held outside the button that
+ *  minted it. The button may sit in a menu that closes and unmounts; the
+ *  token is shown once by the API, so it must outlive the menu. */
+type Shown = { minted: Minted; noun: string; resource: Resource };
+let shown: Shown | null = null;
+const watchers = new Set<() => void>();
+const setShown = (next: Shown | null) => { shown = next; watchers.forEach((w) => w()); };
+const watch = (w: () => void) => { watchers.add(w); return () => { watchers.delete(w); }; };
+
 export function JoinTokenButton({ r, c }: { r: Resource; c: Collection }) {
-  const [minted, setMinted] = useState<Minted | null>(null);
   const noun = c.id === "pools" ? "pool" : "node";
   return (
-    <>
-      <Pressed size="sm" variant="secondary"
-        title={`Mint a join token for this ${noun}. The one it has keeps working until revoked.`}
-        onPress={async () => {
-          try {
-            const a = await call(`issue:${c.id}`, "POST", `/api/v1/${c.id}/${encodeURIComponent(idOf(r))}:issueCredential`, undefined, {});
-            if (hasMinted(a)) { setMinted(a); toast("Minted — copy it now."); }
-            else toast.error("The cell answered without a token.");
-          } catch (e) { toast.error((e as Error).message); }
-        }}><KeyRound className="size-3.5" /> Join token</Pressed>
-      {/* A dialog, not a box under the button: the token is shown once, and
-          the button may sit in a menu that closes, or in a head that has no
-          room for it. The dialog stays until it is dismissed on purpose. */}
-      {/* Only the acknowledgement closes it: no Escape, no outside press, no
-          close button — the UX contract keeps a once-shown credential until
-          somebody says they have it. */}
-      <Dialog open={!!minted} onOpenChange={() => { /* closed by the acknowledgement only */ }} disablePointerDismissal>
-        <DialogContent className="sm:max-w-xl" showCloseButton={false}>
-          <DialogHeader>
-            <DialogTitle>Join token for {idOf(r)}</DialogTitle>
-          </DialogHeader>
-          {minted && <MintedBox minted={minted} what={`the ${noun}`} resource={r} />}
-          <DialogFooter>
-            <Button size="sm" onClick={() => setMinted(null)}>I have copied it</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+    <Pressed size="sm" variant="secondary"
+      title={`Mint a join token for this ${noun}. The one it has keeps working until revoked.`}
+      onPress={async () => {
+        try {
+          const a = await call(`issue:${c.id}`, "POST", `/api/v1/${c.id}/${encodeURIComponent(idOf(r))}:issueCredential`, undefined, {});
+          // Snapshot the object with the token, so the dialog names the one
+          // it was minted for whatever the page shows next.
+          if (hasMinted(a)) { setShown({ minted: a, noun, resource: r }); toast("Minted — copy it now."); }
+          else toast.error("The cell answered without a token.");
+        } catch (e) { toast.error((e as Error).message); }
+      }}><KeyRound className="size-3.5" /> Join token</Pressed>
+  );
+}
+
+/** The minted token, in a dialog only its acknowledgement closes: no Escape,
+ *  no outside press, no close button — the UX contract keeps a once-shown
+ *  credential until somebody says they have it. Mounted once by the page,
+ *  outside any menu. */
+export function MintedDialog() {
+  const current = useSyncExternalStore(watch, () => shown);
+  return (
+    <Dialog open={!!current} onOpenChange={() => { /* closed by the acknowledgement only */ }} disablePointerDismissal>
+      <DialogContent className="sm:max-w-xl" showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>Join token for {current ? idOf(current.resource) : ""}</DialogTitle>
+        </DialogHeader>
+        {current && <MintedBox minted={current.minted} what={`the ${current.noun}`} resource={current.resource} />}
+        <DialogFooter>
+          <Button size="sm" onClick={() => setShown(null)}>I have copied it</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

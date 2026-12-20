@@ -30,6 +30,10 @@ import { useAsk } from "@/features/Ask";
 const Relations = lazy(() => import("./Relations").then((m) => ({ default: m.Relations })));
 
 const SUMMARY_COLUMNS = 4;
+/** Longer than a dialog's exit (`--dur-exit`), so focus is returned after it. */
+const FOCUS_RETURN_MS = 200;
+/** An exact timestamp for a tooltip, or nothing for one that does not parse. */
+const exactTime = (t: string | number) => { const d = new Date(t); return Number.isNaN(d.getTime()) ? undefined : d.toISOString(); };
 /** The more menu's first entry that is not Delete, or the menu itself. */
 const firstEdit = () => document.querySelector<HTMLElement>('[data-more-menu] button:not([data-tone="danger"])')
   ?? document.querySelector<HTMLElement>("[data-more-menu]");
@@ -52,6 +56,17 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
   const [tab, setTab] = useState("overview");
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreTrigger = useRef<HTMLButtonElement>(null);
+  // A question asked from the menu closes it; when the answer leaves the page
+  // here, focus goes back to the menu's button rather than to the page top.
+  const afterMenu = async (done: Promise<unknown>) => {
+    await done;
+    // After the question's own exit, which tries to return focus to the menu
+    // entry that is gone by then.
+    window.setTimeout(() => {
+      if (!document.querySelector("[data-more-menu]") && document.activeElement === document.body) moreTrigger.current?.focus();
+    }, FOCUS_RETURN_MS);
+  };
 
   const generation = useRef(0);
   const request = useRef(0);
@@ -166,7 +181,7 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
         {editable && <Button size="sm" variant={refused && !placement ? "default" : "outline"} onClick={edit}><Pencil /> Edit</Button>}
         {((mayOperate && (actions.length > 0 || custom.more)) || (coll.deletable && mayWrite)) && (
           <Popover open={moreOpen} onOpenChange={setMoreOpen}>
-            <PopoverTrigger render={<Button size="sm" variant="outline" aria-label="More actions" />}>More<ChevronDown className="size-3.5 transition-transform duration-[var(--dur-fast)] ease-[var(--ease-settle)] in-data-[popup-open]:rotate-180" aria-hidden="true" /></PopoverTrigger>
+            <PopoverTrigger render={<Button ref={moreTrigger} size="sm" variant="outline" aria-label="More actions" />}>More<ChevronDown className="size-3.5 transition-transform duration-[var(--dur-fast)] ease-[var(--ease-settle)] in-data-[popup-open]:rotate-180" aria-hidden="true" /></PopoverTrigger>
             {/* Focus lands on the first edit, never on Delete; while the
                 menu's own parts are still arriving, on the menu itself. */}
             <PopoverContent align="end" className="action-list w-72 gap-0 p-1" data-more-menu=""
@@ -175,13 +190,13 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
               {mayOperate && actions.length > 0 && (
                 <div role="group" aria-label="Operations" className="grid">
                   {actions.map((a) => (
-                    <Pressed key={a.id} size="sm" variant="ghost" title={a.summary} onPress={() => run(a)}><Zap /> {a.label}</Pressed>
+                    <Pressed key={a.id} size="sm" variant="ghost" title={a.summary} onPress={() => afterMenu(run(a))}><Zap /> {a.label}</Pressed>
                   ))}
                 </div>
               )}
               {coll.deletable && mayWrite && (
                 <div role="group" aria-label="Delete" className="grid">
-                  <Pressed size="sm" variant="ghost" data-tone="danger" onPress={async () => { setMoreOpen(false); await remove(); }}><Trash2 /> Delete {coll.singular}</Pressed>
+                  <Pressed size="sm" variant="ghost" data-tone="danger" onPress={() => { setMoreOpen(false); return afterMenu(remove()); }}><Trash2 /> Delete {coll.singular}</Pressed>
                 </div>
               )}
             </PopoverContent>
@@ -271,7 +286,7 @@ function Summary({ r, coll }: { r: Resource; coll: Collection }) {
     {coll.columns.slice(0, SUMMARY_COLUMNS).map((c) => (
       <Fact key={c.path} label={c.label} mono={c.cell === "mono"}>{custom.cells?.[c.path]?.(r) ?? cellText(c, at(r, c.path))}</Fact>
     ))}
-    {r.meta.createdAt ? <Fact label="Created"><span title={new Date(r.meta.createdAt).toISOString()}>{ago(r.meta.createdAt)}</span></Fact> : null}
+    {r.meta.createdAt ? <Fact label="Created"><span title={exactTime(r.meta.createdAt)}>{ago(r.meta.createdAt)}</span></Fact> : null}
     {coll.condition !== "" && gen !== undefined && <Fact label="Generation" mono>{gen} / observed {obs ?? "—"}</Fact>}
   </>;
 }

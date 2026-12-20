@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Archive, ArrowRightLeft, ChevronRight, CircleCheck, CircleSlash, Copy, Globe, HardDrive, LogOut, Play, Plug, Power, RotateCw, Unplug, ChevronDown as ChevronDownIcon } from "lucide-react";
+import { Archive, ArrowRightLeft, ChevronDown, ChevronRight, CircleCheck, CircleSlash, Copy, Globe, HardDrive, LogOut, Play, Plug, Power, RotateCw, Unplug } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -18,7 +18,7 @@ import { go, href } from "@/app/router";
 import { useStore } from "@/app/store";
 import { Pressed } from "./Pressed";
 import { useAsk } from "@/features/Ask";
-import { JoinTokenButton, JoinMediaButtons } from "./Join";
+import { JoinTokenButton, JoinMediaButtons, copyText } from "./Join";
 import { InstallMediumButton } from "./Upgrade";
 
 const coll = (id: string) => SCHEMA.find((c) => c.id === id)!;
@@ -124,7 +124,7 @@ function InstanceMore({ r, c, reload }: { r: Resource; c: Collection; reload: ()
   };
   return (
     <>
-      <DropdownMenu onOpenChange={(open) => { if (open && volumes == null) loadFree().catch((e) => toast.error((e as Error).message)); }}>
+      <DropdownMenu onOpenChange={(open) => { if (open && volumes == null) loadFree().catch((e) => { setVolumes([]); toast.error((e as Error).message); }); }}>
         <DropdownMenuTrigger render={<Button size="sm" variant="secondary" title="Hang a volume of this project on the guest" />}><HardDrive className="size-3.5" /> Attach a volume<ChevronRight className="ml-auto size-3.5" /></DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="left">
           {volumes == null && <DropdownMenuItem disabled>Reading volumes…</DropdownMenuItem>}
@@ -151,13 +151,32 @@ type Destination = { node: string; allowed: boolean; why: string; detail?: strin
 const MOVE_POLL_MS = 5000;
 const moved = (m: Resource) => (m.status?.conditions ?? []).some((c: { kind: string; status: string }) => c.kind === "Moved" && c.status === "True");
 
-/** The guest's moves that have not finished, re-read every few seconds. */
-function useMoves(r: Resource) {
+/** Everything showing a guest's moves re-reads when one of them starts or
+ *  abandons one, so the head and the menu never disagree for a poll. */
+const moveWatchers = new Set<() => void>();
+const movesChanged = () => moveWatchers.forEach((w) => w());
+
+/** The guest's moves that have not finished, re-read every few seconds —
+ *  only for an operator, who is the one who can move a guest. */
+function useMoves(r: Resource, enabled: boolean) {
   const project = useProjectOf(r);
   const [moves, setMoves] = useState<Resource[]>([]);
-  const look = () => all(project, "migrations").then((m) => setMoves(m.filter((x) => x.spec?.instance === nameOf(r) && !moved(x)))).catch(() => {});
-  useEffect(() => { look(); const t = setInterval(look, MOVE_POLL_MS); return () => clearInterval(t); }, [r.meta.name]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { moves, look };
+  const name = nameOf(r);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true; let asked = 0;
+    const look = () => {
+      const mine = ++asked;
+      all(project, "migrations")
+        .then((m) => { if (live && mine === asked) setMoves(m.filter((x) => x.spec?.instance === name && !moved(x))); })
+        .catch(() => { /* the next poll tries again; a move is not invented from a failure */ });
+    };
+    look();
+    const t = setInterval(look, MOVE_POLL_MS);
+    moveWatchers.add(look);
+    return () => { live = false; clearInterval(t); moveWatchers.delete(look); };
+  }, [project, name, enabled]);
+  return { moves, look: movesChanged };
 }
 
 /** A move under way, in the head: where it is going, how far it got, and the
@@ -166,7 +185,7 @@ export function MoveInProgress({ r, reload }: { r: Resource; reload: () => void 
   const ask = useAsk();
   const project = useProjectOf(r);
   const who = useStore((s) => s.who);
-  const { moves, look } = useMoves(r);
+  const { moves, look } = useMoves(r, !!who?.cellAdmin);
   if (!who?.cellAdmin) return null;
   const migs = coll("migrations");
   return <>{moves.map((m) => {
@@ -197,7 +216,7 @@ function Migrate({ r, reload }: { r: Resource; reload: () => void }) {
   // is offered the best way it can take, with the reason when it can take
   // neither.
   const [plan, setPlan] = useState<{ from: string; live: Destination[]; reboot: Destination[] } | null>(null);
-  const { moves, look } = useMoves(r);
+  const { moves, look } = useMoves(r, true);
   const inst = coll("instances"); const migs = coll("migrations");
   const explain = async () => {
     const ask = (mode: string) => call("explainMigration", "GET", `${basePath(inst, project)}/${encodeURIComponent(idOf(r))}:explainMigration`, { mode });
@@ -379,16 +398,16 @@ export function VolumeQuick({ r, reload }: { r: Resource; c: Collection; reload:
   useEffect(() => {
     let current = true;
     all(project, "instances").then((items) => { if (current) { setGuests(items); setGuestError(""); } })
-      .catch(() => { if (current) { setGuests(null); setGuestError("Could not read attachments. Refresh to retry."); } });
+      .catch(() => { if (current) setGuestError("Could not read attachments. Refresh to retry."); });
     return () => { current = false; };
-  }, [project, r]);
+  }, [project, r.meta.name, r.meta.revision]);
 
   return (
     <>
       {guestError && <span role="alert" className="text-xs text-destructive">{guestError}</span>}
       {guests && !holder && (
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button size="sm" variant="outline" title="Hang this volume on a guest of the project" />}><Plug className="size-3.5" /> Attach to a guest<ChevronDownIcon /></DropdownMenuTrigger>
+          <DropdownMenuTrigger render={<Button size="sm" variant="outline" title="Hang this volume on a guest of the project" />}><Plug className="size-3.5" /> Attach to a guest<ChevronDown /></DropdownMenuTrigger>
           <DropdownMenuContent align="start">
             {guests.length === 0 && <DropdownMenuItem disabled>No guests in {project} yet.</DropdownMenuItem>}
             {guests.map((g) => (
@@ -439,24 +458,32 @@ const loginUser = (image: string) => {
   return "";
 };
 
+/** One address or command, with a button that copies it. */
+function Line({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center gap-2 text-xs">
+      <span className="w-24 shrink-0" style={{ color: "var(--text-muted)" }}>{label}</span>
+      <code className="font-mono" style={{ color: "var(--text-body)" }}>{value}</code>
+      <Button size="icon-xs" variant="ghost" title="Copy" aria-label={`Copy ${label}`} onClick={() => copyText(value)}><Copy className="size-3" /></Button>
+    </div>
+  );
+}
+
 export function Connect({ r }: { r: Resource }) {
   const project = useProjectOf(r);
   const [publicIps, setPublicIps] = useState<string[]>([]);
   useEffect(() => {
-    all(project, "floatingips").then((f) => setPublicIps(f.filter((x) => x.spec?.instance === nameOf(r)).map((x) => x.spec?.address ?? x.status?.address).filter(Boolean))).catch(() => {});
-  }, [project, r.meta.name, r.meta.revision]);
+    let live = true;
+    all(project, "floatingips")
+      .then((f) => { if (live) setPublicIps(f.filter((x) => x.spec?.instance === nameOf(r)).map((x) => x.spec?.address ?? x.status?.address).filter(Boolean)); })
+      .catch(() => { /* no public address shown is the honest answer to a failed read */ });
+    return () => { live = false; };
+  }, [project, r.meta.name, r.meta.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   const privateIps: string[] = r.status?.addresses ?? [];
   const [chosenUser, setChosenUser] = useState("");
   const user = chosenUser || loginUser(String(r.spec?.image ?? ""));
   const reach = publicIps[0] ?? privateIps[0];
   const line = reach && user ? `ssh ${user}@${reach}` : "";
-  const Line = ({ label, value }: { label: string; value: string }) => (
-    <div className="flex items-center gap-2 text-xs">
-      <span className="w-24 shrink-0" style={{ color: "var(--text-muted)" }}>{label}</span>
-      <code className="font-mono" style={{ color: "var(--text-body)" }}>{value}</code>
-      <Button size="icon-xs" variant="ghost" title="Copy" onClick={() => navigator.clipboard?.writeText(value).then(() => toast("Copied."))}><Copy className="size-3" /></Button>
-    </div>
-  );
   return (
     <div className="grid gap-1.5">
       {publicIps.map((ip) => <Line key={ip} label="Public IP" value={ip} />)}

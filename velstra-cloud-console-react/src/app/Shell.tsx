@@ -13,6 +13,7 @@ import { ALL } from "@/lib/schema";
 import { useStore } from "@/app/store";
 import { routeLinks } from "@/app/router";
 import { Sider } from "@/app/Sider";
+import { ChunkBoundary } from "@/app/ChunkBoundary";
 import { Header } from "@/app/Header";
 // The palette (cmdk and its dialog) is fetched once the page is idle, and
 // mounted the first time it is opened — never on the first screen's path.
@@ -76,9 +77,9 @@ export function Shell({ census, onSweep, children }: {
       <div className="flex min-w-0 flex-1 flex-col">
         <Header projects={known} railOpen={railOpen} onOpenRail={() => setRailOpen(true)}
           onPalette={() => setPaletteOpen(true)} onSweep={onSweep} />
-        <main className="view-main min-h-0 flex-1 overflow-hidden">{children}</main>
+        <main className="view-main min-h-0 flex-1 overflow-hidden"><ChunkBoundary>{children}</ChunkBoundary></main>
       </div>
-      {paletteUsed && <Suspense fallback={null}><Palette open={paletteOpen} onOpenChange={setPaletteOpen} census={census} /></Suspense>}
+      {paletteUsed && <ChunkBoundary quiet><Suspense fallback={null}><Palette open={paletteOpen} onOpenChange={setPaletteOpen} census={census} /></Suspense></ChunkBoundary>}
     </div>
   );
 }

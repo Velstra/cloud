@@ -278,6 +278,24 @@ try {
   await click(b, 'Create');
   await wait(b, '!!document.querySelector("form [role=alert]")');
   assert.equal(await b.evaluate('document.activeElement.getAttribute("placeholder")'), 'subnet-1', 'focus missing name');
+  // A join token minted from the head's More menu outlives the menu: closing
+  // the menu (Escape, a press outside) must not lose a credential shown once.
+  await b.goto(url + '#/c/nodes/node-a'); await wait(b, '!!document.querySelector(\'button[aria-label="More actions"]\')');
+  await b.evaluate(`document.querySelector('button[aria-label="More actions"]').click()`);
+  await wait(b, `[...document.querySelectorAll('[data-more-menu] button')].some(x=>x.innerText.includes('Join token'))`);
+  assert.equal(await b.evaluate(`[...document.querySelectorAll('[data-more-menu] button')].at(-1).innerText.trim()`), 'Delete node', 'Delete is the menu\'s last entry');
+  await b.evaluate(`[...document.querySelectorAll('[data-more-menu] button')].find(x=>x.innerText.includes('Join token')).click()`);
+  await wait(b, `[...document.querySelectorAll('button')].some(x=>x.innerText==='I have copied it')`);
+  await b.key('Escape');
+  await new Promise(r => setTimeout(r, 300));
+  assert.ok(await b.evaluate(`[...document.querySelectorAll('button')].some(x=>x.innerText==='I have copied it')`), 'Escape does not dismiss a minted token');
+  // The menu and the detail that held the button go away entirely.
+  await b.evaluate(`location.hash='#/c/nodes/node-b'`);
+  await wait(b, '!!document.querySelector("h2")?.textContent.includes("node-b")');
+  assert.equal(await b.evaluate(`!!document.querySelector('[data-more-menu]')`), false, 'the menu is gone');
+  assert.ok(await b.evaluate(`[...document.querySelectorAll('button')].some(x=>x.innerText==='I have copied it')`), 'a minted token stays until acknowledged');
+  await click(b, 'I have copied it');
+  await wait(b, `![...document.querySelectorAll('button')].some(x=>x.innerText==='I have copied it')`);
   await b.goto(url + '#/c/volumes/new'); await wait(b, '!!document.querySelector("form")');
   await fill(b, 'form select', 'p1');
   await wait(b, `!document.querySelector('[aria-label="From image"]')?.innerText.includes("Loading")`);
