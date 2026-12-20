@@ -16,10 +16,10 @@ const Toaster = ({ ...props }: ToasterProps) => {
       theme={theme as ToasterProps["theme"]}
       className="toaster group"
       icons={{
-        success: <CircleCheckIcon className="size-4 text-[var(--ok)]" />,
-        info: <InfoIcon className="size-4 text-[var(--accent-text)]" />,
-        warning: <TriangleAlertIcon className="size-4 text-[var(--warn)]" />,
-        error: <OctagonXIcon className="size-4 text-[var(--err)]" />,
+        success: <CircleCheckIcon className="size-4 text-ok" />,
+        info: <InfoIcon className="size-4 text-accent-text" />,
+        warning: <TriangleAlertIcon className="size-4 text-warn" />,
+        error: <OctagonXIcon className="size-4 text-err" />,
         loading: <Loader2Icon className="size-4 animate-spin" />,
       }}
       style={
@@ -34,8 +34,8 @@ const Toaster = ({ ...props }: ToasterProps) => {
       }
       toastOptions={{
         classNames: {
-          toast: "!shadow-[var(--elevation-overlay)] !text-[13px] !gap-2.5 !py-3 !px-4",
-          description: "!text-[var(--text-secondary)] !text-[12.5px] whitespace-pre-line",
+          toast: "!shadow-overlay !text-ui !gap-2.5 !py-3 !px-4",
+          description: "!text-secondary !text-ui whitespace-pre-line",
           title: "!font-medium",
         },
       }}

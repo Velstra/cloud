@@ -48,7 +48,7 @@ function TooltipContent({
         <TooltipPrimitive.Popup
           data-slot="tooltip-content"
           className={cn(
-            "overlay-pop z-50 inline-flex w-fit max-w-xs items-center gap-1.5 rounded-[4px] bg-[var(--text-primary)] px-2 py-1 text-xs font-medium text-[var(--sheet)]",
+            "overlay-pop z-50 inline-flex w-fit max-w-xs items-center gap-1.5 rounded-sm bg-fg px-2 py-1 text-xs font-medium text-sheet",
             className
           )}
           {...props}

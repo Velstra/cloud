@@ -39,7 +39,7 @@ function PopoverContent({
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
-            "overlay-pop z-50 flex w-72 max-h-(--available-height) flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-[6px] border border-transparent bg-[var(--overlay)] p-2.5 text-sm text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-hidden",
+            "overlay-pop z-50 flex w-72 max-h-(--available-height) flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-lg border border-transparent bg-overlay p-2.5 text-sm text-primary shadow-overlay outline-hidden",
             className
           )}
           {...props}
@@ -76,7 +76,7 @@ function PopoverDescription({
   return (
     <PopoverPrimitive.Description
       data-slot="popover-description"
-      className={cn("text-[var(--text-muted)]", className)}
+      className={cn("text-muted", className)}
       {...props}
     />
   )

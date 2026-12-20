@@ -8,6 +8,7 @@
 // Only VNC. The cell's API has no SPICE grant — nothing in the API, the agent
 // or the contract mentions it — so there is nothing here to speak SPICE to.
 
+import { cn } from "@/lib/cn";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
@@ -25,7 +26,7 @@ export function Screen(props: { r: Resource; coll: Collection }) {
   const project = useStore((s) => s.project);
   const can = useCan();
   if (!can("operate", props.coll, projectOf(nameOf(props.r)) ?? project)) {
-    return <p className="text-xs" style={{ color: "var(--text-muted)" }}>Read-only access is available in Console. Screen requires permission to operate this instance.</p>;
+    return <p className="text-xs text-muted">Read-only access is available in Console. Screen requires permission to operate this instance.</p>;
   }
   return <ScreenSession key={nameOf(props.r)} {...props} />;
 }
@@ -136,22 +137,21 @@ function ScreenSession({ r, coll }: { r: Resource; coll: Collection }) {
     setPopup(win);
   };
 
-  const display = <div ref={host} className="h-[420px] overflow-hidden rounded-[4px] border"
-    style={{ borderColor: "var(--border)", background: "#000", display: state === "closed" ? "none" : "block", ...(popup ? { width: "100vw", height: "100vh", border: 0 } : {}) }} />;
+  const display = <div ref={host} className={cn("h-105 overflow-hidden rounded-sm border border-default bg-black", state === "closed" && "hidden", popup && "h-screen w-screen border-0")} />;
 
   return (
     <div className="grid gap-2">
-      <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
         {state === "closed" && <Pressed size="sm" onPress={attach}>Open screen</Pressed>}
         {!popup && state !== "asking" && <Button size="sm" variant="secondary" onClick={popOut}>Open in window</Button>}
         {state === "asking" && <span>Asking for the screen…</span>}
         {state === "open" && <>
-          <span style={{ color: "var(--settled)" }}>● connected{readOnly ? " · Read-only session" : " — click the screen and type"}</span>
+          <span className="text-settled">● connected{readOnly ? " · Read-only session" : " — click the screen and type"}</span>
           {!readOnly && <Button size="sm" variant="secondary" onClick={() => rfb.current?.sendCtrlAltDel()}>Ctrl-Alt-Del</Button>}
           <Button size="sm" variant="secondary" onClick={disconnect}>Close</Button>
         </>}
         {state === "gone" && <><span>Closed.</span><Button size="sm" variant="secondary" onClick={attach}>Open again</Button></>}
-        {why && <span role="alert" style={{ color: "var(--failing)" }}>{why}</span>}
+        {why && <span className="text-failing" role="alert">{why}</span>}
       </div>
       {state === "open" && <ConsoleTransport nodeEncrypted={encrypted} />}
       {popup ? createPortal(display, popup.document.body) : display}

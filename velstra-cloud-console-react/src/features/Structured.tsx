@@ -6,6 +6,7 @@
 // guessing the key names writes fields the API does not have, which serde
 // drops in silence: a listener meant for 443 → 8080 arrives as 443 → 443.
 
+import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Resource } from "@/lib/model";
@@ -13,7 +14,7 @@ import type { Resource } from "@/lib/model";
 type Row = Record<string, any>;
 const Cell = ({ label, children }: { label: string; children: React.ReactNode }) => (
   <label className="grid gap-1">
-    <span className="text-xs" style={{ color: "var(--text-muted)" }}>{label}</span>
+    <span className="text-xs text-muted">{label}</span>
     {children}
   </label>
 );
@@ -72,7 +73,7 @@ export function RuleList({ value, onChange, disabled }: { value: Row[]; onChange
             </>
           );
         }} />
-      <p className="mt-1 text-xs" style={{ color: "var(--text-faint)" }}>
+      <p className="mt-1 text-xs text-muted">
         The datapath programs each rule as written: <code>any</code>, and tcp/udp without a port range, are accepted here and refused when the port is programmed. Give a protocol and a range.
       </p>
     </>
@@ -105,13 +106,12 @@ export function PoolList({ value, onChange, disabled, existing }: { value: Row[]
         const set = (patch: Row) => onChange(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
         const removing = row.delete === true;
         const removed = removing && !!existing && !((existing.status?.poolsPresent ?? []) as string[]).includes(String(row.pool));
-        return <div key={`${row.pool}-${i}`} className="grid items-end gap-2 rounded-md border border-default p-2"
-          style={{ gridTemplateColumns: "minmax(0,1.4fr) minmax(0,0.8fr) minmax(0,0.8fr) auto" }}>
+        return <div key={`${row.pool}-${i}`} className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(0,0.8fr)_auto] items-end gap-2 rounded-md border border-default p-2">
           <Cell label="Pool"><Input disabled={disabled || removing} className="font-mono text-sm" placeholder="velstra-volumes" value={row.pool ?? ""} onChange={(e) => set({ pool: e.target.value })} /></Cell>
           <Cell label="Copies"><Input disabled={disabled || removing} type="number" className="text-sm" value={row.size ?? ""} onChange={(e) => set({ size: num(e.target.value) })} /></Cell>
           <Cell label="Least, to serve"><Input disabled={disabled || removing} type="number" className="text-sm" value={row.minSize ?? ""} onChange={(e) => set({ minSize: num(e.target.value) })} /></Cell>
           <div className="flex items-center gap-2">
-            {removing && <span className="text-xs" style={{ color: removed ? "var(--settled)" : "var(--drifting)" }}>{removed ? "Removed" : "Will delete"}</span>}
+            {removing && <span className={cn("text-xs", removed ? "text-settled" : "text-drifting")}>{removed ? "Removed" : "Will delete"}</span>}
             <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => {
               if (removed) onChange(rows.filter((_, j) => j !== i));
               else if (existingNames.has(String(row.pool))) set({ delete: !removing });

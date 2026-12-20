@@ -6,7 +6,7 @@ import { cn } from "@/lib/cn"
 // field is findable without its placeholder. 16px text below `md` stops iOS
 // from zooming the page on focus.
 const fieldClass =
-  "w-full min-w-0 rounded-[4px] border border-[var(--border-control)] bg-[var(--input-bg)] text-base text-[var(--text-primary)] transition-[border-color,box-shadow] duration-[var(--dur-fast)] outline-none placeholder:text-[var(--text-muted)] focus-visible:border-[var(--accent)] focus-visible:ring-3 focus-visible:ring-[color-mix(in_srgb,var(--accent)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-[var(--err)] aria-invalid:ring-3 aria-invalid:ring-[color-mix(in_srgb,var(--err)_18%,transparent)] md:text-[13px]"
+  "w-full min-w-0 rounded-sm border border-control bg-input text-base text-primary transition-[border-color,box-shadow] duration-fast outline-none placeholder:text-muted focus-visible:border-accent focus-visible:ring-3 focus-visible:ring-accent/22 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-err aria-invalid:ring-3 aria-invalid:ring-err/18 md:text-ui"
 
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
   return (
@@ -15,7 +15,7 @@ function Input({ className, type, ...props }: React.ComponentProps<"input">) {
       data-slot="input"
       className={cn(
         fieldClass,
-        "h-8 px-2.5 py-1 file:inline-flex file:h-6 file:border-0 file:bg-transparent file:text-sm file:font-medium file:text-[var(--text-primary)]",
+        "h-8 px-2.5 py-1 file:inline-flex file:h-6 file:border-0 file:bg-transparent file:text-sm file:font-medium file:text-primary",
         className
       )}
       {...props}

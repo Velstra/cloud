@@ -53,7 +53,7 @@ export function Terminal({ r, coll }: { r: Resource; coll: Collection }) {
       if (!term.current && host.current) {
         const t = new XTerm({
           fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: 12, cursorBlink: true,
-          theme: { background: getComputedStyle(document.documentElement).getPropertyValue("--ink-950").trim() || "#080c11" },
+          theme: { background: getComputedStyle(document.documentElement).getPropertyValue("--terminal").trim() || "#080c11" },
         });
         const fit = new FitAddon(); t.loadAddon(fit); t.open(host.current); fit.fit();
         fitObserver.current = new ResizeObserver(() => fit.fit());
@@ -78,14 +78,14 @@ export function Terminal({ r, coll }: { r: Resource; coll: Collection }) {
 
   return (
     <div className="grid gap-2">
-      <div className="flex items-center gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
+      <div className="flex items-center gap-2 text-xs text-muted">
         {state === "closed" && available && <Pressed size="sm" onPress={attach}>Attach</Pressed>}
         {state === "closed" && !available && <span>Console available when running</span>}
         {state === "asking" && <span>Asking for a session…</span>}
-        {state === "open" && <><span style={{ color: "var(--settled)" }}>● attached</span><Button size="sm" variant="secondary" onClick={() => socket.current?.close()}>Detach</Button></>}
+        {state === "open" && <><span className="text-settled">● attached</span><Button size="sm" variant="secondary" onClick={() => socket.current?.close()}>Detach</Button></>}
         {state === "gone" && <><span>Detached.</span>{available && <Button size="sm" variant="secondary" onClick={attach}>Attach again</Button>}</>}
         {readOnly && state === "open" && <span>Read-only session</span>}
-        {why && <span role="alert" style={{ color: "var(--failing)" }}>{why}</span>}
+        {why && <span className="text-failing" role="alert">{why}</span>}
         {state === "open" && <ConsoleTransport nodeEncrypted={encrypted} />}
         {Number(r.status?.consoleBytes ?? 0) > 0 && <span className="ml-auto">{Number(r.status?.consoleBytes).toLocaleString()} bytes written</span>}
       </div>
@@ -97,8 +97,7 @@ export function Terminal({ r, coll }: { r: Resource; coll: Collection }) {
       ) : state === "closed" && available ? (
         <p className="text-xs text-muted">No captured output yet. Attach for the live serial console; enable Console while editing the VM to retain a tail.</p>
       ) : null}
-      <div ref={host} className="h-[280px] overflow-hidden rounded-[4px] border"
-        style={{ borderColor: "var(--border)", background: "var(--ink-950, #080c11)", display: state === "closed" && !term.current ? "none" : "block" }} />
+      <div ref={host} hidden={state === "closed" && !term.current} className="h-70 overflow-hidden rounded-sm border border-default bg-terminal" />
     </div>
   );
 }

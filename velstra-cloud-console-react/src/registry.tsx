@@ -165,7 +165,7 @@ export function collectionActions(coll: string, cellAdmin = true): Action[] {
 
 // ---- the bespoke surfaces, declared honestly ----------------------------
 
-const loading = (what: string) => <p className="text-xs" style={{ color: "var(--text-faint)" }}>Loading {what}…</p>;
+const loading = (what: string) => <p className="text-xs text-muted">Loading {what}…</p>;
 
 register("instances", {
   quick: (r, c, reload) => <Suspense fallback={null}><InstanceQuick r={r} c={c} reload={reload} /></Suspense>,
@@ -177,7 +177,7 @@ register("instances", {
     },
   ],
   fieldEditors: {
-    userData: (p) => <details className="rounded-[4px] border border-[var(--border-control)] bg-[var(--input-bg)]"><summary className="min-h-8 px-2.5 text-[13px] text-[var(--text-primary)]">Customize first boot<span className="text-[var(--text-muted)]">{p.value ? " · configured" : " (optional)"}</span></summary><div className="border-t border-[var(--border-subtle)] p-3"><Suspense fallback={loading("the editor")}><CloudInit {...p} /></Suspense></div></details>,
+    userData: (p) => <details className="rounded-sm border border-control bg-input"><summary className="min-h-8 px-2.5 text-ui text-primary">Customize first boot<span className="text-muted">{p.value ? " · configured" : " (optional)"}</span></summary><div className="border-t border-subtle p-3"><Suspense fallback={loading("the editor")}><CloudInit {...p} /></Suspense></div></details>,
   },
 });
 
@@ -255,8 +255,8 @@ register("migrations", {
   panels: [{
     id: "transfer", title: "Transfer", sub: "what was copied",
     render: (r) => (
-      <pre className="overflow-x-auto rounded-[4px] p-3 font-mono text-xs"
-        style={{ background: "var(--surface-sunken)" }}>
+      <pre className="overflow-x-auto rounded-sm p-3 font-mono text-xs bg-sheet-subtle"
+       >
         {JSON.stringify(r.status?.transfer ?? r.status ?? {}, null, 1)}
       </pre>
     ),
@@ -266,7 +266,7 @@ register("migrations", {
 register("networks", {
   panels: [{
     id: "map", title: "Map", sub: "this network among the others",
-    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline" style={{ color: "var(--accent-text)" }}>Open the map →</a>,
+    render: () => <a href="#/map" className="text-xs underline-offset-2 hover:underline text-accent-text">Open the map →</a>,
   }],
 });
 

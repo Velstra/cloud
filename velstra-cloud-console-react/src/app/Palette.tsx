@@ -47,7 +47,7 @@ export function Palette({ open, onOpenChange, census }: { open: boolean; onOpenC
   const run = (fn: () => void) => { fn(); onOpenChange(false); setQ(""); };
   const current = route.view === "board" ? collection(route.coll) : undefined;
   const Count = ({ children }: { children: React.ReactNode }) =>
-    <span className="ml-auto text-xs tabular-nums text-[var(--text-muted)]">{children}</span>;
+    <span className="ml-auto text-xs tabular-nums text-muted">{children}</span>;
 
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Jump" description="Collections, objects and actions, by name">
@@ -60,7 +60,7 @@ export function Palette({ open, onOpenChange, census }: { open: boolean; onOpenC
               const Icon = iconOf(coll.id);
               return (
                 <CommandItem key={nameOf(r)} value={`${coll.id}/${idOf(r)}`} onSelect={() => run(() => go({ view: "board", coll: coll.id, id: routeId(coll, r, project) }))}>
-                  <Icon /><span className="truncate font-mono text-[12.5px]">{coll.id}/{idOf(r)}</span><span className="ml-auto"><State of={r} coll={coll} /></span>
+                  <Icon /><span className="truncate font-mono text-ui">{coll.id}/{idOf(r)}</span><span className="ml-auto"><State of={r} coll={coll} /></span>
                 </CommandItem>
               );
             })}
@@ -70,7 +70,7 @@ export function Palette({ open, onOpenChange, census }: { open: boolean; onOpenC
           <CommandGroup heading="Recent">
             {recents.map((ref) => {
               const [c, id] = ref.split("/");
-              return <CommandItem key={ref} value={"recent " + ref} onSelect={() => run(() => go({ view: "board", coll: c, id }))}><Clock /><span className="truncate font-mono text-[12.5px]">{ref}</span></CommandItem>;
+              return <CommandItem key={ref} value={"recent " + ref} onSelect={() => run(() => go({ view: "board", coll: c, id }))}><Clock /><span className="truncate font-mono text-ui">{ref}</span></CommandItem>;
             })}
           </CommandGroup>
         )}

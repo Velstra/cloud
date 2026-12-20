@@ -32,7 +32,7 @@ function DialogOverlay({
   return (
     <DialogPrimitive.Backdrop
       data-slot="dialog-overlay"
-      className={cn("overlay-scrim fixed inset-0 isolate z-50 bg-[var(--scrim)]", className)}
+      className={cn("overlay-scrim fixed inset-0 isolate z-50 bg-scrim", className)}
       {...props}
     />
   )
@@ -52,7 +52,7 @@ function DialogContent({
       <DialogPrimitive.Popup
         data-slot="dialog-content"
         className={cn(
-          "overlay-dialog fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto overscroll-contain rounded-[8px] border border-transparent bg-[var(--overlay)] p-5 text-sm text-[var(--text-primary)] shadow-[var(--elevation-overlay)] outline-none sm:max-w-md",
+          "overlay-dialog fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto overscroll-contain rounded-xl border border-transparent bg-overlay p-5 text-sm text-primary shadow-overlay outline-none sm:max-w-md",
           className
         )}
         {...props}
@@ -100,7 +100,7 @@ function DialogFooter({
     <div
       data-slot="dialog-footer"
       className={cn(
-        "-mx-5 -mb-5 mt-1 flex flex-col-reverse gap-2 border-t border-[var(--border-subtle)] bg-[var(--sheet-subtle)] px-5 py-3 sm:flex-row sm:justify-end",
+        "-mx-5 -mb-5 mt-1 flex flex-col-reverse gap-2 border-t border-subtle bg-sheet-subtle px-5 py-3 sm:flex-row sm:justify-end",
         className
       )}
       {...props}
@@ -120,7 +120,7 @@ function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "text-[15px] leading-snug font-semibold text-[var(--text-primary)]",
+        "text-title leading-snug font-semibold text-primary",
         className
       )}
       {...props}
@@ -136,7 +136,7 @@ function DialogDescription({
     <DialogPrimitive.Description
       data-slot="dialog-description"
       className={cn(
-        "text-[13px] text-[var(--text-secondary)] *:[a]:underline *:[a]:underline-offset-2",
+        "text-ui text-secondary *:[a]:underline *:[a]:underline-offset-2",
         className
       )}
       {...props}

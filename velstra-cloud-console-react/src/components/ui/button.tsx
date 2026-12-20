@@ -8,30 +8,30 @@ import { cn } from "@/lib/cn"
 // shouts louder than the primary one. Hover rules compile under
 // `@media (hover: hover)` (Tailwind 4), so a tap never latches a hover state.
 const buttonVariants = cva(
-  "press group/button inline-flex shrink-0 items-center justify-center gap-1.5 rounded-[4px] border font-medium whitespace-nowrap select-none outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)] disabled:pointer-events-none disabled:opacity-45 aria-invalid:border-[var(--err)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "press group/button inline-flex shrink-0 items-center justify-center gap-1.5 rounded-sm border font-medium whitespace-nowrap select-none outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring disabled:pointer-events-none disabled:opacity-45 aria-invalid:border-err [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
         default:
-          "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)] hover:border-[var(--accent-hover)] hover:bg-[var(--accent-hover)]",
+          "border-accent bg-accent text-on-accent hover:border-accent-hover hover:bg-accent-hover",
         outline:
-          "border-[var(--border)] bg-[var(--sheet)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--sheet-hover)] aria-expanded:bg-[var(--sheet-hover)]",
+          "border-default bg-sheet text-primary hover:border-strong hover:bg-sheet-hover aria-expanded:bg-sheet-hover",
         secondary:
-          "border-[var(--border)] bg-[var(--sheet)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--sheet-hover)] aria-expanded:bg-[var(--sheet-hover)]",
+          "border-default bg-sheet text-primary hover:border-strong hover:bg-sheet-hover aria-expanded:bg-sheet-hover",
         ghost:
-          "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--sheet-hover)] hover:text-[var(--text-primary)] aria-expanded:bg-[var(--sheet-hover)] aria-expanded:text-[var(--text-primary)]",
+          "border-transparent bg-transparent text-secondary hover:bg-sheet-hover hover:text-primary aria-expanded:bg-sheet-hover aria-expanded:text-primary",
         destructive:
-          "border-[var(--border)] bg-[var(--sheet)] text-[var(--err)] hover:border-[color-mix(in_srgb,var(--err)_40%,transparent)] hover:bg-[var(--err-soft)] focus-visible:outline-[var(--err)]",
+          "border-default bg-sheet text-err hover:border-err/40 hover:bg-err-soft focus-visible:outline-err",
         // The confirming press of a destructive question: the one place red
         // fills, so it is never mistaken for an everyday action.
         danger:
-          "border-[var(--danger-fill)] bg-[var(--danger-fill)] text-white hover:border-[var(--danger-hover)] hover:bg-[var(--danger-hover)] focus-visible:outline-[var(--err)]",
-        link: "border-transparent bg-transparent px-0 text-[var(--accent-text)] underline-offset-2 hover:underline",
+          "border-danger-fill bg-danger-fill text-white hover:border-danger-hover hover:bg-danger-hover focus-visible:outline-err",
+        link: "border-transparent bg-transparent px-0 text-accent-text underline-offset-2 hover:underline",
       },
       size: {
-        default: "h-8 px-3 text-[13px] has-data-[icon=inline-start]:pl-2.5",
+        default: "h-8 px-3 text-ui has-data-[icon=inline-start]:pl-2.5",
         xs: "h-6 gap-1 px-2 text-xs [&_svg:not([class*='size-'])]:size-3",
-        sm: "h-7 gap-1 px-2.5 text-[12.5px] [&_svg:not([class*='size-'])]:size-3.5",
+        sm: "h-7 gap-1 px-2.5 text-ui [&_svg:not([class*='size-'])]:size-3.5",
         lg: "h-9 px-4 text-sm",
         icon: "size-8",
         "icon-xs": "size-6 [&_svg:not([class*='size-'])]:size-3",

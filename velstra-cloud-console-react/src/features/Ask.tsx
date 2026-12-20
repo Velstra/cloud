@@ -69,7 +69,7 @@ export function AskProvider({ children }: { children: ReactNode }) {
             {typeof q?.body === "string" && <DialogDescription>{q.body}</DialogDescription>}
           </DialogHeader>
           {q?.body && typeof q.body !== "string" && (
-            <div className="text-[13px] text-[var(--text-secondary)]">{q.body}</div>
+            <div className="text-ui text-secondary">{q.body}</div>
           )}
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => settle(false)}>Cancel</Button>
@@ -94,11 +94,11 @@ export function Named({ ids }: { ids: string[] }) {
   const shown = ids.slice(0, 5);
   return (
     <div className="mt-1">
-      <ul className="grid gap-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--sheet-subtle)] px-3 py-2 font-mono text-[12.5px] text-[var(--text-primary)]">
+      <ul className="grid gap-1 rounded-sm border border-subtle bg-sheet-subtle px-3 py-2 font-mono text-ui text-primary">
         {shown.map((id) => <li key={id}>{id}</li>)}
       </ul>
       {ids.length > shown.length && (
-        <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+        <p className="mt-1.5 text-xs text-muted">
           and {ids.length - shown.length} more
         </p>
       )}

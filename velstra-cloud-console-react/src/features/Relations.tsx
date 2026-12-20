@@ -29,7 +29,7 @@ export function Relations({ r }: { r: Resource; coll: Collection }) {
     : `Nothing that could be read points here. ${why}`;
   if (!deps.length && !users.length) {
     return (
-      <p className="text-xs" style={{ color: "var(--text-faint)" }} title={complete ? undefined : why}>
+      <p className="text-xs text-muted" title={complete ? undefined : why}>
         {complete
           ? "Stands alone: nothing here refers to it, and it refers to nothing."
           : `Nothing that could be read refers to it, and it refers to nothing that could be read. ${why}`}
@@ -43,7 +43,7 @@ export function Relations({ r }: { r: Resource; coll: Collection }) {
         <Strip title="Used by" edges={users} pick={(e) => e.from} g={g} empty={nothingPointsHere} />
       </div>
       {!complete && (
-        <p className="text-xs" style={{ color: "var(--drifting)" }} title={why}>
+        <p className="text-xs text-drifting" title={why}>
           This neighbourhood is drawn from an incomplete sweep. {why}
         </p>
       )}
@@ -56,18 +56,18 @@ function Strip({ title, edges, pick, g, empty }: {
 }) {
   return (
     <div>
-      <div className="mb-1.5 font-semibold" style={{ color: "var(--text-strong)" }}>{title}</div>
-      {!edges.length ? <span style={{ color: "var(--text-faint)" }}>{empty}</span> : (
+      <div className="mb-1.5 font-semibold text-primary">{title}</div>
+      {!edges.length ? <span className="text-muted">{empty}</span> : (
         <ul className="flex flex-wrap gap-1.5">
           {edges.map((e, i) => {
             const n = g.nodes.get(pick(e))!;
             return (
               <li key={i}>
                 <a href={`#/c/${n.coll.id}/${encodeURIComponent(idOf(n.r))}`} title={e.label}
-                  className="inline-flex items-center gap-1.5 rounded-[3px] border px-2 py-0.5 hover:bg-[var(--surface-hover)]"
-                  style={{ borderColor: "var(--border)", background: "var(--surface-sunken)" }}>
-                  <span style={{ color: "var(--text-faint)" }}>{n.coll.singular}</span>
-                  <span className="font-mono" style={{ color: "var(--text-body)" }}>{idOf(n.r)}</span>
+                  className="inline-flex items-center gap-1.5 rounded-xs border px-2 py-0.5 hover:bg-sheet-hover border-default bg-sheet-subtle"
+                 >
+                  <span className="text-muted">{n.coll.singular}</span>
+                  <span className="font-mono text-primary">{idOf(n.r)}</span>
                   <State of={n.r} coll={n.coll} />
                 </a>
               </li>
