@@ -456,6 +456,8 @@ pub struct PoolConfig {
     pub placement: Placement,
     pub resync: Duration,
     pub agent_version: String,
+    /// What a backup is when neither it nor the pool that made it can say.
+    pub unrecorded_backups: Option<ImageFormat>,
 }
 
 impl PoolConfig {
@@ -465,6 +467,7 @@ impl PoolConfig {
             placement: Placement::new(region, cell),
             resync: Duration::from_secs(30),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            unrecorded_backups: None,
         }
     }
 }
@@ -1844,12 +1847,15 @@ impl PoolAgent {
             return Ok(self.storage.backup_format());
         }
         let theirs = self.cell.pool(pool).await?.map(|pool| pool.status.backend);
-        format_written_by(theirs.as_deref().unwrap_or_default()).ok_or_else(|| {
-            HostError::failed(format!(
-                "{name} does not say what format it is in, and neither does the pool that made it \
-                 ({pool:?}); restore it into that pool"
-            ))
-        })
+        format_written_by(theirs.as_deref().unwrap_or_default())
+            .or(self.config.unrecorded_backups)
+            .ok_or_else(|| {
+                HostError::failed(format!(
+                    "{name} does not say what format it is in, and neither does the pool that \
+                     made it ({pool:?}); restore it into that pool, or start this pool agent with \
+                     --unrecorded-backups"
+                ))
+            })
     }
 
     async fn perform(&self, action: &VolumeAction, copies: &Copies) -> Result<()> {
@@ -2494,10 +2500,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("source.img");
-        std::fs::write(&source, b"abc").unwrap();
         let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let stored = digest.replace(':', "-");
+        let source = root.join(&stored);
+        std::fs::write(&source, b"abc").unwrap();
         let cache = root.join("cache");
         let url = format!("file://{}", source.display());
         let from = ImageSource {
@@ -3950,6 +3956,33 @@ mod tests {
             "{why}"
         );
         assert!(agent.format_of(&name("b3"), &copies).await.is_err());
+
+        // Another pool that is still there says it, and an operator says it for
+        // one that is not. Neither has a word in what is known.
+        cell.register_pool("other").await;
+        let mut other = cell.reload_pool("other").await;
+        other.status.backend = "ceph".into();
+        cell.pools
+            .update(&other, &Writer::agent("other"))
+            .await
+            .unwrap();
+        cell.backup("b4", "other", "archive").await;
+        let told = PoolAgent {
+            config: PoolConfig {
+                unrecorded_backups: Some(ImageFormat::Qcow2),
+                ..agent.config.clone()
+            },
+            ..agent.clone()
+        };
+        let copies = told.copies(&mut Pass::default()).await;
+        for (agent, id, format) in [
+            (&agent, "b4", ImageFormat::Raw),
+            (&told, "b4", ImageFormat::Raw),
+            (&told, "b2", ImageFormat::Qcow2),
+        ] {
+            let said = agent.format_of(&name(id), &copies).await.unwrap();
+            assert_eq!(said, format, "{id}");
+        }
 
         let mut recorded = copies;
         for backup in &mut recorded.backups {

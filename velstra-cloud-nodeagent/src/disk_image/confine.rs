@@ -151,6 +151,17 @@ impl Drop for StopWhenDropped {
 pub(super) async fn run(
     program: &Path,
     args: &[OsString],
+    disks: (&Path, &Path, &Path),
+    limits: &Limits,
+) -> Result<()> {
+    run_for(agent_unit().as_deref(), program, args, disks, limits).await
+}
+
+/// The same for the agent that runs in the unit `agent`.
+async fn run_for(
+    agent: Option<&str>,
+    program: &Path,
+    args: &[OsString],
     (source, target, place): (&Path, &Path, &Path),
     limits: &Limits,
 ) -> Result<()> {
@@ -159,13 +170,7 @@ pub(super) async fn run(
         let mut command = Command::new("systemd-run");
         command
             .arg(format!("--unit={}", unit_for(place)))
-            .args(confined(
-                source,
-                target,
-                limits,
-                agent_unit().as_deref(),
-                is_block_device,
-            ))
+            .args(confined(source, target, limits, agent, is_block_device))
             .arg("--")
             .arg(program)
             .args(args.iter().map(as_written));
@@ -518,6 +523,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         false
+    }
+
+    #[tokio::test]
+    async fn a_unit_ends_with_its_agent() {
+        if !can_confine() {
+            eprintln!("skipped: needs root and systemd");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("to");
+        std::fs::write(&to, b"").unwrap();
+        let agent = format!("velstra-test-agent-{}.service", std::process::id());
+        let manage = async |args: &[&str]| {
+            let done = Command::new(args[0]).args(&args[1..]).status().await;
+            assert!(done.unwrap().success(), "{args:?}");
+        };
+        let unit = format!("--unit={agent}");
+        for end in ["restart", "kill", "stop"] {
+            manage(&[
+                "systemd-run",
+                "--quiet",
+                "--collect",
+                &unit,
+                "sleep",
+                "1000",
+            ])
+            .await;
+            let call = tokio::spawn({
+                let (agent, to) = (agent.clone(), to.clone());
+                async move {
+                    let sleep: [OsString; 2] = ["-c".into(), "sleep 1000".into()];
+                    let limits = Limits::for_disk(1 << 20, ImageFormat::Raw);
+                    let disks = (Path::new("/dev/null"), &*to, &*to);
+                    run_for(Some(&agent), Path::new("/bin/sh"), &sleep, disks, &limits).await
+                }
+            });
+            assert!(is_running(&to, true).await, "it did not start");
+            manage(&["systemctl", end, &agent]).await;
+            assert!(is_running(&to, false).await, "it outlived a {end}");
+            call.await.unwrap().unwrap_err();
+            assert!(is_running(&to, false).await, "it came back after a {end}");
+            let _ = Command::new("systemctl")
+                .args(["stop", &agent])
+                .status()
+                .await;
+        }
     }
 
     /// Only where there is a system manager to ask, which is every node and no

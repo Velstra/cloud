@@ -489,10 +489,16 @@ pub struct ImageSource<'a> {
     pub local_roots: &'a [PathBuf],
 }
 
-/// The file at `path`, when it really is below one of the roots, with links and
-/// `..` followed first.
-fn below_a_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+/// The file at `path`, when it really is below one of the roots and called
+/// `name`, with links and `..` followed first.
+///
+/// A capture is named after its digest. A target has other files, and those are
+/// not images.
+fn below_a_root(path: &Path, name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     let file = std::fs::canonicalize(path).ok()?;
+    if file.file_name()? != name {
+        return None;
+    }
     let is_below = |root: &PathBuf| {
         root.is_absolute()
             && std::fs::canonicalize(root)
@@ -506,17 +512,17 @@ fn below_a_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 /// One answer for whatever is wrong with the path.
 async fn copy_local(
     source: ImageSource<'_>,
-    image: &str,
+    (image, name): (&str, &str),
     path: &Path,
     partial: &Path,
 ) -> Result<()> {
-    let roots = source.local_roots.to_vec();
-    let file = on_file(path, move |path| Ok(below_a_root(path, &roots)))
+    let (roots, name) = (source.local_roots.to_vec(), name.to_string());
+    let file = on_file(path, move |path| Ok(below_a_root(path, &name, &roots)))
         .await?
         .ok_or_else(|| {
             HostError::failed(format!(
-                "{image} names {}, and a file:// image is only read from a file below one of \
-                 the cell's backup targets",
+                "{image} names {}, and a file:// image is only read from a capture: a file below \
+                 one of the cell's backup targets that is named after its digest",
                 path.display()
             ))
         })?;
@@ -597,7 +603,7 @@ pub async fn fetch_image(
             // on a filesystem this node can see. Copied rather than linked —
             // publish renames, and renaming a hard link would move the
             // operator's own file out from under them.
-            copy_local(source, image, Path::new(path), &partial).await?;
+            copy_local(source, (image, &name), Path::new(path), &partial).await?;
         }
         Some(("http", _)) => fetch_http(url, &partial).await?,
         Some(("https", _)) => {
@@ -617,7 +623,14 @@ pub async fn fetch_image(
         }
     }
     std::fs::rename(&partial, &incoming)?;
-    publish_image(layout, image, digest).await
+    let published = publish_image(layout, image, digest).await;
+    if url.starts_with("file://") && published.is_err() {
+        // The answer is about the record. What the file hashes to is in the log.
+        return Err(HostError::failed(format!(
+            "the file {image} names is not the one its digest was taken of"
+        )));
+    }
+    published
 }
 
 /// Stream an `http://` URL into `dest`.
@@ -1537,15 +1550,16 @@ mod tests {
         let (target, other) = (dir.path().join("target"), dir.path().join("other"));
         std::fs::create_dir_all(target.join("inner")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(target.join("image"), b"x").unwrap();
-        std::fs::write(other.join("file"), b"x").unwrap();
-        std::os::unix::fs::symlink(other.join("file"), target.join("link")).unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join("mounted")).unwrap();
+        std::fs::write(other.join("made"), b"x").unwrap();
         // The right one for every file here, so nothing else is what refuses.
-        let digest = format!(
-            "sha256:{}",
-            sha256_file(&target.join("image")).await.unwrap()
-        );
+        let digest = format!("sha256:{}", sha256_file(&other.join("made")).await.unwrap());
+        let image = digest.replace(':', "-");
+        std::fs::rename(other.join("made"), other.join(&image)).unwrap();
+        std::fs::write(target.join(&image), b"x").unwrap();
+        std::fs::write(target.join("a-backup"), b"x").unwrap();
+        std::fs::create_dir(target.join("links")).unwrap();
+        std::os::unix::fs::symlink(other.join(&image), target.join("links").join(&image)).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("mounted")).unwrap();
 
         let fetch = async |path: std::path::PathBuf, roots: &[std::path::PathBuf]| {
             let node = tempfile::tempdir().unwrap();
@@ -1565,16 +1579,17 @@ mod tests {
         };
         let roots = [dir.path().join("mounted")];
         for allowed in [
-            target.join("image"),
-            target.join("inner/../image"),
-            dir.path().join("mounted/image"),
+            target.join(&image),
+            target.join("inner/..").join(&image),
+            dir.path().join("mounted").join(&image),
         ] {
             fetch(allowed, &roots).await.unwrap();
         }
         for refused in [
-            other.join("file"),
-            target.join("../other/file"),
-            target.join("link"),
+            other.join(&image),
+            target.join("../other").join(&image),
+            target.join("links").join(&image),
+            target.join("a-backup"),
             target.join("inner"),
             target.join("missing"),
         ] {
@@ -1583,9 +1598,14 @@ mod tests {
         }
         // No targets, and targets that would be the whole machine.
         for roots in [vec![], vec!["/".into()], vec!["".into()], vec![".".into()]] {
-            let why = fetch(target.join("image"), &roots).await.unwrap_err();
+            let why = fetch(target.join(&image), &roots).await.unwrap_err();
             assert!(why.contains("backup targets"), "{roots:?}: {why}");
         }
+        // A file with other bytes is refused, by what the record says.
+        std::fs::write(target.join(&image), b"y").unwrap();
+        let why = fetch(target.join(&image), &roots).await.unwrap_err();
+        let really = sha256_file(&target.join(&image)).await.unwrap();
+        assert!(!why.contains(&really) && why.contains("digest"), "{why}");
     }
 
     /// The address peers are told is the one that is bound, in a spelling both

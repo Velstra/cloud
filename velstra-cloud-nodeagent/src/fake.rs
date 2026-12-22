@@ -119,6 +119,7 @@ struct Machine {
     /// Where each pulled image was told to come from, so a test can assert the
     /// node was handed the *right* source and not merely that it pulled.
     pulled_from: BTreeMap<String, String>,
+    pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
     /// What each open volume was throttled to, as the VMM was told.
     throttled: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
@@ -431,6 +432,16 @@ impl FakeVmm {
         self.machine.lock().unwrap().pulled_from.get(image).cloned()
     }
 
+    /// The directories a `file://` source of `image` was allowed to be in.
+    pub fn local_roots_for(&self, image: &str) -> Vec<std::path::PathBuf> {
+        let machine = self.machine.lock().unwrap();
+        machine
+            .pulled_with_roots
+            .get(image)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     // ---- migration, from a test's side -----------------------------------
 
     /// Whether something is listening here for that guest right now.
@@ -617,6 +628,8 @@ impl Vmm for FakeVmm {
         let mut m = self.machine.lock().unwrap();
         m.pulled_from
             .insert(image.to_string(), source.url.to_string());
+        m.pulled_with_roots
+            .insert(image.to_string(), source.local_roots.to_vec());
         check(&mut m, Fault::Pull, image)?;
         // Filed the way a real backend files it — under the digest — so a test
         // cell answers the same question the same way as a machine does.

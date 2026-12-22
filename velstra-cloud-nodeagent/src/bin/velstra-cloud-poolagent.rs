@@ -11,13 +11,19 @@
 //! Tying storage to whichever hypervisor happened to be asked is how a volume
 //! becomes unreachable the moment that node is drained.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::{Parser, ValueEnum};
 use velstra_cloud_nodeagent::{
     api_cell::ApiCell,
+    cell::{PoolReader, StorePool},
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
+    disk_image::{Recorded, check_cached},
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
@@ -146,8 +152,11 @@ struct Args {
     #[arg(long)]
     digest: Option<String>,
 
-    /// Read the images in this directory, name the ones that are not
-    /// self-contained, and exit. Changes nothing.
+    /// Hold the images in this directory against the cell's records, say what
+    /// was found, and exit. Changes nothing.
+    ///
+    /// The records come from `--api` or `--store`, as for the agent itself.
+    /// Without one of them the formats are named and nothing is compared.
     #[arg(long, value_name = "DIR")]
     check_images: Option<PathBuf>,
 
@@ -155,6 +164,11 @@ struct Args {
     /// to be something else is refused.
     #[arg(long, value_enum, default_value_t = Format::Raw)]
     format: Format,
+
+    /// The format of a backup that does not say, when the pool that made it is
+    /// gone and cannot say either. Without it such a backup is not restored.
+    #[arg(long, value_enum)]
+    unrecorded_backups: Option<Format>,
 
     /// What the fake backend claims to hold. Ignored by every real one, which
     /// measures the filesystem instead.
@@ -213,22 +227,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     if let Some(dir) = &args.check_images {
-        let refused = velstra_cloud_nodeagent::disk_image::refused_images(dir)?;
-        for (_, why) in &refused {
-            println!("{why}");
-        }
-        return match refused.len() {
-            0 => {
-                println!("every image in {} is self-contained", dir.display());
-                Ok(())
-            }
-            n => Err(format!("{n} images in {} would be refused", dir.display()).into()),
-        };
+        return check_images(&args, dir).await;
     }
 
     // Publishing an image is a one-shot act, not a loop, so it happens here and
     // exits rather than being a mode the agent runs in.
     if let (Some(image), Some(file)) = (&args.import_image, &args.import_from) {
+        std::fs::File::open(file)
+            .map_err(|e| format!("--from {} cannot be read: {e}", file.display()))?;
         let ceph = CephPool::new(ceph_config(&args));
         // The name is a fallback, not the source: it is one only for an image
         // an image-source published.
@@ -305,24 +311,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = PoolConfig::new(&args.pool, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
+    config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
     let agent = match &args.api {
         Some(url) => {
-            // Named in the error, because the default is a path nobody typed:
-            // "reading /etc/velstra/pool-token: No such file" is an instruction,
-            // where "--api needs --api-token-file" — what this said while the
-            // flag was optional — sends somebody to look for a flag that the
-            // seed was supposed to make unnecessary.
-            let token = std::fs::read_to_string(&args.api_token_file)
-                .map_err(|e| {
-                    format!(
-                        "reading this pool's token from {}: {e} — the API refuses an \
-                         unauthenticated reader, and finding that out as an empty pool is \
-                         the worst way to learn it",
-                        args.api_token_file.display()
-                    )
-                })?
-                .trim()
-                .to_string();
+            let token = api_token(&args)?;
             let cell = Arc::new(ApiCell::for_pool(url, &token, &args.pool)?);
             // No store at all. A pool on any machine but the control plane's has
             // no etcd to open, and opening one anyway is what this agent used to
@@ -364,6 +356,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// This pool's token for `--api`.
+fn api_token(args: &Args) -> Result<String, String> {
+    // Named in the error, because the default is a path nobody typed: "reading
+    // /etc/velstra/pool-token: No such file" is an instruction, where "--api
+    // needs --api-token-file" — what this said while the flag was optional —
+    // sends somebody to look for a flag that the seed was supposed to make
+    // unnecessary.
+    let token = std::fs::read_to_string(&args.api_token_file).map_err(|e| {
+        format!(
+            "reading this pool's token from {}: {e} — the API refuses an unauthenticated \
+             reader, and finding that out as an empty pool is the worst way to learn it",
+            args.api_token_file.display()
+        )
+    })?;
+    Ok(token.trim().to_string())
+}
+
+/// The images the cell has a record of, if this was told how to ask.
+async fn recorded_images(args: &Args) -> Result<Vec<Recorded>, Box<dyn std::error::Error>> {
+    let images = match &args.api {
+        Some(url) => {
+            PoolReader::images(&ApiCell::for_pool(url, &api_token(args)?, &args.pool)?).await?
+        }
+        None if args.store != "memory" => {
+            let store = open_store(&args.store).await?;
+            StorePool::new(store, &args.cell).images().await?
+        }
+        None => Default::default(),
+    };
+    if !images.is_whole() {
+        println!(
+            "{} cannot be read, so nothing is compared with it",
+            velstra_cloud_model::unread::names(&images.unreadable)
+        );
+    }
+    Ok(images
+        .into_iter()
+        .filter_map(|image| {
+            Some(Recorded {
+                stored: velstra_cloud_model::images::stored_name(&image.spec.digest)?,
+                name: image.meta.name.to_string(),
+                format: image.spec.format,
+            })
+        })
+        .collect())
+}
+
+async fn check_images(args: &Args, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let records = recorded_images(args).await?;
+    if records.is_empty() {
+        println!("no image records to compare with: give --api or --store as for the agent");
+    }
+    let found = check_cached(dir, &records)?;
+    for image in &found {
+        println!("{}", image.said);
+    }
+    println!(
+        "Only this directory was read. Images already imported into Ceph are imported once more \
+         when they are next used, and other machines have caches of their own."
+    );
+    match found.iter().filter(|image| !image.is_usable).count() {
+        0 => Ok(()),
+        n => Err(format!("{n} of the images in {} would be refused", dir.display()).into()),
+    }
+}
+
 async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {
     if spec == "memory" {
         tracing::warn!(
@@ -378,10 +436,6 @@ async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::S
     Ok(Arc::new(store))
 }
 
-/// The cluster this agent was pointed at.
-///
-/// One place, because the import path and the agent path both need it and two
-/// copies would be two chances to point them at different pools.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Format {
     Raw,
@@ -397,6 +451,10 @@ impl From<Format> for velstra_cloud_model::resources::ImageFormat {
     }
 }
 
+/// The cluster this agent was pointed at.
+///
+/// One place, because the import path and the agent path both need it and two
+/// copies would be two chances to point them at different pools.
 fn ceph_config(args: &Args) -> CephConfig {
     let mut config = CephConfig::new(&args.ceph_pool, &args.ceph_image_pool);
     config.user = args.ceph_user.clone();

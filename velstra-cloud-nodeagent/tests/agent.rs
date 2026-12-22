@@ -912,6 +912,43 @@ async fn a_node_is_told_where_to_fetch_an_image_from() {
         Some("file:///var/lib/velstra/images/abc.raw"),
         "the node was not handed the registered image's source"
     );
+    assert!(
+        vmm.local_roots_for(IMAGE).is_empty(),
+        "there is no target, so there is nowhere a file may come from"
+    );
+}
+
+/// And with it the only directories a file:// source may be in: the cell's
+/// backup targets, which is where captures are written.
+#[tokio::test]
+async fn a_node_is_told_where_a_local_image_may_be() {
+    use velstra_cloud_model::{
+        access::Writer,
+        backup::{BackupTargetSpec, BackupTargetStatus, TargetKind},
+    };
+    use velstra_cloud_store::TypedStore;
+
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    let target = velstra_cloud_model::resources::BackupTarget::new(
+        meta("backup-targets/shared"),
+        BackupTargetSpec {
+            kind: TargetKind::Directory,
+            path: "/srv/archive".into(),
+            accepting: true,
+            agent: String::new(),
+            verify_every_hours: 0,
+        },
+        BackupTargetStatus::default(),
+    );
+    TypedStore::<BackupTargetSpec, BackupTargetStatus>::new(store, CELL, "backup-targets")
+        .create(&target, &Writer::controller("test"))
+        .await
+        .unwrap();
+    agent.resync().await;
+    assert_eq!(
+        vmm.local_roots_for(IMAGE),
+        [std::path::PathBuf::from("/srv/archive")]
+    );
 }
 
 /// An instance naming an image nothing registered says so on its own object,

@@ -94,23 +94,79 @@ fn judge(image: Disk<'_>) -> Result<()> {
         .map_err(|why| refused(image, &why))
 }
 
-/// The qcow2 images in a directory that a conversion would refuse, and why.
+/// An image as the cell knows it: the file a machine keeps it in, its name, and
+/// the format its record says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    pub stored: String,
+    pub name: String,
+    pub format: ImageFormat,
+}
+
+/// One cached image, and what [`check_cached`] has to say about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cached {
+    pub is_usable: bool,
+    pub said: String,
+}
+
+/// Hold the images a machine has cached against their records.
 ///
-/// For the images a machine cached before the rule existed. Only reads. A file
-/// without a qcow2 header is a raw image, about which there is nothing to say.
-pub fn refused_images(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let mut refused = Vec::new();
+/// For the ones it fetched before the rule existed. Only reads. A file no record
+/// names is described, so that somebody can compare it themselves.
+pub fn check_cached(dir: &Path, records: &[Recorded]) -> Result<Vec<Cached>> {
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if !path.is_file() || judge(Disk::raw(&path)).is_ok() {
-            continue;
-        }
-        if let Err(why) = judge(Disk::qcow2(&path)) {
-            refused.push((path, why.to_string()));
+        if path.is_file() && path.extension().is_none_or(|e| e != "partial") {
+            files.push(path);
         }
     }
-    refused.sort();
-    Ok(refused)
+    files.sort();
+    Ok(files
+        .iter()
+        .flat_map(|path| {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let named: Vec<_> = records.iter().filter(|r| r.stored == *file).collect();
+            if named.is_empty() {
+                return vec![unrecorded(path)];
+            }
+            named.into_iter().map(|r| against(path, r)).collect()
+        })
+        .collect())
+}
+
+fn against(path: &Path, record: &Recorded) -> Cached {
+    let format = record.format;
+    match judge(Disk { path, format }) {
+        Ok(()) => Cached {
+            is_usable: true,
+            said: format!("{}: ok, {} as recorded", record.name, name(format)),
+        },
+        Err(why) => Cached {
+            is_usable: false,
+            said: format!("{}: {why}", record.name),
+        },
+    }
+}
+
+fn unrecorded(path: &Path) -> Cached {
+    let found = if judge(Disk::raw(path)).is_ok() {
+        Ok(ImageFormat::Raw)
+    } else {
+        judge(Disk::qcow2(path)).map(|()| ImageFormat::Qcow2)
+    };
+    Cached {
+        is_usable: found.is_ok(),
+        said: match found {
+            Ok(format) => format!(
+                "{}: ok if its record says {}; no record was found for it",
+                path.display(),
+                name(format)
+            ),
+            Err(why) => why.to_string(),
+        },
+    }
 }
 
 /// Convert a disk this platform wrote itself: a volume, a snapshot, a backup.
@@ -339,9 +395,45 @@ mod tests {
         assert!(!out.exists());
 
         // And an operator can find it among the ones that are fine.
-        let refused = refused_images(dir.path()).unwrap();
+        let refused: Vec<_> = check_cached(dir.path(), &[])
+            .unwrap()
+            .into_iter()
+            .filter(|image| !image.is_usable)
+            .collect();
         assert_eq!(refused.len(), 1, "{refused:?}");
-        assert_eq!(refused[0].0, overlay);
+        assert!(refused[0].said.contains("overlay.qcow2"), "{refused:?}");
+    }
+
+    /// The likeliest thing to be wrong after an upgrade: a sound qcow2 whose
+    /// record says raw, because that is the default and nothing minded.
+    #[test]
+    fn a_cached_image_is_held_against_its_record() {
+        if !have_qemu_img() {
+            eprintln!("skipped: no qemu-img on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        disks(dir.path());
+        std::fs::write(dir.path().join("half.partial"), b"QFI\xfb").unwrap();
+        let record = |stored: &str, name: &str, format| Recorded {
+            stored: stored.into(),
+            name: name.into(),
+            format,
+        };
+        let said = check_cached(
+            dir.path(),
+            &[
+                record("disk.qcow2", "images/right", ImageFormat::Qcow2),
+                record("disk.qcow2", "images/wrong", ImageFormat::Raw),
+                record("elsewhere", "images/not-here", ImageFormat::Raw),
+            ],
+        )
+        .unwrap();
+        let usable: Vec<bool> = said.iter().map(|image| image.is_usable).collect();
+        assert_eq!(usable, [true, false, true], "{said:?}");
+        assert!(said[0].said.contains("images/right: ok, qcow2"));
+        assert!(said[1].said.contains("images/wrong") && said[1].said.contains("recorded as raw"));
+        assert!(said[2].said.contains("disk.raw") && said[2].said.contains("no record"));
     }
 
     /// Only where there is a system manager to ask, which is every node and no
@@ -459,6 +551,17 @@ mod tests {
                     !source.contains("\"convert\""),
                     "{file} converts a disk itself; call disk_image::convert"
                 );
+            }
+            // `rbd` has subcommands of the same names, and no formats.
+            let is_ceph = file.starts_with("ceph_");
+            for call in ["\"info\",", "\"resize\","] {
+                for (at, _) in source.match_indices(call).filter(|_| !is_ceph) {
+                    let options: String = source[at..].chars().take(120).collect();
+                    assert!(
+                        options.contains("\"-f\""),
+                        "{file} calls `qemu-img` without the format: {options}"
+                    );
+                }
             }
             if !MAY_CALL_IT.contains(&file.as_str()) {
                 assert!(
