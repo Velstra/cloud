@@ -66,8 +66,11 @@ else
     exit "$rc"
   }
   trap put_back EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   etcd_settings "$leader" "$leader=$peer" >"$settings"
-  remote "$leader" "if ${root}test -e /etc/default/etcd; then ${root}cp -a /etc/default/etcd /etc/default/etcd.before-tls; else ${root}rm -f /etc/default/etcd.before-tls; fi"
+  # Not over the copy of a run that was cut off after it wrote the new settings.
+  remote "$leader" "if ${root}grep -qs '^ETCD_CERT_FILE=/etc/velstra/etcd/' /etc/default/etcd; then :; elif ${root}test -e /etc/default/etcd; then ${root}cp -a /etc/default/etcd /etc/default/etcd.before-tls; else ${root}rm -f /etc/default/etcd.before-tls; fi"
   changing=yes
   # Recorded in the store while it still answers in plaintext. Left for later,
   # the member would tell the ones that join to reach it at localhost.
