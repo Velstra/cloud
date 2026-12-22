@@ -7397,7 +7397,9 @@ impl Api {
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
-                    "{} runs this guest and serves no console. A node serves one when its agent                      could bind the console port; check the agent's journal on that machine.",
+                    "{} runs this guest and serves no console to other machines. It does once \
+                     VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and VELSTRA_CONSOLE_TLS_KEY \
+                     are set there; if they are, its agent's journal says why it could not.",
                     session.spec.node
                 ),
             )

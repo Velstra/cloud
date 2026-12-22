@@ -846,6 +846,10 @@ pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", seed.display())),
     };
+    let new = previous
+        .is_empty()
+        .then(|| crate::carried::on_a_new_machine(m));
+    let m = new.as_ref().unwrap_or(m);
     let kept = crate::carried::unanswered(&previous, m, from);
     let store = crate::carried::kept_store(&previous, m);
     let merged = Machine {
@@ -906,6 +910,15 @@ pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()
         );
     }
     println!("\nWrote {}/node.env", dir.display());
+    if new.is_some()
+        && m.roles.contains(&Role::Hypervisor)
+        && !m.roles.contains(&Role::ControlPlane)
+    {
+        println!(
+            "Guest consoles can be opened from other machines once VELSTRA_CONSOLE_LISTEN names \
+             an address of this one and VELSTRA_CONSOLE_TLS_CERT and _KEY its certificate."
+        );
+    }
     if let Some(store) = store {
         println!("Kept the store it had: {store}");
         println!("To use the one on this machine again, change VELSTRA_STORE there by hand.");

@@ -159,6 +159,29 @@ pub(crate) fn unanswered(previous: &str, m: &Machine, from: Answers) -> Vec<(Str
     }))
 }
 
+/// Where a new hypervisor serves its guests' consoles.
+const CONSOLE_LISTEN: &str = "VELSTRA_CONSOLE_LISTEN";
+
+/// These answers for a machine that has no seed yet: with its guest consoles on
+/// loopback, unless something was said about them.
+///
+/// Left to itself the agent serves them to an API on another machine on every
+/// address, and without a certificate in plaintext. Machines that were set up
+/// that way go on; no new one begins. One that has the API on it too is on
+/// loopback anyway.
+pub(crate) fn on_a_new_machine(m: &Machine) -> Machine {
+    let mut m = m.clone();
+    let said = m
+        .carried
+        .iter()
+        .any(|(key, value)| key.starts_with("VELSTRA_CONSOLE_") && !value.is_empty());
+    if m.roles.contains(&Role::Hypervisor) && !m.roles.contains(&Role::ControlPlane) && !said {
+        m.carried
+            .push((CONSOLE_LISTEN.into(), "127.0.0.1:8447".into()));
+    }
+    m
+}
+
 /// The store of a control plane that was given one, when these answers only have
 /// the default to offer.
 ///
@@ -378,6 +401,49 @@ VELSTRA_LISTEN=0.0.0.0:8443
         ] {
             assert!(!kept.iter().any(|(k, _)| SECRET.contains(&k.as_str())));
         }
+    }
+
+    #[test]
+    fn a_new_hypervisor_does_not_begin_with_a_plaintext_console() {
+        let listens = |roles: Vec<Role>, carried: &[(&str, &str)]| {
+            let m = Machine {
+                roles,
+                carried: owned(carried.iter().copied()),
+                ..Default::default()
+            };
+            render(&on_a_new_machine(&m)).contains("VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447\n")
+        };
+        assert!(listens(vec![Role::Hypervisor], &[]));
+        assert!(!listens(vec![Role::ControlPlane, Role::Hypervisor], &[]));
+        assert!(!listens(vec![Role::Pool], &[]));
+        for said in [
+            ("VELSTRA_CONSOLE_LISTEN", "10.0.10.21:8447"),
+            ("VELSTRA_CONSOLE_TLS_CERT", "/etc/velstra/console.pem"),
+        ] {
+            assert!(!listens(vec![Role::Hypervisor], &[said]), "{said:?}");
+        }
+    }
+
+    /// And one that is set up a second time is not taken out of the reach of
+    /// the control plane it already serves.
+    #[test]
+    fn an_existing_hypervisor_keeps_the_console_it_has() {
+        let dir = tempdir("console");
+        let hypervisor = Machine {
+            roles: vec![Role::Hypervisor],
+            ..Default::default()
+        };
+        let seed = dir.join("node.env");
+        std::fs::write(&seed, "VELSTRA_ROLES=hypervisor\n").unwrap();
+        write_answers(&dir, &hypervisor, Answers::Asked).unwrap();
+        let text = std::fs::read_to_string(&seed).unwrap();
+        assert!(!text.contains("VELSTRA_CONSOLE_LISTEN"), "{text}");
+        std::fs::remove_file(&seed).unwrap();
+        write_answers(&dir, &hypervisor, Answers::Asked).unwrap();
+        holds(
+            &std::fs::read_to_string(&seed).unwrap(),
+            "VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447",
+        );
     }
 
     /// `quickstart --advertise ""` wrote a certificate without the old names,

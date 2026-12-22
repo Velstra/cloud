@@ -15,6 +15,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **A new hypervisor does not serve guest consoles in plaintext.** When its API
+  is on another machine, `setup` and the installer now write
+  `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
+  `VELSTRA_CONSOLE_LISTEN` names an address other machines reach and
+  `VELSTRA_CONSOLE_TLS_CERT` and `VELSTRA_CONSOLE_TLS_KEY` are set. *Upgrading:*
+  machines that already have a seed keep the console they have. Serving it
+  without a certificate is deprecated.
 - `reconcile.sh` checks API readiness on the port `VELSTRA_LISTEN` gives, and no
   longer only on 8443. It also refuses an etcd certificate that does not name the
   member's `address`, restarts pool agents that run on a control plane, and

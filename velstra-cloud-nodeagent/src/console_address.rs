@@ -48,6 +48,10 @@ pub fn advertised(stated: &str, bound: SocketAddr, api: Option<&str>) -> String 
     if !stated.is_empty() {
         return stated.to_string();
     }
+    if bound.ip().is_loopback() && api.is_some_and(|api| reached_from(api, false)) {
+        // The API would look for this console on its own machine.
+        return String::new();
+    }
     if !bound.ip().is_unspecified() {
         return bound.to_string();
     }
@@ -129,6 +133,17 @@ mod tests {
         let why = listen("mgmt0:8447", "", HERE).unwrap_err();
         assert!(why.contains("mgmt0:8447"), "{why}");
         assert!(listen("10.0.10.21", "", HERE).is_err());
+    }
+
+    /// Without a route to it the API cannot be told apart from one that is
+    /// here, and then the agent has nobody to report to either.
+    #[test]
+    fn a_console_only_this_machine_reaches_is_not_offered_to_an_api_elsewhere() {
+        let here = THIS_MACHINE.parse().unwrap();
+        assert_eq!(advertised("", here, HERE), THIS_MACHINE);
+        if reached_from(ELSEWHERE.unwrap(), false) {
+            assert_eq!(advertised("", here, ELSEWHERE), "");
+        }
     }
 
     #[test]
