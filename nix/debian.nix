@@ -74,6 +74,10 @@ let
       Type=simple
       Restart=on-failure
       RestartSec=5
+      # A stop is told to the daemon and not to what it started. An export whose
+      # `qemu-img` was told as well failed first, and the agent then recorded on
+      # the backup that it could not be made.
+      KillMode=mixed
       # The machine's own, and only the machine's own. The state directory
       # holds this machine's guests, and a cell whose machines share one
       # filesystem — which is what makes moving a guest possible at all — has

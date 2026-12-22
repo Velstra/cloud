@@ -254,6 +254,8 @@ in
       serviceConfig = {
         Restart = "on-failure";
         RestartSec = 5;
+        # See the same line in nix/debian.nix.
+        KillMode = "mixed";
         StateDirectory = "velstra";
       }
       // lib.optionalAttrs cfg.fromSeed {

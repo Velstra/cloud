@@ -550,6 +550,8 @@ in
         ExecCondition = "${cfg.package}/bin/velstra-cloud-node has-role hypervisor";
         Restart = "on-failure";
         RestartSec = 5;
+        # See the same line in nix/debian.nix.
+        KillMode = "mixed";
       };
       script = ''
         # A transient guest unit does not inherit this unit's PATH, so the

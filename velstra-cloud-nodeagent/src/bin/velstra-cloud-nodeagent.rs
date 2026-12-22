@@ -18,7 +18,7 @@ use velstra_cloud_nodeagent::{
     fabric::{FabricDatapath, Underlay},
     metadata,
     qemu::QemuVmm,
-    signals::asked_to_stop,
+    signals::{GRACE, stop_within},
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
 
@@ -773,7 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let asked = asked_to_stop();
+    let asked = stop_within(GRACE);
     tracing::info!(
         node = %args.node, cell = %args.cell, region = %args.region,
         metadata = %bound, dhcp = args.dhcp, dns = args.dns,
