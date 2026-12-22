@@ -63,6 +63,14 @@ use crate::{
 /// what OpenStack's Cinder uses against Glance-on-Ceph, for the same reason.
 pub const IMAGE_BASE_SNAPSHOT: &str = "base";
 
+/// On an image that was held against its record before it was imported. An
+/// earlier release did not, and its images are imported once more.
+const CHECKED: &str = "velstra.checked";
+
+/// After the name of what is still being imported. `rbd import` makes the image
+/// first and fills it then, so one that was cut short is there and not whole.
+const IMPORTING: &str = ".importing";
+
 /// How this agent reaches its cluster.
 #[derive(Clone, Debug)]
 pub struct CephConfig {
@@ -244,7 +252,7 @@ pub fn parse_volumes(json: &str) -> Result<BTreeMap<String, u64>> {
         .map_err(|e| HostError::failed(format!("`rbd ls` did not answer with json: {e}")))?;
     Ok(rows
         .into_iter()
-        .filter(|row| row.snapshot.is_none())
+        .filter(|row| row.snapshot.is_none() && !row.image.ends_with(IMPORTING))
         .filter_map(|row| {
             let name = from_rbd_name(&row.image);
             ResourceName::parse(&name)
@@ -550,8 +558,8 @@ impl Storage for CephPool {
             }
             // A restore: bytes from outside the cluster entirely. `rbd import`
             // creates the image from the file, which is why there is no
-            // `create` before it — and why a half-finished import leaves no
-            // image rather than an empty one under the right name.
+            // `create` before it — and does so before it has read the file, so
+            // it gets its name only once it is whole.
             Origin::File(from) => {
                 if !from.path.exists() {
                     return Err(HostError::failed(format!(
@@ -568,9 +576,20 @@ impl Storage for CephPool {
                     .clone()
                     .unwrap_or_else(std::env::temp_dir)
                     .join(format!("restore-{}", rbd_name(volume)));
-                self.import(from, &beside, &target).await?;
+                self.clear_unfinished(volume).await?;
+                let unfinished = format!("{target}{IMPORTING}");
+                self.import(from, &beside, &unfinished).await?;
+                self.rbd(&["mv", &unfinished, &target]).await?;
                 self.grow(volume, gib).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        let name = format!("{}{IMPORTING}", rbd_name(volume));
+        if self.is_in(&self.config.pool, &name).await? {
+            self.rbd(&["rm", &spec(&self.config.pool, &name)]).await?;
         }
         Ok(())
     }
@@ -706,24 +725,70 @@ impl CephPool {
         &self.config.image_pool
     }
 
-    /// Whether this image is already in the cluster and clonable.
+    /// Whether this image is already in the cluster, checked and clonable.
     ///
-    /// Both halves: an image that exists without its protected snapshot is not
+    /// All of it: an image that exists without its protected snapshot is not
     /// importable-as-done, it is half-imported, and reporting it present would
-    /// leave it that way for ever.
+    /// leave it that way for ever. One without the mark was never held against
+    /// its record.
     pub async fn image_present(&self, image: &str) -> Result<bool> {
         let name = rbd_name(image);
-        let listing = self
-            .rbd(&["ls", "--format", "json", &self.config.image_pool])
-            .await?;
+        Ok(self.is_in(&self.config.image_pool, &name).await?
+            && self.image_is_clonable(&name).await?
+            && self.image_is_checked(&name).await?)
+    }
+
+    async fn is_in(&self, pool: &str, name: &str) -> Result<bool> {
+        let listing = self.rbd(&["ls", "--format", "json", pool]).await?;
         // Junk is an error, not "no images": an unreadable listing read as empty
         // would report the image absent and re-import it over a copy that exists.
         let names: Vec<String> = serde_json::from_slice(&listing)
             .map_err(|e| HostError::failed(format!("`rbd ls` did not answer with json: {e}")))?;
-        if !names.iter().any(|n| n == &name) {
+        Ok(names.iter().any(|n| n == name))
+    }
+
+    async fn image_is_checked(&self, name: &str) -> Result<bool> {
+        let image = spec(&self.config.image_pool, name);
+        let out = self
+            .rbd(&["image-meta", "list", &image, "--format", "json"])
+            .await?;
+        // Nothing at all, and not `{}`, is how it says that there is none.
+        if out.trim_ascii().is_empty() {
             return Ok(false);
         }
-        self.image_is_clonable(&name).await
+        let marks: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&out).map_err(|e| {
+                HostError::failed(format!("`rbd image-meta` did not answer with json: {e}"))
+            })?;
+        Ok(marks.contains_key(CHECKED))
+    }
+
+    /// Move an image out of the way of the one that replaces it.
+    ///
+    /// Its volumes read through it and find it under any name. Without one it is
+    /// removed.
+    async fn set_aside(&self, name: &str) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let aside = format!("{name}.replaced-{now}");
+        let pool = &self.config.image_pool;
+        self.rbd(&["mv", &spec(pool, name), &spec(pool, &aside)])
+            .await?;
+        if self.discard_image(&aside).await.is_err() {
+            tracing::info!(image = %aside, "kept, because volumes were cloned from it");
+        }
+        Ok(())
+    }
+
+    /// Remove an image and its base snapshot. Fails while a volume hangs off it.
+    async fn discard_image(&self, name: &str) -> Result<()> {
+        let base = snap_spec(&self.config.image_pool, name, IMAGE_BASE_SNAPSHOT);
+        let _ = self.rbd(&["snap", "unprotect", &base]).await;
+        let _ = self.rbd(&["snap", "rm", &base]).await;
+        self.rbd(&["rm", &spec(&self.config.image_pool, name)])
+            .await
+            .map(|_| ())
     }
 
     /// Publish `file` as `image`, verifying it against the digest in its name.
@@ -759,7 +824,7 @@ impl CephPool {
         let file = dir.join(stored);
         if !file.exists() {
             return Err(HostError::failed(format!(
-                "{image} is not in pool {} and this machine has no copy of it at {} to import. \
+                "{image} is not in pool {} as an image that was checked, and this machine has no copy of it at {} to import. \
                  The node agent fetches an image when a guest needs it; a volume made from one \
                  the cluster has never seen has to wait for that, or for an operator to import \
                  it.",
@@ -824,12 +889,13 @@ impl CephPool {
         }
 
         let final_name = rbd_name(image);
-        let staging = format!("{final_name}.importing");
+        let staging = format!("{final_name}{IMPORTING}");
         let staged = spec(&self.config.image_pool, &staging);
 
         // A staging image from a previous attempt is exactly as unfinished as
         // this one is about to be, and removing it is safe for that reason.
-        let _ = self.rbd(&["rm", &staged]).await;
+        // With its snapshot, if it got that far.
+        let _ = self.discard_image(&staging).await;
 
         check_image(image_file).await?;
         self.import(image_file, file, &staged).await?;
@@ -845,6 +911,11 @@ impl CephPool {
             &snap_spec(&self.config.image_pool, &staging, IMAGE_BASE_SNAPSHOT),
         ])
         .await?;
+        self.rbd(&["image-meta", "set", &staged, CHECKED, "1"])
+            .await?;
+        if self.is_in(&self.config.image_pool, &final_name).await? {
+            self.set_aside(&final_name).await?;
+        }
         // The name appears finished or not at all.
         self.rbd(&["mv", &staged, &spec(&self.config.image_pool, &final_name)])
             .await?;
@@ -888,23 +959,7 @@ impl CephPool {
                 if still.len() > 3 { ", …" } else { "" }
             )));
         }
-        let _ = self
-            .rbd(&[
-                "snap",
-                "unprotect",
-                &snap_spec(&self.config.image_pool, &name, IMAGE_BASE_SNAPSHOT),
-            ])
-            .await;
-        let _ = self
-            .rbd(&[
-                "snap",
-                "rm",
-                &snap_spec(&self.config.image_pool, &name, IMAGE_BASE_SNAPSHOT),
-            ])
-            .await;
-        self.rbd(&["rm", &spec(&self.config.image_pool, &name)])
-            .await
-            .map(|_| ())
+        self.discard_image(&name).await
     }
 }
 
