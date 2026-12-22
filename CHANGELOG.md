@@ -64,6 +64,11 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **An LVM volume can be attached to a running QEMU guest.** It was opened with
+  the driver for regular files, which refuses a block device.
+- **A QEMU guest starts from a volume with a short name.** The volume's name
+  was given to QEMU as both the drive's id and its node name, which it refuses
+  when they are the same: every volume name of up to 31 characters.
 - **One address, one holder, under concurrency.** Two writers that counted a
   subnet's free addresses before either wrote could both hand out the same
   one: two address-controller replicas on two ports, a port and a floating IP,

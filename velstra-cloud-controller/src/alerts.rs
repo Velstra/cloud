@@ -1679,7 +1679,11 @@ mod tests {
             dispatch::MOST_UNDELIVERED as f64,
             "the hanging webhook's queue is not the backlog"
         );
-        assert_eq!(waiting(&metrics, "mail"), 0.0);
+        // The last mail is written before its entry leaves the queue.
+        eventually("the mail queue is empty", WITHIN, || {
+            waiting(&metrics, "mail") == 0.0
+        })
+        .await;
 
         // The heartbeat goes out on its own timer, backlog or not.
         let before = receiver.heartbeats();
