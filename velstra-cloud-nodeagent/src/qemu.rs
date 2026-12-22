@@ -1280,11 +1280,13 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> OsString {
         .boot_volume
         .as_deref()
         .map(|v| {
-            format!(
-                ",id={},node-name={}",
-                crate::hostfs::qmp_id(v),
-                block_node_name(v)
-            )
+            let (id, node) = (crate::hostfs::qmp_id(v), block_node_name(v));
+            if id == node {
+                // One string cannot be both; the node name identifies it too.
+                format!(",node-name={node}")
+            } else {
+                format!(",id={id},node-name={node}")
+            }
         })
         .unwrap_or_default();
     if let Some(rbd) = crate::ceph_access::split(place) {
@@ -1768,6 +1770,34 @@ mod tests {
             crate::hostfs::from_qmp_id("projects_p1_volumes_root").as_deref(),
             Some("projects/p1/volumes/root")
         );
+    }
+
+    /// QEMU keeps drive ids and node names in one namespace and refuses to
+    /// start when one string is both. The node name alone is enough to know the
+    /// volume by.
+    #[test]
+    fn a_boot_drive_never_has_one_name_twice() {
+        let drive = |volume: &str| {
+            let mut wants = request();
+            wants.boot_disk = Some("/srv/pool/root.qcow2".into());
+            wants.boot_volume = Some(volume.into());
+            boot_drive(&wants, &layout()).to_string_lossy().into_owned()
+        };
+        let short = drive("projects/p1/volumes/root");
+        assert!(
+            short.contains("node-name=projects_p1_volumes_root"),
+            "{short}"
+        );
+        assert!(!short.contains(",id="), "{short}");
+        let found = volume_from_block(&json!({
+            "device": "virtio0",
+            "inserted": {"node-name": "projects_p1_volumes_root"}
+        }));
+        assert_eq!(found.unwrap().0, "projects/p1/volumes/root");
+
+        let long = drive("projects/long-project-name/volumes/a-long-root-volume-name");
+        let id = "id=projects_long-project-name_volumes_a-long-root-volume-name,";
+        assert!(long.contains(id), "{long}");
     }
 
     #[test]
