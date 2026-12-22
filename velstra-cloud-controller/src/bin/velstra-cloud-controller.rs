@@ -18,6 +18,9 @@ use velstra_cloud_controller::{
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
 
+/// Loopback: what these numbers say about a cell is not for whoever asks.
+const METRICS_ADDR: &str = "127.0.0.1:9310";
+
 #[derive(Parser, Debug)]
 #[command(name = "velstra-cloud-controller", about = "Velstra Cloud controllers")]
 struct Args {
@@ -67,7 +70,10 @@ struct Args {
     rate_limit_ms: u64,
 
     /// Where to serve Prometheus metrics, or `off`.
-    #[arg(long, default_value = "127.0.0.1:9310")]
+    ///
+    /// Plain HTTP that asks nothing of its reader, so an address other machines
+    /// reach belongs on a network only the monitoring is on.
+    #[arg(long, env = "VELSTRA_CONTROLLER_METRICS", default_value = METRICS_ADDR)]
     metrics_addr: String,
 
     /// What this process calls itself in the leader lease.
@@ -268,9 +274,14 @@ async fn main() {
         tasks.spawn(task);
     }
 
-    if args.metrics_addr != "off" {
+    // A seed that names the setting and leaves it blank has not answered it.
+    let metrics_addr = match args.metrics_addr.trim() {
+        "" => METRICS_ADDR,
+        stated => stated,
+    };
+    if metrics_addr != "off" {
         tasks.spawn(serve_metrics(
-            args.metrics_addr.clone(),
+            metrics_addr.to_string(),
             metrics.clone(),
             shutdown.clone(),
         ));

@@ -96,6 +96,10 @@ The webhook and the mail are delivered independently. Each target has its own qu
 
 Alert on the *absence* of the `heartbeat`. The leader posts it once a minute on its own timer, so a backlog of alerts never delays it. A controller that is down sends nothing, and so does a healthy cell with no alerts.
 
+## Scrape the controller
+
+The controller serves Prometheus metrics on `127.0.0.1:9310`. To scrape it from another machine, set `VELSTRA_CONTROLLER_METRICS` in the seed (`metricsListen` in the NixOS module) to an address on the monitoring or management network and restart the controller. The endpoint is plain HTTP without authentication, so keep it off every other network. `off` disables it. The API's own `/metrics` is separate and requires a bearer token.
+
 ## More operator checks
 
 | Task | Read |

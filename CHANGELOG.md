@@ -21,6 +21,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- `VELSTRA_CONTROLLER_METRICS` in the seed sets the address the controller
+  serves its metrics on, or `off`. Only a flag could before, and neither
+  installation passes one. The default stays `127.0.0.1:9310`.
 - **A node says how it was installed.** `status.installed` on every node:
   the sealed image with A/B slots, the Debian package, or the NixOS module —
   with the operating system, the build it runs, and the slot in use. Read by
