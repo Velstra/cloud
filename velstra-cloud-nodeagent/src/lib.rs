@@ -68,6 +68,7 @@ pub mod ceph_seen;
 pub mod cephadm;
 pub mod cloud_hypervisor;
 pub mod console;
+pub mod console_address;
 pub mod datapath;
 pub mod devices;
 pub mod dhcp;

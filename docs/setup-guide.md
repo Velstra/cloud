@@ -45,10 +45,13 @@ A control plane on several networks should answer only where it is needed. Each 
 | --- | --- | --- |
 | `VELSTRA_LISTEN` | `203.0.113.11:443,10.0.10.11:8443` | Where the API and the console page answer. Loopback is always added, on the first address's port. |
 | `VELSTRA_ADVERTISE_ADDRESSES` | `cell-1.example.net:443,10.0.10.11` | The names and addresses in the certificate and in join tokens. Without it, the listening addresses. |
+| `VELSTRA_CONSOLE_LISTEN` | `10.0.10.21:8447` | Where a hypervisor serves guest consoles to the API. Set `VELSTRA_CONSOLE_TLS_CERT` and `VELSTRA_CONSOLE_TLS_KEY` as well. |
 | `VELSTRA_CONTROLLER_METRICS` | `10.0.10.11:9310` | Where the controller's metrics are served. |
 | `VELSTRA_MIGRATION_ADDRESS` | `10.0.20.11` | Where a hypervisor receives guests. Requires `VELSTRA_MIGRATION_TLS_DIR`. |
 
 After a restart, check with `ss -tlnp` that nothing listens on the networks you left out. An address the machine does not hold yet, such as the shared address of a standby, is accepted with a warning in the API's log. A mistyped address looks the same, so read that log once.
+
+A guest console carries whatever is typed into it, often a password. Without a certificate the node agent serves it in plaintext and logs a warning at every start. The API verifies the certificate against `VELSTRA_CONSOLE_CA`, so issue it for the address the node advertises. `VELSTRA_CONSOLE_ADVERTISE` states that address when it is not the listening one. The appliance's firewall opens ports 8443 and 8447; another port needs a rule of its own.
 
 Set `VELSTRA_ADVERTISE_ADDRESSES` before the first certificate is made, or pass `--advertise` to `quickstart`. An entry is `host`, `host:port` or `[ipv6]:port`. Without a port it gets the one the API listens on. A certificate that already exists is kept, and `ensure-tls` and `quickstart` name any advertised address it does not cover. To change it, issue a new pair, put it in the `tls` directory, and give every joined machine the new certificate as its `VELSTRA_API_CA`.
 

@@ -94,6 +94,17 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **The guest console's address can be set on every platform.**
+  `VELSTRA_CONSOLE_LISTEN` and `VELSTRA_CONSOLE_ADVERTISE` were read by the
+  Debian unit only; the node agent now reads both itself, so they work on the
+  appliance too. When the API is on the same machine and neither is set, the
+  console listens on loopback instead of every address. Serving it without TLS
+  on an address other machines reach logs a warning that names the address and
+  the settings to change. *Upgrading:* a node whose API is on another machine
+  still listens on every address, and one without a console certificate still
+  serves plaintext, now with the warning. A control plane that a second control
+  plane reaches for its guests' consoles has to set `VELSTRA_CONSOLE_LISTEN`,
+  since loopback was never an address the other one could use.
 - **Setup keeps the settings it does not ask about.** `ensure-tls`, which runs
   on every boot of the appliance, and a second `setup` or `quickstart` wrote
   back only the keys they had a field for. The migration address, the
