@@ -409,7 +409,7 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
     install -d -m 0700 "$root/etc/velstra"
     install -m 0755 ${./fabric-agent-start.sh} "$root/usr/lib/velstra-cloud/fabric-agent-start"
     install -m 0755 ${./fabric-controller-start.sh} "$root/usr/lib/velstra-cloud/fabric-controller-start"
-    install -m 0644 ${./fabric-controller.env.example} "$root/usr/share/doc/velstra-cloud/fabric-controller.env.example"
+    install -m 0644 ${./fabric-controller.env.example} "$root/usr/share/velstra-cloud/fabric-controller.env.example"
 
     # The binaries, copied rather than symlinked into the store — and then
     # pointed at Debian's own dynamic linker, which is the half that was

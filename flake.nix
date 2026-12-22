@@ -2191,7 +2191,7 @@
                 ./lib/systemd/system/velstra-cloud-poolagent.service \
                 ./lib/systemd/system/velstra-fabric-agent.service \
                 ./lib/systemd/system/velstra-fabric-controller.service \
-                ./usr/share/doc/velstra-cloud/fabric-controller.env.example \
+                ./usr/share/velstra-cloud/fabric-controller.env.example \
                 ./usr/share/doc/velstra-cloud/copyright; do
                 echo "$contents" | grep -q " $want\$" || {
                   echo "the package is missing $want" >&2

@@ -99,7 +99,7 @@ The package brings `velstra-fabric-controller.service`; the controller itself co
 
 ```sh
 sudo install -m 0755 velstra-controller /usr/local/libexec/velstra-fabric-controller
-sudo cp /usr/share/doc/velstra-cloud/fabric-controller.env.example /etc/velstra/fabric-controller.env
+sudo cp /usr/share/velstra-cloud/fabric-controller.env.example /etc/velstra/fabric-controller.env
 sudoedit /etc/velstra/fabric-controller.env
 sudo systemctl enable --now velstra-fabric-controller
 ```
