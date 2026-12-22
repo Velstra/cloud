@@ -56,8 +56,10 @@ const PROGRAM_PATHS: [&str; 7] = [
 ];
 
 /// What every conversion is held to, whatever it converts.
-const FIXED: [&str; 14] = [
+const FIXED: [&str; 15] = [
     "TemporaryFileSystem=/",
+    // `qemu-img` tries out its file locks on it, and complains without.
+    "BindReadOnlyPaths=/dev/null",
     "PrivateNetwork=yes",
     "RestrictAddressFamilies=AF_UNIX",
     "CapabilityBoundingSet=CAP_DAC_OVERRIDE",
@@ -112,7 +114,7 @@ impl Limits {
 }
 
 /// Whether what is written to `file` stays in memory. Blocks.
-fn is_in_memory(file: &Path) -> std::io::Result<bool> {
+pub(super) fn is_in_memory(file: &Path) -> std::io::Result<bool> {
     // TMPFS_MAGIC and RAMFS_MAGIC of the kernel's `magic.h`.
     const IN_MEMORY: [i64; 2] = [0x0102_1994, 0x8584_58f6];
     Ok(IN_MEMORY.contains(&(rustix::fs::statfs(file)?.f_type as i64)))
@@ -448,6 +450,7 @@ mod tests {
         for wanted in [
             "--wait",
             "--property=TemporaryFileSystem=/",
+            "--property=BindReadOnlyPaths=/dev/null",
             "--property=PrivateNetwork=yes",
             "--property=RestrictAddressFamilies=AF_UNIX",
             "--property=CapabilityBoundingSet=CAP_DAC_OVERRIDE",
@@ -537,6 +540,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 
+    /// A shell that waits for ever. A unit has no `sleep` everywhere.
+    const WAIT: &str = "kill -STOP $$";
+
     /// Whether the unit that writes `target` is there, once it had time to be.
     async fn is_running(target: &Path, wanted: bool) -> bool {
         for _ in 0..100 {
@@ -581,10 +587,10 @@ mod tests {
             let call = tokio::spawn({
                 let (agent, to) = (agent.clone(), to.clone());
                 async move {
-                    let sleep: [OsString; 2] = ["-c".into(), "sleep 1000".into()];
+                    let wait: [OsString; 2] = ["-c".into(), WAIT.into()];
                     let limits = Limits::for_disk(1 << 20, ImageFormat::Raw);
                     let disks = (Path::new("/dev/null"), &*to, &*to);
-                    run_for(Some(&agent), Path::new("/bin/sh"), &sleep, disks, &limits).await
+                    run_for(Some(&agent), Path::new("/bin/sh"), &wait, disks, &limits).await
                 }
             });
             assert!(is_running(&to, true).await, "it did not start");
@@ -611,16 +617,16 @@ mod tests {
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
         std::fs::write(&from, b"x").unwrap();
         std::fs::write(&to, b"").unwrap();
-        let sleep: [OsString; 2] = ["-c".into(), "sleep 1000".into()];
+        let wait: [OsString; 2] = ["-c".into(), WAIT.into()];
         let patient = Limits {
             stall: Duration::from_secs(600),
             output_bytes: 1 << 20,
             memory_bytes: MEMORY_BYTES,
         };
         let start = |limits: Limits| {
-            let (from, to, sleep) = (from.clone(), to.clone(), sleep.clone());
+            let (from, to, wait) = (from.clone(), to.clone(), wait.clone());
             tokio::spawn(async move {
-                run(Path::new("/bin/sh"), &sleep, (&from, &to, &to), &limits).await
+                run(Path::new("/bin/sh"), &wait, (&from, &to, &to), &limits).await
             })
         };
 
@@ -651,34 +657,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!left.success());
-    }
-
-    /// Which is no question on real storage, where the pages are given back.
-    #[tokio::test]
-    async fn a_disk_kept_in_memory_may_be_larger_than_the_limit() {
-        if !can_confine() {
-            eprintln!("skipped: needs root and systemd");
-            return;
-        }
-        let limits = Limits {
-            stall: Duration::from_secs(60),
-            output_bytes: 48 << 20,
-            memory_bytes: 24 << 20,
-        };
-        assert!(!is_in_memory(Path::new("/var/tmp")).unwrap());
-        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
-        let to = dir.path().join("to");
-        std::fs::write(&to, b"").unwrap();
-        let fill = format!(
-            "yes | head -c 48M > {} && printf '(100.00/100%%)\\r'",
-            to.display()
-        );
-        let args: [OsString; 2] = ["-c".into(), fill.into()];
-        let disks = (Path::new("/dev/null"), &*to, &*to);
-        run(Path::new("/bin/sh"), &args, disks, &limits)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::metadata(&to).unwrap().len(), 48 << 20);
     }
 
     #[tokio::test]

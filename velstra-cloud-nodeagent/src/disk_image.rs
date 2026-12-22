@@ -436,6 +436,28 @@ mod tests {
         assert!(said[2].said.contains("disk.raw") && said[2].said.contains("no record"));
     }
 
+    /// Which is no question on real storage, where the pages are given back.
+    #[tokio::test]
+    async fn a_disk_kept_in_memory_may_be_larger_than_the_limit() {
+        if !confine::can_confine() || !have_qemu_img() {
+            eprintln!("skipped: needs root, systemd and qemu-img");
+            return;
+        }
+        assert!(!confine::is_in_memory(Path::new("/var/tmp")).unwrap());
+        let on_disk = tempfile::tempdir_in("/var/tmp").unwrap();
+        let in_memory = tempfile::tempdir_in("/dev/shm").unwrap();
+        let (from, to) = (on_disk.path().join("from"), in_memory.path().join("to"));
+        std::fs::write(&from, vec![0x55; 48 << 20]).unwrap();
+        let limits = Limits {
+            memory_bytes: 40 << 20,
+            ..Limits::for_disk(48 << 20, ImageFormat::Raw)
+        };
+        convert_within("qemu-img", Disk::raw(&from), Disk::raw(&to), &limits)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().len(), 48 << 20);
+    }
+
     /// Only where there is a system manager to ask, which is every node and no
     /// ordinary build machine.
     #[tokio::test]
