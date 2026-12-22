@@ -808,7 +808,8 @@ fn blame<S: DeserializeOwned>(
 /// poor sort of last-writer-wins that failed because somebody else wrote in
 /// between this handler's read and its write.
 fn retryable(error: &ApiError, expect: Option<Revision>) -> bool {
-    expect.is_none() && error.code == Code::Aborted
+    // Against the same watermark the same write is refused again.
+    expect.is_none() && error.code == Code::Aborted && !error.outpaced
 }
 
 /// RFC 7386 merge, restricted to what a spec can be.

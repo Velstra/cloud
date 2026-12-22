@@ -186,7 +186,13 @@ async fn a_pin_and_an_allocation_of_one_address_are_not_both_written() {
     let refused = outcome
         .err()
         .expect("an address an allocator had just given out was pinned as well");
-    assert_eq!(refused.code, Code::Aborted, "{refused}");
+    // Its commit was outpaced, so the pin was judged again, against the
+    // allocation this time: the refusal says whose the address is.
+    assert_eq!(refused.code, Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused.to_string().contains("projects/p1/ports/allocated"),
+        "the refusal does not name the holder: {refused}"
+    );
     let holders = inner
         .list(&format!("/{CELL}/ports/"))
         .await
@@ -195,16 +201,4 @@ async fn a_pin_and_an_allocation_of_one_address_are_not_both_written() {
         .filter(|e| String::from_utf8_lossy(&e.value).contains("\"10.20.0.2\""))
         .count();
     assert_eq!(holders, 1, "one address is held by two ports");
-
-    // Asked again, the API sees the allocation and says whose it is.
-    let again = api
-        .create("projects/p1", "ports", &pinned, &who())
-        .await
-        .err()
-        .expect("a pin of a taken address was accepted on the retry");
-    assert_eq!(again.code, Code::FailedPrecondition, "{again}");
-    assert!(
-        again.to_string().contains("projects/p1/ports/allocated"),
-        "the refusal does not name the holder: {again}"
-    );
 }

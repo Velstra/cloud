@@ -122,6 +122,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **Creates and changes sent in parallel are no longer refused for each other's
+  sake.** Every create and every change is checked against what the cell holds,
+  and of several checked at the same moment all but one got 409 `ABORTED`, "the
+  object has moved on", although nobody had touched the object. The API now
+  repeats the whole check, quota included, and answers with its result. A 409 is
+  still the answer when the object itself has changed or the name is taken.
+  *Upgrading:* nothing to do; clients that retry on this 409 keep working.
 - **Stopping an agent no longer waits for a backup or an image.** On SIGTERM a
   node or pool agent finishes what takes seconds and ends within ten, where a
   long copy held it until systemd killed it after 90. A copy that was broken off

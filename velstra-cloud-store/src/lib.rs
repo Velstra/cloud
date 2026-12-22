@@ -148,6 +148,12 @@ pub fn ipam_key(cell: &str, subnet: &str) -> String {
     key_for(cell, "ipam", subnet)
 }
 
+/// Whether this key is a watermark: a conflict on it is about the inventory a
+/// write was checked against, and not about the object it writes.
+pub fn is_watermark(key: &str) -> bool {
+    parse_key(key).is_some_and(|(_, kind, _)| matches!(kind, "admission" | "ipam"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Put(Entry),

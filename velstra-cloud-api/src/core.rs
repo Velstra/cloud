@@ -501,6 +501,15 @@ struct JoinFacts {
     cert_pem: String,
 }
 
+/// What an attempt at a create has made before it is known whether the object is
+/// admitted. The next attempt goes on with it: a guest made at the second try
+/// has the name and the ports of the first, and no second set of either.
+#[derive(Clone, Default)]
+struct Begun {
+    name: Option<ResourceName>,
+    ports: Option<Value>,
+}
+
 struct Inner {
     /// Where the release controller keeps what it fetched, and where the
     /// files a node or an install medium is served from come from.
@@ -574,6 +583,8 @@ struct Inner {
     /// every test wants: a limiter is about one tenant taking the write path
     /// from another, and a cell with one tenant has no such problem.
     write_rate: Option<velstra_cloud_model::limit::Rate>,
+    /// Whose turn it is to have a change judged. See [`crate::turns`].
+    turns: crate::turns::Turns,
 }
 
 #[derive(Clone)]
@@ -943,6 +954,7 @@ impl Api {
                 // tenant taking the write path from another, and a cell with
                 // one tenant has no such problem.
                 write_rate: None,
+                turns: Default::default(),
             }),
         }
     }
@@ -3216,6 +3228,22 @@ impl Api {
         // going too fast first — which is true, and which they discover the
         // moment they slow down.
         self.may_write_now(who)?;
+        let begun = std::sync::Mutex::new(Begun::default());
+        self.inner
+            .turns
+            .judged(|| self.create_once(parent, kind, body, who, &begun))
+            .await
+    }
+
+    /// One attempt at a create, judged against the cell as it is now.
+    async fn create_once(
+        &self,
+        parent: &str,
+        kind: &str,
+        body: &Value,
+        who: &Identity,
+        begun: &std::sync::Mutex<Begun>,
+    ) -> ApiResult<Created> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,
@@ -3248,7 +3276,12 @@ impl Api {
         let collection = self.collection(kind)?;
         refuse_unwritable(body)?;
 
-        let name = self.name_for(parent, kind, body)?;
+        let earlier = begun.lock().expect("never poisoned").clone();
+        let name = match earlier.name {
+            Some(name) => name,
+            None => self.name_for(parent, kind, body)?,
+        };
+        begun.lock().expect("never poisoned").name = Some(name.clone());
         let mut spec = collection.empty_spec();
         if let Some(patch) = body.get("spec") {
             merge(&mut spec, patch);
@@ -3437,8 +3470,14 @@ impl Api {
         self.refuse_a_role_nobody_defined(&spec).await?;
         self.refuse_a_member_nobody_knows(None, &spec).await?;
         if kind == "instances" {
-            self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
-                .await?;
+            if let Some(ports) = earlier.ports {
+                spec["ports"] = ports;
+                spec["networks"] = json!([]);
+            } else {
+                self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
+                    .await?;
+                begun.lock().expect("never poisoned").ports = spec.get("ports").cloned();
+            }
         }
         if kind == "volumes" {
             self.settle_volume_source(&name, &mut spec).await?;
@@ -4817,6 +4856,20 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Changed> {
         self.may_write_now(who)?;
+        self.inner
+            .turns
+            .judged(|| self.patch_once(name, body, expect, who))
+            .await
+    }
+
+    /// One attempt at a change, judged against the cell as it is now.
+    async fn patch_once(
+        &self,
+        name: &ResourceName,
+        body: &Value,
+        expect: Option<Revision>,
+        who: &Identity,
+    ) -> ApiResult<Changed> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,

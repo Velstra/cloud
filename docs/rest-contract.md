@@ -1992,6 +1992,13 @@ cell that has moved on; so does a filtered watch started then.
 (try again shortly). `message` is a sentence for a person; `field` points at the
 offending path when there is one.
 
+`ABORTED` with a `revision` means that the object itself has changed: read it
+again before you decide. Without one, and with a `Retry-After`, it means that so
+many other changes to the cell were made at the same moment that this one could
+not be checked in time. Nothing was changed; send it again. The API repeats the
+check itself for about 15 seconds first, so creating many objects in parallel
+needs no retry of its own in the ordinary case.
+
 `UNAVAILABLE` is also what a request gets when the state store cannot be reached
 or stops answering. The API tries the other members of the store itself, and
 repeats a write only when it is certain that nobody received it. The message
