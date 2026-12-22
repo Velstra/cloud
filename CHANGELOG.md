@@ -364,6 +364,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Security
 
+- **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
+  the NixOS module have it. The node agent starts no guest with an older release
+  or one that does not name its version, and says so as `GuestsCanStart=False`;
+  guests that are already running are left alone.
+  **What to do on a 0.1.0 node with `VELSTRA_VMM=cloud-hypervisor`:** update,
+  then stop and start every guest on it once. A running guest keeps the old
+  hypervisor until then, and a reboot from inside the guest does not change
+  that. On Debian the hypervisor is not part of the package: install v54.2 at
+  `/usr/bin/cloud-hypervisor` first (`docs/install.md`), because the package
+  refuses to upgrade a machine whose guests it could not start afterwards.
 - **Tenants on one node no longer route into each other.** On a node that is
   its guests' first hop (`--local-network`), every subnet is a bridge with its
   gateway on the host and forwarding on, and the firewall's `forward` chain

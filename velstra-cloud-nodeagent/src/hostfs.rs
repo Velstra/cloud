@@ -336,6 +336,42 @@ pub fn from_unit_slug(slug: &str) -> String {
     slug.replace('_', "/")
 }
 
+/// What format a disk is opened as.
+///
+/// Stated to the VMM every time and never left for it to work out: whoever
+/// writes to a disk decides what its first sector looks like, and for a raw
+/// disk that is the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskFormat {
+    Raw,
+    Qcow2,
+}
+
+impl DiskFormat {
+    /// As both VMMs spell it on a command line, and QEMU over QMP as well.
+    pub fn name(self) -> &'static str {
+        match self {
+            DiskFormat::Raw => "raw",
+            DiskFormat::Qcow2 => "qcow2",
+        }
+    }
+}
+
+/// The format of the disk at `place`, from where its pool put it.
+///
+/// A directory pool writes qcow2 files and names them so. Everything else is
+/// raw: the root disk this agent keeps, an RBD image, and every block device
+/// whatever its name ends in, because a logical volume is named after the
+/// volume and somebody else chose that name.
+pub fn disk_format(place: &str) -> DiskFormat {
+    let is_file = !place.starts_with("/dev/") && !place.starts_with("rbd:");
+    if is_file && place.ends_with(".qcow2") {
+        DiskFormat::Qcow2
+    } else {
+        DiskFormat::Raw
+    }
+}
+
 pub fn unslug(slug: &str) -> String {
     slug.replace('~', "/")
 }
@@ -1681,6 +1717,16 @@ mod tests {
         assert!(slug(name).contains('~'));
     }
     use super::*;
+
+    #[test]
+    fn the_format_of_a_disk_comes_from_where_its_pool_put_it() {
+        assert_eq!(disk_format("/srv/pool/data.qcow2"), DiskFormat::Qcow2);
+        assert_eq!(disk_format("/var/lib/velstra/root.raw"), DiskFormat::Raw);
+        assert_eq!(disk_format("rbd:volumes/data"), DiskFormat::Raw);
+        assert_eq!(disk_format("rbd:volumes/data.qcow2"), DiskFormat::Raw);
+        assert_eq!(disk_format("/dev/vg0/velstra-data"), DiskFormat::Raw);
+        assert_eq!(disk_format("/dev/vg0/velstra-data.qcow2"), DiskFormat::Raw);
+    }
 
     #[test]
     fn a_name_survives_the_trip_through_the_filesystem() {

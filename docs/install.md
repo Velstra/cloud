@@ -28,6 +28,26 @@ systemctl status velstra-cloud-nodeagent --no-pager
 
 In **Nodes**, verify that the host reports capacity. In **Pools**, verify that the pool reports its backend before creating a volume. For provisioning only the seed, run `velstra-cloud-node setup`; that command leaves startup to the operator.
 
+### Use Cloud Hypervisor on Debian
+
+QEMU is the default. A node with `VELSTRA_VMM=cloud-hypervisor` needs **v54.2 or later** at `/usr/bin/cloud-hypervisor`, and `ch-remote` from the same release next to it. The package does not bring either:
+
+```sh
+base=https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.2
+curl -fsSLO "$base/cloud-hypervisor-static"
+curl -fsSLO "$base/ch-remote-static"
+sha256sum --check --strict <<'SUMS'
+44bf32c0806710d3581b3c10f8f9818018f54b3012c4a1a4409550eadcd73839  cloud-hypervisor-static
+e93f4380a790033afd2c12ebcb85eead1b3bb781309d93d8d20b0b4d2706840a  ch-remote-static
+SUMS
+sudo install -m 0755 cloud-hypervisor-static /usr/bin/cloud-hypervisor
+sudo install -m 0755 ch-remote-static /usr/bin/ch-remote
+```
+
+With an older release, or one that does not name its version, the node starts no guest and accepts no migration. Guests that are already running are left alone. The node reports `GuestsCanStart=False` with the reason, `setup` writes no seed, and a package upgrade stops before it changes anything. Replacing the binary is enough; the agent notices without a restart.
+
+A running guest keeps the hypervisor it was started with. After replacing the binary, stop and start each guest once. A reboot from inside the guest does not change it.
+
 ## Install the sealed appliance
 
 1. Check the [release assets](https://github.com/Velstra/cloud/releases) for an installer ISO and its checksums. If the release includes only a Debian package, build the ISO from the Cloud revision you intend to deploy using the commands below. For downloaded media, verify the checksum from your trusted release source.

@@ -1271,11 +1271,7 @@ fn volume_blockdev(
     // `qcow2` for a file, because that is what the directory pool writes and
     // opening a qcow2 as `raw` hands the guest the image header as its first
     // sector. Ceph names itself.
-    let driver = if at.ends_with(".qcow2") {
-        "qcow2"
-    } else {
-        "raw"
-    };
+    let driver = crate::hostfs::disk_format(at).name();
     json!({
         "node-name": node,
         "driver": driver,
@@ -1351,11 +1347,7 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> OsString {
         )
         .into();
     }
-    let format = if place.ends_with(".qcow2") {
-        "qcow2"
-    } else {
-        "raw"
-    };
+    let format = crate::hostfs::disk_format(place).name();
     format!("file={place},format={format},if=virtio{identity}").into()
 }
 

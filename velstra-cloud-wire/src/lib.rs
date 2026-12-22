@@ -21,6 +21,7 @@
 //!   person all use, so the join happens here and its inverse happens on the
 //!   way in.
 
+pub mod hypervisor;
 pub mod join;
 
 use serde_json::{Map, Value};

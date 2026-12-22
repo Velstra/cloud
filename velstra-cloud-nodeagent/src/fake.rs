@@ -192,6 +192,8 @@ pub struct FakeVmm {
     /// them — a fake that handed out a path to nothing could not be used to
     /// prove that a capture copies anything.
     disks_on_disk: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
+    /// Why this fake starts nothing, for a test about a refused hypervisor.
+    refusing: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for FakeVmm {
@@ -235,7 +237,13 @@ impl FakeVmm {
                 ..Default::default()
             })),
             disks_on_disk: Arc::new(Mutex::new(BTreeMap::new())),
+            refusing: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Start nothing from here on, or start guests again with `None`.
+    pub fn refuse_to_start(&self, why: Option<&str>) {
+        *self.refusing.lock().expect("never poisoned") = why.map(str::to_string);
     }
 
     /// Put a running guest on the machine with no request behind it — the
@@ -654,7 +662,14 @@ impl Vmm for FakeVmm {
         Ok(())
     }
 
+    async fn refuses_to_start(&self) -> Option<String> {
+        self.refusing.lock().expect("never poisoned").clone()
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()> {
+        if let Some(why) = self.refuses_to_start().await {
+            return Err(HostError::failed(why));
+        }
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Start, &request.instance)?;
         // A real VMM refuses these too, and it matters that this one does: an

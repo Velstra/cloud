@@ -375,6 +375,15 @@ pub trait Vmm: Send + Sync + 'static {
         None
     }
 
+    /// Why this backend starts no guest at the moment, if it does not.
+    ///
+    /// About the hypervisor on this machine and not about one guest, so the
+    /// node can say it before anybody tries. `None` is the ordinary answer.
+    /// Guests that are already running are not affected by it.
+    async fn refuses_to_start(&self) -> Option<String> {
+        None
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()>;
 
     async fn stop(&self, instance: &str) -> Result<()>;

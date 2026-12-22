@@ -71,7 +71,7 @@ For interactive frontend work, see the
 
 ## Real guests and Nix checks
 
-Guest tests need writable `/dev/kvm`, QEMU, Cloud Hypervisor and guest fixtures:
+Guest tests need writable `/dev/kvm`, QEMU, Cloud Hypervisor v54.2 or later and guest fixtures:
 `/tmp/vq/alpine.raw`, `/tmp/vq/boot/vmlinuz-virt` and
 `/tmp/vq/boot/initramfs-virt`. `VELSTRA_TEST_IMAGE` and `VELSTRA_TEST_BOOT` select
 other prepared fixture paths. The exact download/preparation sequence is in

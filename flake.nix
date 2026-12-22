@@ -2466,6 +2466,15 @@
                 exit 1
               fi
               dpkg-deb --control "$deb" ctl
+              # A machine whose Cloud Hypervisor the new agent would refuse
+              # keeps its old package. What the script decides is tested in
+              # velstra-cloud-node; that the package carries it, and can run
+              # it, is only visible here.
+              [ -x ctl/preinst ] && head -n 1 ctl/preinst | grep -qx '#!/bin/sh' || {
+                echo "the package has no preinst Debian can run:" >&2
+                ls -l ctl >&2
+                exit 1
+              }
               grep -q "migrate-seed" ctl/postinst || {
                 echo "postinst does not move an older machine's seed to /etc:" >&2
                 cat ctl/postinst >&2

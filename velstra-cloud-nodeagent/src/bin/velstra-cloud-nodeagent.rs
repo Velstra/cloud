@@ -573,6 +573,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })),
     };
 
+    // Asked before anything else happens, so the answer is in the log from the
+    // first line on. The backend asks again before every guest it starts.
+    if let Some(why) = vmm.refuses_to_start().await {
+        tracing::error!(
+            %why,
+            "this node starts no guests until its hypervisor is replaced; running guests are left alone"
+        );
+    }
+
     // The cell's store. There is no client to a remote cell yet — that surface
     // belongs to the API crate — so this process currently reconciles against
     // an empty in-process store and is useful for exercising the loop, the

@@ -93,6 +93,7 @@ pub mod pcidev;
 pub mod pool;
 pub mod qemu;
 pub mod ra;
+pub mod release_gate;
 pub(crate) mod reporting;
 pub mod signals;
 pub mod sink;

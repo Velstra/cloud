@@ -75,6 +75,7 @@ pub use crate::hostfs::Layout;
 use crate::{
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, slug, unslug},
+    release_gate::ReleaseGate,
 };
 
 /// How long to wait for a VMM's API socket to appear before giving up on it.
@@ -87,11 +88,13 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct CloudHypervisorVmm {
     layout: Layout,
+    release: ReleaseGate,
 }
 
 impl CloudHypervisorVmm {
     pub fn new(layout: Layout) -> Self {
-        Self { layout }
+        let release = ReleaseGate::new(&layout.binary);
+        Self { layout, release }
     }
 
     pub fn layout(&self) -> &Layout {
@@ -526,7 +529,14 @@ impl Vmm for CloudHypervisorVmm {
         path.exists().then_some(path)
     }
 
+    async fn refuses_to_start(&self) -> Option<String> {
+        self.release.refusal().await
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()> {
+        if let Some(why) = self.release.refusal().await {
+            return Err(HostError::failed(why));
+        }
         // Cloud Hypervisor's `--disk` takes a path and nothing else: it has no
         // RBD client, so a guest whose root disk is a Ceph image cannot be
         // booted here. Said plainly, at the one moment somebody is waiting for
@@ -637,20 +647,7 @@ impl Vmm for CloudHypervisorVmm {
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
         let _ = (instance, volume);
-        let mut disk = serde_json::json!({
-            "path": at,
-            "readonly": read_only,
-        });
-        // The ceiling, if there is one. Cloud Hypervisor takes it on the disk
-        // itself rather than as a later call, so it is set here and at no
-        // other moment — which is why a changed ceiling reaches a guest at its
-        // next attach and not before. The attachment's own doc says so.
-        if !limits.is_unlimited()
-            && let Some(rate) = rate_limiter(limits)
-        {
-            disk["rate_limiter_config"] = rate;
-        }
-        let body = disk.to_string();
+        let body = add_disk_body(at, read_only, limits).to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
             .await?;
@@ -697,6 +694,10 @@ impl Vmm for CloudHypervisorVmm {
                 "{} has no root disk on this node",
                 request.instance
             )));
+        }
+        // An arriving guest gets a new VMM here, which makes it a start.
+        if let Some(why) = self.release.refusal().await {
+            return Err(HostError::failed(why));
         }
 
         let url = match &self.layout.migration_address {
@@ -804,10 +805,45 @@ impl Vmm for CloudHypervisorVmm {
     }
 }
 
+/// What `vm.add-disk` is sent for a volume at `at`.
+///
+/// The format is always stated. Cloud Hypervisor refuses a disk without one
+/// since v54, and before that it read the disk to find out.
+fn add_disk_body(
+    at: &str,
+    read_only: bool,
+    limits: velstra_cloud_model::throttle::Limits,
+) -> serde_json::Value {
+    let mut disk = serde_json::json!({
+        "path": at,
+        "readonly": read_only,
+        // The API spells the same two formats with a capital, and answers 400
+        // to the command line's spelling.
+        "image_type": match hostfs::disk_format(at) {
+            hostfs::DiskFormat::Raw => "Raw",
+            hostfs::DiskFormat::Qcow2 => "Qcow2",
+        },
+    });
+    // The ceiling, if there is one. Cloud Hypervisor takes it on the disk
+    // itself rather than as a later call, so it is set here and at no other
+    // moment — which is why a changed ceiling reaches a guest at its next
+    // attach and not before. The attachment's own doc says so.
+    if !limits.is_unlimited()
+        && let Some(rate) = rate_limiter(limits)
+    {
+        disk["rate_limiter_config"] = rate;
+    }
+    disk
+}
+
 /// The command line for a guest's VMM.
 ///
 /// Pure, so the argument list can be argued about without a hypervisor.
 fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> Vec<OsString> {
+    let root_disk = request
+        .boot_disk
+        .clone()
+        .unwrap_or_else(|| layout.disk(&request.instance).display().to_string());
     let mut args: Vec<OsString> = vec![
         "--api-socket".into(),
         socket.into(),
@@ -822,11 +858,8 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // turned away in `start`, with the reason, rather than handed over as
         // a filename that was never one.
         format!(
-            "path={}{}",
-            request
-                .boot_disk
-                .clone()
-                .unwrap_or_else(|| layout.disk(&request.instance).display().to_string()),
+            "path={root_disk},image_type={}{}",
+            hostfs::disk_format(&root_disk).name(),
             request
                 .boot_volume
                 .as_deref()
@@ -1534,6 +1567,31 @@ mod tests {
         }
     }
 
+    /// `echo` stands in for a binary that is no Cloud Hypervisor release.
+    #[tokio::test]
+    async fn an_unknown_hypervisor_starts_nothing_and_receives_nothing() {
+        let scratch = Scratch::new("refused");
+        let vmm = CloudHypervisorVmm::new(Layout {
+            binary: "echo".into(),
+            ..vmm(&scratch).layout().clone()
+        });
+        let request = request_booting(None);
+        let start = vmm.start(&request).await.unwrap_err();
+        assert!(start.to_string().contains("v54.2 or later"), "{start}");
+        assert!(
+            !vmm.dir(&request.instance).exists(),
+            "something was prepared for a guest that may not start"
+        );
+
+        std::fs::create_dir_all(vmm.dir(&request.instance)).unwrap();
+        std::fs::write(vmm.disk(&request.instance), b"").unwrap();
+        let receive = vmm
+            .prepare_receiver(&request, MigrationMode::Live)
+            .await
+            .unwrap_err();
+        assert!(receive.to_string().contains("v54.2 or later"), "{receive}");
+    }
+
     #[test]
     fn a_transfer_says_exactly_what_the_documentation_says_it_should() {
         let layout = encrypted();
@@ -1724,6 +1782,53 @@ mod tests {
         assert_eq!(nets, vec!["tap=vt-a,mac=52:54:00:00:00:0a", "tap=vt-b"]);
         assert!(args.contains(&"boot=4".to_string()));
         assert!(args.contains(&"size=8192M".to_string()));
+    }
+
+    fn request_booting(boot_disk: Option<&str>) -> VmRequest {
+        VmRequest {
+            devices: Vec::new(),
+            instance: "projects/p1/instances/i1".into(),
+            vcpus: 1,
+            memory_mib: 512,
+            image: "projects/p1/images/sha256-abc".into(),
+            root_disk_gib: 1,
+            boot_disk: boot_disk.map(str::to_string),
+            boot_volume: boot_disk.map(|_| "projects/p1/volumes/root".to_string()),
+            nics: Vec::new(),
+            cpu_baseline: None,
+            cloud_init: None,
+        }
+    }
+
+    fn root_disk_argument(boot_disk: Option<&str>) -> String {
+        let args = words(&vmm_args(
+            &Layout::default(),
+            &request_booting(boot_disk),
+            std::path::Path::new("/s"),
+        ));
+        let at = args.iter().position(|a| a == "--disk").expect("a disk");
+        args[at + 1].clone()
+    }
+
+    #[test]
+    fn the_root_disk_always_says_what_format_it_is() {
+        let local = root_disk_argument(None);
+        assert!(local.contains(",image_type=raw"), "{local}");
+        let pool_file = root_disk_argument(Some("/srv/pool/root.qcow2"));
+        assert!(pool_file.contains(",image_type=qcow2"), "{pool_file}");
+        let device = root_disk_argument(Some("/dev/vg0/velstra-projects-p1-volumes-root"));
+        assert!(device.contains(",image_type=raw"), "{device}");
+    }
+
+    #[test]
+    fn a_plugged_disk_always_says_what_format_it_is() {
+        let limits = velstra_cloud_model::throttle::Limits::default();
+        let device = add_disk_body("/dev/vg0/velstra-data", false, limits);
+        assert_eq!(device["image_type"], "Raw");
+        assert_eq!(device["readonly"], false);
+        let file = add_disk_body("/srv/pool/data.qcow2", true, limits);
+        assert_eq!(file["image_type"], "Qcow2");
+        assert_eq!(file["path"], "/srv/pool/data.qcow2");
     }
 
     #[test]

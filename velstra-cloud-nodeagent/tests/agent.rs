@@ -86,6 +86,49 @@ async fn an_unsigned_image_is_refused_even_when_the_bytes_are_already_here() {
     assert!(vmm.is_running(I1));
 }
 
+/// A refused hypervisor stops new guests and nothing else, and the node says so.
+#[tokio::test]
+async fn a_refused_hypervisor_keeps_its_guests_and_starts_no_new_one() {
+    const I2: &str = "projects/p1/instances/i2";
+    const WHY: &str = "Cloud Hypervisor v53.1 is too old";
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
+    let before = read_node(&store, "node-a").await;
+    assert_eq!(
+        condition(&before.status.conditions, "GuestsCanStart").status,
+        ConditionStatus::True
+    );
+
+    vmm.refuse_to_start(Some(WHY));
+    create_instance(&store, I2, Some("node-a"), Some("node-a"), &[]).await;
+    agent.resync().await;
+
+    assert!(vmm.is_running(I1), "a running guest was touched");
+    assert!(!vmm.is_running(I2), "a guest was started anyway");
+    let second = read_instance(&store, I2).await;
+    assert!(
+        condition(&second.status.conditions, "HostActions")
+            .message
+            .contains(WHY),
+        "the instance does not say why it is not running"
+    );
+    let node = read_node(&store, "node-a").await;
+    let can_start = condition(&node.status.conditions, "GuestsCanStart");
+    assert_eq!(can_start.status, ConditionStatus::False);
+    assert_eq!(can_start.message, WHY);
+    // Recovery reads this one, and a node with running guests is not lost.
+    assert_eq!(
+        condition(&node.status.conditions, "Ready").status,
+        ConditionStatus::True
+    );
+
+    vmm.refuse_to_start(None);
+    agent.resync().await;
+    assert!(vmm.is_running(I2), "the replaced hypervisor was not used");
+}
+
 #[tokio::test]
 async fn one_pass_takes_a_new_instance_all_the_way_to_running() {
     let (store, vmm, datapath, agent) = one_instance_on("node-a").await;

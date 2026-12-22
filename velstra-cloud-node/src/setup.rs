@@ -637,6 +637,27 @@ pub fn parse(text: &str) -> Result<Machine> {
     Ok(m)
 }
 
+/// Where the package's node agent unit looks for it.
+const CLOUD_HYPERVISOR_BINARY: &str = "/usr/bin/cloud-hypervisor";
+
+/// Refuse a seed whose node agent would then start no guest.
+///
+/// The agent asks the same question for itself. Asked here as well because
+/// here somebody is still watching.
+fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
+    if !m.roles.contains(&Role::Hypervisor) || m.vmm != "cloud-hypervisor" {
+        return Ok(());
+    }
+    velstra_cloud_wire::hypervisor::check_cloud_hypervisor(binary)
+        .map(|_| ())
+        .map_err(|why| {
+            anyhow::anyhow!(
+                "{why}. Nothing was written. Install a supported release there \
+                 (docs/install.md says how) and run setup again, or choose qemu"
+            )
+        })
+}
+
 /// Ask — or read a file — then write, then say what happens next.
 pub fn run_with(
     dir: Option<PathBuf>,
@@ -708,6 +729,11 @@ pub fn run_with(
         println!("Nothing was written.");
         return Ok(());
     };
+    // Not on NixOS: the hypervisor is part of the declaration there, and the
+    // one this machine will run may not have been built yet.
+    if !nixos {
+        refuse_an_unsafe_hypervisor(&machine, CLOUD_HYPERVISOR_BINARY)?;
+    }
     let from = if config.is_some() && join.is_none() {
         Answers::File
     } else {
@@ -2654,6 +2680,30 @@ mod join_tests {
         let dir = std::env::temp_dir().join(format!("velstra-join-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_seed_is_refused_when_its_hypervisor_would_start_no_guest() {
+        let dir = scratch("unsafe-vmm");
+        let node = from_join(&token(false), &dir).expect("a machine");
+        let with = |vmm: &str, roles: Vec<Role>| Machine {
+            vmm: vmm.into(),
+            roles,
+            ..node.clone()
+        };
+        let hypervisor = || vec![Role::Hypervisor];
+
+        // `echo` answers, and what it answers is no release.
+        let why = refuse_an_unsafe_hypervisor(&with("cloud-hypervisor", hypervisor()), "echo")
+            .expect_err("accepted")
+            .to_string();
+        assert!(why.contains("v54.2 or later"), "{why}");
+        assert!(why.contains("Nothing was written"), "{why}");
+
+        // A machine that does not use it is not asked about it.
+        assert!(refuse_an_unsafe_hypervisor(&with("qemu", hypervisor()), "echo").is_ok());
+        let pool_only = with("cloud-hypervisor", vec![Role::Pool]);
+        assert!(refuse_an_unsafe_hypervisor(&pool_only, "echo").is_ok());
     }
 
     /// One string in, a machine out: every fact the six routes used to carry,
