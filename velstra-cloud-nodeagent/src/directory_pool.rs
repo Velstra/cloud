@@ -44,7 +44,8 @@ use std::{
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
-    disk_image::{Disk, convert, convert_image},
+    disk_image::{Disk, convert, convert_image, stop_conversion_to},
+    file_calls::on_file,
     host::{HostError, Result},
     hostfs::{slug, unslug},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
@@ -269,6 +270,7 @@ impl DirectoryPool {
         let partial = final_path.with_extension("partial");
         // A partial from a previous life of this agent. Removing it is safe
         // precisely because it was never a complete anything.
+        stop_conversion_to(&partial).await?;
         let _ = std::fs::remove_file(&partial);
         if let Err(e) = build(partial.clone()).await {
             let _ = std::fs::remove_file(&partial);
@@ -438,7 +440,7 @@ impl Storage for DirectoryPool {
             // and the reason the path is resolved by the agent rather than
             // guessed here.
             Origin::File(from) => {
-                if !from.path.exists() {
+                if !on_file(from.path, |path| Ok(path.exists())).await? {
                     return Err(HostError::failed(format!(
                         "{} is not on this machine, so nothing can be restored from it. Is \
                          the target mounted here?",
@@ -470,6 +472,15 @@ impl Storage for DirectoryPool {
         ])
         .await
         .map(|_| ())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        let partial = self.volume_path(volume).with_extension("partial");
+        if partial.exists() {
+            stop_conversion_to(&partial).await?;
+            std::fs::remove_file(&partial)?;
+        }
+        Ok(())
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {

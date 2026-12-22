@@ -831,7 +831,7 @@ impl CephPool {
         // this one is about to be, and removing it is safe for that reason.
         let _ = self.rbd(&["rm", &staged]).await;
 
-        check_image(image_file)?;
+        check_image(image_file).await?;
         self.import(image_file, file, &staged).await?;
         self.rbd(&[
             "snap",

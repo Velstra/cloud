@@ -21,11 +21,12 @@ use std::{
 };
 
 use sha2::Sha256;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
+    file_calls::on_file,
     host::{HostError, Result},
 };
 
@@ -474,6 +475,8 @@ pub fn stored_as(digest: &str) -> Option<String> {
 /// make big images unfetchable rather than making the node safe.
 const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+const COPIED_AT_ONCE: usize = 1 << 20;
+
 /// How long to wait for the far end to accept a connection at all.
 const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -486,27 +489,59 @@ pub struct ImageSource<'a> {
     pub local_roots: &'a [PathBuf],
 }
 
-impl ImageSource<'_> {
-    /// The file at `path`, when it really is below one of the roots, with links
-    /// and `..` followed first.
-    fn local_file(&self, image: &str, path: &Path) -> Result<PathBuf> {
-        let file = std::fs::canonicalize(path).ok().filter(|file| {
-            file.is_file()
-                && self.local_roots.iter().any(|root| {
-                    root.is_absolute()
-                        && std::fs::canonicalize(root)
-                            .is_ok_and(|root| root.parent().is_some() && file.starts_with(root))
-                })
-        });
-        // One answer for all of it.
-        file.ok_or_else(|| {
+/// The file at `path`, when it really is below one of the roots, with links and
+/// `..` followed first.
+fn below_a_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let file = std::fs::canonicalize(path).ok()?;
+    let is_below = |root: &PathBuf| {
+        root.is_absolute()
+            && std::fs::canonicalize(root)
+                .is_ok_and(|root| root.parent().is_some() && file.starts_with(root))
+    };
+    (file.is_file() && roots.iter().any(is_below)).then_some(file)
+}
+
+/// Copy a `file://` image to `partial`.
+///
+/// One answer for whatever is wrong with the path.
+async fn copy_local(
+    source: ImageSource<'_>,
+    image: &str,
+    path: &Path,
+    partial: &Path,
+) -> Result<()> {
+    let roots = source.local_roots.to_vec();
+    let file = on_file(path, move |path| Ok(below_a_root(path, &roots)))
+        .await?
+        .ok_or_else(|| {
             HostError::failed(format!(
                 "{image} names {}, and a file:// image is only read from a file below one of \
                  the cell's backup targets",
                 path.display()
             ))
-        })
+        })?;
+    let failed =
+        |e: String| HostError::failed(format!("copying {image} from {}: {e}", file.display()));
+    let mut from = tokio::time::timeout(STALLED_AFTER, tokio::fs::File::open(&file))
+        .await
+        .map_err(|_| failed("it does not answer".into()))?
+        .map_err(|e| failed(e.to_string()))?;
+    let mut to = tokio::fs::File::create(partial).await?;
+    let mut buffer = vec![0u8; COPIED_AT_ONCE];
+    loop {
+        // Each read by itself, as a download is: a large image may take as long
+        // as it needs, and a target that stopped answering may not.
+        let read = tokio::time::timeout(STALLED_AFTER, from.read(&mut buffer))
+            .await
+            .map_err(|_| failed("it stopped answering".into()))?
+            .map_err(|e| failed(e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        to.write_all(&buffer[..read]).await?;
     }
+    to.flush().await?;
+    Ok(())
 }
 
 /// Fetch an image from `source` into the incoming directory, then verify and
@@ -562,10 +597,7 @@ pub async fn fetch_image(
             // on a filesystem this node can see. Copied rather than linked —
             // publish renames, and renaming a hard link would move the
             // operator's own file out from under them.
-            let path = source.local_file(image, Path::new(path))?;
-            tokio::fs::copy(&path, &partial).await.map_err(|e| {
-                HostError::failed(format!("copying {image} from {}: {e}", path.display()))
-            })?;
+            copy_local(source, image, Path::new(path), &partial).await?;
         }
         Some(("http", _)) => fetch_http(url, &partial).await?,
         Some(("https", _)) => {
@@ -603,7 +635,6 @@ pub async fn fetch_image(
 /// node has better uses for that.
 async fn fetch_https(url: &str, dest: &Path) -> Result<()> {
     use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
 
     let response = reqwest::Client::builder()
         .user_agent(concat!("velstra-cloud/", env!("CARGO_PKG_VERSION")))
@@ -643,7 +674,6 @@ async fn fetch_https(url: &str, dest: &Path) -> Result<()> {
 
 async fn fetch_http(url: &str, dest: &Path) -> Result<()> {
     use http_body_util::BodyExt;
-    use tokio::io::AsyncWriteExt;
 
     let uri: hyper::Uri = url
         .parse()
@@ -888,8 +918,8 @@ pub async fn create_disk(
                 }
                 // Copied and not converted, so a node needs no `qemu-img` for it.
                 ImageFormat::Raw => {
-                    check_image(image)?;
-                    std::fs::copy(image.path, &partial)?;
+                    check_image(image).await?;
+                    tokio::fs::copy(image.path, &partial).await?;
                 }
             }
         }
@@ -897,14 +927,17 @@ pub async fn create_disk(
             std::fs::File::create(&partial)?;
         }
     }
-    let file = std::fs::OpenOptions::new().write(true).open(&partial)?;
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .await?;
     // Grow, never shrink: the image may already be larger than the size asked
     // for, and truncating it would cut the filesystem off at the knees.
     let wanted = gib.saturating_mul(1024 * 1024 * 1024);
-    if file.metadata()?.len() < wanted {
-        file.set_len(wanted)?;
+    if file.metadata().await?.len() < wanted {
+        file.set_len(wanted).await?;
     }
-    file.sync_all()?;
+    file.sync_all().await?;
     std::fs::rename(&partial, &path)?;
     Ok(())
 }
@@ -1496,11 +1529,9 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 mod tests {
     /// A `file://` image comes from where captures are written, and from
     /// nowhere else on the machine.
-    #[test]
-    fn a_local_image_is_only_read_from_below_a_target() {
-        use std::path::Path;
-
-        use super::ImageSource;
+    #[tokio::test]
+    async fn a_local_image_is_only_fetched_from_below_a_target() {
+        use super::{ImageSource, Layout, fetch_image, sha256_file};
 
         let dir = tempfile::tempdir().unwrap();
         let (target, other) = (dir.path().join("target"), dir.path().join("other"));
@@ -1510,21 +1541,35 @@ mod tests {
         std::fs::write(other.join("file"), b"x").unwrap();
         std::os::unix::fs::symlink(other.join("file"), target.join("link")).unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("mounted")).unwrap();
+        // The right one for every file here, so nothing else is what refuses.
+        let digest = format!(
+            "sha256:{}",
+            sha256_file(&target.join("image")).await.unwrap()
+        );
 
-        let roots = [dir.path().join("mounted")];
-        let source = ImageSource {
-            url: "",
-            local_roots: &roots,
+        let fetch = async |path: std::path::PathBuf, roots: &[std::path::PathBuf]| {
+            let node = tempfile::tempdir().unwrap();
+            let layout = Layout {
+                image_dir: node.path().join("images"),
+                incoming_dir: node.path().join("images/incoming"),
+                ..Layout::default()
+            };
+            let source = ImageSource {
+                url: &format!("file://{}", path.display()),
+                local_roots: roots,
+            };
+            let done = fetch_image(&layout, "images/i", &digest, source).await;
+            let there = layout.image_dir.join(digest.replace(':', "-"));
+            assert_eq!(done.is_ok(), there.exists());
+            done.map_err(|e| e.to_string())
         };
+        let roots = [dir.path().join("mounted")];
         for allowed in [
             target.join("image"),
             target.join("inner/../image"),
             dir.path().join("mounted/image"),
         ] {
-            assert_eq!(
-                source.local_file("images/i", &allowed).unwrap(),
-                target.join("image").canonicalize().unwrap()
-            );
+            fetch(allowed, &roots).await.unwrap();
         }
         for refused in [
             other.join("file"),
@@ -1533,24 +1578,13 @@ mod tests {
             target.join("inner"),
             target.join("missing"),
         ] {
-            let why = source
-                .local_file("images/i", &refused)
-                .unwrap_err()
-                .to_string();
+            let why = fetch(refused, &roots).await.unwrap_err();
             assert!(why.contains("backup targets"), "{why}");
         }
         // No targets, and targets that would be the whole machine.
         for roots in [vec![], vec!["/".into()], vec!["".into()], vec![".".into()]] {
-            let source = ImageSource {
-                url: "",
-                local_roots: &roots,
-            };
-            assert!(
-                source
-                    .local_file("images/i", Path::new(&target.join("image")))
-                    .is_err(),
-                "{roots:?}"
-            );
+            let why = fetch(target.join("image"), &roots).await.unwrap_err();
+            assert!(why.contains("backup targets"), "{roots:?}: {why}");
         }
     }
 

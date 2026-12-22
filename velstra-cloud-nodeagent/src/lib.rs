@@ -77,6 +77,7 @@ pub mod disk_image;
 pub mod dns;
 pub mod fabric;
 pub mod fake;
+pub mod file_calls;
 pub mod guest_sockets;
 pub mod guests;
 pub mod host;

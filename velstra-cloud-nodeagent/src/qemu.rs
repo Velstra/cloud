@@ -44,8 +44,8 @@ use velstra_cloud_model::{
 
 use crate::{
     cephadm::CephAdmin,
-    guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     disk_image,
+    guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, Layout, unslug},
 };

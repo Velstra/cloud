@@ -399,6 +399,14 @@ pub trait Storage: Send + Sync {
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()>;
     async fn destroy(&self, volume: &str) -> Result<()>;
+    /// Remove what is left of a volume that was being made and never was one.
+    ///
+    /// [`Storage::observe`] does not count such a volume, so nothing would ask
+    /// to destroy it when its object goes. A backend that leaves nothing behind
+    /// has nothing to do.
+    async fn clear_unfinished(&self, _volume: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Copy `volume` as it stands, under this name.
     ///
@@ -792,6 +800,16 @@ impl PoolAgent {
         }
 
         let here = seen.of(&name);
+
+        // Before it is reported as released, or its space is never given back.
+        if stored.meta.is_deleting()
+            && !here.exists
+            && let Err(e) = self.storage.clear_unfinished(&name).await
+        {
+            tracing::warn!(volume = %name, error = %e, "what is left of this volume could not be removed");
+            pass.failures += 1;
+            return;
+        }
 
         let mut next = stored.clone();
         let mut trouble = None;

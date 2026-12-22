@@ -40,7 +40,8 @@ use std::{
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
-    disk_image::{Disk, convert, convert_image},
+    disk_image::{Disk, convert, convert_image, stop_conversion_to},
+    file_calls::on_file,
     host::{HostError, Result},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
 };
@@ -60,6 +61,8 @@ pub struct LvmConfig {
     pub lvcreate: String,
     pub lvremove: String,
     pub lvextend: String,
+    /// For taking [`UNFINISHED`] off a volume.
+    pub lvchange: String,
     /// Frees the extents of a volume being destroyed. Best effort — see
     /// [`LvmPool::destroy`].
     pub blkdiscard: String,
@@ -81,6 +84,7 @@ impl LvmConfig {
             lvcreate: "lvcreate".into(),
             lvremove: "lvremove".into(),
             lvextend: "lvextend".into(),
+            lvchange: "lvchange".into(),
             blkdiscard: "blkdiscard".into(),
             qemu_img: "qemu-img".into(),
             images: None,
@@ -88,8 +92,51 @@ impl LvmConfig {
     }
 }
 
+/// On a volume from the moment it is made until its content is all there.
+///
+/// A logical volume exists before anything is copied into it, and an agent that
+/// ends in between leaves one that looks like any other. The tag is set by
+/// `lvcreate` itself, so there is no moment without it.
+const UNFINISHED: &str = "velstra.unfinished";
+
 pub struct LvmPool {
     config: LvmConfig,
+}
+
+/// What `lvs` said about the volumes under one prefix, with their size in GiB.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Listing {
+    finished: BTreeMap<String, u64>,
+    unfinished: BTreeMap<String, u64>,
+}
+
+/// Read `lvs -o lv_name,lv_size,lv_tags`. The last is absent on most rows.
+fn parse_listing(text: &str, prefix: &str) -> Listing {
+    let mut listing = Listing::default();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(size)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let bytes: u64 = size.split('.').next().unwrap_or(size).parse().unwrap_or(0);
+        // Rounded up: a volume asked for as 10 GiB may sit in an extent
+        // slightly larger, and reporting 9 would read as a pool that shrank
+        // what somebody asked for.
+        let gib = bytes.div_ceil(1 << 30);
+        let is_unfinished = parts
+            .next()
+            .is_some_and(|tags| tags.split(',').any(|tag| tag == UNFINISHED));
+        let into = if is_unfinished {
+            &mut listing.unfinished
+        } else {
+            &mut listing.finished
+        };
+        into.insert(rest.replace('-', "/"), gib);
+    }
+    listing
 }
 
 /// A resource name as a logical volume name.
@@ -149,7 +196,7 @@ impl LvmPool {
     /// zeroes for unwritten blocks, but a thin pool's chunks are also reused,
     /// and `--zero y` is what makes that guarantee hold on reuse rather than
     /// only on a fresh pool.
-    async fn create_lv(&self, lv: &str, gib: u64) -> Result<()> {
+    async fn create_lv(&self, lv: &str, gib: u64, tags: &[&str]) -> Result<()> {
         let mut args: Vec<String> = vec![
             "--yes".into(),
             "--zero".into(),
@@ -159,6 +206,9 @@ impl LvmPool {
             "--name".into(),
             lv.to_string(),
         ];
+        for tag in tags {
+            args.extend(["--addtag".into(), tag.to_string()]);
+        }
         match &self.config.thin_pool {
             Some(thin) => {
                 args.extend([
@@ -184,7 +234,7 @@ impl LvmPool {
     /// `--units b --nosuffix` so the number is bytes and not a localised
     /// `4.00g`, which is what a report meant for people looks like and what a
     /// parser should never be handed.
-    async fn list(&self, prefix: &str) -> Result<BTreeMap<String, u64>> {
+    async fn list(&self, prefix: &str) -> Result<Listing> {
         let out = self
             .run(
                 &self.config.lvs,
@@ -194,29 +244,39 @@ impl LvmPool {
                     "b".into(),
                     "--nosuffix".into(),
                     "-o".into(),
-                    "lv_name,lv_size".into(),
+                    "lv_name,lv_size,lv_tags".into(),
                     self.config.group.clone(),
                 ],
             )
             .await?;
-        let text = String::from_utf8_lossy(&out);
-        let mut found = BTreeMap::new();
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(name), Some(size)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let Some(rest) = name.strip_prefix(prefix) else {
-                continue;
-            };
-            let bytes: u64 = size.split('.').next().unwrap_or(size).parse().unwrap_or(0);
-            // Rounded up: a volume asked for as 10 GiB may sit in an extent
-            // slightly larger, and reporting 9 would read as a pool that shrank
-            // what somebody asked for.
-            let gib = bytes.div_ceil(1 << 30);
-            found.insert(rest.replace('-', "/"), gib);
+        Ok(parse_listing(&String::from_utf8_lossy(&out), prefix))
+    }
+
+    /// Make a volume and fill it, so that it counts only once it is full.
+    async fn create_filled(
+        &self,
+        volume: &str,
+        gib: u64,
+        fill: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let lv = lv_name(volume);
+        self.create_lv(&lv, gib, &[UNFINISHED]).await?;
+        let filled = match fill.await {
+            Ok(()) => self
+                .run(
+                    &self.config.lvchange,
+                    &["--deltag".into(), UNFINISHED.into(), self.device(&lv)],
+                )
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if filled.is_err()
+            && let Err(e) = self.destroy(volume).await
+        {
+            tracing::warn!(volume, error = %e, "an unfinished volume stays until the next attempt");
         }
-        Ok(found)
+        filled
     }
 }
 
@@ -277,8 +337,11 @@ impl Storage for LvmPool {
     }
 
     async fn observe(&self) -> Result<PoolState> {
-        let volumes = self.list("velstra-").await?;
-        let raw_snapshots = self.list("velstrasnap-").await?;
+        let Listing {
+            finished: volumes,
+            unfinished,
+        } = self.list("velstra-").await?;
+        let raw_snapshots = self.list("velstrasnap-").await?.finished;
 
         let mut snapshots = BTreeMap::new();
         for (name, gib) in raw_snapshots {
@@ -319,7 +382,8 @@ impl Storage for LvmPool {
         let free_bytes = self.vg_number("vg_free").await?;
         let capacity_gib = usable_capacity_gib(
             free_bytes,
-            volumes.values().copied(),
+            // An unfinished one takes its room too, and will be this pool's.
+            volumes.values().chain(unfinished.values()).copied(),
             snapshots.values().map(|s| s.gib),
         );
 
@@ -353,19 +417,17 @@ impl Storage for LvmPool {
             )));
         }
 
-        let lv = lv_name(volume);
-        let device = self.device(&lv);
+        // One that an earlier life of this agent did not finish is in the way.
+        self.clear_unfinished(volume).await?;
+        let device = self.device(&lv_name(volume));
         let onto = Disk::raw(Path::new(&device));
 
+        // Cloning **is** creating it, never a step afterwards: a volume that
+        // exists blank for one pass is one a guest can be started from, and
+        // that guest finds an empty disk. There is no atomic "create from" for
+        // a logical volume, so it is marked until it is full.
         match source {
-            Origin::Blank => self.create_lv(&lv, gib).await,
-            // Cloning **is** creating it, never a step afterwards: a volume that
-            // exists blank for one pass is one a guest can be started from, and
-            // that guest finds an empty disk.
-            //
-            // There is no atomic "create from" for a thick LV, so the volume is
-            // removed again if the copy fails — leaving a blank one behind would
-            // be exactly the half-made volume this ordering exists to prevent.
+            Origin::Blank => self.create_lv(&lv_name(volume), gib, &[]).await,
             // An image is a *name*, and this used to treat it as a path —
             // opening `projects/p1/images/…` as a file, which is nothing on
             // any machine. It is resolved to the file the node wrote, under
@@ -388,37 +450,35 @@ impl Storage for LvmPool {
                     path: &from,
                     format,
                 };
-                self.create_lv(&lv, gib).await?;
-                match convert_image(&self.config.qemu_img, image, onto).await {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        let _ = self.destroy(volume).await;
-                        Err(e)
-                    }
-                }
+                let fill = convert_image(&self.config.qemu_img, image, onto);
+                self.create_filled(volume, gib, fill).await
             }
             Origin::File(from) => {
-                self.create_lv(&lv, gib).await?;
-                match convert(&self.config.qemu_img, from, onto).await {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        let _ = self.destroy(volume).await;
-                        Err(e)
-                    }
-                }
+                let fill = convert(&self.config.qemu_img, from, onto);
+                self.create_filled(volume, gib, fill).await
             }
             Origin::Snapshot(snapshot) => {
                 let from = PathBuf::from(self.device(&snap_lv_name(snapshot)));
-                self.create_lv(&lv, gib).await?;
-                match convert(&self.config.qemu_img, Disk::raw(&from), onto).await {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        let _ = self.destroy(volume).await;
-                        Err(e)
-                    }
-                }
+                let fill = convert(&self.config.qemu_img, Disk::raw(&from), onto);
+                self.create_filled(volume, gib, fill).await
             }
         }
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        // By the name it has in the group, because that is what is there: two
+        // names that differ in a `-` and a `/` are one volume.
+        let listed = lv_name(volume)["velstra-".len()..].replace('-', "/");
+        if !self
+            .list("velstra-")
+            .await?
+            .unfinished
+            .contains_key(&listed)
+        {
+            return Ok(());
+        }
+        stop_conversion_to(Path::new(&self.device(&lv_name(volume)))).await?;
+        self.destroy(volume).await
     }
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()> {
@@ -478,7 +538,7 @@ impl Storage for LvmPool {
         // rather than at some fraction somebody guessed. A thin snapshot needs
         // no size at all and costs nothing until something is written.
         if self.config.thin_pool.is_none() {
-            let sizes = self.list("velstra-").await?;
+            let sizes = self.list("velstra-").await?.finished;
             let gib = sizes.get(volume).copied().unwrap_or(1);
             args.extend(["--size".into(), format!("{gib}G")]);
         }
@@ -514,25 +574,43 @@ impl Storage for LvmPool {
 impl LvmPool {
     /// Convert one device in this group out to `path` as qcow2.
     async fn copy_device_out(&self, from: String, path: &str) -> Result<u64> {
-        if let Some(parent) = std::path::Path::new(path).parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                HostError::failed(format!("{} is not usable: {e}", parent.display()))
-            })?;
-        }
+        let to = Path::new(path);
+        // Under another name first: what a restore reads months from now must
+        // never have been half a file under this one.
+        let partial = PathBuf::from(format!("{path}.partial"));
+        stop_conversion_to(&partial).await?;
+        on_file(&partial, |partial| {
+            let _ = std::fs::remove_file(partial);
+            Ok(())
+        })
+        .await?;
+        on_file(to, |to| {
+            if let Some(parent) = to.parent()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    HostError::failed(format!("{} is not usable: {e}", parent.display()))
+                })?;
+            }
+            Ok(())
+        })
+        .await?;
         // Out as qcow2, not raw: a backup of a 500 GiB volume holding 4 GiB of
         // data should cost 4 GiB on the target, and a raw copy of a block device
         // costs all of it.
         convert(
             &self.config.qemu_img,
             Disk::raw(Path::new(&from)),
-            Disk::qcow2(Path::new(path)),
+            Disk::qcow2(&partial),
         )
         .await?;
-        std::fs::metadata(path)
-            .map(|m| m.len())
-            .map_err(|e| HostError::failed(format!("reading back {path}: {e}")))
+        on_file(to, move |to| {
+            std::fs::rename(&partial, to)
+                .and_then(|()| std::fs::metadata(to))
+                .map(|m| m.len())
+                .map_err(|e| HostError::failed(format!("reading back {}: {e}", to.display())))
+        })
+        .await
     }
 }
 
@@ -563,6 +641,28 @@ mod tests {
             snap_lv_name("projects/p1/volumes/data/snapshots/nightly").starts_with("velstrasnap-")
         );
         assert!(!snap_lv_name("x").starts_with("velstra-"));
+    }
+
+    #[test]
+    fn a_volume_that_is_not_full_yet_is_told_apart() {
+        let listing = parse_listing(
+            "  velstra-projects-p1-volumes-a 10737418240\n  \
+             velstra-projects-p1-volumes-b 10737418241 velstra.unfinished\n  \
+             velstra-projects-p1-volumes-c 1073741824 other,velstra.unfinished\n  \
+             velstra-projects-p1-volumes-d 1073741824 velstra.unfinished-not\n  \
+             root 1073741824\n",
+            "velstra-",
+        );
+        let names = |of: &BTreeMap<String, u64>| of.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            names(&listing.finished),
+            ["projects/p1/volumes/a", "projects/p1/volumes/d"]
+        );
+        assert_eq!(
+            names(&listing.unfinished),
+            ["projects/p1/volumes/b", "projects/p1/volumes/c"]
+        );
+        assert_eq!(listing.unfinished["projects/p1/volumes/b"], 11);
     }
 
     #[test]

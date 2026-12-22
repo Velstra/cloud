@@ -11,50 +11,25 @@
 //! * A qcow2 source is self-contained, and an image is what its record says.
 //!   See [`velstra_cloud_model::disk_image`].
 //! * The conversion runs with little more than the two files: no network, one
-//!   capability, no other part of the filesystem, and limits on memory, time and
-//!   how much it writes. See [`confined`].
+//!   capability, no other part of the filesystem, and limits on memory and on
+//!   how much it writes. It ends with the agent, or when it gets no further.
+//!   See [`confine`].
+
+mod confine;
 
 use std::{
     ffi::OsString,
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use velstra_cloud_model::{
-    disk_image::{HEAD_BYTES, check},
-    resources::ImageFormat,
+use confine::{Limits, find_program};
+use velstra_cloud_model::{disk_image, resources::ImageFormat};
+
+use crate::{
+    file_calls::{on_file, on_file_within},
+    host::{HostError, Result},
 };
-
-use crate::host::{HostError, Result};
-
-const GIB: u64 = 1 << 30;
-
-/// The largest disk an image may claim to hold. By what its header says.
-const LARGEST_IMAGE_BYTES: u64 = 4096 * GIB;
-
-/// `qemu-img convert` works in a few buffers of 2 MiB.
-const MEMORY_LIMIT: &str = "1G";
-
-/// What a conversion may take: a start, and then the disk at a slow rate.
-const TIME_BASE: Duration = Duration::from_secs(30 * 60);
-const SLOWEST_BYTES_PER_SECOND: u64 = 4 << 20;
-
-/// What a qcow2 needs beside the data itself, generously.
-const METADATA_BYTES: u64 = 64 << 20;
-const METADATA_SHARE: u64 = 100;
-
-/// Where a program and its libraries are, on Debian and on NixOS.
-const PROGRAM_PATHS: [&str; 7] = [
-    "/usr",
-    "/bin",
-    "/lib",
-    "/lib64",
-    "/nix/store",
-    "/etc/ld.so.cache",
-    "/etc/alternatives",
-];
 
 /// A disk, and the format somebody recorded for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,24 +78,20 @@ pub fn volume_format(place: &str) -> ImageFormat {
 
 /// Convert an image: it has to be what its record says, and self-contained.
 pub async fn convert_image(qemu_img: &str, from: Disk<'_>, to: Disk<'_>) -> Result<()> {
-    check_image(from)?;
+    check_image(from).await?;
     convert(qemu_img, from, to).await
 }
 
 /// Whether an image is what its record says, and self-contained.
-pub fn check_image(image: Disk<'_>) -> Result<()> {
-    let bytes = judged_size(image)?;
-    if bytes > LARGEST_IMAGE_BYTES {
-        return Err(refused(
-            image,
-            &format!(
-                "it claims to hold {} GiB, and {} GiB is the most this platform converts",
-                bytes.div_ceil(GIB),
-                LARGEST_IMAGE_BYTES / GIB
-            ),
-        ));
-    }
-    Ok(())
+pub async fn check_image(image: Disk<'_>) -> Result<()> {
+    let format = image.format;
+    on_file(image.path, move |path| judge(Disk { path, format })).await
+}
+
+fn judge(image: Disk<'_>) -> Result<()> {
+    disk_image::check_image(&head_of(image)?, length_of(image.path)?, image.format)
+        .map(|_| ())
+        .map_err(|why| refused(image, &why))
 }
 
 /// The qcow2 images in a directory that a conversion would refuse, and why.
@@ -131,10 +102,10 @@ pub fn refused_images(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     let mut refused = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if !path.is_file() || check_image(Disk::raw(&path)).is_ok() {
+        if !path.is_file() || judge(Disk::raw(&path)).is_ok() {
             continue;
         }
-        if let Err(why) = check_image(Disk::qcow2(&path)) {
+        if let Err(why) = judge(Disk::qcow2(&path)) {
             refused.push((path, why.to_string()));
         }
     }
@@ -147,11 +118,21 @@ pub fn refused_images(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
 /// A raw one is not looked at. Its first sector belongs to a guest, so it says
 /// nothing about the disk.
 pub async fn convert(qemu_img: &str, from: Disk<'_>, to: Disk<'_>) -> Result<()> {
-    let bytes = match from.format {
-        ImageFormat::Qcow2 => judged_size(from)?,
-        ImageFormat::Raw => length_of(from.path)?,
-    };
+    let format = from.format;
+    let bytes = on_file(from.path, move |path| match format {
+        ImageFormat::Qcow2 => judged_size(Disk::qcow2(path)),
+        ImageFormat::Raw => length_of(path),
+    })
+    .await?;
     convert_within(qemu_img, from, to, &Limits::for_disk(bytes, to.format)).await
+}
+
+/// End a conversion to `target` that an earlier life of this agent left behind.
+///
+/// Every conversion does this for its own target. It is here for whoever wants
+/// to remove what such a one was writing.
+pub async fn stop_conversion_to(target: &Path) -> Result<()> {
+    confine::stop(target).await
 }
 
 async fn convert_within(
@@ -160,14 +141,16 @@ async fn convert_within(
     to: Disk<'_>,
     limits: &Limits,
 ) -> Result<()> {
+    confine::stop(to.path).await?;
     // Resolved, because a link into a profile leads out of what the unit sees.
     let program = resolved(&find_program(qemu_img)?)?;
-    let source = resolved(from.path)?;
+    let source = on_file(from.path, resolved).await?;
     // There before the conversion starts, so it can be the one thing that is
     // writable for it. A block device already is.
-    let target = prepared(to.path)?;
+    let (target, is_new) = on_file(to.path, prepared).await?;
     let conversion = [
         OsString::from("convert"),
+        "-p".into(),
         "-f".into(),
         name(from.format).into(),
         "-O".into(),
@@ -175,133 +158,40 @@ async fn convert_within(
         source.clone().into(),
         target.clone().into(),
     ];
-    let mut command = if can_confine() {
-        let mut command = tokio::process::Command::new("systemd-run");
-        command
-            .args(confined(&source, &target, limits))
-            .arg("--")
-            .arg(&program);
-        command
-    } else {
-        tokio::process::Command::new(&program)
-    };
-    command.args(&conversion).kill_on_drop(true);
-    // The unit has its own limit. This one is for the agent without systemd,
-    // and a little later so that the unit's own answer wins.
-    let patience = limits.time + Duration::from_secs(30);
-    let done = tokio::time::timeout(patience, command.output())
-        .await
-        .map_err(|_| HostError::failed(format!("converting {} took too long", source.display())))?
-        .map_err(|e| HostError::failed(format!("running {qemu_img} convert: {e}")))?;
-    if done.status.success() {
-        return Ok(());
+    let mut done = confine::run(&program, &conversion, (&source, &target, to.path), limits).await;
+    if done.is_ok() {
+        // `qemu-img` leaves it in the page cache, and what comes next says that
+        // the disk is there.
+        done = on_file_within(&target, limits.stall, written).await;
     }
-    Err(HostError::failed(format!(
-        "{} could not be converted to {}: {}",
-        from.path.display(),
-        name(to.format),
-        what_went_wrong(&done)
-    )))
-}
-
-fn what_went_wrong(done: &std::process::Output) -> String {
-    let said = String::from_utf8_lossy(&done.stderr);
-    match said.trim() {
-        "" => format!(
-            "it stopped with {}, over a limit on its time, memory or output",
-            done.status
-        ),
-        said => said.to_string(),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Limits {
-    time: Duration,
-    output_bytes: u64,
-}
-
-impl Limits {
-    fn for_disk(bytes: u64, to: ImageFormat) -> Self {
-        let metadata = match to {
-            ImageFormat::Raw => 0,
-            ImageFormat::Qcow2 => METADATA_BYTES + bytes / METADATA_SHARE,
-        };
-        Self {
-            time: TIME_BASE + Duration::from_secs(bytes / SLOWEST_BYTES_PER_SECOND),
-            output_bytes: bytes.next_multiple_of(4096) + metadata,
+    done.or_else(|why| {
+        if is_new {
+            let _ = std::fs::remove_file(&target);
         }
-    }
-}
-
-/// The options that leave a conversion with its two files and nothing else.
-///
-/// The user stays root, because an unprivileged one could not open a pool's
-/// files without changing who owns them. Of root's capabilities it keeps the one
-/// to read an image somebody else owns; what else that would reach is not
-/// mounted.
-fn confined(source: &Path, target: &Path, limits: &Limits) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["--quiet", "--wait", "--collect", "--pipe"]
-        .map(OsString::from)
-        .to_vec();
-    let mut set = |property: String| args.push(format!("--property={property}").into());
-    for fixed in [
-        "TemporaryFileSystem=/",
-        "PrivateNetwork=yes",
-        "RestrictAddressFamilies=AF_UNIX",
-        "CapabilityBoundingSet=CAP_DAC_OVERRIDE",
-        "NoNewPrivileges=yes",
-        "RestrictNamespaces=yes",
-        "RestrictSUIDSGID=yes",
-        "SystemCallFilter=@system-service",
-        "SystemCallArchitectures=native",
-        "DevicePolicy=closed",
-        "TasksMax=256",
-        "MemorySwapMax=0",
-    ] {
-        set(fixed.into());
-    }
-    set(format!("MemoryMax={MEMORY_LIMIT}"));
-    set(format!("RuntimeMaxSec={}", limits.time.as_secs()));
-    set(format!("LimitFSIZE={}", limits.output_bytes));
-    for path in PROGRAM_PATHS {
-        set(format!("BindReadOnlyPaths=-{path}"));
-    }
-    set(format!("BindReadOnlyPaths={}", unit_path(source)));
-    set(format!("BindPaths={}", unit_path(target)));
-    for (disk, access) in [(source, "r"), (target, "rw")] {
-        if is_block_device(disk) {
-            set(format!("DeviceAllow={} {access}", disk.display()));
-        }
-    }
-    args
-}
-
-/// A path as `systemd-run` reads it in a bind option: quoted, because a space or
-/// a colon would end it.
-fn unit_path(path: &Path) -> String {
-    let path = path.display().to_string();
-    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Whether this process may ask the system's manager for a unit.
-///
-/// A development agent runs without root and a test without systemd. Both only
-/// ever convert what the same person put there.
-fn can_confine() -> bool {
-    Path::new("/run/systemd/system").is_dir()
-        && std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+        Err(HostError::failed(format!(
+            "{} could not be converted to {}: {why}",
+            from.path.display(),
+            name(to.format),
+        )))
+    })
 }
 
 fn judged_size(image: Disk<'_>) -> Result<u64> {
-    let mut head = Vec::with_capacity(HEAD_BYTES);
-    std::fs::File::open(image.path)
-        .and_then(|file| file.take(HEAD_BYTES as u64).read_to_end(&mut head))
-        .map_err(|e| refused(image, &e.to_string()))?;
-    match check(&head, image.format).map_err(|why| refused(image, &why))? {
+    match disk_image::check(&head_of(image)?, image.format).map_err(|why| refused(image, &why))? {
         Some(bytes) => Ok(bytes),
         None => length_of(image.path),
     }
+}
+
+fn head_of(image: Disk<'_>) -> Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(disk_image::HEAD_BYTES);
+    std::fs::File::open(image.path)
+        .and_then(|file| {
+            file.take(disk_image::HEAD_BYTES as u64)
+                .read_to_end(&mut head)
+        })
+        .map_err(|e| refused(image, &e.to_string()))?;
+    Ok(head)
 }
 
 fn refused(image: Disk<'_>, why: &str) -> HostError {
@@ -315,39 +205,29 @@ fn length_of(path: &Path) -> Result<u64> {
         .map_err(|e| HostError::failed(format!("{}: {e}", path.display())))
 }
 
-fn is_block_device(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
-}
-
 fn resolved(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(|e| HostError::failed(format!("{}: {e}", path.display())))
 }
 
-fn prepared(path: &Path) -> Result<PathBuf> {
-    if !path.exists() {
+/// The file to write, and whether it was made for this.
+fn prepared(path: &Path) -> Result<(PathBuf, bool)> {
+    let is_new = !path.exists();
+    if is_new {
         std::fs::File::create_new(path)
             .map_err(|e| HostError::failed(format!("creating {}: {e}", path.display())))?;
     }
-    resolved(path)
+    Ok((resolved(path)?, is_new))
 }
 
-/// A transient unit does not inherit this process's `PATH`.
-fn find_program(name: &str) -> Result<PathBuf> {
-    if name.contains('/') {
-        return Ok(name.into());
-    }
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(name))
-                .find(|candidate| candidate.is_file())
-        })
-        .ok_or_else(|| HostError::failed(format!("{name} is not installed on this machine")))
+fn written(path: &Path) -> Result<()> {
+    std::fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| HostError::failed(format!("writing {}: {e}", path.display())))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
 
     use super::*;
 
@@ -468,13 +348,13 @@ mod tests {
     /// ordinary build machine.
     #[tokio::test]
     async fn a_confined_conversion_stops_at_its_output_limit() {
-        if !have_qemu_img() || !can_confine() {
+        if !have_qemu_img() || !confine::can_confine() {
             eprintln!("skipped: needs qemu-img, root and systemd");
             return;
         }
         let base = tempfile::tempdir().unwrap();
         // What a bind option would trip over if the path were not quoted.
-        let dir = base.path().join("a b:c");
+        let dir = base.path().join("a b:c $HOME ${HOME} %n");
         std::fs::create_dir(&dir).unwrap();
         let (from, to) = (dir.join("from"), dir.join("to"));
         let bytes: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
@@ -489,7 +369,7 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), bytes);
 
         let tight = Limits {
-            time: Duration::from_secs(60),
+            stall: Duration::from_secs(60),
             output_bytes: 1 << 20,
         };
         convert_within("qemu-img", Disk::raw(&from), Disk::raw(&to), &tight)
@@ -528,7 +408,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let huge = dir.path().join("huge.qcow2");
         qemu_img(&["create", "-f", "qcow2", huge.to_str().unwrap(), "5T"]);
-        let why = check_image(Disk::qcow2(&huge)).unwrap_err().to_string();
+        let why = judge(Disk::qcow2(&huge)).unwrap_err().to_string();
         assert!(why.contains("5120 GiB"), "{why}");
     }
 
@@ -538,33 +418,6 @@ mod tests {
         assert_eq!(volume_format("/dev/vg0/velstra-a"), ImageFormat::Raw);
         assert_eq!(volume_format("/dev/vg0/velstra-a.b"), ImageFormat::Raw);
         assert_eq!(volume_format("rbd:volumes/a"), ImageFormat::Raw);
-    }
-
-    #[test]
-    fn a_confined_conversion_has_its_two_files_and_its_limits() {
-        let limits = Limits::for_disk(10 * GIB, ImageFormat::Raw);
-        assert_eq!(limits.output_bytes, 10 * GIB);
-        assert_eq!(limits.time, Duration::from_secs(30 * 60 + 2560));
-        let args: Vec<String> = confined(Path::new("/srv/in: 1"), Path::new("/srv/out"), &limits)
-            .into_iter()
-            .map(|a| a.into_string().unwrap())
-            .collect();
-        for wanted in [
-            "--wait",
-            "--property=TemporaryFileSystem=/",
-            "--property=PrivateNetwork=yes",
-            "--property=CapabilityBoundingSet=CAP_DAC_OVERRIDE",
-            "--property=NoNewPrivileges=yes",
-            "--property=MemoryMax=1G",
-            "--property=RuntimeMaxSec=4360",
-            "--property=LimitFSIZE=10737418240",
-            "--property=BindReadOnlyPaths=\"/srv/in: 1\"",
-            "--property=BindPaths=\"/srv/out\"",
-        ] {
-            assert!(args.iter().any(|a| a == wanted), "{wanted} not in {args:?}");
-        }
-        let qcow2 = Limits::for_disk(10 * GIB, ImageFormat::Qcow2);
-        assert!(qcow2.output_bytes > limits.output_bytes);
     }
 
     /// The door stays the only one.
