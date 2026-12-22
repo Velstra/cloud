@@ -8,6 +8,7 @@
 //! Skips loudly without `qemu-img` rather than failing. A red test on a machine
 //! that simply lacks a tool is a test people learn to scroll past.
 
+use velstra_cloud_model::resources::ImageFormat;
 use velstra_cloud_nodeagent::{
     directory_pool::DirectoryPool,
     pool::{Origin, Storage},
@@ -171,6 +172,7 @@ async fn a_volume_from_an_image_has_the_image_in_it_before_it_exists() {
             stored: Some(&stored),
             digest: None,
             source: None,
+            format: ImageFormat::Raw,
         },
         None,
     )
@@ -215,6 +217,7 @@ async fn an_image_that_is_not_here_is_refused_rather_than_left_blank() {
                 stored: Some("sha256-nope"),
                 digest: None,
                 source: None,
+                format: ImageFormat::Raw,
             },
             None,
         )
@@ -438,6 +441,7 @@ async fn an_image_with_no_digest_is_refused_by_name() {
                 stored: None,
                 digest: None,
                 source: None,
+                format: ImageFormat::Raw,
             },
             None,
         )
@@ -445,4 +449,41 @@ async fn an_image_with_no_digest_is_refused_by_name() {
         .expect_err("a volume was made from an image with no digest");
     assert!(err.to_string().contains("carries no digest"), "{err}");
     assert!(err.to_string().contains("handmade"), "{err}");
+}
+
+/// An image that names a second file is refused, and leaves nothing behind.
+#[tokio::test]
+async fn an_image_that_is_not_self_contained_makes_no_volume() {
+    needs_qemu_img!();
+    let dir = Dir::new("overlay");
+    let pool = dir.pool();
+    let stored = format!("sha256-{}", "b".repeat(64));
+    let base = dir.0.join("base.raw");
+    std::fs::write(&base, vec![0u8; 1024 * 1024]).unwrap();
+    let made = std::process::Command::new("qemu-img")
+        .args(["create", "-f", "qcow2", "-F", "raw", "-b"])
+        .arg(&base)
+        .arg(dir.images().join(&stored))
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+
+    let why = pool
+        .provision(
+            VOLUME,
+            1,
+            Origin::Image {
+                name: "projects/p1/images/overlay",
+                stored: Some(&stored),
+                digest: None,
+                source: None,
+                format: ImageFormat::Qcow2,
+            },
+            None,
+        )
+        .await
+        .expect_err("a volume was made from it")
+        .to_string();
+    assert!(why.contains("self-contained"), "{why}");
+    assert!(pool.observe().await.unwrap().volumes.is_empty());
 }

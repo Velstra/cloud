@@ -333,5 +333,5 @@ async fn a_qcow2_image_is_converted_and_not_copied() {
     let why = wrong
         .expect_err("a mis-declared image was accepted")
         .to_string();
-    assert!(why.contains("first bytes say otherwise"), "{why}");
+    assert!(why.contains("recorded as raw"), "{why}");
 }

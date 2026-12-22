@@ -32,11 +32,15 @@
 //! than inverted: a listing is matched against the volumes the pool was asked
 //! about, and an LV this cell did not make is left alone rather than guessed at.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
+    disk_image::{Disk, convert, convert_image},
     host::{HostError, Result},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
 };
@@ -173,26 +177,6 @@ impl LvmPool {
             }
         }
         self.run(&self.config.lvcreate, &args).await.map(|_| ())
-    }
-
-    /// Write an image or another volume into a device that already exists.
-    ///
-    /// `qemu-img convert` and not `dd`, because the source may be qcow2 and the
-    /// destination is a raw block device: a byte copy of a qcow2 file onto a
-    /// disk produces a disk holding a qcow2 file, which boots nothing.
-    async fn write_into(&self, from: &str, device: &str) -> Result<()> {
-        self.run(
-            &self.config.qemu_img,
-            &[
-                "convert".into(),
-                "-O".into(),
-                "raw".into(),
-                from.to_string(),
-                device.to_string(),
-            ],
-        )
-        .await
-        .map(|_| ())
     }
 
     /// `lvs`, as name/size pairs, for whatever prefix is asked for.
@@ -371,6 +355,7 @@ impl Storage for LvmPool {
 
         let lv = lv_name(volume);
         let device = self.device(&lv);
+        let onto = Disk::raw(Path::new(&device));
 
         match source {
             Origin::Blank => self.create_lv(&lv, gib).await,
@@ -390,6 +375,7 @@ impl Storage for LvmPool {
                 stored,
                 digest,
                 source,
+                format,
             } => {
                 let Some(dir) = &self.config.images else {
                     return Err(HostError::failed(format!(
@@ -398,8 +384,12 @@ impl Storage for LvmPool {
                     )));
                 };
                 let from = crate::pool::image_on_disk(dir, name, stored, digest, source).await?;
+                let image = Disk {
+                    path: &from,
+                    format,
+                };
                 self.create_lv(&lv, gib).await?;
-                match self.write_into(&from.to_string_lossy(), &device).await {
+                match convert_image(&self.config.qemu_img, image, onto).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         let _ = self.destroy(volume).await;
@@ -407,9 +397,9 @@ impl Storage for LvmPool {
                     }
                 }
             }
-            Origin::File(path) => {
+            Origin::File(from) => {
                 self.create_lv(&lv, gib).await?;
-                match self.write_into(path, &device).await {
+                match convert(&self.config.qemu_img, from, onto).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         let _ = self.destroy(volume).await;
@@ -418,9 +408,9 @@ impl Storage for LvmPool {
                 }
             }
             Origin::Snapshot(snapshot) => {
-                let from = snap_lv_name(snapshot);
+                let from = PathBuf::from(self.device(&snap_lv_name(snapshot)));
                 self.create_lv(&lv, gib).await?;
-                match self.write_into(&self.device(&from), &device).await {
+                match convert(&self.config.qemu_img, Disk::raw(&from), onto).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         let _ = self.destroy(volume).await;
@@ -534,15 +524,10 @@ impl LvmPool {
         // Out as qcow2, not raw: a backup of a 500 GiB volume holding 4 GiB of
         // data should cost 4 GiB on the target, and a raw copy of a block device
         // costs all of it.
-        self.run(
+        convert(
             &self.config.qemu_img,
-            &[
-                "convert".into(),
-                "-O".into(),
-                "qcow2".into(),
-                from,
-                path.to_string(),
-            ],
+            Disk::raw(Path::new(&from)),
+            Disk::qcow2(Path::new(path)),
         )
         .await?;
         std::fs::metadata(path)

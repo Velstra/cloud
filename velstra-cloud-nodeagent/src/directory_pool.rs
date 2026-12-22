@@ -44,6 +44,7 @@ use std::{
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
+    disk_image::{Disk, convert, convert_image},
     host::{HostError, Result},
     hostfs::{slug, unslug},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
@@ -109,17 +110,7 @@ impl DirectoryPool {
         // is what a restore reads, months later, from a machine that has
         // forgotten everything about today. A half-written one that carried the
         // final name would be a backup somebody trusts and cannot use.
-        self.atomically(
-            to,
-            vec![
-                "convert".into(),
-                "-O".into(),
-                "qcow2".into(),
-                from.to_string_lossy().to_string(),
-                to.with_extension("partial").to_string_lossy().to_string(),
-            ],
-        )
-        .await?;
+        self.copy_as_qcow2(Disk::qcow2(from), to).await?;
         let written = std::fs::metadata(to).map(|m| m.len()).map_err(|e| {
             HostError::failed(format!(
                 "{} was written and cannot be read: {e}",
@@ -176,7 +167,14 @@ impl DirectoryPool {
     /// operation actually is.
     async fn virtual_gib(&self, file: &Path) -> Result<u64> {
         let out = self
-            .run(&["info", "-U", "--output=json", &file.to_string_lossy()])
+            .run(&[
+                "info",
+                "-U",
+                "-f",
+                "qcow2",
+                "--output=json",
+                &file.to_string_lossy(),
+            ])
             .await?;
         let info: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
             HostError::failed(format!("{}: unreadable qemu-img info: {e}", file.display()))
@@ -263,14 +261,16 @@ impl DirectoryPool {
     }
 
     /// Build a file under a `.partial` name and move it into place only once
-    /// `qemu-img` has finished with it. See the module doc.
-    async fn atomically(&self, final_path: &Path, args: Vec<String>) -> Result<()> {
+    /// `build` has finished with it. See the module doc.
+    async fn atomically<F>(&self, final_path: &Path, build: impl FnOnce(PathBuf) -> F) -> Result<()>
+    where
+        F: Future<Output = Result<()>>,
+    {
         let partial = final_path.with_extension("partial");
         // A partial from a previous life of this agent. Removing it is safe
         // precisely because it was never a complete anything.
         let _ = std::fs::remove_file(&partial);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        if let Err(e) = self.run(&refs).await {
+        if let Err(e) = build(partial.clone()).await {
             let _ = std::fs::remove_file(&partial);
             return Err(e);
         }
@@ -283,6 +283,14 @@ impl DirectoryPool {
                 final_path.display()
             ))
         })
+    }
+
+    /// Copy a disk to `to`, as the qcow2 everything in this pool is.
+    async fn copy_as_qcow2(&self, from: Disk<'_>, to: &Path) -> Result<()> {
+        self.atomically(to, |partial| async move {
+            convert(&self.qemu_img, from, Disk::qcow2(&partial)).await
+        })
+        .await
     }
 }
 
@@ -370,15 +378,15 @@ impl Storage for DirectoryPool {
             )));
         }
         let path = self.volume_path(volume);
-        let partial = path.with_extension("partial").to_string_lossy().to_string();
-        let size = format!("{gib}G");
 
         match source {
             Origin::Blank => {
-                self.atomically(
-                    &path,
-                    vec!["create".into(), "-f".into(), "qcow2".into(), partial, size],
-                )
+                self.atomically(&path, |partial| async move {
+                    let (partial, size) = (partial.to_string_lossy(), format!("{gib}G"));
+                    self.run(&["create", "-f", "qcow2", &partial, &size])
+                        .await
+                        .map(|_| ())
+                })
                 .await
             }
             // Cloning **is** creating it, never a step afterwards: a volume that
@@ -391,6 +399,7 @@ impl Storage for DirectoryPool {
                 stored,
                 digest,
                 source,
+                format,
             } => {
                 // By what the node calls it on disk — its digest — and not by
                 // the resource name with its slashes flattened, which is what
@@ -399,16 +408,13 @@ impl Storage for DirectoryPool {
                 // path nothing would ever create.
                 let from =
                     crate::pool::image_on_disk(&self.images, name, stored, digest, source).await?;
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string_lossy().to_string(),
-                        partial,
-                    ],
-                )
+                let image = Disk {
+                    path: &from,
+                    format,
+                };
+                self.atomically(&path, |partial| async move {
+                    convert_image(&self.qemu_img, image, Disk::qcow2(&partial)).await
+                })
                 .await?;
                 self.grow(volume, gib).await
             }
@@ -424,17 +430,7 @@ impl Storage for DirectoryPool {
                 // snapshot it hangs off is deleted — which the platform allows,
                 // because a snapshot's own guard is about volumes it was taken
                 // *from*, not volumes made from it.
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string_lossy().to_string(),
-                        partial,
-                    ],
-                )
-                .await?;
+                self.copy_as_qcow2(Disk::qcow2(&from), &path).await?;
                 self.grow(volume, gib).await
             }
             // A restore. The same convert as a snapshot, from a file that is
@@ -442,23 +438,14 @@ impl Storage for DirectoryPool {
             // and the reason the path is resolved by the agent rather than
             // guessed here.
             Origin::File(from) => {
-                if !std::path::Path::new(from).exists() {
+                if !from.path.exists() {
                     return Err(HostError::failed(format!(
-                        "{from} is not on this machine, so nothing can be restored from it. Is \
-                         the target mounted here?"
+                        "{} is not on this machine, so nothing can be restored from it. Is \
+                         the target mounted here?",
+                        from.path.display()
                     )));
                 }
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string(),
-                        partial,
-                    ],
-                )
-                .await?;
+                self.copy_as_qcow2(from, &path).await?;
                 self.grow(volume, gib).await
             }
         }
@@ -474,9 +461,15 @@ impl Storage for DirectoryPool {
         if to_gib <= now {
             return Ok(());
         }
-        self.run(&["resize", &path.to_string_lossy(), &format!("{to_gib}G")])
-            .await
-            .map(|_| ())
+        self.run(&[
+            "resize",
+            "-f",
+            "qcow2",
+            &path.to_string_lossy(),
+            &format!("{to_gib}G"),
+        ])
+        .await
+        .map(|_| ())
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {
@@ -519,22 +512,11 @@ impl Storage for DirectoryPool {
             ))
         })?;
         let path = self.snapshot_path(snapshot);
-        let partial = path.with_extension("partial").to_string_lossy().to_string();
         // A full copy, and the rename is what makes it exist. Anything that
         // reported a half-written copy would be reporting it for ever: the model
         // never takes a snapshot a second time, because a copy made later is a
         // copy of a different moment under a name somebody trusts.
-        self.atomically(
-            &path,
-            vec![
-                "convert".into(),
-                "-O".into(),
-                "qcow2".into(),
-                from.to_string_lossy().to_string(),
-                partial,
-            ],
-        )
-        .await
+        self.copy_as_qcow2(Disk::qcow2(&from), &path).await
     }
 
     async fn destroy_snapshot(&self, snapshot: &str) -> Result<()> {

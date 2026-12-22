@@ -42,11 +42,15 @@
 //! cluster or not at all; pretending otherwise would be a test that asserts a
 //! mock agrees with itself.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_model::{meta::ResourceName, resources::ImageFormat};
 
 use crate::{
+    disk_image::{Disk, check_image, convert},
     host::{HostError, Result},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
 };
@@ -384,8 +388,39 @@ impl CephPool {
     }
 }
 
+/// A file that exists only while something is being imported.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn create(beside: &Path) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = beside.with_extension(format!(
+            "ceph-import-{}-{}.raw",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::File::create_new(&path)
+            .map_err(|e| HostError::failed(format!("creating a temporary image: {e}")))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[async_trait::async_trait]
 impl Storage for CephPool {
+    /// `rbd export` writes the sectors out as they are.
+    fn backup_format(&self) -> ImageFormat {
+        ImageFormat::Raw
+    }
+
     /// `rbd:<pool>/<image>`, which is what QEMU's rbd driver takes — not a
     /// path: nothing on this machine's filesystem is the volume.
     fn at(&self, volume: &str) -> Option<String> {
@@ -457,6 +492,7 @@ impl Storage for CephPool {
                 stored,
                 digest,
                 source,
+                format,
             } => {
                 let parent = rbd_name(image);
                 if !self.image_present(image).await? {
@@ -468,7 +504,7 @@ impl Storage for CephPool {
                     // it here is the same act an operator would have performed
                     // by hand — just at the moment somebody actually needs it,
                     // which is the only moment anybody knows they do.
-                    self.bring_in(image, stored).await?;
+                    self.bring_in(image, stored, format).await?;
                 }
                 // The whole point of this backend: copy-on-write, no bytes
                 // moved, ready when the command returns. The clone lands in the
@@ -517,13 +553,22 @@ impl Storage for CephPool {
             // `create` before it — and why a half-finished import leaves no
             // image rather than an empty one under the right name.
             Origin::File(from) => {
-                if !std::path::Path::new(from).exists() {
+                if !from.path.exists() {
                     return Err(HostError::failed(format!(
-                        "{from} is not on this machine, so nothing can be restored from it. Is \
-                         the target mounted here?"
+                        "{} is not on this machine, so nothing can be restored from it. Is \
+                         the target mounted here?",
+                        from.path.display()
                     )));
                 }
-                self.rbd(&["import", from, &target]).await?;
+                // Beside this machine's own images, because the target may be
+                // full or read-only and the raw disk is the larger of the two.
+                let beside = self
+                    .config
+                    .images
+                    .clone()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(format!("restore-{}", rbd_name(volume)));
+                self.import(from, &beside, &target).await?;
                 self.grow(volume, gib).await?;
             }
         }
@@ -691,7 +736,7 @@ impl CephPool {
     /// import from: which image, where it was looked for, and what has to
     /// happen instead. "No protected snapshot" was true and useless — it named
     /// a Ceph concept and no action.
-    async fn bring_in(&self, image: &str, stored: Option<&str>) -> Result<()> {
+    async fn bring_in(&self, image: &str, stored: Option<&str>, format: ImageFormat) -> Result<()> {
         let Some(dir) = &self.config.images else {
             return Err(HostError::failed(format!(
                 "{image} is not in pool {}, and this pool agent was not told where images live \
@@ -725,7 +770,7 @@ impl CephPool {
         // The digest that was handed in, not one parsed back out of the name.
         // `stored` is `<algorithm>-<hex>`, derived from the image's **spec** by
         // whoever knows the object; the name is for people.
-        self.import_image(image, stored, &file).await?;
+        self.import_image(image, stored, &file, format).await?;
         Ok(())
     }
 
@@ -745,8 +790,10 @@ impl CephPool {
         &self,
         image: &str,
         digest: &str,
-        file: &std::path::Path,
+        file: &Path,
+        format: ImageFormat,
     ) -> Result<bool> {
+        let image_file = Disk { path: file, format };
         let expected = crate::hostfs::digest_of(digest).ok_or_else(|| {
             HostError::failed(format!(
                 "{image} carries no digest this pool can read ({digest:?}), so there is nothing \
@@ -784,37 +831,8 @@ impl CephPool {
         // this one is about to be, and removing it is safe for that reason.
         let _ = self.rbd(&["rm", &staged]).await;
 
-        // RBD stores guest sectors, not a qcow2 container. Verify the original
-        // artifact above, then convert only the bytes used for import.
-        static IMPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let raw = file.with_extension(format!(
-            "ceph-import-{}-{}.raw",
-            std::process::id(),
-            IMPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        struct Temporary(std::path::PathBuf);
-        impl Drop for Temporary {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let mut cleanup = None;
-        let converted = crate::hostfs::looks_like_qcow2(file);
-        if converted {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&raw)
-                .map_err(|e| HostError::failed(format!("creating temporary image: {e}")))?;
-            cleanup = Some(Temporary(raw.clone()));
-            crate::hostfs::convert_to_raw(file, &raw).await?;
-        }
-        let input = if converted { raw.as_path() } else { file };
-        let imported = self
-            .rbd(&["import", &input.to_string_lossy(), &staged])
-            .await;
-        drop(cleanup);
-        imported?;
+        check_image(image_file)?;
+        self.import(image_file, file, &staged).await?;
         self.rbd(&[
             "snap",
             "create",
@@ -891,6 +909,24 @@ impl CephPool {
 }
 
 impl CephPool {
+    /// `rbd import` a file, as the raw disk an RBD image is.
+    ///
+    /// A qcow2 is converted first, into a file named after `beside` that is gone
+    /// again whatever happens.
+    async fn import(&self, from: Disk<'_>, beside: &Path, target: &str) -> Result<()> {
+        let scratch = match from.format {
+            ImageFormat::Raw => None,
+            ImageFormat::Qcow2 => Some(Scratch::create(beside)?),
+        };
+        if let Some(raw) = &scratch {
+            convert("qemu-img", from, Disk::raw(&raw.0)).await?;
+        }
+        let input = scratch.as_ref().map_or(from.path, |raw| raw.0.as_path());
+        self.rbd(&["import", &input.to_string_lossy(), target])
+            .await
+            .map(|_| ())
+    }
+
     /// `rbd export` one image or snapshot out to `path`.
     async fn export_to(&self, from: &str, path: &str) -> Result<u64> {
         // `rbd export` writes the image out as a flat file. It returns when the
@@ -948,6 +984,7 @@ mod tests {
             .bring_in(
                 &format!("projects/p1/images/sha256-{hex}"),
                 Some(&format!("sha256-{hex}")),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -968,6 +1005,7 @@ mod tests {
             .bring_in(
                 &format!("images/sha256-{}", "c".repeat(64)),
                 Some("sha256-c"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -1004,6 +1042,7 @@ mod tests {
                 "projects/p1/images/debian-13-cbf3e1f5",
                 &format!("sha256-{}", "a".repeat(64)),
                 std::path::Path::new("/dev/null"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -1020,6 +1059,7 @@ mod tests {
                 "projects/p1/images/ubuntu-24.04",
                 "ubuntu-24.04",
                 std::path::Path::new("/dev/null"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();

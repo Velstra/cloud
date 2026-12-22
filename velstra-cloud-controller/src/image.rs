@@ -6,9 +6,10 @@ use futures::StreamExt;
 use sha2::{Digest as _, Sha256, Sha512};
 use velstra_cloud_model::{
     ConditionStatus,
+    disk_image::{HEAD_BYTES, check},
     images::{Algorithm, Digest},
     meta::{Condition, set_condition},
-    resources::{ImageSpec, ImageStatus, Resource},
+    resources::{ImageFormat, ImageSpec, ImageStatus, Resource},
 };
 
 use crate::{Result, runner::Reconciler, status::StatusWriter};
@@ -21,6 +22,7 @@ pub trait Verify: Send + Sync + 'static {
         url: &str,
         digest: &Digest,
         size_bytes: u64,
+        format: ImageFormat,
     ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send;
 }
 
@@ -89,7 +91,12 @@ impl<V: Verify> Reconciler for ImageController<V> {
         } else if let Some(digest) = Digest::parse(&image.spec.digest) {
             match self
                 .verifier
-                .verify(&image.spec.source_url, &digest, image.spec.size_bytes)
+                .verify(
+                    &image.spec.source_url,
+                    &digest,
+                    image.spec.size_bytes,
+                    image.spec.format,
+                )
                 .await
             {
                 Ok(bytes) => {
@@ -140,6 +147,7 @@ impl Verify for HttpVerifier {
         url: &str,
         digest: &Digest,
         size_bytes: u64,
+        format: ImageFormat,
     ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send {
         let url = url.to_string();
         let expected = digest.clone();
@@ -203,9 +211,12 @@ impl Verify for HttpVerifier {
             let mut bytes = 0u64;
             let mut sha256 = Sha256::new();
             let mut sha512 = Sha512::new();
+            let mut head = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| format!("could not read {current}: {e}"))?;
                 bytes = bytes.saturating_add(chunk.len() as u64);
+                let missing = HEAD_BYTES - head.len();
+                head.extend_from_slice(&chunk[..chunk.len().min(missing)]);
                 match expected.algorithm {
                     Algorithm::Sha256 => sha256.update(&chunk),
                     Algorithm::Sha512 => sha512.update(&chunk),
@@ -228,6 +239,8 @@ impl Verify for HttpVerifier {
                     actual
                 ));
             }
+            // After the digest, so this is about the image that was meant.
+            check(&head, format)?;
             Ok(bytes)
         }
     }
@@ -268,7 +281,7 @@ fn public(address: std::net::IpAddr) -> bool {
 mod tests {
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName},
-        resources::{ImageFormat, ImageState},
+        resources::ImageState,
     };
     use velstra_cloud_store::{MemoryStore, Store, TypedStore};
 
@@ -282,6 +295,7 @@ mod tests {
             _url: &str,
             _digest: &Digest,
             _size_bytes: u64,
+            _format: ImageFormat,
         ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send {
             std::future::ready(self.0.clone())
         }

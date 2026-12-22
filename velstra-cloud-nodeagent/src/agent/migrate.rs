@@ -930,8 +930,7 @@ impl Agent {
             // from waiting for a transfer that will never be usable.
             let image = cell.image(&instance.spec.image)?;
             let (source, digest) = (image.source_url.clone(), image.digest.clone());
-            self.vmm
-                .pull_image(&instance.spec.image, &digest, &source)
+            self.fetch(&instance.spec.image, &digest, &source)
                 .await
                 .map_err(|e| e.to_string())?;
         }

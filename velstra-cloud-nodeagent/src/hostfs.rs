@@ -22,9 +22,12 @@ use std::{
 
 use sha2::Sha256;
 use tokio::io::AsyncReadExt;
-use velstra_cloud_model::meta::Timestamp;
+use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
-use crate::host::{HostError, Result};
+use crate::{
+    disk_image::{Disk, check_image, convert_image},
+    host::{HostError, Result},
+};
 
 /// Whose systemd runs the guests.
 ///
@@ -336,42 +339,6 @@ pub fn from_unit_slug(slug: &str) -> String {
     slug.replace('_', "/")
 }
 
-/// What format a disk is opened as.
-///
-/// Stated to the VMM every time and never left for it to work out: whoever
-/// writes to a disk decides what its first sector looks like, and for a raw
-/// disk that is the guest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiskFormat {
-    Raw,
-    Qcow2,
-}
-
-impl DiskFormat {
-    /// As both VMMs spell it on a command line, and QEMU over QMP as well.
-    pub fn name(self) -> &'static str {
-        match self {
-            DiskFormat::Raw => "raw",
-            DiskFormat::Qcow2 => "qcow2",
-        }
-    }
-}
-
-/// The format of the disk at `place`, from where its pool put it.
-///
-/// A directory pool writes qcow2 files and names them so. Everything else is
-/// raw: the root disk this agent keeps, an RBD image, and every block device
-/// whatever its name ends in, because a logical volume is named after the
-/// volume and somebody else chose that name.
-pub fn disk_format(place: &str) -> DiskFormat {
-    let is_file = !place.starts_with("/dev/") && !place.starts_with("rbd:");
-    if is_file && place.ends_with(".qcow2") {
-        DiskFormat::Qcow2
-    } else {
-        DiskFormat::Raw
-    }
-}
-
 pub fn unslug(slug: &str) -> String {
     slug.replace('~', "/")
 }
@@ -510,6 +477,38 @@ const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long to wait for the far end to accept a connection at all.
 const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Where an image's bytes are fetched from, as its record says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSource<'a> {
+    pub url: &'a str,
+    /// The directories a `file://` URL may point into: the targets captures are
+    /// written to.
+    pub local_roots: &'a [PathBuf],
+}
+
+impl ImageSource<'_> {
+    /// The file at `path`, when it really is below one of the roots, with links
+    /// and `..` followed first.
+    fn local_file(&self, image: &str, path: &Path) -> Result<PathBuf> {
+        let file = std::fs::canonicalize(path).ok().filter(|file| {
+            file.is_file()
+                && self.local_roots.iter().any(|root| {
+                    root.is_absolute()
+                        && std::fs::canonicalize(root)
+                            .is_ok_and(|root| root.parent().is_some() && file.starts_with(root))
+                })
+        });
+        // One answer for all of it.
+        file.ok_or_else(|| {
+            HostError::failed(format!(
+                "{image} names {}, and a file:// image is only read from a file below one of \
+                 the cell's backup targets",
+                path.display()
+            ))
+        })
+    }
+}
+
 /// Fetch an image from `source` into the incoming directory, then verify and
 /// publish it.
 ///
@@ -525,7 +524,12 @@ const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 ///
 /// Nothing is fetched when a verified copy is already published — an image is
 /// content-addressed, so "already here" is a complete answer.
-pub async fn fetch_image(layout: &Layout, image: &str, digest: &str, source: &str) -> Result<()> {
+pub async fn fetch_image(
+    layout: &Layout,
+    image: &str,
+    digest: &str,
+    source: ImageSource<'_>,
+) -> Result<()> {
     // Refuse an image with no usable digest before spending a download on it:
     // publish would refuse it afterwards anyway, and saying so first costs the
     // operator a wait rather than a gigabyte.
@@ -551,17 +555,19 @@ pub async fn fetch_image(layout: &Layout, image: &str, digest: &str, source: &st
     // pass never reads a half-written file and calls it "already arrived".
     let partial = layout.incoming_dir.join(format!("{name}.partial"));
     let _ = std::fs::remove_file(&partial);
-    match source.split_once("://") {
+    let url = source.url;
+    match url.split_once("://") {
         Some(("file", path)) => {
             // A pre-seeded or shared-storage deployment: the bytes are already
             // on a filesystem this node can see. Copied rather than linked —
             // publish renames, and renaming a hard link would move the
             // operator's own file out from under them.
-            tokio::fs::copy(path, &partial)
-                .await
-                .map_err(|e| HostError::failed(format!("copying {image} from {path}: {e}")))?;
+            let path = source.local_file(image, Path::new(path))?;
+            tokio::fs::copy(&path, &partial).await.map_err(|e| {
+                HostError::failed(format!("copying {image} from {}: {e}", path.display()))
+            })?;
         }
-        Some(("http", _)) => fetch_http(source, &partial).await?,
+        Some(("http", _)) => fetch_http(url, &partial).await?,
         Some(("https", _)) => {
             // The bytes are verified against the digest either way — that is
             // what makes plain http safe here. What https buys is that the
@@ -569,12 +575,12 @@ pub async fn fetch_image(layout: &Layout, image: &str, digest: &str, source: &st
             // it meant telling an operator to go and find an http mirror of
             // Debian, and it is the reason every guest built from a normal
             // `https://cloud.debian.org/…` URL failed to start.
-            fetch_https(source, &partial).await?;
+            fetch_https(url, &partial).await?;
         }
         _ => {
             let _ = std::fs::remove_file(&partial);
             return Err(HostError::failed(format!(
-                "{image} has source {source:?}, which names no scheme this agent                  can fetch (http:// or file://)"
+                "{image} has source {url:?}, which names no scheme this agent                  can fetch (http:// or file://)"
             )));
         }
     }
@@ -805,41 +811,6 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
     Ok(())
 }
 
-/// A sparse file of the asked-for size, made once.
-/// The magic a qcow2 file begins with: `QFI\xfb`.
-const QCOW2_MAGIC: [u8; 4] = [0x51, 0x46, 0x49, 0xfb];
-
-/// What a file's first bytes say it is, which is not always what somebody
-/// declared it to be.
-pub(crate) fn looks_like_qcow2(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 4];
-    matches!(
-        std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)),
-        Ok(())
-    ) && head == QCOW2_MAGIC
-}
-
-/// `qemu-img convert -O raw`, which is the only sane way to read qcow2 —
-/// doing it here would be reimplementing a disk format.
-pub(crate) async fn convert_to_raw(from: &Path, to: &Path) -> Result<()> {
-    let out = tokio::process::Command::new("qemu-img")
-        .args(["convert", "-O", "raw"])
-        .arg(from)
-        .arg(to)
-        .output()
-        .await
-        .map_err(|e| HostError::failed(format!("running qemu-img convert: {e}")))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(HostError::failed(format!(
-        "qemu-img could not convert {} to raw: {}",
-        from.display(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    )))
-}
-
 /// Grow a root disk that already exists to `gib`, and never shrink it.
 ///
 /// A raw file, so growing it is making it longer: the bytes past the old end
@@ -868,12 +839,13 @@ pub async fn grow_disk(layout: &Layout, instance: &str, gib: u64) -> Result<()> 
     Ok(())
 }
 
+/// The root disk of a guest: a sparse file of the asked-for size, made once.
 pub async fn create_disk(
     layout: &Layout,
     instance: &str,
     gib: u64,
     image: Option<&Path>,
-    format: velstra_cloud_model::resources::ImageFormat,
+    format: ImageFormat,
 ) -> Result<()> {
     let dir = layout.dir(instance);
     std::fs::create_dir_all(&dir)?;
@@ -902,25 +874,23 @@ pub async fn create_disk(
             // that could never boot. Practically every public cloud image is
             // qcow2, so this was the first thing a new operator hit.
             //
-            // `ImageFormat` existed for exactly this and was read by nobody.
-            let declared_qcow2 = format == velstra_cloud_model::resources::ImageFormat::Qcow2;
-            let really_qcow2 = looks_like_qcow2(image);
-            if declared_qcow2 != really_qcow2 {
-                // The declaration and the bytes disagree, and picking one to
-                // believe is how the wrong one wins quietly. The digest proves
-                // *which* bytes these are and says nothing about what they are.
-                return Err(HostError::failed(format!(
-                    "{} is registered as {:?} and its first bytes say otherwise; \
-                     correct spec.format on the image rather than have this node \
-                     decide which of the two to believe",
-                    image.display(),
-                    format
-                )));
-            }
-            if really_qcow2 {
-                convert_to_raw(image, &partial).await?;
-            } else {
-                std::fs::copy(image, &partial)?;
+            // So the record decides, and the bytes have to agree with it: the
+            // digest proves *which* bytes these are and says nothing about what
+            // they are.
+            let image = Disk {
+                path: image,
+                format,
+            };
+            let _ = std::fs::remove_file(&partial);
+            match format {
+                ImageFormat::Qcow2 => {
+                    convert_image("qemu-img", image, Disk::raw(&partial)).await?;
+                }
+                // Copied and not converted, so a node needs no `qemu-img` for it.
+                ImageFormat::Raw => {
+                    check_image(image)?;
+                    std::fs::copy(image.path, &partial)?;
+                }
             }
         }
         None => {
@@ -1524,6 +1494,65 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 
 #[cfg(test)]
 mod tests {
+    /// A `file://` image comes from where captures are written, and from
+    /// nowhere else on the machine.
+    #[test]
+    fn a_local_image_is_only_read_from_below_a_target() {
+        use std::path::Path;
+
+        use super::ImageSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (target, other) = (dir.path().join("target"), dir.path().join("other"));
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(target.join("image"), b"x").unwrap();
+        std::fs::write(other.join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(other.join("file"), target.join("link")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("mounted")).unwrap();
+
+        let roots = [dir.path().join("mounted")];
+        let source = ImageSource {
+            url: "",
+            local_roots: &roots,
+        };
+        for allowed in [
+            target.join("image"),
+            target.join("inner/../image"),
+            dir.path().join("mounted/image"),
+        ] {
+            assert_eq!(
+                source.local_file("images/i", &allowed).unwrap(),
+                target.join("image").canonicalize().unwrap()
+            );
+        }
+        for refused in [
+            other.join("file"),
+            target.join("../other/file"),
+            target.join("link"),
+            target.join("inner"),
+            target.join("missing"),
+        ] {
+            let why = source
+                .local_file("images/i", &refused)
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("backup targets"), "{why}");
+        }
+        // No targets, and targets that would be the whole machine.
+        for roots in [vec![], vec!["/".into()], vec!["".into()], vec![".".into()]] {
+            let source = ImageSource {
+                url: "",
+                local_roots: &roots,
+            };
+            assert!(
+                source
+                    .local_file("images/i", Path::new(&target.join("image")))
+                    .is_err(),
+                "{roots:?}"
+            );
+        }
+    }
 
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
@@ -1717,16 +1746,6 @@ mod tests {
         assert!(slug(name).contains('~'));
     }
     use super::*;
-
-    #[test]
-    fn the_format_of_a_disk_comes_from_where_its_pool_put_it() {
-        assert_eq!(disk_format("/srv/pool/data.qcow2"), DiskFormat::Qcow2);
-        assert_eq!(disk_format("/var/lib/velstra/root.raw"), DiskFormat::Raw);
-        assert_eq!(disk_format("rbd:volumes/data"), DiskFormat::Raw);
-        assert_eq!(disk_format("rbd:volumes/data.qcow2"), DiskFormat::Raw);
-        assert_eq!(disk_format("/dev/vg0/velstra-data"), DiskFormat::Raw);
-        assert_eq!(disk_format("/dev/vg0/velstra-data.qcow2"), DiskFormat::Raw);
-    }
 
     #[test]
     fn a_name_survives_the_trip_through_the_filesystem() {

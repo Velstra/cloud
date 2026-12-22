@@ -68,13 +68,14 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
     migration::MigrationMode,
-    resources::{Capacity, InstanceState},
+    resources::{Capacity, ImageFormat, InstanceState},
 };
 
 pub use crate::hostfs::Layout;
 use crate::{
+    disk_image,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
-    hostfs::{self, Boot, slug, unslug},
+    hostfs::{self, Boot, ImageSource, slug, unslug},
     release_gate::ReleaseGate,
 };
 
@@ -481,7 +482,7 @@ impl Vmm for CloudHypervisorVmm {
     /// Verify bytes that arrived in `incoming` and publish them under their
     /// digest. Fetching them is somebody else's job — this node's job is to
     /// refuse to boot anything it has not hashed itself.
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
         hostfs::fetch_image(&self.layout, image, digest, source).await
     }
 
@@ -819,9 +820,9 @@ fn add_disk_body(
         "readonly": read_only,
         // The API spells the same two formats with a capital, and answers 400
         // to the command line's spelling.
-        "image_type": match hostfs::disk_format(at) {
-            hostfs::DiskFormat::Raw => "Raw",
-            hostfs::DiskFormat::Qcow2 => "Qcow2",
+        "image_type": match disk_image::volume_format(at) {
+            ImageFormat::Raw => "Raw",
+            ImageFormat::Qcow2 => "Qcow2",
         },
     });
     // The ceiling, if there is one. Cloud Hypervisor takes it on the disk
@@ -840,10 +841,15 @@ fn add_disk_body(
 ///
 /// Pure, so the argument list can be argued about without a hypervisor.
 fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> Vec<OsString> {
-    let root_disk = request
-        .boot_disk
-        .clone()
-        .unwrap_or_else(|| layout.disk(&request.instance).display().to_string());
+    // The disk this agent makes for a guest is raw. A volume is whatever its
+    // pool keeps.
+    let (root_disk, format) = match &request.boot_disk {
+        Some(place) => (place.clone(), disk_image::volume_format(place)),
+        None => (
+            layout.disk(&request.instance).display().to_string(),
+            ImageFormat::Raw,
+        ),
+    };
     let mut args: Vec<OsString> = vec![
         "--api-socket".into(),
         socket.into(),
@@ -859,7 +865,7 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // a filename that was never one.
         format!(
             "path={root_disk},image_type={}{}",
-            hostfs::disk_format(&root_disk).name(),
+            disk_image::name(format),
             request
                 .boot_volume
                 .as_deref()
@@ -1196,6 +1202,12 @@ fn open_volumes(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    fn from_url(url: &str) -> ImageSource<'_> {
+        ImageSource {
+            url,
+            local_roots: &[],
+        }
+    }
 
     /// A response is framed by its own length, not by the socket closing.
     ///
@@ -1403,7 +1415,7 @@ mod tests {
         // The source names a file that does not exist: the copy already in
         // `incoming` must be what is verified and published, and if the fetch
         // were attempted anyway this would fail rather than pass quietly.
-        vmm.pull_image(image, &value, "file:///nonexistent")
+        vmm.pull_image(image, &value, from_url("file:///nonexistent"))
             .await
             .unwrap();
         assert!(vmm.observe().await.unwrap().images.contains(&stored));
@@ -1425,7 +1437,7 @@ mod tests {
         std::fs::write(&arrived, b"something else entirely").unwrap();
 
         let err = vmm
-            .pull_image(image, &value, "file:///nonexistent")
+            .pull_image(image, &value, from_url("file:///nonexistent"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("hashed to"), "{err}");
@@ -1480,7 +1492,11 @@ mod tests {
         std::fs::create_dir_all(arrived.with_extension("rejected")).unwrap();
 
         let err = vmm
-            .pull_image("projects/p1/images/x", &value, "file:///nonexistent")
+            .pull_image(
+                "projects/p1/images/x",
+                &value,
+                from_url("file:///nonexistent"),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1525,7 +1541,7 @@ mod tests {
                 // refusal is for — a node that downloads bytes it cannot check
                 // is a node whose tenant isolation rests on the network alone.
                 "",
-                "http://images.invalid/x",
+                from_url("http://images.invalid/x"),
             )
             .await
             .unwrap_err();

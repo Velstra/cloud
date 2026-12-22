@@ -73,6 +73,7 @@ pub mod datapath;
 pub mod devices;
 pub mod dhcp;
 pub mod directory_pool;
+pub mod disk_image;
 pub mod dns;
 pub mod fabric;
 pub mod fake;

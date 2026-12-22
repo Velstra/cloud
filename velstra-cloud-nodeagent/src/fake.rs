@@ -25,9 +25,12 @@ use velstra_cloud_model::{
     security::ResolvedRule,
 };
 
-use crate::host::{
-    Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
-    VmRequest, Vmm,
+use crate::{
+    host::{
+        Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
+        VmRequest, Vmm,
+    },
+    hostfs::ImageSource,
 };
 
 /// How much a single `send` copies before it either lands or fails.
@@ -607,12 +610,13 @@ impl Vmm for FakeVmm {
         })
     }
 
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
         // Recorded, so a test can assert the node was told *where* to fetch
         // from and not merely that it tried: passing the wrong source is the
         // failure this whole path exists to make impossible.
         let mut m = self.machine.lock().unwrap();
-        m.pulled_from.insert(image.to_string(), source.to_string());
+        m.pulled_from
+            .insert(image.to_string(), source.url.to_string());
         check(&mut m, Fault::Pull, image)?;
         // Filed the way a real backend files it — under the digest — so a test
         // cell answers the same question the same way as a machine does.
@@ -1184,6 +1188,13 @@ pub fn write_script(path: &std::path::Path, script: impl AsRef<[u8]>) {
 mod tests {
     use super::*;
 
+    fn from_url(url: &str) -> ImageSource<'_> {
+        ImageSource {
+            url,
+            local_roots: &[],
+        }
+    }
+
     fn request() -> VmRequest {
         VmRequest {
             devices: Vec::new(),
@@ -1204,9 +1215,13 @@ mod tests {
     async fn a_guest_will_not_start_without_its_image_and_disk() {
         let vmm = FakeVmm::new();
         assert!(vmm.start(&request()).await.is_err());
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         assert!(
             vmm.start(&request()).await.is_err(),
             "started without a disk"
@@ -1228,9 +1243,13 @@ mod tests {
         // The property the restart tests rest on: another handle sees the same
         // guests, because a node has one machine and not one per process.
         let vmm = FakeVmm::new();
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         vmm.create_disk(
             "projects/p1/instances/i1",
             10,
@@ -1249,9 +1268,13 @@ mod tests {
     #[tokio::test]
     async fn a_crashed_guest_is_visible_as_failed_rather_than_absent() {
         let vmm = FakeVmm::new();
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         vmm.create_disk(
             "projects/p1/instances/i1",
             10,

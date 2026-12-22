@@ -23,6 +23,8 @@ use velstra_cloud_model::{
     security::ResolvedRule,
 };
 
+use crate::hostfs::ImageSource;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     /// The machine refused, and this sentence is what an operator will read on
@@ -286,7 +288,7 @@ pub trait Vmm: Send + Sync + 'static {
     /// says what the bytes must hash to, and says nothing about where they are.
     /// Passing only the digest is what left this agent able to *verify* an image
     /// and unable to *obtain* one.
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()>;
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()>;
 
     /// Make the guest's root disk: a copy of `image`, grown to `gib`.
     ///

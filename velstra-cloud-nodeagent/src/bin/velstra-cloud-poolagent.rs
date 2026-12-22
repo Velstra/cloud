@@ -146,6 +146,16 @@ struct Args {
     #[arg(long)]
     digest: Option<String>,
 
+    /// Read the images in this directory, name the ones that are not
+    /// self-contained, and exit. Changes nothing.
+    #[arg(long, value_name = "DIR")]
+    check_images: Option<PathBuf>,
+
+    /// What the file is — the image's own `spec.format`. A file that turns out
+    /// to be something else is refused.
+    #[arg(long, value_enum, default_value_t = Format::Raw)]
+    format: Format,
+
     /// What the fake backend claims to hold. Ignored by every real one, which
     /// measures the filesystem instead.
     #[arg(long, default_value = "1000")]
@@ -202,6 +212,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
 
+    if let Some(dir) = &args.check_images {
+        let refused = velstra_cloud_nodeagent::disk_image::refused_images(dir)?;
+        for (_, why) in &refused {
+            println!("{why}");
+        }
+        return match refused.len() {
+            0 => {
+                println!("every image in {} is self-contained", dir.display());
+                Ok(())
+            }
+            n => Err(format!("{n} images in {} would be refused", dir.display()).into()),
+        };
+    }
+
     // Publishing an image is a one-shot act, not a loop, so it happens here and
     // exits rather than being a mode the agent runs in.
     if let (Some(image), Some(file)) = (&args.import_image, &args.import_from) {
@@ -209,7 +233,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The name is a fallback, not the source: it is one only for an image
         // an image-source published.
         let digest = args.digest.clone().unwrap_or_else(|| image.clone());
-        return match ceph.import_image(image, &digest, file).await {
+        return match ceph
+            .import_image(image, &digest, file, args.format.into())
+            .await
+        {
             Ok(true) => {
                 tracing::info!(image, pool = %args.ceph_image_pool, "published");
                 Ok(())
@@ -355,6 +382,21 @@ async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::S
 ///
 /// One place, because the import path and the agent path both need it and two
 /// copies would be two chances to point them at different pools.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Format {
+    Raw,
+    Qcow2,
+}
+
+impl From<Format> for velstra_cloud_model::resources::ImageFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Raw => Self::Raw,
+            Format::Qcow2 => Self::Qcow2,
+        }
+    }
+}
+
 fn ceph_config(args: &Args) -> CephConfig {
     let mut config = CephConfig::new(&args.ceph_pool, &args.ceph_image_pool);
     config.user = args.ceph_user.clone();

@@ -45,8 +45,9 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
+    disk_image,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
-    hostfs::{self, Boot, Layout, unslug},
+    hostfs::{self, Boot, ImageSource, Layout, unslug},
 };
 
 /// A guest's unit, and the unit of one that arrived by migration.
@@ -704,7 +705,7 @@ impl Vmm for QemuVmm {
         Ok(host)
     }
 
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
         hostfs::fetch_image(&self.layout, image, digest, source).await
     }
 
@@ -1268,10 +1269,7 @@ fn volume_blockdev(
         None if at.starts_with("/dev/") => json!({ "driver": "host_device", "filename": at }),
         None => json!({ "driver": "file", "filename": at }),
     };
-    // `qcow2` for a file, because that is what the directory pool writes and
-    // opening a qcow2 as `raw` hands the guest the image header as its first
-    // sector. Ceph names itself.
-    let driver = crate::hostfs::disk_format(at).name();
+    let driver = disk_image::name(disk_image::volume_format(at));
     json!({
         "node-name": node,
         "driver": driver,
@@ -1315,10 +1313,8 @@ fn volume_from_block(block: &serde_json::Value) -> Option<(String, String)> {
 /// this machine's filesystem is the reason such a guest cannot move.
 ///
 /// A guest that boots from a volume boots the place the pool put it: a path for
-/// a directory or LVM pool, an `rbd:` image for Ceph. The format is read off
-/// the place for the same reason `open_volume` reads it — a directory pool
-/// writes qcow2, and opening a qcow2 as raw hands the guest the image header as
-/// its first sector.
+/// a directory or LVM pool, an `rbd:` image for Ceph. The kind of storage says
+/// the format; see [`disk_image::volume_format`].
 fn boot_drive(request: &VmRequest, layout: &Layout) -> OsString {
     let Some(place) = request.boot_disk.as_deref() else {
         return format!(
@@ -1347,7 +1343,7 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> OsString {
         )
         .into();
     }
-    let format = crate::hostfs::disk_format(place).name();
+    let format = disk_image::name(disk_image::volume_format(place));
     format!("file={place},format={format},if=virtio{identity}").into()
 }
 
@@ -1825,6 +1821,11 @@ mod tests {
                 "host_device",
                 "raw",
             ),
+            (
+                "/dev/vg0/velstra-projects-p1-volumes-d.qcow2",
+                "host_device",
+                "raw",
+            ),
             ("rbd:volumes/projects~p1~volumes~d", "rbd", "raw"),
         ] {
             let sent = volume_blockdev(&ceph, at, "n1", true);
@@ -1882,8 +1883,7 @@ mod tests {
             "{drive}"
         );
         assert!(!drive.contains("root.raw"), "{drive}");
-        // qcow2, read off the place for the reason `open_volume` reads it: a
-        // directory pool writes qcow2, and opening one as raw hands the guest
+        // A directory pool writes qcow2, and opening one as raw hands the guest
         // the image header as its first sector.
         assert!(drive.contains("format=qcow2"), "{drive}");
 
