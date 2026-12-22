@@ -290,6 +290,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   code of its answer.
 - **Retention keeps the current version of an image** also when two versions were
   published in the same millisecond.
+- **An image captured from a guest becomes ready.** Its bytes are on a backup
+  target, and the check of new images only read `http(s)` sources, so every
+  captured image was refused. It is ready now when a capture in the image's own
+  project wrote those bytes. One whose capture has been deleted since has to be
+  captured again.
 - **One address, one holder, under concurrency.** Two writers that counted a
   subnet's free addresses before either wrote could both hand out the same
   one: two address-controller replicas on two ports, a port and a floating IP,

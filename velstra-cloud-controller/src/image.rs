@@ -6,11 +6,14 @@ use futures::{Stream, StreamExt};
 use sha2::{Digest as _, Sha256, Sha512};
 use velstra_cloud_model::{
     ConditionStatus,
+    backup::{BackupTargetSpec, BackupTargetStatus},
+    capture::{self, CaptureSpec, CaptureStatus},
     disk_image::{HEAD_BYTES, check_image},
     images::{Algorithm, Digest},
     meta::{Condition, set_condition},
-    resources::{ImageFormat, ImageSpec, ImageStatus, Resource},
+    resources::{BackupTarget, Capture, Image, ImageFormat, ImageSpec, ImageStatus, Resource},
 };
+use velstra_cloud_store::TypedStore;
 
 use crate::{Result, runner::Reconciler, status::StatusWriter};
 
@@ -29,11 +32,39 @@ pub trait Verify: Send + Sync + 'static {
 pub struct ImageController<V: Verify> {
     status: StatusWriter<ImageSpec, ImageStatus>,
     verifier: Arc<V>,
+    captures: Captures,
+    targets: Targets,
 }
 
 impl<V: Verify> ImageController<V> {
-    pub fn new(status: StatusWriter<ImageSpec, ImageStatus>, verifier: Arc<V>) -> Self {
-        Self { status, verifier }
+    pub fn new(
+        status: StatusWriter<ImageSpec, ImageStatus>,
+        verifier: Arc<V>,
+        captures: Captures,
+        targets: Targets,
+    ) -> Self {
+        Self {
+            status,
+            verifier,
+            captures,
+            targets,
+        }
+    }
+
+    /// Whether a `file://` image is what a capture wrote.
+    ///
+    /// Not read here: the file is on a target, which this process may not
+    /// reach. The node that wrote it hashed it, and every node that fetches it
+    /// does so again.
+    async fn captured(&self, image: &Image) -> Result<std::result::Result<u64, String>> {
+        let captures = self.captures.list().await?;
+        let targets = self.targets.list().await?;
+        Ok(captured_size(image, &captures, &targets).ok_or_else(|| {
+            "a file:// source is what a capture wrote, and there is no capture in this \
+                 image's project that wrote this one: capture the guest again, or give an \
+                 http(s) source"
+                .to_string()
+        }))
     }
 }
 
@@ -98,6 +129,21 @@ impl<V: Verify> Reconciler for ImageController<V> {
                 "NoSource",
                 "the image has no source URL whose bytes can be checked".to_string(),
             )
+        } else if image.spec.source_url.starts_with("file://") {
+            match self.captured(image).await? {
+                Ok(bytes) => {
+                    next.status.verified_digest = image.spec.digest.clone();
+                    next.status.verified_source_url = image.spec.source_url.clone();
+                    next.status.verified_size_bytes = bytes;
+                    next.status.verified_format = Some(image.spec.format);
+                    (
+                        ConditionStatus::True,
+                        "Captured",
+                        format!("{bytes} bytes that a capture wrote and hashed"),
+                    )
+                }
+                Err(why) => (ConditionStatus::False, "NotCaptured", why),
+            }
         } else if let Some(digest) = Digest::parse(&image.spec.digest) {
             match self
                 .verifier
@@ -135,6 +181,33 @@ impl<V: Verify> Reconciler for ImageController<V> {
         );
         self.status.write(image, &next).await.map(|_| ())
     }
+}
+
+type Captures = TypedStore<CaptureSpec, CaptureStatus>;
+type Targets = TypedStore<BackupTargetSpec, BackupTargetStatus>;
+
+/// How many bytes the capture wrote that `image` was made of, if there is one.
+///
+/// Everything has to agree: the guest, the digest, where a capture puts such
+/// bytes, and the project. An image can say anything about itself.
+fn captured_size(image: &Image, captures: &[Capture], targets: &[BackupTarget]) -> Option<u64> {
+    let guest = image.spec.source_instance.as_deref()?;
+    let project = image.meta.name.parent();
+    let capture = captures.iter().find(|capture| {
+        capture.status.digest.as_deref() == Some(image.spec.digest.as_str())
+            && capture.spec.instance == guest
+            // An image of the cell itself was put there by its operator.
+            && (project.is_none() || capture.meta.name.parent() == project)
+            && targets.iter().any(|target| {
+                target.meta.name.to_string() == capture.spec.target
+                    && capture::image_url(&target.spec.path, &image.spec.digest)
+                        == image.spec.source_url
+            })
+    })?;
+    let bytes = capture.status.size_bytes;
+    let is_as_recorded = image.spec.format == ImageFormat::Raw
+        && (image.spec.size_bytes == 0 || image.spec.size_bytes == bytes);
+    is_as_recorded.then_some(bytes)
 }
 
 pub struct HttpVerifier;
@@ -309,7 +382,7 @@ mod tests {
         meta::{Meta, Placement, ResourceName},
         resources::ImageState,
     };
-    use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+    use velstra_cloud_store::{MemoryStore, Store};
 
     use super::*;
 
@@ -419,11 +492,20 @@ mod tests {
         store: &Arc<dyn Store>,
         answer: std::result::Result<u64, String>,
     ) -> Resource<ImageSpec, ImageStatus> {
+        pass_with(store, Answer(answer)).await
+    }
+
+    async fn pass_with(
+        store: &Arc<dyn Store>,
+        verifier: impl Verify,
+    ) -> Resource<ImageSpec, ImageStatus> {
         let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
         let stored = images.list().await.unwrap().remove(0);
         ImageController::new(
             StatusWriter::new(store.clone(), "cell-1", "images", "image-verifier"),
-            Arc::new(Answer(answer)),
+            Arc::new(verifier),
+            TypedStore::new(store.clone(), "cell-1", "captures"),
+            TypedStore::new(store.clone(), "cell-1", "backup-targets"),
         )
         .reconcile("image", Some(&stored))
         .await
@@ -482,6 +564,115 @@ mod tests {
         let image = pass(&stored(&old).await, Err("it was read again".into())).await;
         assert!(is_ready(&image));
         assert_eq!(image.status.verified_format, Some(ImageFormat::Qcow2));
+    }
+
+    /// A finished capture on a target, and the image the platform makes of it.
+    async fn a_captured_image() -> Arc<dyn Store> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let who = velstra_cloud_model::Writer::controller("test");
+        let named = |name: &str| {
+            Meta::new(
+                ResourceName::parse(name).unwrap(),
+                Placement::new("eu", "cell-1"),
+            )
+        };
+        let targets: Targets = TypedStore::new(store.clone(), "cell-1", "backup-targets");
+        let target = BackupTargetSpec {
+            kind: velstra_cloud_model::backup::TargetKind::Directory,
+            path: "/srv/images".into(),
+            accepting: true,
+            agent: String::new(),
+            verify_every_hours: 0,
+        };
+        let target = Resource::new(
+            named("backup-targets/shared"),
+            target,
+            BackupTargetStatus::default(),
+        );
+        targets.create(&target, &who).await.unwrap();
+
+        let capture = Resource::new(
+            named("projects/p1/captures/golden"),
+            CaptureSpec {
+                instance: "projects/p1/instances/golden".into(),
+                target: "backup-targets/shared".into(),
+                node: "node-a".into(),
+                label: "golden".into(),
+            },
+            CaptureStatus {
+                digest: Some(format!("sha256:{}", "c".repeat(64))),
+                size_bytes: 1 << 20,
+                ..CaptureStatus::default()
+            },
+        );
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        captures.create(&capture, &who).await.unwrap();
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        crate::capture::CaptureController::new(images, targets)
+            .reconcile("golden", Some(&capture))
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Its bytes are on a target, where this process may not be able to read,
+    /// and the node that wrote them has already said what they are.
+    #[tokio::test]
+    async fn an_image_made_by_a_capture_becomes_ready() {
+        let store = a_captured_image().await;
+        let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+        assert!(is_ready(&image), "{:?}", image.status);
+        assert_eq!(image.status.verified_digest, image.spec.digest);
+        assert_eq!(image.status.verified_source_url, image.spec.source_url);
+        assert_eq!(image.status.verified_size_bytes, 1 << 20);
+
+        // And stays so when the capture is tidied away.
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        let who = velstra_cloud_model::Writer::controller("test");
+        let golden = "projects/p1/captures/golden";
+        let revision = captures.get(golden).await.unwrap().unwrap().meta.revision;
+        captures.delete(golden, revision, &who).await.unwrap();
+        assert!(is_ready(
+            &pass_with(&store, HttpVerifier::new().unwrap()).await
+        ));
+    }
+
+    /// Only that image, though: a file is not vouched for by an image saying
+    /// it was captured.
+    #[tokio::test]
+    async fn a_file_that_no_capture_wrote_is_not_ready() {
+        type Change = fn(&mut Resource<ImageSpec, ImageStatus>);
+        let changes: [Change; 7] = [
+            |i| i.spec.digest = format!("sha256:{}", "d".repeat(64)),
+            |i| i.spec.source_url = "file:///srv/images/something-else".into(),
+            |i| i.spec.source_url = format!("file:///srv/other/sha256-{}", "c".repeat(64)),
+            |i| i.spec.source_instance = None,
+            |i| i.spec.source_instance = Some("projects/p1/instances/other".into()),
+            |i| i.spec.format = ImageFormat::Qcow2,
+            |i| i.spec.size_bytes = 5,
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let store = a_captured_image().await;
+            let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+            let mut image = images.list().await.unwrap().remove(0);
+            change(&mut image);
+            image.meta.generation += 1;
+            let who = velstra_cloud_model::Writer::controller("test");
+            images.update(&image, &who).await.unwrap();
+            let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+            assert!(!is_ready(&image), "change {n}: {:?}", image.spec);
+        }
+
+        // Another project's capture says nothing about an image of this one.
+        let store = a_captured_image().await;
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let mut image = images.list().await.unwrap().remove(0);
+        image.meta.name = ResourceName::parse("projects/p2/images/copy").unwrap();
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        let targets: Targets = TypedStore::new(store.clone(), "cell-1", "backup-targets");
+        let captures = captures.list().await.unwrap();
+        let targets = targets.list().await.unwrap();
+        assert_eq!(captured_size(&image, &captures, &targets), None);
     }
 
     #[tokio::test]

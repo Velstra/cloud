@@ -313,6 +313,8 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                 crate::image::ImageController::new(
                     StatusWriter::new(store.clone(), id, "images", "image-verifier"),
                     Arc::new(verifier),
+                    TypedStore::new(store.clone(), id, "captures"),
+                    TypedStore::new(store.clone(), id, "backup-targets"),
                 ),
                 images
             );
