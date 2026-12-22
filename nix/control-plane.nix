@@ -194,7 +194,7 @@ in
     fabric = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "http://fabric.cell-1.example:50051";
+      example = "http://fabric.cell-1.example:50052";
       description = ''
         Where this cell's fabric orchestrator answers.
 
