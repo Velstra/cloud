@@ -18,6 +18,8 @@ cluster=$(jq -r --arg scheme "$etcd_scheme" '[.controlPlanes[] | .name + "=" + $
 declare -A added_members=()
 rollback_added_members() {
   local name id
+  set +e
+  trap '' HUP INT TERM PIPE
   for name in "${!added_members[@]}"; do
     id=${added_members[$name]}
     echo "rolling back etcd member $name ($id)" >&2
@@ -26,6 +28,7 @@ rollback_added_members() {
   done
 }
 trap 'rc=$?; if (( rc != 0 )); then rollback_added_members; fi' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -117,15 +120,15 @@ while IFS=$'\t' read -r name address; do
   fi
 done < <(jq -r '.controlPlanes[] | [.name,.address] | @tsv' "$inventory")
 
+# Every member votes and serves. What follows writes them into the seeds, and an
+# API that fails to restart is no reason to take voters away again: the seeds
+# would go on naming them. Fix that machine and run this again.
+added_members=()
 echo "== publish all client endpoints and roll control-plane services =="
 while IFS= read -r name; do
   publish_store "$name" "$store_endpoints" "$cluster"
 done < <(jq -r '.controlPlanes[].name' "$inventory")
 
-# Membership and serving API replicas have converged. A later agent
-# registration error is retryable; removing healthy voters here would turn an
-# identity problem into a quorum problem and strand a partly registered node.
-added_members=()
 if jq -e '.api.nodeRegistration != null' "$inventory" >/dev/null; then
   echo "== register control-plane node agents =="
   python3 "$here/register-nodes.py" "$inventory"
@@ -148,6 +151,5 @@ while IFS=$'\t' read -r name address; do
   echo "$name ($address) is ready"
 done < <(jq -r '.controlPlanes[] | [.name,.address] | @tsv' "$inventory")
 
-added_members=()
-trap - EXIT INT TERM
+trap - EXIT HUP INT TERM
 echo "control-plane cluster converged"

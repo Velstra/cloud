@@ -87,7 +87,7 @@ put() {
 # and only fail when replicas were rolled, leaving a quorum whose new nodes
 # could not serve requests or register.
 preflight() {
-  remote "$1" "id etcd >/dev/null && command -v etcdctl >/dev/null && command -v curl >/dev/null && test -s $api_ca_path && test -s /etc/velstra/node.env && grep -Eq '^VELSTRA_ROLES=.*control-plane' /etc/velstra/node.env && command -v velstra-cloud-api >/dev/null && command -v velstra-cloud-controller >/dev/null && command -v velstra-cloud-nodeagent >/dev/null && systemctl cat velstra-cloud-api.service velstra-cloud-controller.service velstra-cloud-nodeagent.service >/dev/null" || {
+  remote "$1" "id etcd >/dev/null && command -v etcdctl >/dev/null && command -v curl >/dev/null && ${root}test -s $api_ca_path && ${root}test -s /etc/velstra/node.env && ${root}grep -Eq '^VELSTRA_ROLES=.*control-plane' /etc/velstra/node.env && command -v velstra-cloud-api >/dev/null && command -v velstra-cloud-controller >/dev/null && command -v velstra-cloud-nodeagent >/dev/null && systemctl cat velstra-cloud-api.service velstra-cloud-controller.service velstra-cloud-nodeagent.service >/dev/null" || {
     echo "$1 is not ready: it needs the packages, a control-plane seed and $api_ca_path" >&2
     return 1
   }
@@ -171,15 +171,16 @@ snapshot_store() {
 
 # api_ready NODE TRIES: its own API answers over TLS, on the port the seed gives
 # loopback. That is the first address's port unless one of them is loopback or
-# every address; the API works it out the same way.
+# every address; the API works it out the same way. As root, because the seed and
+# the CA are in a directory that lets nobody else in.
 api_ready() {
-  remote_stdin "$1" "bash -s -- $api_ca_path $2" <<'EOF_READY'
+  remote_stdin "$1" "${root}bash -s -- $api_ca_path $2" <<'EOF_READY'
 port=$(awk -F= '
   /^VELSTRA_LISTEN=/ { list = $2 }
   END {
     n = split(list, address, ",")
     for (i = 1; i <= n; i++) {
-      gsub(/[ \t]/, "", address[i])
+      gsub(/[ \t"\047]/, "", address[i])
       p = address[i]; sub(/.*:/, "", p)
       if (port == "") port = p
       if (address[i] ~ /^(0\.0\.0\.0|127\.0\.0\.1|localhost|\[::\]|\[::1\]):/) { port = p; break }
@@ -208,7 +209,7 @@ tmp=$(mktemp /etc/velstra/.node.env.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 awk '!/^VELSTRA_STORE=/ && !/^VELSTRA_STORE_CA=/ && !/^VELSTRA_STORE_CERT=/ && !/^VELSTRA_STORE_KEY=/' "$seed" >"$tmp"
 printf '%s\n' "$@" >>"$tmp"
-chmod 0644 "$tmp"
+chmod --reference="$seed" "$tmp"
 mv "$tmp" "$seed"
 systemctl enable velstra-cloud-api velstra-cloud-controller
 systemctl restart velstra-cloud-api

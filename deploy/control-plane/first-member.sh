@@ -27,8 +27,10 @@ keys() {
 
 echo "== preflight =="
 preflight "$leader"
-install_etcd_identity "$leader"
 
+# With the certificate it has now. The inventory's goes there only once it is
+# known that this is a cluster of one: another run on a grown cell must not
+# change the identity of a member that serves.
 if secured=$(remote "$leader" "$etcdctl etcdctl --command-timeout=5s --endpoints=$endpoint member list -w json" 2>/dev/null); then
   # Grown since. Going on would point its seed back at this one member.
   if [[ $(jq '.members | length' <<<"$secured") != 1 ]]; then
@@ -36,6 +38,7 @@ if secured=$(remote "$leader" "$etcdctl etcdctl --command-timeout=5s --endpoints
     exit 0
   fi
   echo "$leader already serves etcd over mutual TLS"
+  install_etcd_identity "$leader"
 else
   members=$(remote "$leader" "$plainctl etcdctl --command-timeout=5s --endpoints=$plain member list -w json") || {
     echo "$leader answers neither at $endpoint with its certificate nor at $plain; start its etcd first" >&2
@@ -48,6 +51,7 @@ else
   member=$(remote "$leader" "$plainctl etcdctl --endpoints=$plain member list" | cut -d, -f1)
   old_peer=$(jq -r '.members[0].peerURLs | join(",")' <<<"$members")
   before=$(keys "$plainctl" "$plain")
+  install_etcd_identity "$leader"
 
   echo "== snapshot before the change =="
   snapshot_store "$leader" "$plain" pre-first-member "$plainctl"
@@ -57,20 +61,27 @@ else
   changing=
   put_back() {
     local rc=$?
+    # To the end, whatever happens to this side of it. A terminal that went away
+    # would otherwise stop this at its first message.
+    set +e
+    trap '' HUP INT TERM PIPE
     rm -f "$settings"
     if [[ -n "$changing" ]]; then
       echo "putting the previous etcd configuration back" >&2
-      remote "$leader" "if ${root}test -e /etc/default/etcd.before-tls; then ${root}mv /etc/default/etcd.before-tls /etc/default/etcd; else ${root}rm -f /etc/default/etcd; fi; ${root}systemctl restart etcd; for i in \$(seq 1 15); do $plainctl etcdctl --command-timeout=1s --endpoints=$plain member update $member --peer-urls='$old_peer' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1" >&2 ||
+      remote "$leader" "if ${root}test -e $saved; then ${root}mv $saved /etc/default/etcd; else ${root}rm -f /etc/default/etcd; fi; ${root}systemctl restart etcd; for i in \$(seq 1 15); do $plainctl etcdctl --command-timeout=1s --endpoints=$plain member update $member --peer-urls='$old_peer' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1" >&2 ||
         echo "that did not work either: look at 'journalctl -u etcd' on $leader. The snapshot above is intact" >&2
     fi
     exit "$rc"
   }
   trap put_back EXIT
+  trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
   etcd_settings "$leader" "$leader=$peer" >"$settings"
-  # Not over the copy of a run that was cut off after it wrote the new settings.
-  remote "$leader" "if ${root}grep -qs '^ETCD_CERT_FILE=/etc/velstra/etcd/' /etc/default/etcd; then :; elif ${root}test -e /etc/default/etcd; then ${root}cp -a /etc/default/etcd /etc/default/etcd.before-tls; else ${root}rm -f /etc/default/etcd.before-tls; fi"
+  # A copy that is there already is from before some earlier run, and the only one
+  # of its kind: this one goes beside it. Except after a run that was cut off once
+  # it had written the new settings, when the copy is what they replaced.
+  saved=$(remote "$leader" "saved=/etc/default/etcd.before-tls; if ! ${root}grep -qs '^ETCD_CERT_FILE=/etc/velstra/etcd/' /etc/default/etcd; then if ${root}test -e \$saved; then saved=\$saved-\$(date +%s); fi; if ${root}test -e /etc/default/etcd; then ${root}cp -a /etc/default/etcd \$saved; fi; fi; echo \$saved")
   changing=yes
   # Recorded in the store while it still answers in plaintext. Left for later,
   # the member would tell the ones that join to reach it at localhost.
