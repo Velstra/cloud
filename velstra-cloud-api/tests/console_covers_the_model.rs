@@ -911,6 +911,7 @@ mod settled {
             verified_digest: "sha256:abc".into(),
             verified_source_url: "https://example.invalid/image".into(),
             verified_size_bytes: 42,
+            verified_format: Some(velstra_cloud_model::resources::ImageFormat::Qcow2),
         }
     }
 

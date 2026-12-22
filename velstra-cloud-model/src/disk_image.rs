@@ -16,6 +16,9 @@ use crate::resources::ImageFormat;
 /// that extends it are in the first cluster, and a cluster is at most 2 MiB.
 pub const HEAD_BYTES: usize = 2 << 20;
 
+/// The largest disk an image may hold, by what its header says.
+pub const LARGEST_DISK_BYTES: u64 = 4 << 40;
+
 const MAGIC: [u8; 4] = [b'Q', b'F', b'I', 0xfb];
 
 const V2_HEADER_BYTES: usize = 72;
@@ -33,6 +36,22 @@ const EXTERNAL_DATA: u64 = 1 << 2;
 
 const EXTENSION_END: u32 = 0;
 const EXTENSION_DATA_FILE: u32 = 0x4441_5441;
+
+/// Judge an image: its start, as [`check`] does, and how large its disk is.
+///
+/// `file_bytes` is the size of the whole file, which is the size of a raw disk.
+/// The answer is the size of the disk.
+pub fn check_image(head: &[u8], file_bytes: u64, recorded: ImageFormat) -> Result<u64, String> {
+    let disk = check(head, recorded)?.unwrap_or(file_bytes);
+    if disk > LARGEST_DISK_BYTES {
+        return Err(format!(
+            "it claims to hold {} GiB, and {} GiB is the most an image may",
+            disk.div_ceil(1 << 30),
+            LARGEST_DISK_BYTES >> 30
+        ));
+    }
+    Ok(disk)
+}
 
 /// Judge the start of a file against the format its record names.
 ///
@@ -190,6 +209,22 @@ mod tests {
                 Ok(Some(10 * GIB)),
                 "version {version}"
             );
+        }
+    }
+
+    #[test]
+    fn an_image_may_hold_as_much_as_the_limit_and_no_more() {
+        let mut head = header(3);
+        for (disk, fits) in [
+            (LARGEST_DISK_BYTES, true),
+            (LARGEST_DISK_BYTES + 1, false),
+            (u64::MAX, false),
+        ] {
+            put64(&mut head, 24, disk);
+            let qcow2 = check_image(&head, 512, ImageFormat::Qcow2);
+            let raw = check_image(b"a boot sector", disk, ImageFormat::Raw);
+            assert_eq!(qcow2.is_ok(), fits, "{disk}: {qcow2:?}");
+            assert_eq!(raw, qcow2);
         }
     }
 

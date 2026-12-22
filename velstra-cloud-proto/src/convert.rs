@@ -1074,6 +1074,9 @@ impl From<&resources::ImageStatus> for v1::ImageStatus {
             verified_digest: s.verified_digest.clone(),
             verified_source_url: s.verified_source_url.clone(),
             verified_size_bytes: s.verified_size_bytes,
+            verified_format: s
+                .verified_format
+                .map_or(0, |format| v1::ImageFormat::from(format).into()),
         }
     }
 }
@@ -1086,6 +1089,10 @@ impl From<&v1::ImageStatus> for resources::ImageStatus {
             verified_digest: s.verified_digest.clone(),
             verified_source_url: s.verified_source_url.clone(),
             verified_size_bytes: s.verified_size_bytes,
+            verified_format: match s.verified_format() {
+                v1::ImageFormat::Unspecified => None,
+                format => Some(format.into()),
+            },
         }
     }
 }

@@ -1615,6 +1615,11 @@ pub struct ImageStatus {
     pub verified_source_url: String,
     #[serde(default, skip_serializing_if = "zero_u64")]
     pub verified_size_bytes: u64,
+    /// What `spec.format` said when the bytes were read and held against it.
+    /// Another format is another claim about the same bytes, and is checked
+    /// again. Absent on an image verified before this was written down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_format: Option<ImageFormat>,
 }
 
 fn zero_u64(value: &u64) -> bool {

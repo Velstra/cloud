@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use sha2::{Digest as _, Sha256, Sha512};
 use velstra_cloud_model::{
     ConditionStatus,
-    disk_image::{HEAD_BYTES, check},
+    disk_image::{HEAD_BYTES, check_image},
     images::{Algorithm, Digest},
     meta::{Condition, set_condition},
     resources::{ImageFormat, ImageSpec, ImageStatus, Resource},
@@ -54,9 +54,14 @@ impl<V: Verify> Reconciler for ImageController<V> {
         let already_verified = image.status.verified_digest == image.spec.digest
             && image.status.verified_source_url == image.spec.source_url
             && (image.spec.size_bytes == 0
-                || image.status.verified_size_bytes == image.spec.size_bytes);
+                || image.status.verified_size_bytes == image.spec.size_bytes)
+            && image
+                .status
+                .verified_format
+                .is_none_or(|format| format == image.spec.format);
         if image.status.observed_generation == image.meta.generation
             && already_verified
+            && image.status.verified_format.is_some()
             && image.status.conditions.iter().any(|c| c.kind == READY)
         {
             return Ok(());
@@ -65,6 +70,10 @@ impl<V: Verify> Reconciler for ImageController<V> {
         let mut next = image.clone();
         next.status.observed_generation = image.meta.generation;
         let (status, reason, message) = if already_verified {
+            // For one verified before the format was written down. Its bytes are
+            // not read again: the place they came from may be long gone, and a
+            // node holds its own copy against the format before it uses it.
+            next.status.verified_format = Some(image.spec.format);
             (
                 ConditionStatus::True,
                 "Verified",
@@ -77,6 +86,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
             next.status.verified_digest = image.spec.digest.clone();
             next.status.verified_source_url = image.spec.source_url.clone();
             next.status.verified_size_bytes = image.spec.size_bytes;
+            next.status.verified_format = Some(image.spec.format);
             (
                 ConditionStatus::True,
                 "Captured",
@@ -103,6 +113,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
                     next.status.verified_digest = image.spec.digest.clone();
                     next.status.verified_source_url = image.spec.source_url.clone();
                     next.status.verified_size_bytes = bytes;
+                    next.status.verified_format = Some(image.spec.format);
                     (
                         ConditionStatus::True,
                         "Verified",
@@ -207,43 +218,58 @@ impl Verify for HttpVerifier {
             if !response.status().is_success() {
                 return Err(format!("{current} answered {}", response.status()));
             }
-            let mut stream = response.bytes_stream();
-            let mut bytes = 0u64;
-            let mut sha256 = Sha256::new();
-            let mut sha512 = Sha512::new();
-            let mut head = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| format!("could not read {current}: {e}"))?;
-                bytes = bytes.saturating_add(chunk.len() as u64);
-                let missing = HEAD_BYTES - head.len();
-                head.extend_from_slice(&chunk[..chunk.len().min(missing)]);
-                match expected.algorithm {
-                    Algorithm::Sha256 => sha256.update(&chunk),
-                    Algorithm::Sha512 => sha512.update(&chunk),
-                }
-            }
-            if size_bytes != 0 && bytes != size_bytes {
-                return Err(format!(
-                    "{url} contains {bytes} bytes, but the image declares {size_bytes}"
-                ));
-            }
-            let actual = match expected.algorithm {
-                Algorithm::Sha256 => lower_hex(&sha256.finalize()),
-                Algorithm::Sha512 => lower_hex(&sha512.finalize()),
-            };
-            if actual != expected.hex {
-                return Err(format!(
-                    "{url} does not match {}: computed {}:{}",
-                    expected.value(),
-                    expected.algorithm.as_str(),
-                    actual
-                ));
-            }
-            // After the digest, so this is about the image that was meant.
-            check(&head, format)?;
-            Ok(bytes)
+            judge(response.bytes_stream(), &url, &expected, size_bytes, format).await
         }
     }
+}
+
+/// Read an image once and hold it against everything its record says: its size,
+/// its digest, its format, and that it is self-contained.
+///
+/// `what` is what the image is called in the answer.
+async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
+    stream: impl Stream<Item = std::result::Result<B, E>>,
+    what: &str,
+    expected: &Digest,
+    size_bytes: u64,
+    format: ImageFormat,
+) -> std::result::Result<u64, String> {
+    let mut stream = std::pin::pin!(stream);
+    let mut bytes = 0u64;
+    let mut sha256 = Sha256::new();
+    let mut sha512 = Sha512::new();
+    let mut head = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("could not read {what}: {e}"))?;
+        let chunk = chunk.as_ref();
+        bytes = bytes.saturating_add(chunk.len() as u64);
+        let missing = HEAD_BYTES - head.len();
+        head.extend_from_slice(&chunk[..chunk.len().min(missing)]);
+        match expected.algorithm {
+            Algorithm::Sha256 => sha256.update(chunk),
+            Algorithm::Sha512 => sha512.update(chunk),
+        }
+    }
+    if size_bytes != 0 && bytes != size_bytes {
+        return Err(format!(
+            "{what} contains {bytes} bytes, but the image declares {size_bytes}"
+        ));
+    }
+    let actual = match expected.algorithm {
+        Algorithm::Sha256 => lower_hex(&sha256.finalize()),
+        Algorithm::Sha512 => lower_hex(&sha512.finalize()),
+    };
+    if actual != expected.hex {
+        return Err(format!(
+            "{what} does not match {}: computed {}:{}",
+            expected.value(),
+            expected.algorithm.as_str(),
+            actual
+        ));
+    }
+    // After the digest, so this is about the image that was meant.
+    check_image(&head, bytes, format)?;
+    Ok(bytes)
 }
 
 /// A digest as lowercase hex, the form an image's declared checksum takes.
@@ -287,6 +313,72 @@ mod tests {
 
     use super::*;
 
+    /// The smallest qcow2 that holds an empty disk of 1 MiB, and optionally
+    /// says that some of it is in another file.
+    fn qcow2(needs_another_file: bool) -> Vec<u8> {
+        let mut head = vec![0u8; 512];
+        head[..4].copy_from_slice(b"QFI\xfb");
+        head[4..8].copy_from_slice(&3u32.to_be_bytes());
+        if needs_another_file {
+            head[8..16].copy_from_slice(&256u64.to_be_bytes());
+            head[16..20].copy_from_slice(&4u32.to_be_bytes());
+            head[256..260].copy_from_slice(b"base");
+        }
+        head[20..24].copy_from_slice(&9u32.to_be_bytes());
+        head[24..32].copy_from_slice(&(1u64 << 20).to_be_bytes());
+        head[100..104].copy_from_slice(&104u32.to_be_bytes());
+        head
+    }
+
+    /// `bytes` in pieces, as they come off a network, under their own digest.
+    async fn judged(
+        bytes: &[u8],
+        size_bytes: u64,
+        format: ImageFormat,
+    ) -> std::result::Result<u64, String> {
+        let digest = Digest::parse(&format!("sha256:{}", lower_hex(&Sha256::digest(bytes))));
+        let pieces = bytes.chunks(7).map(Ok::<_, String>);
+        judge(
+            futures::stream::iter(pieces),
+            "the image",
+            &digest.unwrap(),
+            size_bytes,
+            format,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_bytes_are_held_against_the_whole_record() {
+        let image = qcow2(false);
+        assert_eq!(judged(&image, 0, ImageFormat::Qcow2).await, Ok(512));
+        assert_eq!(judged(&image, 512, ImageFormat::Qcow2).await, Ok(512));
+        assert_eq!(judged(b"a disk", 0, ImageFormat::Raw).await, Ok(6));
+
+        for (bytes, size, format, why) in [
+            (&image[..], 511, ImageFormat::Qcow2, "declares 511"),
+            (&image[..], 0, ImageFormat::Raw, "recorded as raw"),
+            (b"a disk", 0, ImageFormat::Qcow2, "recorded as qcow2"),
+            (&qcow2(true)[..], 0, ImageFormat::Qcow2, "self-contained"),
+        ] {
+            let said = judged(bytes, size, format).await.unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+
+        let other = Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+        let bytes = futures::stream::iter([Ok::<_, String>(image)]);
+        let said = judge(bytes, "the image", &other, 0, ImageFormat::Qcow2)
+            .await
+            .unwrap_err();
+        assert!(said.contains("does not match"), "{said}");
+
+        let broken = futures::stream::iter([Err::<Vec<u8>, _>("reset")]);
+        let said = judge(broken, "the image", &other, 0, ImageFormat::Qcow2)
+            .await
+            .unwrap_err();
+        assert!(said.contains("reset"), "{said}");
+    }
+
     struct Answer(std::result::Result<u64, String>);
 
     impl Verify for Answer {
@@ -301,10 +393,10 @@ mod tests {
         }
     }
 
-    async fn checked(answer: std::result::Result<u64, String>) -> Resource<ImageSpec, ImageStatus> {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let images = TypedStore::new(store.clone(), "cell-1", "images");
-        let image = Resource::new(
+    type Images = TypedStore<ImageSpec, ImageStatus>;
+
+    fn image() -> Resource<ImageSpec, ImageStatus> {
+        Resource::new(
             Meta::new(
                 ResourceName::parse(&format!("images/sha256-{}", "a".repeat(64))).unwrap(),
                 Placement::new("eu", "cell-1"),
@@ -319,28 +411,77 @@ mod tests {
                 ..ImageSpec::default()
             },
             ImageStatus::default(),
-        );
-        images
-            .create(&image, &velstra_cloud_model::Writer::controller("test"))
-            .await
-            .unwrap();
-        let image = images
-            .get(&image.meta.name.to_string())
-            .await
-            .unwrap()
-            .unwrap();
+        )
+    }
+
+    /// One pass over what is stored, by a verifier that answers `answer`.
+    async fn pass(
+        store: &Arc<dyn Store>,
+        answer: std::result::Result<u64, String>,
+    ) -> Resource<ImageSpec, ImageStatus> {
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let stored = images.list().await.unwrap().remove(0);
         ImageController::new(
-            StatusWriter::new(store, "cell-1", "images", "image-verifier"),
+            StatusWriter::new(store.clone(), "cell-1", "images", "image-verifier"),
             Arc::new(Answer(answer)),
         )
-        .reconcile("image", Some(&image))
+        .reconcile("image", Some(&stored))
         .await
         .unwrap();
-        images
-            .get(&image.meta.name.to_string())
+        images.list().await.unwrap().remove(0)
+    }
+
+    async fn stored(image: &Resource<ImageSpec, ImageStatus>) -> Arc<dyn Store> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        Images::new(store.clone(), "cell-1", "images")
+            .create(image, &velstra_cloud_model::Writer::controller("test"))
             .await
-            .unwrap()
-            .unwrap()
+            .unwrap();
+        store
+    }
+
+    async fn checked(answer: std::result::Result<u64, String>) -> Resource<ImageSpec, ImageStatus> {
+        pass(&stored(&image()).await, answer).await
+    }
+
+    fn is_ready(image: &Resource<ImageSpec, ImageStatus>) -> bool {
+        let mut conditions = image.status.conditions.iter();
+        conditions.any(|c| c.kind == READY && c.status == ConditionStatus::True)
+    }
+
+    /// The nodes hold their copy against the format too, so an image that is
+    /// ready under another one would fail on every one of them.
+    #[tokio::test]
+    async fn an_image_whose_format_is_corrected_is_verified_again() {
+        let store = stored(&image()).await;
+        assert!(is_ready(&pass(&store, Ok(12)).await));
+        // Nothing changed, so nothing is read again.
+        let image = pass(&store, Err("it was read again".into())).await;
+        assert!(is_ready(&image));
+
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let mut other = image.clone();
+        other.spec.format = ImageFormat::Raw;
+        other.meta.generation += 1;
+        images
+            .update(&other, &velstra_cloud_model::Writer::controller("test"))
+            .await
+            .unwrap();
+        let image = pass(&store, Err("it is a qcow2".into())).await;
+        assert!(!is_ready(&image), "{:?}", image.status);
+    }
+
+    /// Verified by a release that did not write the format down, and maybe from
+    /// a mirror that has moved on since.
+    #[tokio::test]
+    async fn an_image_verified_before_stays_ready_and_gets_its_format() {
+        let mut old = image();
+        old.status.verified_digest = old.spec.digest.clone();
+        old.status.verified_source_url = old.spec.source_url.clone();
+        old.status.verified_size_bytes = 12;
+        let image = pass(&stored(&old).await, Err("it was read again".into())).await;
+        assert!(is_ready(&image));
+        assert_eq!(image.status.verified_format, Some(ImageFormat::Qcow2));
     }
 
     #[tokio::test]
