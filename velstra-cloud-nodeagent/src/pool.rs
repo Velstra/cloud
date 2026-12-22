@@ -2189,6 +2189,8 @@ struct FakeInner {
     /// What each volume was cloned from, so a test can prove a bootable volume
     /// was never briefly blank.
     from_image: BTreeMap<String, String>,
+    /// Where the source of each of those was allowed to be, if it is a file.
+    image_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     /// The same, for volumes made from a snapshot.
     from_snapshot: BTreeMap<String, String>,
     /// And for volumes restored from a file on a target.
@@ -2339,10 +2341,14 @@ impl Storage for FakePool {
         }
         inner.volumes.insert(volume.to_string(), gib);
         match source {
-            Origin::Image { name, .. } => {
+            Origin::Image { name, source, .. } => {
                 inner
                     .from_image
                     .insert(volume.to_string(), name.to_string());
+                let roots = source.map(|source| source.local_roots.to_vec());
+                inner
+                    .image_roots
+                    .insert(volume.to_string(), roots.unwrap_or_default());
             }
             Origin::Snapshot(snapshot) => {
                 inner
@@ -3936,6 +3942,66 @@ mod tests {
         agent.resync().await;
         assert!(cell.reload_backup("b1").await.status.taken);
         assert!(!cell.fake.has_snapshot(&moment));
+    }
+
+    fn made_from(source: VolumeSource) -> VolumeAction {
+        VolumeAction::Provision {
+            volume: VOLUME.into(),
+            gib: 1,
+            source,
+            encryption_key: None,
+        }
+    }
+
+    /// A backend is told where a file may come from, and that is the targets.
+    #[tokio::test]
+    async fn an_image_may_only_come_from_a_file_on_a_target() {
+        let (cell, agent) = cell("nvme");
+        cell.target("archive", true, true).await;
+        let image: velstra_cloud_model::resources::Image = Resource::new(
+            Meta::new(
+                ResourceName::parse("images/golden").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        let mut copies = agent.copies(&mut Pass::default()).await;
+        copies.images.push(image);
+        agent
+            .perform(
+                &made_from(VolumeSource::Image("images/golden".into())),
+                &copies,
+            )
+            .await
+            .unwrap();
+        let roots = cell.fake.inner.lock().unwrap().image_roots[VOLUME].clone();
+        assert_eq!(
+            roots,
+            [std::path::PathBuf::from(cell.target_dir("archive", true))]
+        );
+    }
+
+    /// "There is no such backup" would send somebody to look for one that is
+    /// where it always was.
+    #[tokio::test]
+    async fn a_list_that_could_not_be_read_is_not_an_empty_one() {
+        let (_cell, agent) = cell("nvme");
+        let unread = Copies::unread(&HostError::failed("the store is away"));
+        for source in [
+            VolumeSource::Backup("projects/p1/backups/b1".into()),
+            VolumeSource::Image("images/golden".into()),
+        ] {
+            let why = agent
+                .perform(&made_from(source), &unread)
+                .await
+                .unwrap_err();
+            assert!(why.to_string().contains("the store is away"), "{why}");
+        }
+        agent
+            .perform(&made_from(VolumeSource::Blank), &unread)
+            .await
+            .expect("an empty volume needs no list");
     }
 
     /// A copy from before the format was recorded is what its pool writes.
