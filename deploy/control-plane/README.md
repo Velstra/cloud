@@ -4,7 +4,8 @@ Adds/replaces Debian/Ubuntu systemd control-plane members from a desired
 inventory. This is not the NixOS deployment path.
 
 Prepare at least three members, an odd voting set, valid mTLS certificates,
-verified SSH host keys and an existing healthy coordinator.
+verified SSH host keys and an existing healthy coordinator. On a new cell,
+`first-member.sh` makes that coordinator out of the etcd the package installed.
 Joining etcd data directories must be empty; the reconciler never erases them.
 
 From the repository root:
@@ -14,6 +15,7 @@ cp -i deploy/control-plane/inventory.example.json "$HOME/velstra-cell.json"
 chmod 600 "$HOME/velstra-cell.json"
 "$EDITOR" "$HOME/velstra-cell.json"
 export VELSTRA_DEPLOY_KNOWN_HOSTS="$HOME/.ssh/velstra-known-hosts"
+deploy/control-plane/first-member.sh "$HOME/velstra-cell.json"   # a new cell, once
 deploy/control-plane/reconcile.sh "$HOME/velstra-cell.json"
 ```
 

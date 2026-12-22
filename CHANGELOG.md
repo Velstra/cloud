@@ -15,12 +15,24 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- `reconcile.sh` checks API readiness on the port `VELSTRA_LISTEN` gives, and no
+  longer only on 8443. It also refuses an etcd certificate that does not name the
+  member's `address`, restarts pool agents that run on a control plane, and
+  writes a member's private key straight to its place instead of by way of
+  `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
+  copy the whole `deploy/control-plane` directory.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
   a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
   sign-offs on pull requests.
 
 ### Added
 
+- **A script for the first etcd member with mutual TLS.**
+  `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
+  the Debian package installs into the member `reconcile.sh` grows a cluster
+  from, and keeps its data. It takes a snapshot first and puts the old
+  configuration back when etcd does not start with the new one. Until now this
+  step was described nowhere.
 - **A unit for the Fabric controller on Debian.**
   `velstra-fabric-controller.service` runs a controller that is installed at
   `/usr/local/libexec/velstra-fabric-controller` on a control plane that has
