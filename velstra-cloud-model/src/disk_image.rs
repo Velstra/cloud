@@ -97,7 +97,11 @@ fn self_contained(head: &[u8]) -> Result<u64, String> {
             "the qcow2 header claims clusters of 2^{cluster_bits} bytes"
         ));
     }
-    check_extensions(head, header_bytes, 1 << cluster_bits)?;
+    let cluster = 1 << cluster_bits;
+    if header_bytes > cluster {
+        return Err("the qcow2 header is longer than its cluster".into());
+    }
+    check_extensions(head, header_bytes, cluster)?;
     u64_at(head, 24)
 }
 
@@ -242,6 +246,9 @@ mod tests {
         let mut short = header(3);
         put32(&mut short, 100, 80);
         assert!(refusal(&short).contains("length"));
+        let mut long = header(3);
+        put32(&mut long, 100, 1 << 20);
+        assert!(refusal(&long).contains("longer than its cluster"));
         let mut long_extension = header(3);
         put32(&mut long_extension, 112, 0x6803_f857);
         put32(&mut long_extension, 116, u32::MAX);

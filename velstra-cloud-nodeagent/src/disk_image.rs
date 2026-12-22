@@ -10,9 +10,9 @@
 //!   backup or volume, and `qemu-img` is never left to work it out.
 //! * A qcow2 source is self-contained, and an image is what its record says.
 //!   See [`velstra_cloud_model::disk_image`].
-//! * The conversion runs with little more than the two files: no network, no
-//!   capabilities, no other part of the filesystem, and limits on memory, time
-//!   and how much it writes. See [`confined`].
+//! * The conversion runs with little more than the two files: no network, one
+//!   capability, no other part of the filesystem, and limits on memory, time and
+//!   how much it writes. See [`confined`].
 
 use std::{
     ffi::OsString,
@@ -39,7 +39,7 @@ const MEMORY_LIMIT: &str = "1G";
 
 /// What a conversion may take: a start, and then the disk at a slow rate.
 const TIME_BASE: Duration = Duration::from_secs(30 * 60);
-const SLOWEST_BYTES_PER_SECOND: u64 = 20 << 20;
+const SLOWEST_BYTES_PER_SECOND: u64 = 4 << 20;
 
 /// What a qcow2 needs beside the data itself, generously.
 const METADATA_BYTES: u64 = 64 << 20;
@@ -160,7 +160,8 @@ async fn convert_within(
     to: Disk<'_>,
     limits: &Limits,
 ) -> Result<()> {
-    let program = find_program(qemu_img)?;
+    // Resolved, because a link into a profile leads out of what the unit sees.
+    let program = resolved(&find_program(qemu_img)?)?;
     let source = resolved(from.path)?;
     // There before the conversion starts, so it can be the one thing that is
     // writable for it. A block device already is.
@@ -235,9 +236,10 @@ impl Limits {
 
 /// The options that leave a conversion with its two files and nothing else.
 ///
-/// The user stays root, without a single capability: a pool's files belong to
-/// root, and an unprivileged user could not open them without changing who owns
-/// them. What root could otherwise reach is not mounted.
+/// The user stays root, because an unprivileged one could not open a pool's
+/// files without changing who owns them. Of root's capabilities it keeps the one
+/// to read an image somebody else owns; what else that would reach is not
+/// mounted.
 fn confined(source: &Path, target: &Path, limits: &Limits) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["--quiet", "--wait", "--collect", "--pipe"]
         .map(OsString::from)
@@ -247,14 +249,14 @@ fn confined(source: &Path, target: &Path, limits: &Limits) -> Vec<OsString> {
         "TemporaryFileSystem=/",
         "PrivateNetwork=yes",
         "RestrictAddressFamilies=AF_UNIX",
-        "CapabilityBoundingSet=",
+        "CapabilityBoundingSet=CAP_DAC_OVERRIDE",
         "NoNewPrivileges=yes",
         "RestrictNamespaces=yes",
         "RestrictSUIDSGID=yes",
         "SystemCallFilter=@system-service",
         "SystemCallArchitectures=native",
         "DevicePolicy=closed",
-        "TasksMax=64",
+        "TasksMax=256",
         "MemorySwapMax=0",
     ] {
         set(fixed.into());
@@ -345,6 +347,8 @@ fn find_program(name: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn have_qemu_img() -> bool {
@@ -475,6 +479,9 @@ mod tests {
         let (from, to) = (dir.join("from"), dir.join("to"));
         let bytes: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
         std::fs::write(&from, &bytes).unwrap();
+        // Copied here by an operator, and readable by nobody else.
+        std::os::unix::fs::chown(&from, Some(1000), Some(1000)).unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         convert("qemu-img", Disk::raw(&from), Disk::raw(&to))
             .await
@@ -537,7 +544,7 @@ mod tests {
     fn a_confined_conversion_has_its_two_files_and_its_limits() {
         let limits = Limits::for_disk(10 * GIB, ImageFormat::Raw);
         assert_eq!(limits.output_bytes, 10 * GIB);
-        assert_eq!(limits.time, Duration::from_secs(30 * 60 + 512));
+        assert_eq!(limits.time, Duration::from_secs(30 * 60 + 2560));
         let args: Vec<String> = confined(Path::new("/srv/in: 1"), Path::new("/srv/out"), &limits)
             .into_iter()
             .map(|a| a.into_string().unwrap())
@@ -546,10 +553,10 @@ mod tests {
             "--wait",
             "--property=TemporaryFileSystem=/",
             "--property=PrivateNetwork=yes",
-            "--property=CapabilityBoundingSet=",
+            "--property=CapabilityBoundingSet=CAP_DAC_OVERRIDE",
             "--property=NoNewPrivileges=yes",
             "--property=MemoryMax=1G",
-            "--property=RuntimeMaxSec=2312",
+            "--property=RuntimeMaxSec=4360",
             "--property=LimitFSIZE=10737418240",
             "--property=BindReadOnlyPaths=\"/srv/in: 1\"",
             "--property=BindPaths=\"/srv/out\"",
