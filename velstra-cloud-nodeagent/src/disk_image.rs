@@ -220,15 +220,15 @@ async fn convert_within(
         // the disk is there.
         done = on_file_within(&target, limits.stall, written).await;
     }
-    done.or_else(|why| {
+    done.map_err(|why| {
         if is_new {
             let _ = std::fs::remove_file(&target);
         }
-        Err(HostError::failed(format!(
+        HostError::failed(format!(
             "{} could not be converted to {}: {why}",
             from.path.display(),
             name(to.format),
-        )))
+        ))
     })
 }
 

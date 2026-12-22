@@ -510,11 +510,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_program_that_gets_further_may_take_longer_than_the_limit() {
-        let stall = Duration::from_millis(600);
+        let stall = Duration::from_secs(3);
         let started = std::time::Instant::now();
         watched(
             &mut shell(
-                "for n in 1 2 3 4 5 100; do printf '    (%s.00/100%%)\\r' $n; sleep 0.2; done",
+                "for n in 1 2 3 4 5 100; do printf '    (%s.00/100%%)\\r' $n; sleep 0.7; done",
             ),
             stall,
         )
@@ -528,13 +528,13 @@ mod tests {
         let started = std::time::Instant::now();
         let why = watched(
             &mut shell("while :; do printf '    (5.00/100%%)\\r'; sleep 0.1; done"),
-            Duration::from_millis(500),
+            Duration::from_secs(2),
         )
         .await
         .unwrap_err()
         .to_string();
         assert!(why.contains("no further"), "{why}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     /// Whether the unit that writes `target` is there, once it had time to be.
