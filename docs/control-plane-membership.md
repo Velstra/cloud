@@ -27,7 +27,10 @@ and references a private key. `VELSTRA_DEPLOY_SSH_KEY` and
 etcd uses mutual TLS by default. The inventory supplies one CA and a distinct
 certificate/key pair for each member; the certificates need both server and
 client usage and IP/DNS SANs matching `address`. The reconciler verifies each
-chain and key pair before touching membership. An isolated development lab can
+chain and key pair before touching membership. The files go to
+`/etc/velstra/etcd`, owned by `etcd`. So that the `etcd` user can reach them, the
+reconciler gives `/etc/velstra` the group `etcd` and mode 0710; package upgrades
+keep that. An isolated development lab can
 set `"etcd": {"scheme":"http","allowPlaintext":true}` explicitly. There is
 no implicit plaintext fallback.
 

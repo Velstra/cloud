@@ -123,7 +123,11 @@ if [[ "$etcd_scheme" == https ]]; then
     copy_to "$node" "$etcd_ca" /tmp/velstra-etcd-ca.pem
     copy_to "$node" "$node_cert" /tmp/velstra-etcd-cert.pem
     copy_to "$node" "$node_key" /tmp/velstra-etcd-key.pem
-    remote "$node" "${root}install -d -o etcd -g etcd -m 0700 /etc/velstra/etcd; ${root}install -o etcd -g etcd -m 0644 /tmp/velstra-etcd-ca.pem /etc/velstra/etcd/ca.pem; ${root}install -o etcd -g etcd -m 0644 /tmp/velstra-etcd-cert.pem /etc/velstra/etcd/cert.pem; ${root}install -o etcd -g etcd -m 0600 /tmp/velstra-etcd-key.pem /etc/velstra/etcd/key.pem; rm -f /tmp/velstra-etcd-{ca,cert,key}.pem"
+    # The package ships /etc/velstra as 0700 root, and etcd runs as its own user:
+    # with that alone it is refused its own certificates. The group may pass
+    # through the directory and cannot list it; every credential in it has its
+    # own mode as well.
+    remote "$node" "${root}chgrp etcd /etc/velstra; ${root}chmod 0710 /etc/velstra; ${root}install -d -o etcd -g etcd -m 0700 /etc/velstra/etcd; ${root}install -o etcd -g etcd -m 0644 /tmp/velstra-etcd-ca.pem /etc/velstra/etcd/ca.pem; ${root}install -o etcd -g etcd -m 0644 /tmp/velstra-etcd-cert.pem /etc/velstra/etcd/cert.pem; ${root}install -o etcd -g etcd -m 0600 /tmp/velstra-etcd-key.pem /etc/velstra/etcd/key.pem; rm -f /tmp/velstra-etcd-{ca,cert,key}.pem"
   done < <(jq -r '.controlPlanes[] | [.name,.etcdCertificate,.etcdPrivateKey] | @tsv' "$inventory")
 fi
 

@@ -94,6 +94,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **etcd can read the certificates the control-plane reconciler installs.**
+  They are in `/etc/velstra/etcd`, and the Debian package ships `/etc/velstra`
+  closed to everyone but root, so etcd failed with `permission denied`. The
+  reconciler now lets the `etcd` group pass through the directory (0710).
+  *Upgrading:* run the reconciler again, or
+  `chgrp etcd /etc/velstra && chmod 0710 /etc/velstra`.
 - The Debian node agent starts on a machine where `modprobe vhost_vsock`
   fails: a kernel with it built in, a container, or a control plane that runs
   no guests. A guest that needs the device still fails by name.
