@@ -25,9 +25,19 @@ struct Args {
     #[arg(long, env = "VELSTRA_STORE", default_value = "memory")]
     store: String,
 
-    /// Where to listen. REST under /api/v1/ and gRPC share it.
-    #[arg(long, default_value = "127.0.0.1:8443", env = "VELSTRA_LISTEN")]
-    listen: String,
+    /// Where to listen. REST under /api/v1/ and gRPC share each address.
+    ///
+    /// Repeat the flag, or separate addresses with commas in the variable: a
+    /// cell with a network for its operators and one for its own machines names
+    /// its address on both, and nothing listens on the others. Loopback is
+    /// always added, for what runs on this machine.
+    #[arg(
+        long,
+        default_value = "127.0.0.1:8443",
+        env = "VELSTRA_LISTEN",
+        value_delimiter = ','
+    )]
+    listen: Vec<String>,
 
     /// Where hourly snapshots of the store go; empty takes none.
     ///
@@ -380,12 +390,11 @@ async fn main() -> anyhow::Result<()> {
         (None, Some(_)) => return Err(anyhow::anyhow!("--tls-key needs --tls-cert")),
         (None, None) => None,
     };
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listeners = velstra_cloud_api::listen::open(&args.listen).await?;
     tracing::info!(
-        listen = %args.listen,
         region = %args.region,
         cell = %args.cell,
-        "serving REST under /api/v1/ and gRPC on the same port"
+        "serving REST under /api/v1/ and gRPC on the same addresses"
     );
     // One address for several cells, when this installation has been told
     // where the others are. `server_routed` existed, was tested, and was
@@ -403,8 +412,7 @@ async fn main() -> anyhow::Result<()> {
         let router = velstra_cloud_api::proxy::Router::new(routing_store, &args.cell, cells);
         velstra_cloud_api::server_routed(api, router)
     };
-    /// How long in-flight work has once shutdown has been asked for.
-    const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+    use velstra_cloud_api::listen::SHUTDOWN_GRACE;
 
     // What ends the server: SIGTERM from systemd or a container runtime, or a
     // Ctrl-C from somebody at a terminal. Without this the process is killed
@@ -452,15 +460,13 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    match tls {
+    let tls = match tls {
         None => {
             tracing::warn!(
                 "serving plaintext: no --tls-cert. A password crosses this connection in \
                  the clear, so put TLS in front of it before it leaves a network you trust"
             );
-            axum::serve(listener, served)
-                .with_graceful_shutdown(ending())
-                .await?;
+            None
         }
         Some((cert, key)) => {
             // Chosen here rather than left to rustls, which will not choose: with
@@ -472,25 +478,12 @@ async fn main() -> anyhow::Result<()> {
             // ring stays until aws-lc-rs is decided on separately.
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let address = listener.local_addr()?;
-            drop(listener);
             let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| anyhow::anyhow!("reading {cert} and {key}: {e}"))?;
             tracing::info!(cert = %cert, "serving https");
-            // axum-server takes the handle rather than a future: the same
-            // shutdown, spelled its way.
-            let handle = axum_server::Handle::new();
-            let closing = handle.clone();
-            tokio::spawn(async move {
-                ending().await;
-                closing.graceful_shutdown(Some(SHUTDOWN_GRACE));
-            });
-            axum_server::bind_rustls(address, config)
-                .handle(handle)
-                .serve(served.into_make_service())
-                .await?;
+            Some(config)
         }
-    }
-    Ok(())
+    };
+    velstra_cloud_api::listen::serve(listeners, served, tls, ending()).await
 }

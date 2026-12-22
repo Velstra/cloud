@@ -21,6 +21,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **The API listens on several addresses.** `VELSTRA_LISTEN` takes a list
+  separated by commas, `--listen` can be repeated, and `listen` in the NixOS
+  module takes a list. A control plane can name its management and its cluster
+  address and leave every other network alone. Loopback is always added, on the
+  first address's port, because the agents and health checks on the machine use
+  it. An address the machine does not hold yet, such as a shared one on a
+  standby, is waited for with a warning. *Upgrading:* one address works as
+  before. A cell that named a single address other than loopback now also
+  answers on `127.0.0.1`. If another process has that port, the API warns and
+  carries on.
 - `VELSTRA_CONTROLLER_METRICS` in the seed sets the address the controller
   serves its metrics on, or `off`. Only a flag could before, and neither
   installation passes one. The default stays `127.0.0.1:9310`.

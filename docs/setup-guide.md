@@ -37,6 +37,18 @@ The Velstra pool identifier used by `spec.pool` can differ from the RBD pool nam
 
 The seed is `/etc/velstra/node.env` on Debian and `/var/lib/velstra/node.env` on the appliance. Edit it and restart the services that read it, or run `velstra-cloud-node setup` again. A second run replaces the keys it asks about and keeps every other line, such as migration, console, store and fabric certificates. It prints the name of each key its answers removed. Comments are not kept.
 
+## Keep management, cluster and storage traffic apart
+
+A control plane on several networks should answer only where it is needed. Each setting below names this machine's own address on the network that carries the traffic. The addresses are examples: `203.0.113.0/24` for operators, `10.0.10.0/24` for the cell's machines, `10.0.20.0/24` for storage and migration.
+
+| Setting | Example | What it decides |
+| --- | --- | --- |
+| `VELSTRA_LISTEN` | `203.0.113.11:443,10.0.10.11:8443` | Where the API and the console page answer. Loopback is always added, on the first address's port. |
+| `VELSTRA_CONTROLLER_METRICS` | `10.0.10.11:9310` | Where the controller's metrics are served. |
+| `VELSTRA_MIGRATION_ADDRESS` | `10.0.20.11` | Where a hypervisor receives guests. Requires `VELSTRA_MIGRATION_TLS_DIR`. |
+
+After a restart, check with `ss -tlnp` that nothing listens on the networks you left out. An address the machine does not hold yet, such as the shared address of a standby, is accepted with a warning in the API's log. A mistyped address looks the same, so read that log once.
+
 ## Connect tenant networking
 
 For a small single-host evaluation, the local gateway option connects its guests to the host. For tenant networks spanning hosts, configure Fabric.
