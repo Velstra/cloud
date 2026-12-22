@@ -221,9 +221,13 @@ async fn attach(
         return refusal();
     }
     let socket = if vnc {
-        consoles.layout.vnc_socket(&session.spec.instance)
+        consoles
+            .layout
+            .line(&session.spec.instance, crate::guest_sockets::VNC)
     } else {
-        consoles.layout.console_socket(&session.spec.instance)
+        consoles
+            .layout
+            .line(&session.spec.instance, crate::guest_sockets::CONSOLE)
     };
     let stream = match tokio::net::UnixStream::connect(&socket).await {
         Ok(stream) => stream,

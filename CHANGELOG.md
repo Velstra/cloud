@@ -122,6 +122,17 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **QEMU guests can be moved between machines that share their state
+  directory.** The sockets of a guest were made beside its disk, so on shared
+  storage every machine saw the sockets of all the others. Each reported their
+  guests as failed ones of its own, and the destination of a migration asked the
+  source's monitor for its receiver: the migration stayed at `PreparingReceiver`.
+  The five sockets are now in `/run/velstra-guests`, readable by root alone, or
+  where `--sockets-dir` says. *Upgrading:* guests keep running. Those started
+  before the upgrade keep their sockets where they are, and stay manageable,
+  until they are next started. After going back to an earlier version, that
+  version does not find the sockets of guests started since, and restarts these
+  guests.
 - **Creates and changes sent in parallel are no longer refused for each other's
   sake.** Every create and every change is checked against what the cell holds,
   and of several checked at the same moment all but one got 409 `ABORTED`, "the

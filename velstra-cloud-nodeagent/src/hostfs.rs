@@ -97,6 +97,10 @@ pub enum Boot {
 pub struct Layout {
     /// One directory per guest: `{run_dir}/{slug}/`.
     pub run_dir: PathBuf,
+    /// Where the sockets of this machine's guests are made, when `run_dir` is
+    /// more than this machine's. `None` keeps them beside the disk. See
+    /// [`crate::guest_sockets`].
+    pub sockets_dir: Option<PathBuf>,
     /// Verified images, named by their digest. Nothing else is ever in here.
     pub image_dir: PathBuf,
     /// Where an image arrives before it has been verified.
@@ -144,6 +148,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             run_dir: PathBuf::from("/var/lib/velstra/instances"),
+            sockets_dir: None,
             image_dir: PathBuf::from("/var/lib/velstra/images"),
             incoming_dir: PathBuf::from("/var/lib/velstra/images/incoming"),
             slice: "velstra-vm.slice".to_string(),
@@ -188,7 +193,7 @@ impl Layout {
     /// this is what somebody who wants to *type* needs, and there is nothing to
     /// type at in a file.
     pub fn console_socket(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("console.sock")
+        self.socket(instance, crate::guest_sockets::CONSOLE)
     }
 
     /// Where the guest's display listens, as VNC's own protocol on a unix
@@ -196,7 +201,7 @@ impl Layout {
     /// service: the two are different lines into one guest, not different
     /// machinery.
     pub fn vnc_socket(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("vnc.sock")
+        self.socket(instance, crate::guest_sockets::VNC)
     }
 }
 
@@ -1102,6 +1107,58 @@ pub async fn unit_command(scope: Scope, unit: &str) -> Option<String> {
     unit_property(scope, unit, "ExecStart").await
 }
 
+/// Whether this machine has `unit` with a socket at `path`. A path alone can be
+/// another machine's, on a directory they share. `None` when systemd could not
+/// be asked: that is not a no, and a running guest must not be taken for a dead
+/// one because of it.
+///
+/// **Untested here:** needs systemd. [`names_socket`] is tested.
+pub async fn unit_names(scope: Scope, unit: &str, path: &Path) -> Option<bool> {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    let output = command
+        .args(["show", "--property=ExecStart", "--value"])
+        .arg(format!("{unit}.service"))
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| names_socket(&String::from_utf8_lossy(&output.stdout), path))
+}
+
+fn names_socket(command: &str, path: &Path) -> bool {
+    command.contains(&format!("unix:{},", path.display()))
+}
+
+/// Every guest unit this machine's systemd knows, in whatever state. `None`
+/// when it could not be asked, which is not the same as none.
+///
+/// **Untested:** needs systemd.
+pub async fn known_units(scope: Scope, prefixes: &[&str]) -> Option<BTreeSet<String>> {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    let output = command
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .args(prefixes.iter().map(|prefix| format!("{prefix}*.service")))
+        .output()
+        .await
+        .ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|unit| unit.strip_suffix(".service"))
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// Why a guest's unit is not running, when systemd knows and nothing else does.
 ///
 /// **The case this exists for is a VMM that died before it opened its monitor.**
@@ -1708,6 +1765,16 @@ mod tests {
             url_in("qemu -qmp unix:/run/qmp.sock,server=on,wait=off"),
             None
         );
+
+        // Whose socket a path is, read off the same line.
+        let guest = "{ argv[]=qemu -qmp unix:/shared/p~i1/qmp.sock,server=on,wait=off -m 512 ; }";
+        assert!(names_socket(guest, Path::new("/shared/p~i1/qmp.sock")));
+        assert!(!names_socket(guest, Path::new("/shared/p~i10/qmp.sock")));
+        assert!(!names_socket(
+            guest,
+            Path::new("/shared/p~i1/incoming-qmp.sock")
+        ));
+        assert!(!names_socket("", Path::new("/shared/p~i1/qmp.sock")));
 
         // A unit that is not a receiver says nothing, rather than something
         // that would be sent to.

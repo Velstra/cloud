@@ -198,6 +198,13 @@ struct Args {
     #[arg(long, default_value = "/var/lib/velstra")]
     state_dir: PathBuf,
 
+    /// Where the sockets of the guests on this machine are made. It must be this
+    /// machine's own, whatever it shares: a socket answers only where its
+    /// process runs. Not given, it is /run/velstra-guests, or with `--scope user`
+    /// the guest's own directory.
+    #[arg(long)]
+    sockets_dir: Option<PathBuf>,
+
     /// What this node offers for guest disks, in GiB. Reported to the
     /// scheduler; not derivable from `std`, so it is stated rather than
     /// guessed at.
@@ -461,6 +468,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let layout = Layout {
         run_dir: args.state_dir.join("instances"),
+        sockets_dir: args.sockets_dir.clone().or(match args.scope {
+            ScopeKind::System => Some(velstra_cloud_nodeagent::guest_sockets::DIRECTORY.into()),
+            ScopeKind::User => None,
+        }),
         image_dir: args.state_dir.join("images"),
         incoming_dir: args.state_dir.join("images/incoming"),
         disk_gib: args.disk_gib,

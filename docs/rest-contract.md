@@ -1851,6 +1851,11 @@ works. Nothing on a machine can tell a local filesystem from one mount of a
 shared one, so the agent is **told**, with `--shared-state`, and reports it as
 `node.status.sharedState`.
 
+What is shared is the disks, never the sockets. A guest's monitor, its console
+lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which
+is each machine's own and readable by root alone. `--sockets-dir` names another
+place; it must not be on shared storage.
+
 Both ends have to say it. A migration between machines that do not is refused
 before anything is started:
 
