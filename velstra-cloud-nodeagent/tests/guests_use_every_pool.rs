@@ -163,7 +163,8 @@ async fn one_case(
     // A dot and an ending that means something elsewhere: names decide nothing.
     let (root, data) = ("projects/p1/volumes/root.qcow2", "projects/p1/volumes/data");
     for volume in [root, data] {
-        pool.destroy(volume).await.map_err(failed)?;
+        // Left by a case that failed; usually there is none.
+        let _ = pool.destroy(volume).await;
         let made = pool.provision(volume, 1, image(), None).await;
         made.map_err(failed)?;
     }
