@@ -276,6 +276,21 @@ impl From<StoreError> for ApiError {
                 "The cloud state service is full and cannot accept updates. \
                  A cloud administrator must reclaim its storage before you retry.",
             ),
+            // Said apart from every other failure, because the two ask for
+            // different things: this one passes, and a client may try again.
+            StoreError::Unavailable { may_be_done, why } => {
+                tracing::error!(error = %why, may_be_done, "the cloud state store is not available");
+                ApiError::new(
+                    Code::Unavailable,
+                    if may_be_done {
+                        "The cloud state service stopped answering during this request. A change \
+                         you asked for may have been made: read the object before you retry."
+                    } else {
+                        "The cloud state service is not available. Nothing was changed; retry \
+                         shortly."
+                    },
+                )
+            }
             StoreError::Backend(m) => {
                 tracing::error!(error = %m, "cloud state backend request failed");
                 ApiError::internal(

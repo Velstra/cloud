@@ -30,11 +30,15 @@ use velstra_cloud_model::meta::Revision;
 
 use crate::{Entry, Event, Expect, Page, Result, Store, StoreError, WATCH_QUEUE};
 
+mod members;
+use members::Members;
+
 /// A handle on one etcd cluster. Cheap to clone — the client multiplexes over
-/// one connection, so a clone is another user of it rather than another socket.
+/// one connection per member, so a clone is another user of those rather than
+/// another socket.
 #[derive(Clone)]
 pub struct EtcdStore {
-    client: Client,
+    members: Members,
     /// The newest revision this handle has been told about by any response.
     ///
     /// It exists for one reason: [`Store::watch`] is synchronous but etcd's is
@@ -70,6 +74,20 @@ const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 /// sit silently in a connect.
 const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long an open connection may be quiet before it is asked for a sign of
+/// life, and how long the answer may take.
+///
+/// What notices a member behind a pulled cable for the calls that are meant to
+/// stay open, the watches: nine seconds at most, inside the fifteen of a
+/// controller's lease. Calls that should finish find out sooner, see
+/// [`members`]. Not shorter, because etcd closes the connection of a client that
+/// asks more often than every five seconds (`--grpc-keepalive-min-time`); one
+/// second on top keeps a delayed packet from looking like that. The answer comes
+/// from etcd's transport and waits for neither its disk nor its quorum, so three
+/// seconds is a long time for a member that is only busy.
+const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(6);
+const SIGN_OF_LIFE: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn options() -> Result<etcd_client::ConnectOptions> {
     // Deliberately **not** `with_timeout`: that applies per request, and a
     // watch is a request that is meant to last for hours. The deadline is
@@ -79,8 +97,15 @@ fn options() -> Result<etcd_client::ConnectOptions> {
         // A dead peer that never sends a FIN leaves the connection looking
         // healthy for as long as the kernel is willing to wait. The pings are
         // what turn that into an error the caller can act on.
-        .with_keep_alive(std::time::Duration::from_secs(15), CALL_DEADLINE)
-        .with_keep_alive_while_idle(true);
+        .with_keep_alive(QUIET_FOR, SIGN_OF_LIFE)
+        // Not while nothing is asked of it: etcd counts that against a client
+        // too, and a connection nobody waits on can stay broken until somebody
+        // does.
+        .with_keep_alive_while_idle(false)
+        // A member that is cut off from the others refuses at once and ends its
+        // watches. Without this it takes a write it can never commit, and its
+        // watches go quiet, which looks like a cell where nothing happens.
+        .with_require_leader(true);
 
     let ca = std::env::var_os("VELSTRA_STORE_CA");
     let cert = std::env::var_os("VELSTRA_STORE_CERT");
@@ -130,49 +155,15 @@ fn options() -> Result<etcd_client::ConnectOptions> {
 async fn bounded<T>(what: &str, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(CALL_DEADLINE, call).await {
         Ok(answer) => answer,
-        Err(_) => Err(StoreError::Backend(format!(
-            "the store did not answer a {what} within {}s. Treated as a failure rather than \
-             waited on: a call that never returns is how a leader that cannot renew its lease \
-             fails to notice, and two leaders is the one state this platform cannot survive.",
-            CALL_DEADLINE.as_secs()
-        ))),
-    }
-}
-
-/// Replay reads while the balanced channel removes an unavailable endpoint.
-/// The caller's single CALL_DEADLINE bounds the whole retry sequence. Mutations
-/// deliberately do not use this: a lost write response may already be committed.
-async fn retry_read<T, F, Fut>(mut read: F) -> std::result::Result<T, etcd_client::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<T, etcd_client::Error>>,
-{
-    let mut delay = std::time::Duration::from_millis(100);
-    loop {
-        match read().await {
-            Err(error) if transient_read_error(&error) => {
-                tracing::warn!(error = %error, "retrying an unavailable etcd read");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(1));
-            }
-            result => return result,
-        }
-    }
-}
-
-fn transient_read_error(error: &etcd_client::Error) -> bool {
-    match error {
-        // gRPC's stable wire codes: DEADLINE_EXCEEDED = 4, UNAVAILABLE = 14.
-        etcd_client::Error::GRpcStatus(status) => matches!(status.code() as i32, 4 | 14),
-        etcd_client::Error::TransportError(_) => true,
-        etcd_client::Error::IoError(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::TimedOut
-        ),
-        _ => false,
+        // Treated as a failure rather than waited on: a call that never returns
+        // is how a leader that cannot renew its lease fails to notice.
+        Err(_) => Err(StoreError::Unavailable {
+            may_be_done: true,
+            why: format!(
+                "the store did not answer a {what} within {}s",
+                CALL_DEADLINE.as_secs()
+            ),
+        }),
     }
 }
 
@@ -185,15 +176,40 @@ impl EtcdStore {
     /// zero — which would replay the entire history — or from "now", which
     /// would race.
     pub async fn connect<E: AsRef<str>, S: AsRef<[E]>>(endpoints: S) -> Result<Self> {
-        let client = Client::connect(endpoints, Some(options()?))
-            .await
-            .map_err(backend)?;
+        let options = options()?;
+        let mut clients = Vec::new();
+        for endpoint in endpoints.as_ref() {
+            // Opens nothing yet; the first call to a member does.
+            let client = Client::connect([endpoint.as_ref()], Some(options.clone()))
+                .await
+                .map_err(backend)?;
+            clients.push(client);
+        }
+        if clients.is_empty() {
+            return Err(StoreError::Backend("no store endpoint was given".into()));
+        }
         let store = Self {
-            client,
+            members: Members::new(clients),
             newest_seen: Arc::new(AtomicU64::new(0)),
         };
         store.revision().await?;
         Ok(store)
+    }
+
+    /// Commit one transaction, at most once.
+    ///
+    /// Not repeated when its answer was lost, although every one of them has a
+    /// compare that would stop a second commit. It would stop it by failing, and
+    /// the caller would be told that somebody else wrote what it wrote itself.
+    async fn write(&self, txn: Txn) -> Result<TxnResponse> {
+        let response = self
+            .members
+            .once(|client| {
+                let txn = txn.clone();
+                async move { client.kv_client().txn(txn).await }
+            })
+            .await?;
+        Ok(response)
     }
 
     /// Record a revision seen in a response and hand it back as a `Revision`.
@@ -208,12 +224,10 @@ impl EtcdStore {
 impl Store for EtcdStore {
     async fn get(&self, key: &str) -> Result<Option<Entry>> {
         bounded("get", async {
-            let response = retry_read(|| {
-                let mut kv = self.client.kv_client();
-                async move { kv.get(key, None).await }
-            })
-            .await
-            .map_err(backend)?;
+            let response = self
+                .members
+                .repeatable(|client| async move { client.kv_client().get(key, None).await })
+                .await?;
             self.observe(response.header());
             response.kvs().first().map(entry).transpose()
         })
@@ -237,7 +251,6 @@ impl Store for EtcdStore {
             // Key order is what makes this work at all, and it is the same order on
             // both backends: etcd compares keys as bytes, which is how Rust orders
             // the `String` keys the memory store holds.
-            let kv = self.client.kv_client();
             let end = range_end(prefix);
             let mut start = prefix.as_bytes().to_vec();
             let mut pinned: Option<i64> = None;
@@ -249,14 +262,13 @@ impl Store for EtcdStore {
                 if let Some(revision) = pinned {
                     options = options.with_revision(revision);
                 }
-                let response = retry_read(|| {
-                    let mut client = kv.clone();
-                    let start = start.clone();
-                    let options = options.clone();
-                    async move { client.get(start, Some(options)).await }
-                })
-                .await
-                .map_err(backend)?;
+                let response = self
+                    .members
+                    .repeatable(|client| {
+                        let (start, options) = (start.clone(), options.clone());
+                        async move { client.kv_client().get(start, Some(options)).await }
+                    })
+                    .await?;
                 let revision = self.observe(response.header());
                 // The first page's revision is the one the whole read is
                 // pinned to, so it is the revision the list was taken at.
@@ -290,7 +302,6 @@ impl Store for EtcdStore {
             // revision held across client round trips is one etcd may compact
             // underneath the caller, and the price of that promise is answering
             // `410 Gone` to somebody whose token merely got old.
-            let kv = self.client.kv_client();
             let start = match after {
                 // Strictly after: the resume key is the last one already delivered,
                 // and etcd ranges are inclusive at the start. Appending the zero byte
@@ -306,14 +317,13 @@ impl Store for EtcdStore {
             let options = GetOptions::new()
                 .with_range(range_end(prefix))
                 .with_limit(limit as i64);
-            let response = retry_read(|| {
-                let mut client = kv.clone();
-                let start = start.clone();
-                let options = options.clone();
-                async move { client.get(start, Some(options)).await }
-            })
-            .await
-            .map_err(backend)?;
+            let response = self
+                .members
+                .repeatable(|client| {
+                    let (start, options) = (start.clone(), options.clone());
+                    async move { client.kv_client().get(start, Some(options)).await }
+                })
+                .await?;
             self.observe(response.header());
             let entries = response
                 .kvs()
@@ -330,10 +340,15 @@ impl Store for EtcdStore {
 
     async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision> {
         bounded("write", async {
-            let mut kv = self.client.kv_client();
             let compare = match expect {
                 Expect::Any => {
-                    let response = kv.put(key, value, None).await.map_err(backend)?;
+                    let response = self
+                        .members
+                        .once(|client| {
+                            let value = value.clone();
+                            async move { client.kv_client().put(key, value, None).await }
+                        })
+                        .await?;
                     return Ok(self.observe(response.header()));
                 }
                 // A key that has never existed has a create revision of zero. That
@@ -352,7 +367,7 @@ impl Store for EtcdStore {
                 .when([compare])
                 .and_then([TxnOp::put(key, value, None)])
                 .or_else([TxnOp::get(key, None)]);
-            let response = kv.txn(txn).await.map_err(backend)?;
+            let response = self.write(txn).await?;
             let revision = self.observe(response.header());
             if response.succeeded() {
                 return Ok(revision);
@@ -413,11 +428,8 @@ impl Store for EtcdStore {
             let mut reads = vec![TxnOp::get(key, None)];
             reads.extend(markers.iter().map(|m| TxnOp::get(m.key.clone(), None)));
             let response = self
-                .client
-                .kv_client()
-                .txn(Txn::new().when(checks).and_then(writes).or_else(reads))
-                .await
-                .map_err(backend)?;
+                .write(Txn::new().when(checks).and_then(writes).or_else(reads))
+                .await?;
             let revision = self.observe(response.header());
             if response.succeeded() {
                 return Ok(revision);
@@ -474,7 +486,7 @@ impl Store for EtcdStore {
                 .when([compare])
                 .and_then([TxnOp::delete(key, None)])
                 .or_else([TxnOp::get(key, None)]);
-            let response = self.client.kv_client().txn(txn).await.map_err(backend)?;
+            let response = self.write(txn).await?;
             let revision = self.observe(response.header());
             if response.succeeded() {
                 return Ok(revision);
@@ -509,7 +521,7 @@ impl Store for EtcdStore {
             .map(|r| r.0)
             .unwrap_or_else(|| self.newest_seen.load(Ordering::Relaxed))
             .saturating_add(1);
-        let mut watch = self.client.watch_client();
+        let members = self.members.clone();
         let prefix = prefix.to_string();
         let newest_seen = self.newest_seen.clone();
         tokio::spawn(async move {
@@ -520,8 +532,22 @@ impl Store for EtcdStore {
             // That is the only signal this shape of API has: a receiver that
             // yields `None` means "you are on your own now, re-list" — which is
             // what a controller does on its resync anyway.
-            let Ok(mut stream) = watch.watch(prefix, Some(options)).await else {
-                return;
+            //
+            // Opened wherever a member takes it. One that ends because its member
+            // went away is not opened again here: the caller's next watch is, and
+            // by then another member is in use.
+            let opened = members
+                .repeatable(|client| {
+                    let (prefix, options) = (prefix.clone(), options.clone());
+                    async move { client.watch_client().watch(prefix, Some(options)).await }
+                })
+                .await;
+            let mut stream = match opened {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, %prefix, "cannot watch the store");
+                    return;
+                }
             };
             while let Ok(Some(response)) = stream.message().await {
                 if let Some(header) = response.header() {
@@ -569,13 +595,12 @@ impl Store for EtcdStore {
         // takes longer than one call may. Its own deadlines bound the wait for
         // every chunk and the whole write, and dropping the stream on either
         // cancels the call on the server.
-        let mut maintenance = self.client.maintenance_client();
         let open = async move {
-            maintenance
-                .snapshot()
-                .await
-                .map(EtcdSnapshot)
-                .map_err(backend)
+            let stream = self
+                .members
+                .repeatable(|client| async move { client.maintenance_client().snapshot().await })
+                .await?;
+            Ok(EtcdSnapshot(stream))
         };
         crate::snapshot::write_snapshot(dir, open, crate::snapshot::DEADLINES)
             .await
@@ -584,13 +609,19 @@ impl Store for EtcdStore {
 
     async fn compact(&self, keep: Revision) -> Result<()> {
         bounded("compaction", async {
-            match self.client.kv_client().compact(keep.0 as i64, None).await {
+            let compacted = self
+                .members
+                .repeatable(|client| async move {
+                    client.kv_client().compact(keep.0 as i64, None).await
+                })
+                .await;
+            match compacted {
                 Ok(_) => Ok(()),
-                // Somebody — another API replica, an operator's etcdctl — got
-                // there first. The history is gone either way, which is all this
-                // asked for.
+                // Somebody — another API replica, an operator's etcdctl, or this
+                // very call before its answer was lost — got there first. The
+                // history is gone either way, which is all this asked for.
                 Err(e) if e.to_string().contains("has been compacted") => Ok(()),
-                Err(e) => Err(backend(e)),
+                Err(e) => Err(e.into()),
             }
         })
         .await
@@ -601,12 +632,10 @@ impl Store for EtcdStore {
             // An empty transaction is the cheapest thing that returns a header and
             // nothing else. It compares nothing and writes nothing, so it does not
             // move the revision it reports.
-            let response = retry_read(|| {
-                let mut kv = self.client.kv_client();
-                async move { kv.txn(Txn::new()).await }
-            })
-            .await
-            .map_err(backend)?;
+            let response = self
+                .members
+                .repeatable(|client| async move { client.kv_client().txn(Txn::new()).await })
+                .await?;
             Ok(self.observe(response.header()))
         })
         .await
@@ -682,56 +711,4 @@ fn key_string(bytes: &[u8]) -> Result<String> {
 
 fn backend(e: etcd_client::Error) -> StoreError {
     StoreError::Backend(e.to_string())
-}
-
-#[cfg(test)]
-mod retry_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn read_recovers_after_transport_failure() {
-        let mut attempts = 0;
-        let result = retry_read(|| {
-            attempts += 1;
-            std::future::ready(if attempts == 1 {
-                Err(etcd_client::Error::IoError(std::io::Error::from(
-                    std::io::ErrorKind::ConnectionRefused,
-                )))
-            } else {
-                Ok(42)
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, 42);
-        assert_eq!(attempts, 2);
-    }
-
-    #[tokio::test]
-    async fn invalid_read_is_not_retried() {
-        let mut attempts = 0;
-        let result = retry_read(|| {
-            attempts += 1;
-            std::future::ready(Err::<(), _>(etcd_client::Error::InvalidArgs(
-                "bad range".into(),
-            )))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(attempts, 1);
-    }
-
-    #[tokio::test]
-    async fn outage_respects_the_call_deadline() {
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            retry_read(|| {
-                std::future::ready(Err::<(), _>(etcd_client::Error::IoError(
-                    std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
-                )))
-            }),
-        )
-        .await;
-        assert!(result.is_err());
-    }
 }

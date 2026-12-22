@@ -187,6 +187,13 @@ pub enum StoreError {
     /// anyway on its resync timer, so this is a hint, not a crisis.
     #[error("watch fell behind at revision {from}")]
     Compacted { from: Revision },
+    /// The store cannot be reached, or lost the connection under the call.
+    ///
+    /// `may_be_done` is the half a writer has to know: the request was sent and
+    /// its answer was not seen, so it may have been carried out. Read before
+    /// writing again. Without it, nothing happened.
+    #[error("{why}{}", if *.may_be_done { " (the change may have been made)" } else { "" })]
+    Unavailable { may_be_done: bool, why: String },
     #[error("{0}")]
     Backend(String),
 }

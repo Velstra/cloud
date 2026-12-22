@@ -999,16 +999,16 @@ impl Api {
     /// healthy": readiness is about this instance's ability to answer, and an
     /// API that reported the cell's health would take every replica out of
     /// rotation for one bad node.
+    ///
+    /// Within a second and a half. A read goes on looking for a member that
+    /// answers for longer than a probe waits, and a probe that gave up reports
+    /// a timeout where it should have reported a "no".
     pub async fn store_answers(&self) -> bool {
-        self.inner
-            .store
-            .get(&velstra_cloud_store::key_for(
-                &self.inner.placement.cell,
-                "readiness",
-                "probe",
-            ))
+        const PROBE_ANSWER: std::time::Duration = std::time::Duration::from_millis(1500);
+        let key = velstra_cloud_store::key_for(&self.inner.placement.cell, "readiness", "probe");
+        tokio::time::timeout(PROBE_ANSWER, self.inner.store.get(&key))
             .await
-            .is_ok()
+            .is_ok_and(|answer| answer.is_ok())
     }
 
     /// Whether `who` may administer the cell — either from the started-with

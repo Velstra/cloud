@@ -6189,6 +6189,29 @@ fn a_full_store_is_a_precondition_and_not_an_internal_error() {
     assert!(!other.message.contains("connection reset"));
 }
 
+#[test]
+fn a_store_that_is_away_is_unavailable_and_says_what_became_of_the_request() {
+    for (may_be_done, says) in [(true, "may have been made"), (false, "Nothing was changed")] {
+        let error: velstra_cloud_api::ApiError = velstra_cloud_store::StoreError::Unavailable {
+            may_be_done,
+            why: "connect to https://private-store.example:2379: refused".into(),
+        }
+        .into();
+        assert_eq!(error.code, velstra_cloud_api::Code::Unavailable);
+        assert!(error.message.contains(says), "{}", error.message);
+        assert!(
+            !error.message.contains("private-store"),
+            "{}",
+            error.message
+        );
+        use axum::response::IntoResponse;
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
 #[tokio::test]
 async fn backend_diagnostics_do_not_escape_through_rest_or_grpc() {
     use axum::response::IntoResponse;

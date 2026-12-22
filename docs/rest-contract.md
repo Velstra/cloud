@@ -1989,6 +1989,15 @@ cell that has moved on; so does a filtered watch started then.
 (try again shortly). `message` is a sentence for a person; `field` points at the
 offending path when there is one.
 
+`UNAVAILABLE` is also what a request gets when the state store cannot be reached
+or stops answering. The API tries the other members of the store itself, and
+repeats a write only when it is certain that nobody received it. The message
+says which of two cases is left: nothing was changed, and the request can be sent
+again; or the answer was lost and the change may have been made, so read the
+object first. Sending the same change again with the revision you had
+(`If-Match`), or the same create with its `id`, is safe in both: if the first one
+was made, the second is refused.
+
 ## Explain
 
 Placement failures are answerable, not greppable:

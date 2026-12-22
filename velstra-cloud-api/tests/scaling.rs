@@ -33,6 +33,7 @@ struct Counting {
     role_reads: AtomicUsize,
     folder_reads: AtomicUsize,
     fail_get: Mutex<Option<String>>,
+    silent: std::sync::atomic::AtomicBool,
 }
 
 impl Counting {
@@ -43,6 +44,7 @@ impl Counting {
             role_reads: AtomicUsize::new(0),
             folder_reads: AtomicUsize::new(0),
             fail_get: Mutex::new(None),
+            silent: false.into(),
         })
     }
     fn reset(&self) {
@@ -69,6 +71,9 @@ impl Store for Counting {
         }
         if key.contains("/folders/folders/") {
             self.folder_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         if self.fail_get.lock().unwrap().as_deref() == Some(key) {
             return Err(StoreError::Backend("policy store unavailable".into()));
@@ -124,6 +129,19 @@ impl Store for Counting {
     async fn revision(&self) -> Result<Revision, StoreError> {
         self.inner.revision().await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_says_no_before_a_probe_gives_up() {
+    let store = Counting::new();
+    let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single("t"));
+    let api = Api::new(store.clone(), "eu-central", "cell-1", verifier);
+    assert!(api.store_answers().await);
+
+    store.silent.store(true, Ordering::SeqCst);
+    let asked = tokio::time::Instant::now();
+    assert!(!api.store_answers().await);
+    assert!(asked.elapsed() <= std::time::Duration::from_secs(2));
 }
 
 /// A cell with `n` ports spread over `n / 10` subnets, and one security group

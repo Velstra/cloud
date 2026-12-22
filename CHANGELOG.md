@@ -113,6 +113,20 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **One etcd member down no longer fails writes.** The API spread its requests
+  over all members of the store and went on giving a stopped one its share, so
+  with one of three down and a healthy quorum about half of all writes answered
+  `500`. Every process now uses one member and moves to the next when that one
+  stops answering. A write is sent again only when it is certain that nobody
+  received it. One whose answer was lost is reported, because it may have been
+  made: that is what remains for the requests in flight when a member dies or
+  the leader stops. A member that goes silent, as behind a pulled cable, is left
+  after 1.5 seconds and given up after three, instead of after 25. The state
+  store being unreachable is now `503 UNAVAILABLE` and no longer
+  `500 INTERNAL`, and the message says whether the change may have been made.
+  `/readyz` answers within two seconds when the store does not. *Upgrading:*
+  nothing to do; a client that treated this `500` specially should look for the
+  `503`.
 - **etcd can read the certificates the control-plane reconciler installs.**
   They are in `/etc/velstra/etcd`, and the Debian package ships `/etc/velstra`
   closed to everyone but root, so etcd failed with `permission denied`. The

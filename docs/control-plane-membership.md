@@ -69,6 +69,17 @@ steps 4 and 5. The previous `/etc/default/etcd` stays beside it as
 `velstra-cloud-node setup` and `quickstart` keep these settings when they run
 again.
 
+## When a member is down
+
+Every API replica, controller and pool agent uses one member of `VELSTRA_STORE`
+and moves to the next when that one stops answering. With one of three members
+stopped, reads and writes go on. What was in flight at that moment may answer
+`503` with the note that the change may have been made, at most seven seconds
+later: etcd itself does not know while it elects a leader. A member that goes
+silent without closing its connections is left after 1.5 seconds.
+
+Without a majority every request answers `503`, and so does `/readyz`.
+
 ## What the reconciler does
 
 Every run:
