@@ -54,6 +54,20 @@ pub fn trust(ca: Option<&std::path::Path>) -> Option<tokio_tungstenite::Connecto
     )))
 }
 
+/// Why a node's console could not be reached, fit for a log.
+///
+/// The URL carries the session and its ticket, and a ticket nobody has spent
+/// yet opens the console for whoever reads it. It is taken out of the library's
+/// own words too, some of which repeat the URL.
+fn without_the_ticket(node_url: &str, why: &str) -> String {
+    let (place, query) = node_url.split_once('?').unwrap_or((node_url, ""));
+    let why = match query {
+        "" => why.to_string(),
+        query => why.replace(query, "…"),
+    };
+    format!("connecting to {place}: {why}")
+}
+
 /// Relay a client's websocket to a node's, until either end stops.
 pub async fn relay(
     client: WebSocket,
@@ -63,7 +77,7 @@ pub async fn relay(
     let (node, _) =
         tokio_tungstenite::connect_async_tls_with_config(&node_url, None, false, connector)
             .await
-            .map_err(|e| format!("connecting to {node_url}: {e}"))?;
+            .map_err(|e| without_the_ticket(&node_url, &e.to_string()))?;
 
     let (mut to_client, mut from_client) = client.split();
     let (mut to_node, mut from_node) = node.split();
@@ -110,4 +124,20 @@ pub async fn relay(
         _ = &mut upstream => downstream.abort(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_console_that_cannot_be_reached_is_logged_without_its_ticket() {
+        let url =
+            "ws://10.0.0.7:8445/console?session=projects/p1/console-sessions/c1&ticket=s3cret";
+        for why in ["connection refused", &format!("unable to connect to {url}")] {
+            let said = without_the_ticket(url, why);
+            assert!(!said.contains("s3cret"), "{said}");
+            assert!(said.contains("10.0.0.7:8445"), "{said}");
+        }
+    }
 }

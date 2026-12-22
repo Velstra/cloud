@@ -599,9 +599,12 @@ POST /api/v1/projects/p1/instances/i1:console
 Then open a websocket to the API, which relays to the node holding the guest:
 
 ```
-GET /api/v1/projects/p1/instances/i1:consoleStream?ticket=…
+GET /api/v1/projects/p1/instances/i1:consoleStream?session=projects/p1/console-sessions/console-3f9a2c81&ticket=…
 Upgrade: websocket
 ```
+
+Both parameters are required, as `:console` answered them; without either the
+answer is `INVALID_ARGUMENT`.
 
 Binary frames are the guest's bytes in both directions. A caller with `Read`
 but not `Write` on the project is given `readOnly`, and what it types is
