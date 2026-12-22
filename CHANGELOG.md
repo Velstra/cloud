@@ -39,7 +39,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   `/etc/velstra/fabric-controller.env`. The agents, the admin API and Raft each
   get their own address. All of them are on loopback until set, and an address
   off loopback is refused without mutual TLS. *Upgrading:* nothing starts by
-  itself; a controller you run with a unit of your own is not touched.
+  itself. A unit of your own with this name stays the one in use: the package
+  neither restarts nor stops one in `/etc/systemd/system`, and copies one from
+  `/lib/systemd/system` there before it installs its own.
 - **Choose what a control plane advertises.** `VELSTRA_ADVERTISE_ADDRESSES`
   in the seed, or `quickstart --advertise`, lists the names and addresses that
   go into the certificate and the join tokens, best first. Nothing is added to
@@ -113,6 +115,19 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **Stopping an agent no longer waits for a backup or an image.** On SIGTERM a
+  node or pool agent finishes what takes seconds and ends within ten, where a
+  long copy held it until systemd killed it after 90. A copy that was broken off
+  is made again after the start. The units now signal only the agent, not the
+  export it runs, so a planned stop is no longer recorded on the backup as
+  `CopyFailed`. *Upgrading:* the stop during this one upgrade still behaves the
+  old way.
+- `quickstart` and `setup` offer the machine's own addresses on the port the API
+  answers on, when `VELSTRA_LISTEN` names one address and also listens on all.
+  `quickstart --advertise ""` takes an earlier list back.
+- The API no longer writes a console's one-time ticket to its log when the node's
+  console cannot be reached. The contract now shows both parameters a console
+  stream needs, `session` and `ticket`.
 - **A migration address that is loopback on its own node is refused.** Debian
   resolves a machine's own name to `127.0.1.1`, so a receiver told to listen on
   that name waited where no other node could reach it. *Upgrading:* where

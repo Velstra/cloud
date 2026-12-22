@@ -114,6 +114,14 @@ Each takes one IP address and port, so each can be on its own network. An addres
 
 For a cluster, give each controller its own `VELSTRA_FABRIC_CONTROLLER_ID` and the same `VELSTRA_FABRIC_CONTROLLER_PEERS` and `VELSTRA_FABRIC_CONTROLLER_RAFT_CNS`. Set `VELSTRA_FABRIC_CONTROLLER_BOOTSTRAP=1` on one of them for the first start and remove it afterwards. Only the leader takes changes, so list every controller in `VELSTRA_FABRIC` and `VELSTRA_FABRIC_CONTROL`.
 
+After every start, check that it holds all of its addresses. A controller that could not take one, because another process has it or the machine does not hold it yet, can still be shown as active:
+
+```sh
+sudo ss -ltnp | grep velstra
+```
+
+The three addresses must be in the list. If one is missing, the reason is in `journalctl -u velstra-fabric-controller`.
+
 The state is in `/var/lib/velstra-fabric-controller`. Back it up, and do not put it on storage that the machines share.
 
 ## Route requests across cells
