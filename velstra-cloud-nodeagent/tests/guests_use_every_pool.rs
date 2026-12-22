@@ -1,0 +1,258 @@
+//! A guest on each hypervisor, from a raw and from a qcow2 image, on each kind
+//! of storage, and a second disk attached while it runs.
+//!
+//! What is asked is whether the format the agent states is the format that is
+//! there. When it is not, a guest still starts and still reports `Running`: it
+//! only finds something else on its disk. So the guest is what answers.
+//!
+//! Needs root, systemd and `/dev/kvm`, and says which part it skipped:
+//!
+//! * `VELSTRA_TEST_GUEST` — a directory with `vmlinuz` and `initrd.gz`. The
+//!   initramfs prints `DISK <name> <seven bytes>` once a second for each virtio
+//!   disk, read from its second sector.
+//! * `VELSTRA_TEST_VG` — a volume group for LVM volumes.
+//! * `VELSTRA_TEST_CEPH` — `<volume pool>,<image pool>`, reached as
+//!   `client.admin`.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use velstra_cloud_model::resources::ImageFormat;
+use velstra_cloud_nodeagent::{
+    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
+    ceph_pool::{CephConfig, CephPool},
+    directory_pool::DirectoryPool,
+    hostfs,
+    lvm_pool::{LvmConfig, LvmPool},
+    pool::{Origin, Storage},
+};
+
+const MARK: &[u8; 7] = b"VELSTRA";
+const MIB: usize = 1 << 20;
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// A disk with [`MARK`] on its second sector, published as an image.
+fn publish(images: &Path, format: ImageFormat) -> String {
+    let raw = images.join("being-made.raw");
+    let mut bytes = vec![0u8; 8 * MIB];
+    bytes[512..519].copy_from_slice(MARK);
+    std::fs::write(&raw, bytes).unwrap();
+    let made = match format {
+        ImageFormat::Raw => raw,
+        ImageFormat::Qcow2 => {
+            let qcow2 = images.join("being-made.qcow2");
+            let done = std::process::Command::new("qemu-img")
+                .args(["convert", "-f", "raw", "-O", "qcow2"])
+                .args([&raw, &qcow2])
+                .status()
+                .unwrap();
+            assert!(done.success());
+            qcow2
+        }
+    };
+    let out = std::process::Command::new("sha256sum")
+        .arg(&made)
+        .output()
+        .unwrap();
+    let stored = format!("sha256-{}", String::from_utf8_lossy(&out.stdout[..64]));
+    std::fs::rename(made, images.join(&stored)).unwrap();
+    stored
+}
+
+struct Machine {
+    layout: Layout,
+    vmm: Arc<dyn Vmm>,
+}
+
+impl Machine {
+    fn new(kind: &str, dir: &Path, guest: &Path) -> Self {
+        let mut layout = Layout {
+            run_dir: dir.join(kind),
+            image_dir: dir.join("images"),
+            incoming_dir: dir.join("images/incoming"),
+            binary: kind.into(),
+            boot: Boot::Kernel {
+                kernel: guest.join("vmlinuz"),
+                cmdline: "console=ttyS0".into(),
+                initrd: Some(guest.join("initrd.gz")),
+            },
+            scope: Scope::System,
+            slice: "velstra-test.slice".into(),
+            ..Layout::default()
+        };
+        layout.ceph.user = Some("admin".into());
+        let vmm: Arc<dyn Vmm> = match kind {
+            "cloud-hypervisor" => Arc::new(CloudHypervisorVmm::new(layout.clone())),
+            _ => Arc::new(QemuVmm::new(layout.clone())),
+        };
+        Self { layout, vmm }
+    }
+
+    fn request(&self, instance: &str, volume: Option<(&str, String)>) -> VmRequest {
+        let (boot_volume, boot_disk) = volume.map(|(v, at)| (v.to_string(), at)).unzip();
+        VmRequest {
+            devices: Vec::new(),
+            instance: instance.to_string(),
+            vcpus: 1,
+            memory_mib: 512,
+            image: "projects/p1/images/i".into(),
+            root_disk_gib: 1,
+            boot_disk,
+            boot_volume,
+            nics: vec![],
+            cpu_baseline: None,
+            cloud_init: None,
+        }
+    }
+
+    /// Wait for the guest to say it reads the mark on this disk.
+    async fn reads(&self, instance: &str, disk: &str) -> Result<(), String> {
+        let wanted = format!("DISK {disk} VELSTRA");
+        let mut said = String::new();
+        for _ in 0..80 {
+            said = std::fs::read_to_string(self.layout.console(instance)).unwrap_or_default();
+            if said.contains(&wanted) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let tail = said.lines().rev().take(6).collect::<Vec<_>>().join(" | ");
+        Err(format!("no {wanted:?} on the console: {tail}"))
+    }
+}
+
+/// Boot from the image, attach a second volume made from it, detach nothing:
+/// the guest goes away with both.
+async fn one_case(
+    machine: &Machine,
+    pool: Option<&dyn Storage>,
+    stored: &str,
+    format: ImageFormat,
+) -> Result<(), String> {
+    let instance = "projects/p1/instances/pools-1";
+    let failed = |e: velstra_cloud_nodeagent::host::HostError| e.to_string();
+    // One each, because a cluster keeps an image it has.
+    let name = match format {
+        ImageFormat::Raw => "projects/p1/images/raw",
+        ImageFormat::Qcow2 => "projects/p1/images/qcow2",
+    };
+    let image = || Origin::Image {
+        name,
+        stored: Some(stored),
+        digest: None,
+        source: None,
+        format,
+    };
+    let Some(pool) = pool else {
+        let digest = stored.replace('-', ":");
+        let made = machine.vmm.create_disk(instance, 1, &digest, format).await;
+        made.map_err(failed)?;
+        let request = machine.request(instance, None);
+        machine.vmm.start(&request).await.map_err(failed)?;
+        let read = machine.reads(instance, "vda").await;
+        machine.vmm.delete(instance).await.map_err(failed)?;
+        return read;
+    };
+    // A dot and an ending that means something elsewhere: names decide nothing.
+    let (root, data) = ("projects/p1/volumes/root.qcow2", "projects/p1/volumes/data");
+    for volume in [root, data] {
+        pool.destroy(volume).await.map_err(failed)?;
+        let made = pool.provision(volume, 1, image(), None).await;
+        made.map_err(failed)?;
+    }
+    let at = |volume: &str| pool.at(volume).unwrap();
+    let request = machine.request(instance, Some((root, at(root))));
+    machine.vmm.start(&request).await.map_err(failed)?;
+    let mut read = machine.reads(instance, "vda").await;
+    if read.is_ok() {
+        read = match machine
+            .vmm
+            .open_volume(instance, data, &at(data), false, Default::default())
+            .await
+        {
+            Ok(_) => machine.reads(instance, "vdb").await,
+            Err(e) => Err(format!("attaching: {e}")),
+        };
+    }
+    machine.vmm.delete(instance).await.map_err(failed)?;
+    for volume in [root, data] {
+        pool.destroy(volume).await.map_err(failed)?;
+    }
+    read
+}
+
+fn pools(dir: &Path) -> Vec<(&'static str, Option<Box<dyn Storage>>)> {
+    let images = dir.join("images");
+    let mut pools: Vec<(&'static str, Option<Box<dyn Storage>>)> = vec![
+        ("local", None),
+        (
+            "directory",
+            Some(Box::new(DirectoryPool::new(dir.join("pool"), &images))),
+        ),
+    ];
+    match std::env::var("VELSTRA_TEST_VG") {
+        Ok(group) => {
+            let mut config = LvmConfig::new(&group);
+            config.images = Some(images.clone());
+            pools.push(("lvm", Some(Box::new(LvmPool::new(config)))));
+        }
+        Err(_) => eprintln!("skipped lvm: no VELSTRA_TEST_VG"),
+    }
+    match std::env::var("VELSTRA_TEST_CEPH") {
+        Ok(both) => {
+            let (volumes, of_images) = both.split_once(',').expect("two pools");
+            let mut config = CephConfig::new(volumes, of_images);
+            config.user = "client.admin".into();
+            config.images = Some(images);
+            pools.push(("ceph", Some(Box::new(CephPool::new(config)))));
+        }
+        Err(_) => eprintln!("skipped ceph: no VELSTRA_TEST_CEPH"),
+    }
+    pools
+}
+
+#[tokio::test]
+async fn a_guest_reads_its_disks_on_every_pool() {
+    let Some(guest) = std::env::var_os("VELSTRA_TEST_GUEST").map(PathBuf::from) else {
+        eprintln!("skipped: no VELSTRA_TEST_GUEST");
+        return;
+    };
+    // Short, because a unix socket path is capped at 108 bytes.
+    let dir = tempfile::Builder::new()
+        .prefix("vp")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("images/incoming")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pool")).unwrap();
+    let mut wrong = Vec::new();
+    for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
+        let stored = publish(&dir.path().join("images"), format);
+        assert!(hostfs::stored_as(&stored.replace('-', ":")).is_some());
+        for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
+            if !on_path(kind) {
+                eprintln!("skipped {kind}: not on this machine");
+                continue;
+            }
+            let machine = Machine::new(kind, dir.path(), &guest);
+            for (name, pool) in pools(dir.path()) {
+                // Cloud Hypervisor has no RBD driver, and the agent says so.
+                if name == "ceph" && kind == "cloud-hypervisor" {
+                    continue;
+                }
+                let case = format!("{kind}, {name}, {format:?}");
+                match one_case(&machine, pool.as_deref(), &stored, format).await {
+                    Ok(()) => eprintln!("ok: {case}"),
+                    Err(why) => wrong.push(format!("{case}: {why}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
