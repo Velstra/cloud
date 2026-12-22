@@ -840,29 +840,11 @@ impl Vmm for QemuVmm {
         // Not `slug`: QEMU refuses `~` in a node-name. See `hostfs::qmp_id`.
         let id = crate::hostfs::qmp_id(volume);
         let node = block_node_name(volume);
-        // `qcow2` for a file, because that is what the directory pool writes and
-        // opening a qcow2 as `raw` hands the guest the image header as its first
-        // sector. Ceph names itself.
         self.layout.ceph.probe(at, &self.layout.binary).await?;
-        let file = if let Some(rbd) = crate::ceph_access::split(at) {
-            self.layout.ceph.blockdev(&rbd)
-        } else {
-            json!({ "driver": "file", "filename": at })
-        };
-        let driver = if at.ends_with(".qcow2") {
-            "qcow2"
-        } else {
-            "raw"
-        };
         self.qmp(
             instance,
             "blockdev-add",
-            json!({
-                "node-name": node,
-                "driver": driver,
-                "read-only": read_only,
-                "file": file,
-            }),
+            volume_blockdev(&self.layout.ceph, at, &node, read_only),
         )
         .await?;
         self.qmp(
@@ -1227,6 +1209,35 @@ fn block_node_name(volume: &str) -> String {
             .collect();
         format!("v{hex}")[..31].to_string()
     }
+}
+
+/// What `blockdev-add` is sent for a volume at `at`.
+fn volume_blockdev(
+    ceph: &crate::ceph_access::CephAccess,
+    at: &str,
+    node: &str,
+    read_only: bool,
+) -> Value {
+    let file = match crate::ceph_access::split(at) {
+        Some(rbd) => ceph.blockdev(&rbd),
+        // `file` is for regular files and refuses a device.
+        None if at.starts_with("/dev/") => json!({ "driver": "host_device", "filename": at }),
+        None => json!({ "driver": "file", "filename": at }),
+    };
+    // `qcow2` for a file, because that is what the directory pool writes and
+    // opening a qcow2 as `raw` hands the guest the image header as its first
+    // sector. Ceph names itself.
+    let driver = if at.ends_with(".qcow2") {
+        "qcow2"
+    } else {
+        "raw"
+    };
+    json!({
+        "node-name": node,
+        "driver": driver,
+        "read-only": read_only,
+        "file": file,
+    })
 }
 
 fn named_block_node_exists(listing: &Value, node: &str) -> Option<bool> {
@@ -1770,6 +1781,25 @@ mod tests {
             crate::hostfs::from_qmp_id("projects_p1_volumes_root").as_deref(),
             Some("projects/p1/volumes/root")
         );
+    }
+
+    #[test]
+    fn a_plugged_volume_is_opened_as_the_storage_it_is_on() {
+        let ceph = crate::ceph_access::CephAccess::default();
+        for (at, storage, format) in [
+            ("/srv/pool/projects~p1~volumes~d.qcow2", "file", "qcow2"),
+            (
+                "/dev/vg0/velstra-projects-p1-volumes-d",
+                "host_device",
+                "raw",
+            ),
+            ("rbd:volumes/projects~p1~volumes~d", "rbd", "raw"),
+        ] {
+            let sent = volume_blockdev(&ceph, at, "n1", true);
+            assert_eq!(sent["driver"], format, "{at}");
+            assert_eq!(sent["file"]["driver"], storage, "{at}");
+            assert_eq!(sent["read-only"], true);
+        }
     }
 
     /// QEMU keeps drive ids and node names in one namespace and refuses to
