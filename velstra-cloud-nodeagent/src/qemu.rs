@@ -380,17 +380,17 @@ impl QemuVmm {
 
     /// What `-incoming` says, turned into what a source can send to.
     ///
-    /// `-incoming tcp:0:4900` means "every address of this machine", which is
-    /// not a thing another node can be told to connect to. The address this
-    /// node's peers reach it at is configuration, because nothing on the machine
-    /// knows which of its addresses that is.
+    /// Rebuilt from the configured address rather than passed on: a receiver an
+    /// earlier version of this agent started says `tcp:0:4900`, "every address
+    /// of this machine", which is not a thing another node can be told to
+    /// connect to.
     fn published_url(&self, incoming: &str) -> Option<String> {
         if incoming.starts_with("unix:") {
             return Some(incoming.to_string());
         }
         let port = hostfs::port_of(incoming)?;
         let address = self.layout.migration_address.as_ref()?;
-        Some(format!("tcp:{address}:{port}"))
+        Some(hostfs::migration_url(address, port))
     }
 
     /// The migration ports this machine is already using, read off the units
@@ -905,10 +905,8 @@ impl Vmm for QemuVmm {
     /// started with `-incoming` and sitting in `inmigrate` until the transfer
     /// lands.
     async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
-        if self.layout.migration_address.is_some() && self.layout.migration_tls_dir.is_none() {
-            return Err(HostError::failed(
-                "network migration requires a configured X.509 certificate directory",
-            ));
+        if self.layout.migration_address.is_some() {
+            hostfs::migration_tls_dir(&self.layout)?;
         }
         if let Some(receiver) = self.observe_receiver(&request.instance).await {
             return Ok(receiver.url);
@@ -937,9 +935,12 @@ impl Vmm for QemuVmm {
         }
 
         let incoming = match &self.layout.migration_address {
-            Some(_) => format!(
-                "tcp:0:{}",
-                hostfs::free_port(&self.layout, &self.ports_in_use().await?)?
+            // The address peers are told, and no other. A receiver accepts a
+            // whole guest, so it belongs on the network chosen for that and
+            // not on every one this machine is attached to.
+            Some(address) => hostfs::migration_url(
+                address,
+                hostfs::free_port(&self.layout, &self.ports_in_use().await?)?,
             ),
             None => {
                 let socket = self.migrate_socket(&request.instance);
@@ -1535,11 +1536,7 @@ fn qemu_args(
 
 fn outgoing_tls_credentials(layout: &Layout, url: &str) -> Result<&'static str> {
     if url.starts_with("tcp:") {
-        if layout.migration_tls_dir.is_none() {
-            return Err(HostError::failed(
-                "network migration requires a configured X.509 certificate directory",
-            ));
-        }
+        hostfs::migration_tls_dir(layout)?;
         Ok("migration-client")
     } else {
         // Same-host Unix transfers must not inherit an earlier TCP transfer's
@@ -2082,10 +2079,13 @@ mod tests {
             &layout(),
             &request(),
             Path::new("/run/qmp.sock"),
-            Some("tcp:0:4900"),
+            Some("tcp:10.0.0.2:4900"),
         ));
         assert_eq!(receiving[..booting.len()], booting[..]);
-        assert_eq!(&receiving[booting.len()..], &["-incoming", "tcp:0:4900"]);
+        assert_eq!(
+            &receiving[booting.len()..],
+            &["-incoming", "tcp:10.0.0.2:4900"]
+        );
 
         // Two taps, in the order the instance declares its ports.
         let nets: Vec<&String> = booting.iter().filter(|a| a.starts_with("tap,")).collect();
@@ -2103,7 +2103,7 @@ mod tests {
             &secure,
             &request(),
             Path::new("/run/qmp.sock"),
-            Some("tcp:0:4900"),
+            Some("tcp:10.0.0.2:4900"),
         ));
         assert!(
             args.iter()

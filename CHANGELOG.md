@@ -69,6 +69,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **A QEMU receiver listens on the migration address only.** It was started
+  with `tcp:0:<port>`, every address of the machine, while its peers were told
+  `VELSTRA_MIGRATION_ADDRESS`. It now binds that address. *Upgrading:* the
+  address has to be one this machine holds, or a name that resolves to one. A
+  node that names an address translated to it from elsewhere must name its own
+  instead, or arriving guests are refused with QEMU's bind error.
 - **One address, one holder, under concurrency.** Two writers that counted a
   subnet's free addresses before either wrote could both hand out the same
   one: two address-controller replicas on two ports, a port and a floating IP,

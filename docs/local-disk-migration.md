@@ -42,6 +42,6 @@ Live migration of shared-storage guests is a different path. TCP transfers requi
 
 ## Configure shared-storage live migration separately
 
-When two nodes receive TCP migration traffic, set their advertised migration addresses and provision `VELSTRA_MIGRATION_TLS_DIR` on both. The directory contains `ca-cert.pem` plus the node’s `server-cert.pem`, `server-key.pem`, `client-cert.pem` and `client-key.pem`. The server certificate must cover its advertised migration address. Validate guest CPU compatibility, shared disk access and network handover before using **Live**. The rsync configuration above handles only node-local root disk moves in **Reboot** mode.
+When two nodes receive TCP migration traffic, set `VELSTRA_MIGRATION_ADDRESS` to each node's own address on the network chosen for migration and provision `VELSTRA_MIGRATION_TLS_DIR` on both. The directory contains `ca-cert.pem` plus the node’s `server-cert.pem`, `server-key.pem`, `client-cert.pem` and `client-key.pem`. The receiver listens on that address and no other, so it must exist on the node. The server certificate must cover it. Validate guest CPU compatibility, shared disk access and network handover before using **Live**. The rsync configuration above handles only node-local root disk moves in **Reboot** mode.
 
 A guest with additional Directory or LVM pool volumes needs an independent disk/attachment handover; copying the root disk cannot transfer those volumes. Keep the source available until the destination reports a running guest and the migration records completion.

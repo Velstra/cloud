@@ -1283,6 +1283,30 @@ pub fn free_port(layout: &Layout, taken: &BTreeSet<u16>) -> Result<u16> {
 /// The port out of a `tcp:host:port` URL, for counting what is in use.
 pub fn port_of(url: &str) -> Option<u16> {
     url.strip_prefix("tcp:")?.rsplit(':').next()?.parse().ok()
+/// Where a receiver on this node listens, and what its peers are told.
+///
+/// One function for both, because the two being different is how a receiver
+/// ended up bound to every network while only one address was published. An
+/// IPv6 address is bracketed: both VMMs split host from port at the last colon.
+pub fn migration_url(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("tcp:[{address}]:{port}")
+    } else {
+        format!("tcp:{address}:{port}")
+    }
+}
+
+/// The certificates a transfer over the network needs, or the reason there is
+/// no such transfer.
+///
+/// Asked by both backends and on both ends. What crosses the wire is a guest's
+/// whole memory, and an unauthenticated receiver starts whatever it is sent.
+pub fn migration_tls_dir(layout: &Layout) -> Result<&Path> {
+    layout.migration_tls_dir.as_deref().ok_or_else(|| {
+        HostError::failed("network migration requires a configured X.509 certificate directory")
+    })
+}
+
 }
 
 // ---- what this machine is ------------------------------------------------
@@ -1380,6 +1404,21 @@ mod tests {
     /// An image that commits to a sha512 is verified as a sha512.
     ///
     /// Debian publishes only `SHA512SUMS` for its cloud images, so this is the
+    /// The address peers are told is the one that is bound, in a spelling both
+    /// VMMs split correctly — and the port comes back out of either.
+    #[test]
+    fn a_receiver_listens_where_its_peers_are_sent() {
+        for (address, url) in [
+            ("10.0.0.2", "tcp:10.0.0.2:4900"),
+            ("hv1.storage", "tcp:hv1.storage:4900"),
+            ("fd00::2", "tcp:[fd00::2]:4900"),
+            ("[fd00::2]", "tcp:[fd00::2]:4900"),
+        ] {
+            assert_eq!(super::migration_url(address, 4900), url);
+            assert_eq!(super::port_of(url), Some(4900));
+        }
+    }
+
     /// ordinary path for the distribution most cells start from. Hashing those
     /// bytes with sha256 produces a value that can never equal the commitment,
     /// and the node would reject every copy and blame the mirror — on a machine
