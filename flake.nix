@@ -2236,6 +2236,13 @@
                 exit 1
               }
 
+              # A module that is built in, or already loaded by a container's
+              # host, is not a reason for a node to have no agent.
+              if grep "modprobe" "$agent" | grep -v "^ExecStartPre=-"; then
+                echo "the node agent does not start where that module cannot be loaded" >&2
+                exit 1
+              fi
+
               # Real files, not symlinks into a /nix that is not on the target.
               # A .deb that depended on the store existing would be a Nix
               # installation wearing a Debian filename.

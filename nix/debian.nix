@@ -194,7 +194,10 @@ let
       # it against. `modprobe` is best-effort and only runs when the seed names
       # a card: a kernel with vfio-pci built in needs none, and one that has it
       # nowhere is a machine the line after says so about, by name, rather than
-      # a unit that refuses to start.
+      # a unit that refuses to start. `vhost_vsock` is the same: a kernel that has
+      # it built in, or a container whose host loaded it, has no module to load,
+      # and a guest that needs the device fails by name when it is started. The
+      # agent also runs on control planes, which start no guests at all.
       #
       # Through `sh`, not as /usr/sbin/modprobe. A Debian container built from
       # debian:13 without `kmod` has modprobe at no path at all, and systemd
@@ -206,7 +209,7 @@ let
         ExecStartPre=-/usr/sbin/ip link add vmeta0 type dummy
         ExecStartPre=-/usr/sbin/ip addr add 169.254.169.254/32 dev vmeta0
         ExecStartPre=-/usr/sbin/ip link set vmeta0 up
-        ExecStartPre=/bin/sh -c 'modprobe vhost_vsock'
+        ExecStartPre=-/bin/sh -c 'modprobe vhost_vsock'
         ExecStartPre=-/bin/sh -c '[ -n "''${VELSTRA_PASSTHROUGH:-}" ] && modprobe vfio-pci || true'
         ExecStartPre=${bin "velstra-cloud-passthrough"}
       '';

@@ -94,6 +94,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- The Debian node agent starts on a machine where `modprobe vhost_vsock`
+  fails: a kernel with it built in, a container, or a control plane that runs
+  no guests. A guest that needs the device still fails by name.
 - **The guest console's address can be set on every platform.**
   `VELSTRA_CONSOLE_LISTEN` and `VELSTRA_CONSOLE_ADVERTISE` were read by the
   Debian unit only; the node agent now reads both itself, so they work on the
