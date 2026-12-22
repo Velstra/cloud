@@ -2184,11 +2184,14 @@
                 ./usr/bin/velstra-cloud-node \
                 ./usr/bin/velstra-cloud-passthrough \
                 ./usr/lib/velstra-cloud/fabric-agent-start \
+                ./usr/lib/velstra-cloud/fabric-controller-start \
                 ./lib/systemd/system/velstra-cloud-api.service \
                 ./lib/systemd/system/velstra-cloud-controller.service \
                 ./lib/systemd/system/velstra-cloud-nodeagent.service \
                 ./lib/systemd/system/velstra-cloud-poolagent.service \
                 ./lib/systemd/system/velstra-fabric-agent.service \
+                ./lib/systemd/system/velstra-fabric-controller.service \
+                ./usr/share/doc/velstra-cloud/fabric-controller.env.example \
                 ./usr/share/doc/velstra-cloud/copyright; do
                 echo "$contents" | grep -q " $want\$" || {
                   echo "the package is missing $want" >&2
@@ -2431,6 +2434,18 @@
                 cat fab >&2
                 exit 1
               }
+
+              # The Fabric controller: a control plane with its own settings
+              # file, and no address off loopback without mutual TLS.
+              dpkg-deb --fsys-tarfile "$deb" | tar -xO ./lib/systemd/system/velstra-fabric-controller.service > fabctl
+              for want in 'ExecCondition=.*has-role control-plane' \
+                'ConditionPathExists=/etc/velstra/fabric-controller.env' \
+                'RestartPreventExitStatus=78' \
+                'ExecStart=/usr/lib/velstra-cloud/fabric-controller-start'; do
+                grep -q "$want" fabctl || { echo "the fabric controller unit lacks $want" >&2; exit 1; }
+              done
+              dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/lib/velstra-cloud/fabric-controller-start > fabctl-start
+              bash ${./nix/fabric-controller-start.test.sh} "$PWD/fabctl-start"
 
               # A machine's identity is not in the directory it may share.
               #

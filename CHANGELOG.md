@@ -21,6 +21,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **A unit for the Fabric controller on Debian.**
+  `velstra-fabric-controller.service` runs a controller that is installed at
+  `/usr/local/libexec/velstra-fabric-controller` on a control plane that has
+  `/etc/velstra/fabric-controller.env`. The agents, the admin API and Raft each
+  get their own address. All of them are on loopback until set, and an address
+  off loopback is refused without mutual TLS. *Upgrading:* nothing starts by
+  itself; a controller you run with a unit of your own is not touched.
 - **Choose what a control plane advertises.** `VELSTRA_ADVERTISE_ADDRESSES`
   in the seed, or `quickstart --advertise`, lists the names and addresses that
   go into the certificate and the join tokens, best first. Nothing is added to

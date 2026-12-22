@@ -301,6 +301,7 @@ let
           --store "$VELSTRA_STORE" --backend ceph' '';
     };
     "velstra-fabric-agent.service" = fabricUnit;
+    "velstra-fabric-controller.service" = fabricControllerUnit;
   };
 
   # The fabric data plane, which is not one of the four.
@@ -344,6 +345,46 @@ let
     WantedBy=multi-user.target
   '';
 
+  # The controller those agents follow, for a cell that runs its own.
+  #
+  # Its binary comes from Fabric, at an operator-owned path, for the reason
+  # above. The settings are in a file of their own and not in the seed: whether
+  # the file exists is what says that this control plane runs a controller.
+  #
+  # A wrong setting is a failed unit and not a skipped one, and exit code 78 is
+  # not retried. State is outside /var/lib/velstra, which a cell may share between
+  # its machines, and two controllers must never write one Raft directory.
+  fabricControllerUnit = ''
+    [Unit]
+    Description=Velstra Fabric controller
+    Wants=network-online.target
+    After=network-online.target
+    Before=velstra-cloud-controller.service velstra-fabric-agent.service
+    ConditionPathExists=/etc/velstra/fabric-controller.env
+
+    [Service]
+    Type=simple
+    Restart=on-failure
+    RestartSec=5
+    RestartPreventExitStatus=78
+    StateDirectory=velstra-fabric-controller
+    StateDirectoryMode=0700
+    EnvironmentFile=/etc/velstra/fabric-controller.env
+    ${roleGuard "control-plane"}ExecStart=/usr/lib/velstra-cloud/fabric-controller-start
+    CapabilityBoundingSet=
+    NoNewPrivileges=true
+    ProtectSystem=strict
+    ProtectHome=true
+    PrivateTmp=true
+    PrivateDevices=true
+    RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+    RestrictSUIDSGID=true
+    LockPersonality=true
+
+    [Install]
+    WantedBy=multi-user.target
+  '';
+
   # Debian's own name for this machine's architecture. Only amd64 is built here;
   # anything else is a cross-compile question and not a packaging one.
   debArch = "amd64";
@@ -367,6 +408,8 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
     # token in it is a credential.
     install -d -m 0700 "$root/etc/velstra"
     install -m 0755 ${./fabric-agent-start.sh} "$root/usr/lib/velstra-cloud/fabric-agent-start"
+    install -m 0755 ${./fabric-controller-start.sh} "$root/usr/lib/velstra-cloud/fabric-controller-start"
+    install -m 0644 ${./fabric-controller.env.example} "$root/usr/share/doc/velstra-cloud/fabric-controller.env.example"
 
     # The binaries, copied rather than symlinked into the store — and then
     # pointed at Debian's own dynamic linker, which is the half that was
@@ -473,7 +516,8 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
       if [ -n "$2" ]; then
         for unit in velstra-cloud-api velstra-cloud-controller \
                     velstra-cloud-nodeagent velstra-cloud-poolagent \
-                    velstra-cloud-poolagent-ceph velstra-fabric-agent; do
+                    velstra-cloud-poolagent-ceph velstra-fabric-agent \
+                    velstra-fabric-controller; do
           systemctl try-restart --no-block "$unit.service" >/dev/null 2>&1 || true
         done
       fi
@@ -504,7 +548,8 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
     if [ "$1" = "remove" ]; then
       for u in velstra-cloud-api velstra-cloud-controller \
                velstra-cloud-nodeagent velstra-cloud-poolagent \
-               velstra-cloud-poolagent-ceph velstra-fabric-agent; do
+               velstra-cloud-poolagent-ceph velstra-fabric-agent \
+               velstra-fabric-controller; do
         systemctl stop "$u" >/dev/null 2>&1 || true
       done
     fi

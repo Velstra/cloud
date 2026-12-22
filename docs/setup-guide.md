@@ -93,6 +93,29 @@ The Cloud orchestrator identity needs authorization for the resources it program
 
 On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, or install it at `/usr/local/libexec/velstra-fabric-agent`. Cloud installs its own CLI as `/usr/bin/velstra`. A host running only local gateway networking needs a route from the LAN to the guest subnet for direct inbound reachability.
 
+### Run the Fabric controller on a Debian control plane
+
+The package brings `velstra-fabric-controller.service`; the controller itself comes from Fabric. Install it at `/usr/local/libexec/velstra-fabric-controller`, or name another absolute path in `VELSTRA_FABRIC_CONTROLLER_BINARY`. Then write its settings, starting from the packaged example:
+
+```sh
+sudo install -m 0755 velstra-controller /usr/local/libexec/velstra-fabric-controller
+sudo cp /usr/share/doc/velstra-cloud/fabric-controller.env.example /etc/velstra/fabric-controller.env
+sudoedit /etc/velstra/fabric-controller.env
+sudo systemctl enable --now velstra-fabric-controller
+```
+
+| Setting | Who connects | Default |
+| --- | --- | --- |
+| `VELSTRA_FABRIC_CONTROLLER_LISTEN` | Fabric agents on the hypervisors | `127.0.0.1:50051` |
+| `VELSTRA_FABRIC_CONTROLLER_ADMIN_LISTEN` | Velstra Cloud's API, controller and node agents | `127.0.0.1:50052` |
+| `VELSTRA_FABRIC_CONTROLLER_RAFT_LISTEN` | The other Fabric controllers | `127.0.0.1:50053` |
+
+Each takes one IP address and port, so each can be on its own network. An address other than loopback needs the server certificate, its key and a client CA; without them the unit fails with the reason in its journal and is not restarted. `VELSTRA_FABRIC_CONTROLLER_ADMIN_CNS` lists the common names that may change the whole fabric. Put the certificate from `VELSTRA_FABRIC_CERT` there, and no hypervisor's.
+
+For a cluster, give each controller its own `VELSTRA_FABRIC_CONTROLLER_ID` and the same `VELSTRA_FABRIC_CONTROLLER_PEERS` and `VELSTRA_FABRIC_CONTROLLER_RAFT_CNS`. Set `VELSTRA_FABRIC_CONTROLLER_BOOTSTRAP=1` on one of them for the first start and remove it afterwards. Only the leader takes changes, so list every controller in `VELSTRA_FABRIC` and `VELSTRA_FABRIC_CONTROL`.
+
+The state is in `/var/lib/velstra-fabric-controller`. Back it up, and do not put it on storage that the machines share.
+
 ## Route requests across cells
 
 For a NixOS control plane, add peer API endpoints under the cell names used in project placement:
