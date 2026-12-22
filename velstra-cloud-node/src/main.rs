@@ -122,8 +122,9 @@ enum Cmd {
         /// Where other machines reach this one: names or addresses, separated
         /// by commas, best first, each with `:port` where it is not the one
         /// the API listens on. The certificate and every join token carry
-        /// exactly these. Left out, they carry the listening addresses and
-        /// this machine's name.
+        /// exactly these. Left out, they carry what an earlier run was
+        /// given, else the listening addresses and this machine's name; an
+        /// empty list (`--advertise ""`) goes back to those.
         #[arg(long)]
         advertise: Option<String>,
         /// A name for this machine. Asked when left out.

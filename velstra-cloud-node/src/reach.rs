@@ -109,9 +109,12 @@ pub(crate) fn local_port(listen: &str) -> String {
 /// knows it and an advertised address is not.
 pub(crate) fn endpoints(m: &Machine, own: &[String]) -> Vec<Endpoint> {
     let listening = listening(&m.listen);
+    // The machine's own addresses answer where it listens on all of them, which
+    // may be another port than the one on an address named beside it.
     let port = listening
         .iter()
-        .find(|e| !e.is_loopback())
+        .find(|e| e.is_wildcard())
+        .or_else(|| listening.iter().find(|e| !e.is_loopback()))
         .or(listening.first())
         .map_or(DEFAULT_PORT, |e| e.port.as_str());
     let named: Vec<Endpoint> = if !m.advertise_addresses.is_empty() {
@@ -257,6 +260,22 @@ mod tests {
             "https://203.0.113.8:443,https://10.10.10.8:8443,https://horst:443"
         );
         assert_eq!(hosts(&m, &own()), ["203.0.113.8", "10.10.10.8"]);
+    }
+
+    /// One port for the outside and another for everything: the machine's own
+    /// addresses are offered on the port that all of them answer on.
+    #[test]
+    fn its_own_addresses_are_offered_where_it_listens_on_all_of_them() {
+        for listen in [
+            "203.0.113.8:443,0.0.0.0:8443",
+            "0.0.0.0:8443,203.0.113.8:443",
+        ] {
+            assert_eq!(
+                urls(&listening_on(listen), &["10.10.10.8".into()], "horst"),
+                "https://10.10.10.8:8443,https://horst:8443",
+                "{listen}"
+            );
+        }
     }
 
     /// An operator's list is the whole list: neither an address nor the name is

@@ -88,6 +88,10 @@ pub(crate) const LOCAL_STORE: &str = "127.0.0.1:2379";
 pub(crate) enum Answers {
     Asked,
     File,
+    /// `quickstart`, which reads the addresses to advertise from the old seed
+    /// itself where `--advertise` was left out. Empty is then what was asked
+    /// for: `--advertise ""` takes the list back.
+    Quickstart,
 }
 
 /// Answers a file may carry that belong in a file of their own. The seed is
@@ -144,6 +148,7 @@ pub(crate) fn unanswered(previous: &str, m: &Machine, from: Answers) -> Vec<(Str
         "VELSTRA_API_CA" => {
             !m.api_ca.is_empty() || !same_cell || !(m.api_url.is_empty() || same_api)
         }
+        "VELSTRA_ADVERTISE" | "VELSTRA_ADVERTISE_ADDRESSES" => from == Answers::Quickstart,
         _ => ASKED.contains(&key) || (from == Answers::File && GRANTS.contains(&key)),
     };
     owned(before.iter().map(|(k, v)| (*k, *v)).filter(|(key, value)| {
@@ -373,6 +378,20 @@ VELSTRA_LISTEN=0.0.0.0:8443
         ] {
             assert!(!kept.iter().any(|(k, _)| SECRET.contains(&k.as_str())));
         }
+    }
+
+    /// `quickstart --advertise ""` wrote a certificate without the old names,
+    /// and left them in the seed for the next start to put back.
+    #[test]
+    fn quickstart_can_take_the_advertised_addresses_back() {
+        let before = "VELSTRA_ADVERTISE_ADDRESSES=cell-1.example.net:443\n";
+        let kept = |from| unanswered(before, &control_plane(), from);
+        assert!(kept(Answers::Quickstart).is_empty());
+        assert_eq!(
+            kept(Answers::Asked).len(),
+            1,
+            "setup has no question for them"
+        );
     }
 
     /// The default is what the answers hold when nobody named a store, and a

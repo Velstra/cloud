@@ -266,7 +266,7 @@ pub fn run(
 
     // The seed first: every unit below is conditional on a role being in it, so
     // enabling anything before it exists would enable something that skips.
-    crate::setup::write_seed(&dir, &machine)?;
+    crate::setup::write_answers(&dir, &machine, crate::carried::Answers::Quickstart)?;
     say("wrote the seed");
 
     // The control plane, so there is something to create objects in. The node

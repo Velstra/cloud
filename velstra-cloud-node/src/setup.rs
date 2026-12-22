@@ -825,6 +825,7 @@ pub(crate) fn seed_mode(seed: &Path) -> u32 {
     fs::metadata(seed).map_or(0o644, |now| now.permissions().mode() & 0o644 | 0o600)
 }
 
+#[cfg(test)]
 pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
     write_answers(dir, m, Answers::Asked)
 }
