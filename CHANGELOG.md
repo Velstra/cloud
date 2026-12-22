@@ -69,6 +69,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **`systemctl stop` is a hand-over, not a crash.** The controller, the node
+  agent and the pool agent acted only on Ctrl-C, so SIGTERM killed them where
+  they stood. A leading controller kept its lease, and the cell had no
+  controller until the lease ran out. It now gives the lease back first.
 - **Cloud Hypervisor transfers over the network are encrypted on both ends,
   or refused.** The receiver was never given its certificates, so with
   `VELSTRA_MIGRATION_TLS_DIR` set every transfer failed, and without it a

@@ -325,11 +325,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
+    let asked = velstra_cloud_nodeagent::signals::asked_to_stop();
     tracing::info!(pool = agent.pool(), cell = args.cell, "pool agent running");
     agent
         .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("stopping");
+            let signal = asked.await;
+            tracing::info!(signal, "stopping");
         })
         .await;
     Ok(())

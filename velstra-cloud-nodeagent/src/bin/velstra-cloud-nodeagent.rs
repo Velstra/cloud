@@ -17,6 +17,7 @@ use velstra_cloud_nodeagent::{
     fabric::{FabricDatapath, Underlay},
     metadata,
     qemu::QemuVmm,
+    signals::asked_to_stop,
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
 
@@ -759,6 +760,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
+    let asked = asked_to_stop();
     tracing::info!(
         node = %args.node, cell = %args.cell, region = %args.region,
         metadata = %bound, dhcp = args.dhcp, dns = args.dns,
@@ -767,8 +769,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     agent
         .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("stopping; the guests keep running");
+            let signal = asked.await;
+            tracing::info!(signal, "stopping; the guests keep running");
         })
         .await;
     Ok(())

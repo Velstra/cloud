@@ -14,6 +14,7 @@ use tracing::{error, info};
 use velstra_cloud_controller::{
     LoopConfig, Metrics,
     election::{ElectionConfig, elect},
+    signals::asked_to_stop,
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
 
@@ -188,6 +189,9 @@ async fn main() {
     let cell = args.cell.as_str();
 
     let (stop, shutdown) = watch::channel(false);
+    // Before the campaign starts: a process told to stop the moment it wins has
+    // a lease to give back.
+    let asked = asked_to_stop();
 
     // Exactly one process acts; the others stand ready. Every controller below
     // is gated on this, so a follower holds no watch and no queue — see
@@ -280,8 +284,8 @@ async fn main() {
     );
 
     let failed = tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("stopping");
+        signal = asked => {
+            info!(signal, "stopping");
             false
         },
         result = tasks.join_next() => {

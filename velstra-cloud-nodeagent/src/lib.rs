@@ -90,6 +90,7 @@ pub mod pool;
 pub mod qemu;
 pub mod ra;
 pub(crate) mod reporting;
+pub mod signals;
 pub mod sink;
 pub mod update;
 
