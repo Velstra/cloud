@@ -113,6 +113,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **A migration address that is loopback on its own node is refused.** Debian
+  resolves a machine's own name to `127.0.1.1`, so a receiver told to listen on
+  that name waited where no other node could reach it. *Upgrading:* where
+  `VELSTRA_MIGRATION_ADDRESS` is a name, check that it resolves to the node's
+  real address on the node itself.
+- A name in `VELSTRA_LISTEN` with several addresses is served on the first one
+  the machine holds. `[::]` also takes IPv4 whatever `net.ipv6.bindv6only` says.
 - **A second `setup` takes nothing away that it was not asked about, and gives
   nobody access back.** On a control plane of a grown cell it replaced the store
   list with `127.0.0.1:2379`, and the API did not start. It keeps the list now

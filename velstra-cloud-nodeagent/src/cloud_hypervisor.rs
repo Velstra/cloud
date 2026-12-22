@@ -706,7 +706,7 @@ impl Vmm for CloudHypervisorVmm {
                     .map(|entry| unslug(entry))
                     .collect();
                 let port = hostfs::free_port(&self.layout, &self.ports_in_use(&instances).await)?;
-                hostfs::migration_url(address, port)
+                hostfs::receiver_url(address, port).await?
             }
             None => {
                 let socket = self.migrate_socket(&request.instance);

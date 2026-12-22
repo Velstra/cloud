@@ -1296,6 +1296,34 @@ pub fn migration_url(address: &str, port: u16) -> String {
     }
 }
 
+/// [`migration_url`] for a receiver about to start, or why it must not.
+///
+/// Debian gives a machine's own name the address 127.0.1.1 in `/etc/hosts`. A
+/// receiver told to listen on that name does so on loopback, without a word, and
+/// its peers are told a name that is right for them: the transfer is refused by
+/// a machine that says it is waiting for it. Refused for any address the name
+/// has, because the VMM takes the first one it can bind.
+pub async fn receiver_url(address: &str, port: u16) -> Result<String> {
+    let bare = address.trim_matches(['[', ']']);
+    // An address is what it says, loopback included.
+    if bare.parse::<std::net::IpAddr>().is_err() {
+        let mut resolved = tokio::net::lookup_host((bare, port)).await.map_err(|e| {
+            HostError::failed(format!(
+                "the migration address {address} does not resolve: {e}"
+            ))
+        })?;
+        if let Some(own) = resolved.find(|found| found.ip().is_loopback()) {
+            return Err(HostError::failed(format!(
+                "the migration address {address} is {} on this node, where no other node \
+                 reaches it: set VELSTRA_MIGRATION_ADDRESS to an IP address, or correct the \
+                 name in /etc/hosts",
+                own.ip()
+            )));
+        }
+    }
+    Ok(migration_url(address, port))
+}
+
 /// The certificates a transfer over the network needs, or the reason there is
 /// no such transfer.
 ///
@@ -1406,6 +1434,26 @@ mod tests {
 
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
+    /// `localhost` stands in for the machine's own name, which `/etc/hosts`
+    /// points at loopback on Debian.
+    #[tokio::test]
+    async fn a_receiver_is_not_started_on_a_name_that_is_loopback_here() {
+        let refused = receiver_url("localhost", 49152).await.unwrap_err();
+        assert!(refused.to_string().contains("127.0.0.1") || refused.to_string().contains("::1"));
+        assert!(
+            refused.to_string().contains("VELSTRA_MIGRATION_ADDRESS"),
+            "{refused}"
+        );
+        // Said outright, it is a choice: two agents on one machine.
+        for (address, url) in [
+            ("127.0.0.1", "tcp:127.0.0.1:49152"),
+            ("10.0.20.11", "tcp:10.0.20.11:49152"),
+            ("fd00::1", "tcp:[fd00::1]:49152"),
+        ] {
+            assert_eq!(receiver_url(address, 49152).await.unwrap(), url);
+        }
+    }
+
     #[test]
     fn a_receiver_listens_where_its_peers_are_sent() {
         for (address, url) in [

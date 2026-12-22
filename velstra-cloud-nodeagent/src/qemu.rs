@@ -938,10 +938,13 @@ impl Vmm for QemuVmm {
             // The address peers are told, and no other. A receiver accepts a
             // whole guest, so it belongs on the network chosen for that and
             // not on every one this machine is attached to.
-            Some(address) => hostfs::migration_url(
-                address,
-                hostfs::free_port(&self.layout, &self.ports_in_use().await?)?,
-            ),
+            Some(address) => {
+                hostfs::receiver_url(
+                    address,
+                    hostfs::free_port(&self.layout, &self.ports_in_use().await?)?,
+                )
+                .await?
+            }
             None => {
                 let socket = self.migrate_socket(&request.instance);
                 let _ = std::fs::remove_file(&socket);

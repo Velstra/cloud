@@ -29,14 +29,12 @@ pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 pub async fn open(stated: &[String]) -> Result<Vec<TcpListener>> {
     let mut addresses = Vec::new();
     for text in stated.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        // A name may have several addresses. The first is the one served, as it
-        // was when there was one setting for one address.
-        let address = tokio::net::lookup_host(text)
+        let named: Vec<SocketAddr> = tokio::net::lookup_host(text)
             .await
             .with_context(|| format!("{text:?} is not an address to listen on"))?
-            .next()
-            .with_context(|| format!("{text:?} has no address to listen on"))?;
-        addresses.push(address);
+            .collect();
+        addresses
+            .push(one_of(&named).with_context(|| format!("{text:?} has no address to listen on"))?);
     }
     let addresses = distinct(&addresses);
     anyhow::ensure!(!addresses.is_empty(), "no address to listen on");
@@ -63,6 +61,18 @@ pub async fn open(stated: &[String]) -> Result<Vec<TcpListener>> {
         }
     }
     Ok(listeners)
+}
+
+/// The one address to serve of all that a name has.
+///
+/// The first this machine holds. A name that also resolves to somebody else's
+/// address, or to IPv6 on a machine without any, would otherwise be served where
+/// nobody can connect, because [`bind`] waits for an address that is missing.
+/// It does that for the first one when there is no better choice.
+fn one_of(named: &[SocketAddr]) -> Option<SocketAddr> {
+    let is_here =
+        |address: &&SocketAddr| std::net::UdpSocket::bind(SocketAddr::new(address.ip(), 0)).is_ok();
+    named.iter().find(is_here).or(named.first()).copied()
 }
 
 /// The addresses without repeats, and without those a wildcard already takes.
@@ -215,6 +225,18 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
+    }
+
+    /// A name can have addresses that are not this machine's. 192.0.2.0/24 is
+    /// nobody's.
+    #[test]
+    fn a_name_is_served_on_the_address_this_machine_holds() {
+        let elsewhere: SocketAddr = "192.0.2.1:8443".parse().unwrap();
+        let here: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        assert_eq!(one_of(&[elsewhere, here]), Some(here));
+        // Waited for, as any single address is.
+        assert_eq!(one_of(&[elsewhere]), Some(elsewhere));
+        assert_eq!(one_of(&[]), None);
     }
 
     #[test]
