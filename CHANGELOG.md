@@ -377,15 +377,24 @@ is. A tag makes that revision a real one instead of `dirty`.
   is encrypted, or needs a feature this platform does not know is refused, with
   the reason on the image's `Ready` condition and on what was made from it. The
   format of every disk is stated wherever one is opened or converted, and a
-  conversion runs with its two files and limits on time, memory and output.
-- **A `file://` image is read from below a backup target only**. Images that lay elsewhere need a target there, or an
-  `http(s)` source.
+  conversion runs with its two files and limits on memory and output, ends when
+  it makes no progress for half an hour, and ends with the agent that asked for
+  it. A volume it did not finish is made again. An image may hold a disk of up
+  to 4 TiB.
+- **A `file://` image is what a capture wrote**: a file below a backup target
+  that is named after its digest. Anything
+  else needs an `http(s)` source.
 
   Upgrading: images that were already verified keep their condition, and are
   checked again before a disk is made from them.
-  `velstra-cloud-poolagent --check-images /var/lib/velstra/images` names the
-  cached ones that would be refused, and changes nothing. An image whose
-  `spec.format` is wrong has to be registered again with the right one.
+  `velstra-cloud-poolagent --check-images /var/lib/velstra/images`, started with
+  the agent's own `--api` or `--store`, holds the cached ones against their
+  records, names those that would be refused, and changes nothing. The likeliest
+  finding is a qcow2 that is recorded as raw, the default: correct
+  `spec.format`, and the image is verified again. An image already in a Ceph
+  pool is imported once more when it is next used; the old copy is set aside
+  while volumes still need it. A backup from before `status.format` whose pool
+  is gone needs `--unrecorded-backups` to say what it is.
   `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
   are always opened as raw, whatever they are called.
 - **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and

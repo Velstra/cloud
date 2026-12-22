@@ -18,10 +18,14 @@ use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command};
 use velstra_cloud_model::resources::ImageFormat;
 
-use crate::host::{HostError, Result};
+use crate::{
+    file_calls::on_file,
+    host::{HostError, Result},
+};
 
-/// `qemu-img convert` works in a few buffers of 2 MiB.
-const MEMORY_LIMIT: &str = "1G";
+/// `qemu-img convert` works in a few buffers of 2 MiB. The pages it read and
+/// wrote count too, and are given back when they are needed.
+const MEMORY_BYTES: u64 = 1 << 30;
 
 /// The longest a conversion may go without getting further. It reports each
 /// percent, so this is a start and then a percent of the disk at a rate below
@@ -76,6 +80,7 @@ pub(super) struct Limits {
     /// Without getting further, not altogether.
     pub stall: Duration,
     pub output_bytes: u64,
+    pub memory_bytes: u64,
 }
 
 impl Limits {
@@ -91,8 +96,26 @@ impl Limits {
                 .checked_next_multiple_of(4096)
                 .unwrap_or(u64::MAX)
                 .saturating_add(metadata),
+            memory_bytes: MEMORY_BYTES,
         }
     }
+
+    /// For an output that stays in memory. Its pages cannot be given back, so a
+    /// disk larger than the limit would never be finished; how large it may get
+    /// is limited all the same.
+    fn with_output_in_memory(self) -> Self {
+        Self {
+            memory_bytes: self.memory_bytes.saturating_add(self.output_bytes),
+            ..self
+        }
+    }
+}
+
+/// Whether what is written to `file` stays in memory. Blocks.
+fn is_in_memory(file: &Path) -> std::io::Result<bool> {
+    // TMPFS_MAGIC and RAMFS_MAGIC of the kernel's `magic.h`.
+    const IN_MEMORY: [i64; 2] = [0x0102_1994, 0x8584_58f6];
+    Ok(IN_MEMORY.contains(&(rustix::fs::statfs(file)?.f_type as i64)))
 }
 
 /// The unit that writes `target`: always the same one, so it can be found again
@@ -167,10 +190,15 @@ async fn run_for(
 ) -> Result<()> {
     let is_confined = can_confine();
     let mut command = if is_confined {
+        let limits = if on_file(target, |file| Ok(is_in_memory(file)?)).await? {
+            limits.with_output_in_memory()
+        } else {
+            *limits
+        };
         let mut command = Command::new("systemd-run");
         command
             .arg(format!("--unit={}", unit_for(place)))
-            .args(confined(source, target, limits, agent, is_block_device))
+            .args(confined(source, target, &limits, agent, is_block_device))
             .arg("--")
             .arg(program)
             .args(args.iter().map(as_written));
@@ -308,7 +336,7 @@ fn confined(
         // And not BindsTo, with which restarting the agent starts it again.
         set(format!("StopPropagatedFrom={agent}"));
     }
-    set(format!("MemoryMax={MEMORY_LIMIT}"));
+    set(format!("MemoryMax={}", limits.memory_bytes));
     set(format!("LimitFSIZE={}", limits.output_bytes));
     for path in PROGRAM_PATHS {
         set(format!("BindReadOnlyPaths=-{path}"));
@@ -432,7 +460,7 @@ mod tests {
             "--property=TasksMax=256",
             "--property=MemorySwapMax=0",
             "--property=KillSignal=SIGKILL",
-            "--property=MemoryMax=1G",
+            "--property=MemoryMax=1073741824",
             "--property=StopPropagatedFrom=agent.service",
             "--property=LimitFSIZE=10737418240",
             "--property=BindReadOnlyPaths=\"/srv/in: 1\"",
@@ -587,6 +615,7 @@ mod tests {
         let patient = Limits {
             stall: Duration::from_secs(600),
             output_bytes: 1 << 20,
+            memory_bytes: MEMORY_BYTES,
         };
         let start = |limits: Limits| {
             let (from, to, sleep) = (from.clone(), to.clone(), sleep.clone());
@@ -622,6 +651,34 @@ mod tests {
             .await
             .unwrap();
         assert!(!left.success());
+    }
+
+    /// Which is no question on real storage, where the pages are given back.
+    #[tokio::test]
+    async fn a_disk_kept_in_memory_may_be_larger_than_the_limit() {
+        if !can_confine() {
+            eprintln!("skipped: needs root and systemd");
+            return;
+        }
+        let limits = Limits {
+            stall: Duration::from_secs(60),
+            output_bytes: 48 << 20,
+            memory_bytes: 24 << 20,
+        };
+        assert!(!is_in_memory(Path::new("/var/tmp")).unwrap());
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let to = dir.path().join("to");
+        std::fs::write(&to, b"").unwrap();
+        let fill = format!(
+            "yes | head -c 48M > {} && printf '(100.00/100%%)\\r'",
+            to.display()
+        );
+        let args: [OsString; 2] = ["-c".into(), fill.into()];
+        let disks = (Path::new("/dev/null"), &*to, &*to);
+        run(Path::new("/bin/sh"), &args, disks, &limits)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().len(), 48 << 20);
     }
 
     #[tokio::test]

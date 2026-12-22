@@ -463,6 +463,7 @@ mod tests {
         let tight = Limits {
             stall: Duration::from_secs(60),
             output_bytes: 1 << 20,
+            memory_bytes: 1 << 30,
         };
         convert_within("qemu-img", Disk::raw(&from), Disk::raw(&to), &tight)
             .await
