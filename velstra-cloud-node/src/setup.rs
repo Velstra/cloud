@@ -214,6 +214,9 @@ pub struct Machine {
     /// That administrator's initial password. Never written into the seed: the
     /// seed is 0644 because nothing in it is secret, and this is.
     pub admin_password: String,
+    /// The seed's other keys, which belong to whoever wrote them and go back
+    /// into the file unread. See [`crate::carried`].
+    pub carried: Vec<(String, String)>,
 }
 
 /// Where the data plane is, from this machine's point of view.
@@ -364,7 +367,8 @@ pub fn render(m: &Machine) -> String {
             }
         }
     }
-    out
+    let carried = crate::carried::lines(&out, &m.carried);
+    out + &carried
 }
 
 /// The answers from a join token, which is every one of them.
@@ -546,6 +550,7 @@ pub fn parse(text: &str) -> Result<Machine> {
         fabric: None,
         admin: or("VELSTRA_BOOTSTRAP_ADMIN", ""),
         admin_password: std::env::var("VELSTRA_BOOTSTRAP_PASSWORD").unwrap_or_default(),
+        carried: Vec::new(),
     };
     // Only what the named roles actually need. A file for a pool that had to
     // carry a node id would be a file with a value nobody reads, and the first
@@ -613,6 +618,8 @@ pub fn parse(text: &str) -> Result<Machine> {
             }
         }
     }
+    // Last, because it is whatever everything above did not take.
+    m.carried = crate::carried::unrendered(text, &m);
     Ok(m)
 }
 
@@ -791,7 +798,20 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
     if !m.api_ca_pem.trim().is_empty() {
         write_with_mode(&dir.join("api-ca.pem"), &m.api_ca_pem, 0o644)?;
     }
-    write_with_mode(&dir.join("node.env"), &render(m), 0o644)?;
+    // Over whatever is there: a second run answers its own questions again and
+    // has no opinion on the rest of the file.
+    let seed = dir.join("node.env");
+    let previous = match fs::read_to_string(&seed) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", seed.display())),
+    };
+    let mut merged = m.clone();
+    merged
+        .carried
+        .extend(crate::carried::unanswered(&previous, m));
+    let text = render(&merged);
+    write_with_mode(&seed, &text, 0o644)?;
     if m.roles.contains(&Role::Hypervisor) && !m.token.is_empty() {
         // The one secret here, and it gets its own file with its own mode. The
         // seed is world-readable because nothing in it is secret and the units
@@ -834,6 +854,10 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
         )?;
     }
     println!("\nWrote {}/node.env", dir.display());
+    let gone = crate::carried::gone(&previous, &text);
+    if !gone.is_empty() {
+        println!("No longer in it, by these answers: {}", gone.join(", "));
+    }
     Ok(())
 }
 
@@ -1194,6 +1218,7 @@ fn collect() -> Result<Option<Machine>> {
         fabric: None,
         admin: String::new(),
         admin_password: String::new(),
+        carried: Vec::new(),
     };
 
     // Asked above, before anything the cell could settle.
@@ -1564,6 +1589,7 @@ mod round_trip {
             admin_password: "correcthorsebattery".into(),
             root_password: "hunter2hunter2".into(),
             api_ca_pem: "-----BEGIN CERTIFICATE-----\n".into(),
+            carried: vec![("VELSTRA_STORE_CA".into(), "/etc/velstra/etcd/ca.pem".into())],
         };
 
         let rendered = render(&m);
@@ -1597,6 +1623,7 @@ mod round_trip {
         assert_eq!(back.ceph_image_pool, m.ceph_image_pool, "{rendered}");
         assert_eq!(back.ceph_pool_id, m.ceph_pool_id, "{rendered}");
         assert_eq!(back.store, m.store, "{rendered}");
+        assert_eq!(back.carried, m.carried, "{rendered}");
         assert_eq!(back.cells, m.cells, "{rendered}");
         assert_eq!(back.local_network, m.local_network, "{rendered}");
         assert_eq!(back.listen, m.listen, "{rendered}");
@@ -1724,6 +1751,7 @@ mod tests {
             fabric: None,
             admin: String::new(),
             admin_password: String::new(),
+            carried: Vec::new(),
         }
     }
 

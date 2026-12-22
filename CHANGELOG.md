@@ -72,6 +72,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **Setup keeps the settings it does not ask about.** `ensure-tls`, which runs
+  on every boot of the appliance, and a second `setup` or `quickstart` wrote
+  back only the keys they had a field for. The migration address, the
+  certificates of the console, the store and the fabric, and any other line
+  an operator had added were gone afterwards. Every such key now stays. New
+  answers still replace the keys they answer, and setup names each key that is
+  no longer in the seed. A second `quickstart` also keeps the store, fabric and
+  pool a cell has been given since. *Upgrading:* a key lost to an earlier run
+  has to be added once more. To drop a key setup does not ask about, delete its
+  line.
 - **`systemctl stop` is a hand-over, not a crash.** The controller, the node
   agent and the pool agent acted only on Ctrl-C, so SIGTERM killed them where
   they stood. A leading controller kept its lease, and the cell had no

@@ -157,7 +157,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         });
     }
 
-    let machine = Machine {
+    let mut machine = Machine {
         // Empty: this box already runs an operating system and already has a
         // name. Only the installer, seeding a filesystem that has never
         // booted, answers this.
@@ -224,6 +224,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         local_network: true,
         admin: "admin".into(),
         admin_password,
+        carried: Vec::new(),
     };
 
     let existing_seed = dir.join("node.env");
@@ -240,6 +241,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
                 previous.node
             );
         }
+        machine = run_again(machine, &previous);
     }
 
     // The seed first: every unit below is conditional on a role being in it, so
@@ -270,7 +272,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
 
     let token = api_token(&api, "admin", &machine.admin_password)?;
     ensure_node(&api, &token, &node_id, &dir)?;
-    ensure_pool(&api, &token, "local")?;
+    ensure_pool(&api, &token, &machine.pool)?;
 
     enable(&["velstra-cloud-nodeagent", "velstra-cloud-poolagent"])?;
     say("brought up the node and pool agents");
@@ -316,6 +318,43 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         );
     }
     Ok(())
+}
+
+/// A second run on a machine that has been configured since the first.
+///
+/// This command asks for a name, an address and a password. Everything else in
+/// `machine` is what a *first* run starts from, not something anybody answered
+/// just now — and writing those over a cell whose store moved behind TLS, or
+/// that gained a fabric, would take it apart while claiming to change nothing.
+fn run_again(machine: Machine, previous: &Machine) -> Machine {
+    let previous = previous.clone();
+    Machine {
+        // Except the stand-in, which is there because QEMU was not.
+        vmm: if previous.vmm == "fake" || previous.vmm.is_empty() {
+            machine.vmm
+        } else {
+            previous.vmm
+        },
+        pool: if previous.pool.is_empty() {
+            machine.pool
+        } else {
+            previous.pool
+        },
+        pool_backend: previous.pool_backend,
+        lvm_group: previous.lvm_group,
+        lvm_thin_pool: previous.lvm_thin_pool,
+        ceph_conf: previous.ceph_conf,
+        ceph_user: previous.ceph_user,
+        ceph_pool: previous.ceph_pool,
+        ceph_image_pool: previous.ceph_image_pool,
+        ceph_pool_id: previous.ceph_pool_id,
+        store: previous.store,
+        cells: previous.cells,
+        // A fabric owns the far end of every tap, and then this node must not.
+        local_network: previous.local_network || previous.fabric.is_none(),
+        fabric: previous.fabric,
+        ..machine
+    }
 }
 
 pub(crate) fn say(what: &str) {
@@ -571,6 +610,57 @@ fn ask_for_a_password() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The first run's defaults are not the second run's answers.
+    #[test]
+    fn a_second_run_does_not_take_a_configured_cell_apart() {
+        let previous = setup::parse(
+            "VELSTRA_ROLES=control-plane,hypervisor,pool\n\
+             VELSTRA_NODE=box\n\
+             VELSTRA_VMM=cloud-hypervisor\n\
+             VELSTRA_POOL=fast\n\
+             VELSTRA_POOL_BACKEND=lvm\n\
+             VELSTRA_LVM_GROUP=vg0\n\
+             VELSTRA_STORE=https://10.0.10.11:2379\n\
+             VELSTRA_LISTEN=127.0.0.1:8443\n\
+             VELSTRA_FABRIC=https://10.0.10.11:50052\n\
+             VELSTRA_FABRIC_CONTROL=https://10.0.10.11:50051\n\
+             VELSTRA_FABRIC_VTEP=10.0.30.11\n\
+             VELSTRA_FABRIC_UNDERLAY=eth3\n",
+        )
+        .unwrap();
+        let first_run = Machine {
+            node: "box".into(),
+            vmm: "qemu".into(),
+            pool: "local".into(),
+            pool_backend: "directory".into(),
+            store: "127.0.0.1:2379".into(),
+            listen: "0.0.0.0:8443".into(),
+            local_network: true,
+            ..Default::default()
+        };
+        let again = run_again(first_run.clone(), &previous);
+        assert_eq!(again.listen, "0.0.0.0:8443", "asked, so answered");
+        assert_eq!(again.store, previous.store);
+        assert_eq!(again.fabric, previous.fabric);
+        assert!(!again.local_network, "two owners of every tap");
+        assert_eq!(
+            (again.pool, again.pool_backend, again.lvm_group, again.vmm),
+            (
+                "fast".into(),
+                "lvm".into(),
+                "vg0".into(),
+                "cloud-hypervisor".into()
+            )
+        );
+
+        // A box that had no QEMU the first time and has it now runs guests.
+        let stand_in = Machine {
+            vmm: "fake".into(),
+            ..previous
+        };
+        assert_eq!(run_again(first_run, &stand_in).vmm, "qemu");
+    }
+
     #[test]
     fn curl_secrets_never_appear_in_the_argument_list() {
         let password = "a\"b\\c\nline";

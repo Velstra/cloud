@@ -16,6 +16,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod announce;
+mod carried;
 mod cell;
 mod disks;
 mod install;

@@ -33,6 +33,10 @@ Use [Join a node](joining.md) for registration. A remote compute agent uses its 
 
 The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host. [Storage operations](operations.md#ceph-pools-for-the-cell)
 
+## Change a machine's settings later
+
+The seed is `/etc/velstra/node.env` on Debian and `/var/lib/velstra/node.env` on the appliance. Edit it and restart the services that read it, or run `velstra-cloud-node setup` again. A second run replaces the keys it asks about and keeps every other line, such as migration, console, store and fabric certificates. It prints the name of each key its answers removed. Comments are not kept.
+
 ## Connect tenant networking
 
 For a small single-host evaluation, the local gateway option connects its guests to the host. For tenant networks spanning hosts, configure Fabric.
