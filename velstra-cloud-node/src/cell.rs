@@ -17,7 +17,7 @@ use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{quickstart, setup, tls};
+use crate::{quickstart, reach, setup, tls};
 
 /// Part one: the certificate, and the seed told about it.
 ///
@@ -36,7 +36,8 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
     }
     let hostname = crate::wizard::hostname();
     let addresses = own_addresses();
-    let cert = tls::ensure(dir, &hostname, &addresses)?;
+    let hosts = reach::hosts(&m, &addresses);
+    let cert = tls::ensure(dir, &hostname, &hosts)?;
     println!(
         "{} {} ({})",
         if cert.made { "made" } else { "kept" },
@@ -44,14 +45,9 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
         cert.fingerprint
     );
 
-    let port = m
-        .listen
-        .rsplit(':')
-        .next()
-        .filter(|p| !p.is_empty())
-        .unwrap_or("8443")
-        .to_string();
-    let advertise = tls::advertise_urls(&hostname, &addresses, &port);
+    warn_of_unnamed(dir, &hosts)?;
+
+    let advertise = reach::urls(&m, &addresses, &hostname);
     let mut changed = false;
     if m.tls_cert.is_empty() || m.tls_key.is_empty() {
         m.tls_cert = cert.cert.display().to_string();
@@ -60,7 +56,8 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
     }
     // The advertise list follows the addresses, which a DHCP lease can move:
     // rewritten whenever it differs, because a join token naming yesterday's
-    // address is a token nobody can use.
+    // address is a token nobody can use. What an operator wants in it goes into
+    // `VELSTRA_ADVERTISE_ADDRESSES`, which this reads and never writes.
     if m.advertise != advertise {
         m.advertise = advertise;
         changed = true;
@@ -76,7 +73,7 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
     // was typed. `quickstart` computes the same URL the same way on Debian;
     // the image had nobody doing it, so a flashed first machine came up with
     // a control plane and two agents that could not reach it.
-    let own_api = format!("https://localhost:{port}");
+    let own_api = format!("https://localhost:{}", reach::local_port(&m.listen));
     if m.api_url.is_empty() {
         m.api_url = own_api;
         m.api_ca = cert.cert.display().to_string();
@@ -90,6 +87,24 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Say which advertised names the certificate does not carry.
+///
+/// Said and not mended. Making a new certificate would shut out every machine
+/// that has joined, because each of them trusts exactly the old one.
+pub(crate) fn warn_of_unnamed(dir: &Path, hosts: &[String]) -> Result<()> {
+    let unnamed = tls::unnamed(dir, hosts)?;
+    if !unnamed.is_empty() {
+        println!(
+            "the certificate does not name {}: a machine that joins at one of these refuses the \
+             connection. Replace the pair in {} with one that names them, and give joined \
+             machines the new certificate as their VELSTRA_API_CA",
+            unnamed.join(", "),
+            tls::dir(dir).display()
+        );
+    }
     Ok(())
 }
 
@@ -226,14 +241,8 @@ fn issue_text(
         crate::roles::render_list(&m.roles)
     ));
     if m.roles.contains(&crate::roles::Role::ControlPlane) {
-        let port = m
-            .listen
-            .rsplit(':')
-            .next()
-            .filter(|p| !p.is_empty())
-            .unwrap_or("8443");
-        match addresses.first() {
-            Some(a) => out.push_str(&format!("  console:      https://{a}:{port}\n")),
+        match reach::endpoints(m, addresses).first() {
+            Some(e) => out.push_str(&format!("  console:      {}\n", e.url())),
             None => out.push_str("  console:      (no reachable address yet)\n"),
         }
         if !fingerprint.is_empty() {
@@ -644,6 +653,56 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("sha256 AB:CD"), "{text}");
+    }
+
+    /// The console's address is one it is served on, not the machine's first.
+    #[test]
+    fn the_banner_names_an_address_the_console_answers_at() {
+        let mut m = machine(vec![crate::roles::Role::ControlPlane]);
+        m.listen = "203.0.113.8:443,10.10.10.8:8443".into();
+        let own = ["10.0.20.8".into(), "10.10.10.8".into()];
+        let text = issue_text("horst", &own, Some(&m), "");
+        assert!(
+            text.contains("console:      https://203.0.113.8:443\n"),
+            "{text}"
+        );
+    }
+
+    /// Every boot of the appliance runs this. What an operator chose is what is
+    /// certified and advertised, the choice survives, and so does every key this
+    /// program has never heard of.
+    #[test]
+    fn a_boot_keeps_what_the_operator_chose_to_advertise() {
+        let dir = std::env::temp_dir().join(format!("velstra-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = dir.join("node.env");
+        std::fs::write(
+            &seed,
+            "VELSTRA_ROLES=control-plane\n\
+             VELSTRA_LISTEN=0.0.0.0:8443\n\
+             VELSTRA_ADVERTISE_ADDRESSES=cell-1.example.net:443,10.10.10.8\n\
+             VELSTRA_ADVERTISE=https://yesterday:8443\n\
+             VELSTRA_STORE_CA=/etc/velstra/etcd/ca.pem\n",
+        )
+        .unwrap();
+        ensure_tls(&dir).unwrap();
+        let text = std::fs::read_to_string(&seed).unwrap();
+        for line in [
+            "VELSTRA_ADVERTISE_ADDRESSES=cell-1.example.net:443,10.10.10.8",
+            "VELSTRA_ADVERTISE=https://cell-1.example.net:443,https://10.10.10.8:8443",
+            "VELSTRA_STORE_CA=/etc/velstra/etcd/ca.pem",
+            "VELSTRA_API_URL=https://localhost:8443",
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line}:\n{text}");
+        }
+        let hosts = ["cell-1.example.net".to_string(), "10.10.10.8".to_string()];
+        assert!(tls::unnamed(&dir, &hosts).unwrap().is_empty());
+
+        // And the next boot changes nothing.
+        ensure_tls(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&seed).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The name the cell knows it by, not the one it calls itself.

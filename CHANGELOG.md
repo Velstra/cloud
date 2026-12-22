@@ -21,6 +21,18 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **Choose what a control plane advertises.** `VELSTRA_ADVERTISE_ADDRESSES`
+  in the seed, or `quickstart --advertise`, lists the names and addresses that
+  go into the certificate and the join tokens, best first. Nothing is added to
+  the list. Without it, a machine that listens on named addresses advertises
+  those, and one that listens everywhere advertises all of them as before.
+  Setup warns when an existing certificate does not carry an advertised name.
+  It never replaces the certificate, because joined machines trust that one.
+  *Upgrading:* nothing changes until the setting is used. The appliance still
+  rewrites `VELSTRA_ADVERTISE` on every boot, so put a choice of your own in the
+  new key.
+- The setup and quickstart questions about who may reach the console have a
+  third answer: only the addresses you name.
 - **The API listens on several addresses.** `VELSTRA_LISTEN` takes a list
   separated by commas, `--listen` can be repeated, and `listen` in the NixOS
   module takes a list. A control plane can name its management and its cluster

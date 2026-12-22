@@ -103,6 +103,11 @@ pub struct Machine {
     /// as `VELSTRA_ADVERTISE`. Empty on a machine that is not a control
     /// plane, and on one nobody can reach.
     pub advertise: String,
+    /// The names and addresses `advertise` is made of, when an operator chose
+    /// them: `VELSTRA_ADVERTISE_ADDRESSES`. Theirs and never written here,
+    /// where `advertise` is worked out again whenever an address moves. See
+    /// [`crate::reach`].
+    pub advertise_addresses: Vec<String>,
     /// Disks the first machine hands to Ceph at first boot, as kernel names.
     /// `bootstrap-cell` resolves them to the stable paths the node agent
     /// reports and creates the cluster. Empty on every other machine.
@@ -320,6 +325,12 @@ pub fn render(m: &Machine) -> String {
         if !m.advertise.is_empty() {
             out.push_str(&format!("VELSTRA_ADVERTISE={}\n", m.advertise));
         }
+        if !m.advertise_addresses.is_empty() {
+            out.push_str(&format!(
+                "VELSTRA_ADVERTISE_ADDRESSES={}\n",
+                m.advertise_addresses.join(",")
+            ));
+        }
         if !m.bootstrap_ceph_osds.is_empty() {
             out.push_str(&format!(
                 "VELSTRA_BOOTSTRAP_CEPH_OSDS={}\n",
@@ -521,6 +532,8 @@ pub fn parse(text: &str) -> Result<Machine> {
         store: or("VELSTRA_STORE", "127.0.0.1:2379"),
         listen: or("VELSTRA_LISTEN", ""),
         advertise: or("VELSTRA_ADVERTISE", ""),
+        advertise_addresses: crate::reach::parse_advertised(&or("VELSTRA_ADVERTISE_ADDRESSES", ""))
+            .context("VELSTRA_ADVERTISE_ADDRESSES")?,
         ssh_key: or("VELSTRA_SSH_KEY", ""),
         passthrough: or("VELSTRA_PASSTHROUGH", ""),
         // Read back as a marker only: the password itself lives in its own
@@ -1187,6 +1200,7 @@ fn collect() -> Result<Option<Machine>> {
         hostname: String::new(),
         api_ca_pem: String::new(),
         advertise: String::new(),
+        advertise_addresses: Vec::new(),
         bootstrap_ceph_osds: Vec::new(),
         ssh_key: String::new(),
         root_password: String::new(),
@@ -1372,13 +1386,15 @@ fn collect() -> Result<Option<Machine>> {
         println!("\nWho should be able to reach the console and the API?");
         println!("  [1] only this machine (127.0.0.1) — right for a laptop, and the default");
         println!("  [2] anything that can reach this machine (0.0.0.0)");
+        println!("  [3] only on the addresses I name, and this machine");
         println!("\nThere is no TLS here: put a reverse proxy in front before this leaves");
         println!("a network you trust.");
         m.listen = loop {
             match prompt("Reachable from [1]: ")?.trim() {
                 "" | "1" => break "127.0.0.1:8443".to_string(),
                 "2" => break "0.0.0.0:8443".to_string(),
-                other => println!("  {other:?} is not a choice — 1 or 2."),
+                "3" => break ask_listen()?,
+                other => println!("  {other:?} is not a choice — 1, 2 or 3."),
             }
         };
 
@@ -1488,6 +1504,19 @@ fn collect() -> Result<Option<Machine>> {
     Ok(Some(m))
 }
 
+/// The addresses of a machine that is on more networks than should reach it.
+pub(crate) fn ask_listen() -> Result<String> {
+    println!("\nEach address with its port, separated by commas. A cell with a network for");
+    println!("its operators and one for its own machines names this machine's address on");
+    println!("both. Loopback is always added.");
+    ask_valid(
+        "Listen on: ",
+        crate::reach::validate_listen,
+        "addresses like 203.0.113.11:443,10.0.10.11:8443",
+    )
+    .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>().join(","))
+}
+
 fn resolve_roles(raw: &str) -> Result<Vec<Role>, String> {
     let mut out = Vec::new();
     for token in raw.split_whitespace() {
@@ -1551,6 +1580,7 @@ mod round_trip {
             roles: vec![Role::ControlPlane, Role::Hypervisor, Role::Pool],
             hostname: "horst".into(),
             advertise: "https://horst:8443,https://10.0.0.8:8443".into(),
+            advertise_addresses: vec!["horst".into(), "10.0.0.8:443".into()],
             bootstrap_ceph_osds: vec!["/dev/disk/by-id/a".into(), "/dev/disk/by-id/b".into()],
             ssh_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA nobody@example".into(),
             passthrough: "10de:2204,10de:1aef".into(),
@@ -1601,6 +1631,10 @@ mod round_trip {
         assert_eq!(back.roles, m.roles, "{rendered}");
         assert_eq!(back.hostname, m.hostname, "{rendered}");
         assert_eq!(back.advertise, m.advertise, "{rendered}");
+        assert_eq!(
+            back.advertise_addresses, m.advertise_addresses,
+            "{rendered}"
+        );
         assert_eq!(
             back.bootstrap_ceph_osds, m.bootstrap_ceph_osds,
             "{rendered}"
@@ -1720,6 +1754,7 @@ mod tests {
             hostname: String::new(),
             api_ca_pem: String::new(),
             advertise: String::new(),
+            advertise_addresses: Vec::new(),
             bootstrap_ceph_osds: Vec::new(),
             ssh_key: String::new(),
             root_password: String::new(),

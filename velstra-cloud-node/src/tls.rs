@@ -164,14 +164,66 @@ pub fn fingerprint_at(root: &Path) -> Option<String> {
 /// numbers computed two ways would be worse than showing none — so there is
 /// one function, and both callers use it.
 pub fn fingerprint_of_pem(pem: &str) -> Result<String> {
+    Ok(fingerprint_of_der(&der_of_pem(pem)?))
+}
+
+/// The first certificate in a PEM file, which is the one a server presents.
+fn der_of_pem(pem: &str) -> Result<Vec<u8>> {
     let body: String = pem
         .lines()
         .skip_while(|l| !l.starts_with("-----BEGIN CERTIFICATE-----"))
         .skip(1)
         .take_while(|l| !l.starts_with("-----END CERTIFICATE-----"))
         .collect();
-    let der = base64_decode(&body).context("that file does not hold a certificate")?;
-    Ok(fingerprint_of_der(&der))
+    base64_decode(&body)
+        .filter(|der| !der.is_empty())
+        .context("that file does not hold a certificate")
+}
+
+/// Those of `hosts` the certificate at `root` does not name.
+///
+/// A kept certificate is not made again when the addresses change: every machine
+/// that joined trusts exactly this one. But a joiner sent to a name it does not
+/// carry refuses the connection, and that is worth hearing on the machine that
+/// minted the token rather than on the one that could not use it.
+///
+/// The subject alternative names are searched for as the bytes they are encoded
+/// as, tag and length included, rather than parsed out: this decides a warning,
+/// and a certificate that happens to hold those bytes elsewhere costs one.
+pub fn unnamed(root: &Path, hosts: &[String]) -> Result<Vec<String>> {
+    let path = dir(root).join("cert.pem");
+    let pem =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let der = der_of_pem(&pem)?;
+    Ok(hosts
+        .iter()
+        .filter(|host| !names(&der, host))
+        .cloned()
+        .collect())
+}
+
+fn names(der: &[u8], host: &str) -> bool {
+    /// Context tags 2 and 7 of `GeneralName` in RFC 5280.
+    const DNS_NAME: u8 = 0x82;
+    const IP_ADDRESS: u8 = 0x87;
+    let holds = |tag: u8, value: &[u8]| {
+        let Ok(length) = u8::try_from(value.len()) else {
+            return false;
+        };
+        let encoded = [&[tag, length], value].concat();
+        der.windows(encoded.len())
+            .any(|w| w.eq_ignore_ascii_case(&encoded))
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => holds(IP_ADDRESS, &address.octets()),
+        Ok(std::net::IpAddr::V6(address)) => holds(IP_ADDRESS, &address.octets()),
+        Err(_) => {
+            holds(DNS_NAME, host.as_bytes())
+                || host
+                    .split_once('.')
+                    .is_some_and(|(_, parent)| holds(DNS_NAME, format!("*.{parent}").as_bytes()))
+        }
+    }
 }
 
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
@@ -227,6 +279,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The certificate a cell keeps for years, asked about today's addresses.
+    #[test]
+    fn a_name_the_certificate_does_not_carry_is_found() {
+        let dir = std::env::temp_dir().join(format!("velstra-tls-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure(
+            &dir,
+            "cp-1.example.net",
+            &[
+                "10.0.10.11".into(),
+                "fd00::11".into(),
+                "*.cell.example.net".into(),
+            ],
+        )
+        .unwrap();
+        let carried = [
+            "10.0.10.11",
+            "fd00::11",
+            "CP-1.example.net",
+            "cp-1",
+            "api.cell.example.net",
+        ];
+        let not_carried = [
+            "10.0.10.1",
+            "10.0.20.11",
+            "fd00::12",
+            "p-1.example.net",
+            "cell.example.net",
+        ];
+        let hosts: Vec<String> = carried
+            .iter()
+            .chain(&not_carried)
+            .map(|h| h.to_string())
+            .collect();
+        assert_eq!(unnamed(&dir, &hosts).unwrap(), not_carried);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_fingerprint_reads_the_way_a_browser_shows_one() {
         assert_eq!(
@@ -241,66 +331,5 @@ mod tests {
             printed.chars().all(|c| c.is_ascii_hexdigit() || c == ':'),
             "{printed}"
         );
-    }
-}
-
-/// The URLs a joining machine should try, from the names a certificate was
-/// made with: addresses first, then the hostname, `localhost` never.
-///
-/// One list feeds both [`ensure`] and the API's `--advertise`, so a URL a
-/// joiner is handed is always a name the certificate verifies for. Nothing
-/// parses X.509 to find out; the two are the same list by construction.
-///
-/// `localhost` and `127.0.0.1` are in the certificate for this machine's own
-/// use and are left out here: a joiner that tried them would reach itself.
-pub fn advertise_urls(hostname: &str, addresses: &[String], port: &str) -> String {
-    let mut urls: Vec<String> = Vec::new();
-    let mut push = |host: &str| {
-        let host = host.trim();
-        if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
-            return;
-        }
-        let url = if host.contains(':') {
-            format!("https://[{host}]:{port}")
-        } else {
-            format!("https://{host}:{port}")
-        };
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
-    };
-    for address in addresses {
-        push(address);
-    }
-    push(hostname);
-    push(hostname.split('.').next().unwrap_or(hostname));
-    urls.join(",")
-}
-
-#[cfg(test)]
-mod advertise_tests {
-    use super::advertise_urls;
-
-    /// Addresses first — they need no DNS — then the name; the loopback names
-    /// the certificate carries for this machine's own use are not offered to
-    /// a stranger.
-    #[test]
-    fn a_joiner_is_offered_addresses_then_the_name_and_never_loopback() {
-        let urls = advertise_urls(
-            "horst.lan",
-            &["10.10.10.8".into(), "127.0.0.1".into(), "fd00::8".into()],
-            "8443",
-        );
-        assert_eq!(
-            urls,
-            "https://10.10.10.8:8443,https://[fd00::8]:8443,https://horst.lan:8443,https://horst:8443"
-        );
-    }
-
-    /// A machine that only knows itself as localhost advertises nothing, and
-    /// the API then mints no join tokens rather than ones nobody can use.
-    #[test]
-    fn a_machine_with_no_reachable_name_advertises_nothing() {
-        assert_eq!(advertise_urls("localhost", &[], "8443"), "");
     }
 }

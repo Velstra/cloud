@@ -24,7 +24,7 @@ Use this guide when the cell already has a working control plane. To create the 
 
 3. Follow the role-specific service instructions printed by setup. Verify the host appears under the expected ID and reports capacity. A remote pool agent uses its own pool credential.
 
-The API must advertise an address the new node can reach and that its certificate covers. Token-based provisioning can seed a disk before the network is available; the agent must reach the API to register.
+The API must advertise an address the new node can reach and that its certificate covers. The token lists the advertised URLs, and setup writes the first one into the seed. On a control plane with several networks, set [`VELSTRA_ADVERTISE_ADDRESSES`](setup-guide.md#keep-management-cluster-and-storage-traffic-apart) and put the address on the cluster network first. Token-based provisioning can seed a disk before the network is available; the agent must reach the API to register.
 
 ## Approve an installer
 

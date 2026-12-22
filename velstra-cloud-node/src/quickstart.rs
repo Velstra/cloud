@@ -46,7 +46,18 @@ use crate::{
 /// somebody to debug a cell that was about to work.
 const API_WAIT_SECS: u64 = 90;
 
-pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -> Result<()> {
+pub fn run(
+    dir: Option<PathBuf>,
+    listen: Option<String>,
+    advertise: Option<String>,
+    node: Option<String>,
+) -> Result<()> {
+    // Before anything is asked or written: a list this cannot use is one to
+    // correct on the command line it was typed on.
+    let advertise = advertise
+        .map(|list| crate::reach::parse_advertised(&list))
+        .transpose()
+        .context("--advertise")?;
     // Two directories, because they answer to different owners. The state
     // directory holds what the machine *has* — its certificate, its guests —
     // and may be a filesystem every machine in the cell mounts. The identity
@@ -105,13 +116,15 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
             println!("\nWho should be able to reach the console?");
             println!("  [1] only this machine — right for a laptop, and the default");
             println!("  [2] anything that can reach this machine over the network");
+            println!("  [3] only on the addresses I name, and this machine");
             println!("\nThis machine makes itself a certificate either way, so the console");
             println!("is served over TLS. Its fingerprint is printed at the end.");
             loop {
                 match prompt("Reachable from [1]: ")?.trim() {
                     "" | "1" => break "127.0.0.1:8443".to_string(),
                     "2" => break "0.0.0.0:8443".to_string(),
-                    other => println!("  {other:?} is not a choice — 1 or 2."),
+                    "3" => break setup::ask_listen()?,
+                    other => println!("  {other:?} is not a choice — 1, 2 or 3."),
                 }
             }
         }
@@ -129,32 +142,43 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         ask_for_a_password()?
     };
 
+    // Read before anything is made, because a second run has to leave what the
+    // cell has been given since the first. See `run_again`.
+    let existing_seed = dir.join("node.env");
+    let previous = existing_seed
+        .exists()
+        .then(|| -> Result<Machine> { setup::parse(&std::fs::read_to_string(&existing_seed)?) })
+        .transpose()?;
+    let reachable = Machine {
+        listen: listen.clone(),
+        advertise_addresses: advertise
+            .or_else(|| previous.as_ref().map(|m| m.advertise_addresses.clone()))
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+
     // Before the seed, because the seed names the files. A machine that cannot
     // make one is not a machine that should serve a password in plaintext
     // instead — it is one whose operator has to be told, so the failure is
     // reported and the install stops.
-    let addresses: Vec<String> = if listen.starts_with("0.0.0.0") {
-        Vec::new()
-    } else {
-        vec![listen.rsplit(':').nth(1).unwrap_or("127.0.0.1").to_string()]
-    };
-    let tls = Some(crate::tls::ensure(
-        &state,
-        &crate::wizard::hostname(),
-        &addresses,
-    )?);
-    // What a joining machine is told to try, in order: this machine's own
-    // addresses first, then its name. The same list the certificate was just
-    // made with, so every URL here is one it verifies for — which is the whole
-    // reason the API is *told* this rather than left to work it out.
-    let port = listen.rsplit(':').next().unwrap_or("8443");
-    let advertise = crate::tls::advertise_urls(&crate::wizard::hostname(), &addresses, port);
+    //
+    // Listening everywhere names no address here: which of them another machine
+    // can route to is not knowable, and `--advertise` is where it is said.
+    let hosts = crate::reach::hosts(&reachable, &[]);
+    let hostname = crate::wizard::hostname();
+    let tls = Some(crate::tls::ensure(&state, &hostname, &hosts)?);
+    // What a joining machine is told to try, in order. The same list the
+    // certificate was just made with, so every URL here is one it verifies for —
+    // which is the whole reason the API is *told* this rather than left to work
+    // it out.
+    let advertise = crate::reach::urls(&reachable, &[], &hostname);
     if let Some(cert) = &tls {
         say(if cert.made {
             "made a certificate for this machine"
         } else {
             "kept the certificate that was already here"
         });
+        crate::cell::warn_of_unnamed(&state, &hosts)?;
     }
 
     let mut machine = Machine {
@@ -164,7 +188,8 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         hostname: String::new(),
         // The certificate is a file on this machine, named by path below.
         api_ca_pem: String::new(),
-        advertise: advertise.clone(),
+        advertise,
+        advertise_addresses: reachable.advertise_addresses,
         bootstrap_ceph_osds: Vec::new(),
         // A Debian box already has accounts and an ssh the operator owns;
         // this command does not reach into either.
@@ -185,10 +210,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         cell: "cell-1".into(),
         roles: vec![Role::ControlPlane, Role::Hypervisor, Role::Pool],
         api_url: if tls.is_some() {
-            format!(
-                "https://localhost:{}",
-                listen.rsplit(':').next().unwrap_or("8443")
-            )
+            format!("https://localhost:{}", crate::reach::local_port(&listen))
         } else {
             "http://127.0.0.1:8443".into()
         },
@@ -227,9 +249,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
         carried: Vec::new(),
     };
 
-    let existing_seed = dir.join("node.env");
-    if existing_seed.exists() {
-        let previous = setup::parse(&std::fs::read_to_string(&existing_seed)?)?;
+    if let Some(previous) = &previous {
         if previous.node != machine.node
             || previous.cell != machine.cell
             || previous.region != machine.region
@@ -241,7 +261,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
                 previous.node
             );
         }
-        machine = run_again(machine, &previous);
+        machine = run_again(machine, previous);
     }
 
     // The seed first: every unit below is conditional on a role being in it, so
@@ -277,10 +297,7 @@ pub fn run(dir: Option<PathBuf>, listen: Option<String>, node: Option<String>) -
     enable(&["velstra-cloud-nodeagent", "velstra-cloud-poolagent"])?;
     say("brought up the node and pool agents");
 
-    println!(
-        "\nDone. The console is at {}",
-        browsable(&listen, tls.is_some())
-    );
+    println!("\nDone. The console is at {}", browsable(&machine));
     if let Some(cert) = &tls {
         // Printed once, here, on the machine's own console. A browser will warn
         // about this certificate — correctly, because nobody it trusts signed it
@@ -366,7 +383,7 @@ pub(crate) fn say(what: &str) {
 /// `0.0.0.0` is a bind, never a destination: connecting to it works on Linux by
 /// accident and is wrong to print at somebody.
 pub(crate) fn local_api(listen: &str, tls: bool) -> String {
-    let port = listen.rsplit(':').next().unwrap_or("8443");
+    let port = crate::reach::local_port(listen);
     let scheme = if tls { "https" } else { "http" };
     // `localhost` and not `127.0.0.1`, because the certificate names hostnames
     // and the bare address only as a subject-alternative — and curl matches
@@ -375,13 +392,17 @@ pub(crate) fn local_api(listen: &str, tls: bool) -> String {
     format!("{scheme}://localhost:{port}/api/v1")
 }
 
-fn browsable(listen: &str, tls: bool) -> String {
-    let port = listen.rsplit(':').next().unwrap_or("8443");
-    let scheme = if tls { "https" } else { "http" };
-    if listen.starts_with("0.0.0.0") {
-        format!("{scheme}://<this machine>:{port}/")
-    } else {
-        format!("{scheme}://127.0.0.1:{port}/")
+/// The address to open in a browser: one somebody else can use, if there is one.
+fn browsable(m: &Machine) -> String {
+    match crate::reach::endpoints(m, &[]).first() {
+        Some(endpoint) => format!("{}/", endpoint.url()),
+        None if m.listen.contains("0.0.0.0") || m.listen.contains("[::]") => {
+            format!(
+                "https://<this machine>:{}/",
+                crate::reach::local_port(&m.listen)
+            )
+        }
+        None => format!("https://127.0.0.1:{}/", crate::reach::local_port(&m.listen)),
     }
 }
 
