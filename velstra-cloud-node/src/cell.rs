@@ -80,7 +80,7 @@ pub fn ensure_tls(dir: &Path) -> Result<()> {
         changed = true;
     }
     if changed {
-        setup::write_with_mode(&seed_path, &setup::render(&m), 0o644)?;
+        setup::write_with_mode(&seed_path, &setup::render(&m), setup::seed_mode(&seed_path))?;
         println!(
             "updated {} (TLS paths, VELSTRA_ADVERTISE)",
             seed_path.display()

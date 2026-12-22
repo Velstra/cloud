@@ -16,6 +16,8 @@
 //! * **New answers over an old seed** ([`unanswered`]) keep every key the
 //!   answers say nothing about. A key the wizard *does* ask for is replaced,
 //!   and dropped when the answer was no — that is what answering again means.
+//!   A file of answers is a statement about the whole machine, so what it leaves
+//!   out no longer has access to it ([`GRANTS`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,6 +70,26 @@ const NOT_ASKED: &[&str] = &[
     "VELSTRA_PASSTHROUGH",
 ];
 
+/// Who and what may get into the machine. The wizard has no question for these,
+/// so it leaves them alone. A file has a line for each, and one whose line was
+/// taken out must not get back in by way of the old seed.
+const GRANTS: &[&str] = &[
+    "VELSTRA_SSH_KEY",
+    "VELSTRA_CONSOLE_LOGIN",
+    "VELSTRA_PASSTHROUGH",
+];
+
+/// Where a package's own etcd listens, and what `setup` says when nobody named a
+/// store.
+pub(crate) const LOCAL_STORE: &str = "127.0.0.1:2379";
+
+/// Where answers came from, which decides what their silence means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answers {
+    Asked,
+    File,
+}
+
 /// Answers a file may carry that belong in a file of their own. The seed is
 /// world-readable; each of these is written beside it, 0600.
 const SECRET: &[&str] = &[
@@ -106,7 +128,7 @@ pub(crate) fn unrendered(text: &str, m: &Machine) -> Vec<(String, String)> {
 }
 
 /// The keys of the seed in `previous` that the answers in `m` say nothing about.
-pub(crate) fn unanswered(previous: &str, m: &Machine) -> Vec<(String, String)> {
+pub(crate) fn unanswered(previous: &str, m: &Machine, from: Answers) -> Vec<(String, String)> {
     let rendered = render(m);
     let written = pairs(&rendered);
     let before = pairs(previous);
@@ -122,7 +144,7 @@ pub(crate) fn unanswered(previous: &str, m: &Machine) -> Vec<(String, String)> {
         "VELSTRA_API_CA" => {
             !m.api_ca.is_empty() || !same_cell || !(m.api_url.is_empty() || same_api)
         }
-        _ => ASKED.contains(&key),
+        _ => ASKED.contains(&key) || (from == Answers::File && GRANTS.contains(&key)),
     };
     owned(before.iter().map(|(k, v)| (*k, *v)).filter(|(key, value)| {
         !written.contains_key(key)
@@ -130,6 +152,74 @@ pub(crate) fn unanswered(previous: &str, m: &Machine) -> Vec<(String, String)> {
             && !answered(key)
             && !(value.is_empty() && (ASKED.contains(key) || NOT_ASKED.contains(key)))
     }))
+}
+
+/// The store of a control plane that was given one, when these answers only have
+/// the default to offer.
+///
+/// That is what they hold when nobody said anything, and in a file from before
+/// the cell grew it is what they still say. The members of a cluster serve TLS
+/// on their own addresses, so an API sent back to the default does not start.
+pub(crate) fn kept_store(previous: &str, m: &Machine) -> Option<String> {
+    let before = pairs(previous);
+    let store = *before.get("VELSTRA_STORE")?;
+    let same_cell = before.get("VELSTRA_CELL") == Some(&m.cell.as_str());
+    (m.roles.contains(&Role::ControlPlane)
+        && same_cell
+        && m.store == LOCAL_STORE
+        && !store.is_empty()
+        && store != LOCAL_STORE)
+        .then(|| store.to_string())
+}
+
+/// Keys with a secret's name that hold none: these keys are public.
+const PUBLIC: &[&str] = &["VELSTRA_SSH_KEY", "VELSTRA_IMAGE_SIGNING_KEYS"];
+
+/// Whether this line would put a secret where every account can read it.
+///
+/// By its name, because a password looks like anything. A key is almost always
+/// the path of one, and so is a password when its name says so.
+fn looks_secret(key: &str, value: &str) -> bool {
+    let value = value.trim_matches(['"', '\'']);
+    let has_login = value
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@'))
+        .is_some_and(|(login, _)| login.contains(':'));
+    if value.contains("PRIVATE KEY") || has_login {
+        return true;
+    }
+    if value.is_empty() || SECRET.contains(&key) || PUBLIC.contains(&key) {
+        return false;
+    }
+    let key = key.to_ascii_uppercase();
+    let named = |words: &[&str]| key.split('_').any(|word| words.contains(&word));
+    // Base64 may start with a slash as well, and mostly ends in what no path has.
+    let is_path = value.starts_with('/') && !value.contains(['=', '+', ' ']);
+    let names_a_file = ["_FILE", "_PATH", "_DIR"]
+        .iter()
+        .any(|end| key.ends_with(end));
+    if named(&[
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "SECRET",
+        "TOKEN",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "PSK",
+    ]) {
+        return !(is_path && names_a_file);
+    }
+    named(&["KEY", "KEYS"]) && !is_path
+}
+
+/// The names in `text` of what must not be in a file everybody can read.
+pub(crate) fn secrets(text: &str) -> Vec<String> {
+    pairs(text)
+        .into_iter()
+        .filter(|(key, value)| looks_secret(key, value))
+        .map(|(key, _)| key.to_string())
+        .collect()
 }
 
 /// The names of what was in `previous` and is not in `now`: said out loud after
@@ -156,7 +246,7 @@ pub(crate) fn lines(out: &str, carried: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::{Fabric, parse, write_seed};
+    use crate::setup::{Fabric, parse, write_answers, write_seed};
 
     /// What an operator adds to a control plane's seed that no question covers.
     const OPERATORS: &str = "\
@@ -241,10 +331,7 @@ VELSTRA_LISTEN=0.0.0.0:8443
              VELSTRA_PASSTHROUGH=10de:2204",
         );
         // And what was asked is what was answered.
-        holds(
-            &after,
-            "VELSTRA_LISTEN=127.0.0.1:8443\nVELSTRA_STORE=127.0.0.1:2379",
-        );
+        holds(&after, "VELSTRA_LISTEN=127.0.0.1:8443");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -260,6 +347,7 @@ VELSTRA_LISTEN=0.0.0.0:8443
                 cell: "cell-2".into(),
                 ..control_plane()
             },
+            Answers::Asked,
         );
         for key in [
             "VELSTRA_FABRIC",
@@ -281,10 +369,111 @@ VELSTRA_LISTEN=0.0.0.0:8443
         let text = format!("{CONTROL_PLANE}VELSTRA_TOKEN=abc\nVELSTRA_POOL_TOKEN=def\n");
         for kept in [
             unrendered(&text, &control_plane()),
-            unanswered(&text, &control_plane()),
+            unanswered(&text, &control_plane(), Answers::File),
         ] {
             assert!(!kept.iter().any(|(k, _)| SECRET.contains(&k.as_str())));
         }
+    }
+
+    /// The default is what the answers hold when nobody named a store, and a
+    /// grown cell's API does not start with it.
+    #[test]
+    fn a_second_setup_keeps_the_store_it_was_given() {
+        for from in [Answers::Asked, Answers::File] {
+            let dir = tempdir("store");
+            let store = "VELSTRA_STORE=https://10.0.10.11:2379,https://10.0.10.12:2379";
+            let before = CONTROL_PLANE.replace("VELSTRA_STORE=https://10.0.10.11:2379", store);
+            std::fs::write(dir.join("node.env"), before + OPERATORS).unwrap();
+            write_answers(&dir, &control_plane(), from).unwrap();
+            let after = std::fs::read_to_string(dir.join("node.env")).unwrap();
+            holds(&after, store);
+            // One that was named is the answer.
+            let named = Machine {
+                store: "https://10.0.10.13:2379".into(),
+                ..control_plane()
+            };
+            write_answers(&dir, &named, from).unwrap();
+            let after = std::fs::read_to_string(dir.join("node.env")).unwrap();
+            holds(&after, "VELSTRA_STORE=https://10.0.10.13:2379");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let another_cell = Machine {
+            cell: "cell-2".into(),
+            ..control_plane()
+        };
+        assert_eq!(kept_store(CONTROL_PLANE, &another_cell), None);
+    }
+
+    /// Taking the line out of the file is how access is taken away.
+    #[test]
+    fn access_that_an_answers_file_leaves_out_is_revoked() {
+        let grants = "VELSTRA_SSH_KEY=ssh-ed25519 AAAA somebody\n\
+                      VELSTRA_CONSOLE_LOGIN=1\n\
+                      VELSTRA_PASSTHROUGH=10de:2204\n";
+        let dir = tempdir("revoked");
+        let seed = dir.join("node.env");
+        std::fs::write(&seed, format!("{CONTROL_PLANE}{grants}{OPERATORS}")).unwrap();
+        std::fs::write(dir.join("root-password"), "x\n").unwrap();
+
+        // The wizard has no question for them, so its silence says nothing.
+        write_answers(&dir, &control_plane(), Answers::Asked).unwrap();
+        holds(&std::fs::read_to_string(&seed).unwrap(), grants);
+        assert!(dir.join("root-password").exists());
+
+        write_answers(&dir, &control_plane(), Answers::File).unwrap();
+        let after = std::fs::read_to_string(&seed).unwrap();
+        for key in GRANTS {
+            assert!(!after.contains(key), "{key} is still there:\n{after}");
+        }
+        // The console's password is a file, and what opens the console reads it.
+        assert!(!dir.join("root-password").exists());
+        holds(&after, OPERATORS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_looks_like_a_secret_is_named() {
+        for line in [
+            "VELSTRA_DB_PASSWORD=hunter2",
+            "VELSTRA_DB_PASSWORD=/hunter2",
+            "VELSTRA_S3_SECRET=abc",
+            "MY_TOKEN=abc",
+            "VELSTRA_WG_KEY=/9ZkW0x3mJ0m9o3x1y2z3A4B5C6D7E8F9G0H1I2J3K4=",
+            "VELSTRA_SOME_KEY=AQDx",
+            "VELSTRA_THING=-----BEGIN PRIVATE KEY-----",
+            "VELSTRA_PROXY=http://me:hunter2@proxy:3128",
+            "vendor_password=x",
+        ] {
+            assert_eq!(secrets(line).len(), 1, "{line}");
+        }
+        let fine = format!(
+            "{CONTROL_PLANE}{OPERATORS}\
+             VELSTRA_TOKEN_FILE=/etc/velstra/node-token\n\
+             VELSTRA_TOKEN=goes to its own file\n\
+             VELSTRA_SSH_KEY=ssh-ed25519 AAAA somebody\n\
+             VELSTRA_IMAGE_SIGNING_KEYS=ab12\n\
+             VELSTRA_KEYMAP=de\n\
+             VELSTRA_DB_PASSWORD=\n\
+             VELSTRA_URL=https://host:8443/a@b:c\n"
+        );
+        assert_eq!(secrets(&fine), Vec::<String>::new());
+    }
+
+    /// Somebody who closed the file to others did it for a reason.
+    #[test]
+    fn a_rewrite_does_not_open_the_seed_to_more_readers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("mode");
+        let seed = dir.join("node.env");
+        let mode = || std::fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
+        write_seed(&dir, &control_plane()).unwrap();
+        assert_eq!(mode(), 0o644);
+        for (set, stays) in [(0o600, 0o600), (0o640, 0o640), (0o666, 0o644)] {
+            std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(set)).unwrap();
+            write_seed(&dir, &control_plane()).unwrap();
+            assert_eq!(mode(), stays);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A blank answer stays an absence; a blank nobody here understands is left

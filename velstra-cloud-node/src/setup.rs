@@ -44,6 +44,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    carried::{Answers, LOCAL_STORE},
     roles::{Role, render_list},
     wizard::{
         ask_valid, ask_valid_or, ask_yes, prompt, prompt_secret, validate_interface, validate_ip,
@@ -529,7 +530,7 @@ pub fn parse(text: &str) -> Result<Machine> {
         pool: String::new(),
         pool_token: or("VELSTRA_POOL_TOKEN", ""),
         pool_backend: or("VELSTRA_POOL_BACKEND", "directory"),
-        store: or("VELSTRA_STORE", "127.0.0.1:2379"),
+        store: or("VELSTRA_STORE", LOCAL_STORE),
         listen: or("VELSTRA_LISTEN", ""),
         advertise: or("VELSTRA_ADVERTISE", ""),
         advertise_addresses: crate::reach::parse_advertised(&or("VELSTRA_ADVERTISE_ADDRESSES", ""))
@@ -683,6 +684,16 @@ pub fn run_with(
             // is a secret, and a file with a secret in it is a file somebody
             // copies. It may be there — automation that already holds one has
             // to put it somewhere — and it may also be handed separately.
+            let exposed = crate::carried::secrets(&text);
+            if !exposed.is_empty() {
+                bail!(
+                    "{} looks like a secret, and every account on the machine can read the \
+                     seed. Take it out of {}, and give it to the service that needs it in a \
+                     file of its own",
+                    exposed.join(", "),
+                    path.display()
+                );
+            }
             let mut m = parse(&text)?;
             if m.token.is_empty() {
                 if let Ok(token) = std::env::var("VELSTRA_TOKEN") {
@@ -691,13 +702,18 @@ pub fn run_with(
             }
             Some(m)
         }
-        (None, None) => collect()?,
+        (None, None) => collect(&dir)?,
     };
     let Some(machine) = machine else {
         println!("Nothing was written.");
         return Ok(());
     };
-    write_seed(&dir, &machine)?;
+    let from = if config.is_some() && join.is_none() {
+        Answers::File
+    } else {
+        Answers::Asked
+    };
+    write_answers(&dir, &machine, from)?;
 
     if nixos {
         println!("\nThis is NixOS, so nothing was enabled.");
@@ -803,7 +819,17 @@ pub fn nix_snippet(m: &Machine) -> String {
     out
 }
 
+/// The mode to write a seed with: readable by everybody, or whatever less the
+/// one in its place allows.
+pub(crate) fn seed_mode(seed: &Path) -> u32 {
+    fs::metadata(seed).map_or(0o644, |now| now.permissions().mode() & 0o644 | 0o600)
+}
+
 pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
+    write_answers(dir, m, Answers::Asked)
+}
+
+pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // The certificate first, so the seed that names its path never exists
     // without it. World-readable: it is a certificate, not a secret, and the
@@ -819,12 +845,16 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", seed.display())),
     };
-    let mut merged = m.clone();
-    merged
-        .carried
-        .extend(crate::carried::unanswered(&previous, m));
+    let kept = crate::carried::unanswered(&previous, m, from);
+    let store = crate::carried::kept_store(&previous, m);
+    let merged = Machine {
+        store: store.clone().unwrap_or_else(|| m.store.clone()),
+        carried: m.carried.iter().chain(&kept).cloned().collect(),
+        ..m.clone()
+    };
     let text = render(&merged);
-    write_with_mode(&seed, &text, 0o644)?;
+    let mode = seed_mode(&seed);
+    write_with_mode(&seed, &text, mode)?;
     if m.roles.contains(&Role::Hypervisor) && !m.token.is_empty() {
         // The one secret here, and it gets its own file with its own mode. The
         // seed is world-readable because nothing in it is secret and the units
@@ -866,7 +896,30 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
             0o600,
         )?;
     }
+    let password = dir.join("root-password");
+    if from == Answers::File && m.root_password.is_empty() && password.exists() {
+        fs::remove_file(&password).with_context(|| format!("removing {}", password.display()))?;
+        println!(
+            "Removed {}: these answers open no console login",
+            password.display()
+        );
+    }
     println!("\nWrote {}/node.env", dir.display());
+    if let Some(store) = store {
+        println!("Kept the store it had: {store}");
+        println!("To use the one on this machine again, change VELSTRA_STORE there by hand.");
+    }
+    if !kept.is_empty() {
+        let names: Vec<&str> = kept.iter().map(|(key, _)| key.as_str()).collect();
+        println!("Kept from before: {}", names.join(", "));
+    }
+    let exposed = crate::carried::secrets(&text);
+    if !exposed.is_empty() && mode & 0o004 != 0 {
+        println!(
+            "Every account on this machine can read it, and these look like secrets: {}",
+            exposed.join(", ")
+        );
+    }
     let gone = crate::carried::gone(&previous, &text);
     if !gone.is_empty() {
         println!("No longer in it, by these answers: {}", gone.join(", "));
@@ -1057,7 +1110,7 @@ fn tidy_token(raw: &str) -> String {
 
 /// Ask everything. `None` when the operator declines the final confirmation —
 /// nothing has been written at that point.
-fn collect() -> Result<Option<Machine>> {
+fn collect(dir: &Path) -> Result<Option<Machine>> {
     println!("Velstra Cloud — set up this machine\n");
     println!("This writes {IDENTITY_DIR}/node.env and nothing else: no disks, no bootloader,");
     println!("no packages. The machine is already installed; what is missing is the answer");
@@ -1226,7 +1279,7 @@ fn collect() -> Result<Option<Machine>> {
         vmm: "qemu".into(),
         pool: String::new(),
         pool_backend: "directory".into(),
-        store: "127.0.0.1:2379".into(),
+        store: LOCAL_STORE.into(),
         listen: String::new(),
         cells: Vec::new(),
         fabric: None,
@@ -1355,13 +1408,14 @@ fn collect() -> Result<Option<Machine>> {
     }
 
     if roles.contains(&Role::ControlPlane) {
-        m.store = prompt("\nStore endpoints [127.0.0.1:2379]: ").map(|s| {
-            if s.trim().is_empty() {
-                "127.0.0.1:2379".into()
-            } else {
-                s.trim().to_string()
-            }
-        })?;
+        // What it has now, on a machine that is one already.
+        let now = fs::read_to_string(dir.join("node.env")).unwrap_or_default();
+        let store = crate::carried::kept_store(&now, &m).unwrap_or(m.store);
+        let answer = prompt(&format!("\nStore endpoints [{store}]: "))?;
+        m.store = match answer.trim() {
+            "" => store,
+            named => named.to_string(),
+        };
         println!("\nOther cells this address should answer for, as `cell=url` pairs,");
         println!("space-separated. Leave empty for a single-cell installation.");
         let raw = prompt("Other cells: ")?;
@@ -2207,7 +2261,7 @@ fn settle_identity(state: &std::path::Path, identity: &std::path::Path) -> Resul
         std::fs::read_to_string(&from).with_context(|| format!("reading {}", from.display()))?;
     std::fs::create_dir_all(identity)
         .with_context(|| format!("creating {}", identity.display()))?;
-    std::fs::write(&to, &text).with_context(|| format!("writing {}", to.display()))?;
+    write_with_mode(&to, &text, seed_mode(&from))?;
     // Only after the new one is on disk. A rename that failed halfway would be
     // a machine with no seed at all, which is a machine that stops.
     std::fs::remove_file(&from).with_context(|| format!("removing {}", from.display()))?;

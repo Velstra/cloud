@@ -113,6 +113,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **A second `setup` takes nothing away that it was not asked about, and gives
+  nobody access back.** On a control plane of a grown cell it replaced the store
+  list with `127.0.0.1:2379`, and the API did not start. It keeps the list now
+  and says so. With `setup --config`, removing `VELSTRA_SSH_KEY`,
+  `VELSTRA_CONSOLE_LOGIN` or `VELSTRA_PASSTHROUGH` from the file revokes it, and
+  the names of all other keys kept from the old seed are printed. An unknown key
+  that looks like a secret is refused by name, since every account can read the
+  seed. A seed whose mode was made stricter keeps that mode. *Upgrading:* an
+  answers file that relied on the old seed for one of the three access keys has
+  to state it.
 - **One etcd member down no longer fails writes.** The API spread its requests
   over all members of the store and went on giving a stopped one its share, so
   with one of three down and a healthy quorum about half of all writes answered
