@@ -13,25 +13,6 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ## [Unreleased]
 
-### Security
-
-- **Images must be self-contained, and are what their record says.** An image
-  is raw or qcow2, as `spec.format` states it. A qcow2 that names a second file,
-  is encrypted, or needs a feature this platform does not know is refused, with
-  the reason on the image's `Ready` condition and on what was made from it. The
-  format of every disk is stated wherever one is opened or converted, and a
-  conversion runs with its two files and limits on time, memory and output.
-- **A `file://` image is read from below a backup target only**. Images that lay elsewhere need a target there, or an
-  `http(s)` source.
-
-  Upgrading: images that were already verified keep their condition, and are
-  checked again before a disk is made from them.
-  `velstra-cloud-poolagent --check-images /var/lib/velstra/images` names the
-  cached ones that would be refused, and changes nothing. An image whose
-  `spec.format` is wrong has to be registered again with the right one.
-  `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
-  are always opened as raw, whatever they are called.
-
 ### Changed
 
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
@@ -386,6 +367,22 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Security
 
+- **Images must be self-contained, and are what their record says.** An image
+  is raw or qcow2, as `spec.format` states it. A qcow2 that names a second file,
+  is encrypted, or needs a feature this platform does not know is refused, with
+  the reason on the image's `Ready` condition and on what was made from it. The
+  format of every disk is stated wherever one is opened or converted, and a
+  conversion runs with its two files and limits on time, memory and output.
+- **A `file://` image is read from below a backup target only**. Images that lay elsewhere need a target there, or an
+  `http(s)` source.
+
+  Upgrading: images that were already verified keep their condition, and are
+  checked again before a disk is made from them.
+  `velstra-cloud-poolagent --check-images /var/lib/velstra/images` names the
+  cached ones that would be refused, and changes nothing. An image whose
+  `spec.format` is wrong has to be registered again with the right one.
+  `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
+  are always opened as raw, whatever they are called.
 - **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
   the NixOS module have it. The node agent starts no guest with an older release
   or one that does not name its version, and says so as `GuestsCanStart=False`;
