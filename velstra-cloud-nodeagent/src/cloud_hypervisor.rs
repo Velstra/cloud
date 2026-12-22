@@ -679,6 +679,9 @@ impl Vmm for CloudHypervisorVmm {
     /// `receive-migration` pointed at it. Both are units, so a receiver started
     /// by one agent is found by its successor.
     async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
+        if self.layout.migration_address.is_some() {
+            hostfs::migration_tls_dir(&self.layout)?;
+        }
         if let Some(receiver) = self.observe_receiver(&request.instance).await {
             // Already listening. Asking twice must not bind a second port and
             // must not answer with a URL nothing is behind.
@@ -703,7 +706,7 @@ impl Vmm for CloudHypervisorVmm {
                     .map(|entry| unslug(entry))
                     .collect();
                 let port = hostfs::free_port(&self.layout, &self.ports_in_use(&instances).await)?;
-                format!("tcp:{address}:{port}")
+                hostfs::migration_url(address, port)
             }
             None => {
                 let socket = self.migrate_socket(&request.instance);
@@ -736,7 +739,7 @@ impl Vmm for CloudHypervisorVmm {
             &self.layout.slice,
             &dir,
             "ch-remote",
-            &receive_args(&socket, &url),
+            &receive_args(&self.layout, &socket, &url)?,
         )
         .await?;
         // Written after the VMM is listening, so a file that exists means a
@@ -880,14 +883,27 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
     args
 }
 
-/// `ch-remote … receive-migration receiver_url=<URL>`, as documented.
-fn receive_args(socket: &std::path::Path, url: &str) -> Vec<OsString> {
-    vec![
+/// `ch-remote … receive-migration receiver_url=<URL>[,tls_dir=<DIR>]`, as
+/// documented.
+///
+/// TLS has to be asked for on **both** ends: a receiver started without it
+/// speaks plaintext to a sender that opens with a TLS greeting, so the transfer
+/// fails — and accepts a guest from anybody who does not. Over a unix socket
+/// both ends refuse it, and there is no network between them.
+fn receive_args(layout: &Layout, socket: &std::path::Path, url: &str) -> Result<Vec<OsString>> {
+    let mut settings = format!("receiver_url={url}");
+    if !url.starts_with("unix:") {
+        settings.push_str(&format!(
+            ",tls_dir={}",
+            hostfs::migration_tls_dir(layout)?.display()
+        ));
+    }
+    Ok(vec![
         "--api-socket".into(),
         socket.into(),
         "receive-migration".into(),
-        format!("receiver_url={url}").into(),
-    ]
+        settings.into(),
+    ])
 }
 
 /// `ch-remote … send-migration destination_url=<URL> …`, as documented.
@@ -937,12 +953,13 @@ fn send_args(
         // said: without it the URL is taken as a network destination.
         settings.push("local=on".to_string());
     }
-    // TLS is only available over TCP. Over a unix socket it is not a downgrade
-    // worth being quiet about — there is no network between the two ends.
-    if let Some(dir) = &layout.migration_tls_dir {
-        if !local {
-            settings.push(format!("tls_dir={}", dir.display()));
-        }
+    // TLS is only available over TCP, and over TCP it is not optional: what is
+    // being sent is a guest's whole memory.
+    if !local {
+        settings.push(format!(
+            "tls_dir={}",
+            hostfs::migration_tls_dir(layout)?.display()
+        ));
     }
     Ok(vec![
         "--api-socket".into(),
@@ -1509,9 +1526,17 @@ mod tests {
         assert!(err.to_string().contains("root disk"), "{err}");
     }
 
+    /// A node with the certificates a transfer over the network needs.
+    fn encrypted() -> Layout {
+        Layout {
+            migration_tls_dir: Some(PathBuf::from("/etc/velstra/migration")),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_transfer_says_exactly_what_the_documentation_says_it_should() {
-        let layout = Layout::default();
+        let layout = encrypted();
         let args = send_args(
             &layout,
             &transfer("tcp:10.0.0.2:4901"),
@@ -1531,12 +1556,16 @@ mod tests {
             "{args:?}"
         );
 
-        let receiving = words(&receive_args(
-            std::path::Path::new("/s"),
-            "tcp:10.0.0.2:4901",
-        ));
+        let receiving =
+            words(&receive_args(&layout, std::path::Path::new("/s"), "tcp:10.0.0.2:4901").unwrap());
         assert!(receiving.contains(&"receive-migration".to_string()));
-        assert!(receiving.contains(&"receiver_url=tcp:10.0.0.2:4901".to_string()));
+        // One comma-joined argument, like the sender's.
+        assert!(
+            receiving.contains(
+                &"receiver_url=tcp:10.0.0.2:4901,tls_dir=/etc/velstra/migration".to_string()
+            ),
+            "{receiving:?}"
+        );
         // And what a receiver was started with is what a later pass reads back
         // to answer "where is it listening".
         assert_eq!(
@@ -1564,10 +1593,7 @@ mod tests {
     fn tls_is_only_ever_asked_for_over_tcp() {
         // Both ends refuse it over a unix socket, and asking anyway would turn
         // a local VMM upgrade into a failed migration.
-        let layout = Layout {
-            migration_tls_dir: Some(PathBuf::from("/etc/velstra/migration")),
-            ..Default::default()
-        };
+        let layout = encrypted();
         let remote = settings(
             &send_args(
                 &layout,
@@ -1593,6 +1619,59 @@ mod tests {
             !local.iter().any(|a| a.starts_with("tls_dir=")),
             "{local:?}"
         );
+        let local =
+            words(&receive_args(&layout, std::path::Path::new("/s"), "unix:/tmp/s").unwrap());
+        assert!(
+            local.contains(&"receiver_url=unix:/tmp/s".to_string()),
+            "{local:?}"
+        );
+    }
+
+    /// A guest's memory does not cross a network in the clear, from either end.
+    ///
+    /// The sender used to add TLS when it had certificates and say nothing when
+    /// it had none, and the receiver never added it at all — so with
+    /// certificates every transfer failed, and without them every transfer was
+    /// plaintext.
+    #[tokio::test]
+    async fn a_transfer_over_the_network_without_certificates_is_refused_at_both_ends() {
+        let bare = Layout::default();
+        let at = std::path::Path::new("/s");
+        for refused in [
+            send_args(&bare, &transfer("tcp:10.0.0.2:4901"), at),
+            receive_args(&bare, at, "tcp:10.0.0.2:4901"),
+        ] {
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains("certificate directory"), "{why}");
+        }
+        // One machine needs none.
+        assert!(send_args(&bare, &transfer("unix:/tmp/s"), at).is_ok());
+        assert!(receive_args(&bare, at, "unix:/tmp/s").is_ok());
+
+        // And the node says so before it starts a VMM to receive into.
+        let node = CloudHypervisorVmm::new(Layout {
+            migration_address: Some("10.0.0.2".into()),
+            ..Default::default()
+        });
+        let request = VmRequest {
+            devices: Vec::new(),
+            instance: "projects/p1/instances/i1".into(),
+            vcpus: 2,
+            memory_mib: 2048,
+            image: "projects/p1/images/sha256-abc".into(),
+            root_disk_gib: 20,
+            boot_disk: None,
+            boot_volume: None,
+            nics: vec![],
+            cpu_baseline: None,
+            cloud_init: None,
+        };
+        let why = node
+            .prepare_receiver(&request, MigrationMode::Live)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("certificate directory"), "{why}");
     }
 
     #[test]

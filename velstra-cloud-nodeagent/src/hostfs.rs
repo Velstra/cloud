@@ -1256,7 +1256,10 @@ pub fn url_in(command: &str) -> Option<String> {
         if let Some(value) = value
             && (value.starts_with("tcp:") || value.starts_with("unix:"))
         {
-            return Some(value.trim_end_matches([',', '}']).to_string());
+            // Cloud Hypervisor takes its settings joined by commas, so what
+            // follows the first one is the next setting and not the port.
+            let value = value.split(',').next().unwrap_or(value);
+            return Some(value.trim_end_matches('}').to_string());
         }
     }
     None
@@ -1280,9 +1283,6 @@ pub fn free_port(layout: &Layout, taken: &BTreeSet<u16>) -> Result<u16> {
         })
 }
 
-/// The port out of a `tcp:host:port` URL, for counting what is in use.
-pub fn port_of(url: &str) -> Option<u16> {
-    url.strip_prefix("tcp:")?.rsplit(':').next()?.parse().ok()
 /// Where a receiver on this node listens, and what its peers are told.
 ///
 /// One function for both, because the two being different is how a receiver
@@ -1307,6 +1307,9 @@ pub fn migration_tls_dir(layout: &Layout) -> Result<&Path> {
     })
 }
 
+/// The port out of a `tcp:host:port` URL, for counting what is in use.
+pub fn port_of(url: &str) -> Option<u16> {
+    url.strip_prefix("tcp:")?.rsplit(':').next()?.parse().ok()
 }
 
 // ---- what this machine is ------------------------------------------------
@@ -1401,9 +1404,6 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 #[cfg(test)]
 mod tests {
 
-    /// An image that commits to a sha512 is verified as a sha512.
-    ///
-    /// Debian publishes only `SHA512SUMS` for its cloud images, so this is the
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
     #[test]
@@ -1419,6 +1419,9 @@ mod tests {
         }
     }
 
+    /// An image that commits to a sha512 is verified as a sha512.
+    ///
+    /// Debian publishes only `SHA512SUMS` for its cloud images, so this is the
     /// ordinary path for the distribution most cells start from. Hashing those
     /// bytes with sha256 produces a value that can never equal the commitment,
     /// and the node would reject every copy and blame the mirror — on a machine
@@ -1646,6 +1649,10 @@ mod tests {
         // QEMU says where it is listening in the same place, in its own words.
         let qemu = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=-m 2048 -incoming tcp:0:4900 }";
         assert_eq!(url_in(qemu).as_deref(), Some("tcp:0:4900"));
+        // A setting after the URL is not part of its port.
+        let encrypted = "argv[]=ch-remote receive-migration \
+                         receiver_url=tcp:10.0.0.2:4901,tls_dir=/etc/velstra/migration ;";
+        assert_eq!(url_in(encrypted).as_deref(), Some("tcp:10.0.0.2:4901"));
         assert_eq!(port_of("tcp:0:4900"), Some(4900));
         let actual = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=qemu -qmp unix:/run/incoming-qmp.sock,server=on,wait=off -vnc unix:/run/vnc.sock -incoming tcp:0:4903 ; }";
         assert_eq!(url_in(actual).as_deref(), Some("tcp:0:4903"));

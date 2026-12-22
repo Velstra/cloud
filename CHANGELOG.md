@@ -69,6 +69,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **Cloud Hypervisor transfers over the network are encrypted on both ends,
+  or refused.** The receiver was never given its certificates, so with
+  `VELSTRA_MIGRATION_TLS_DIR` set every transfer failed, and without it a
+  guest's memory crossed the network in the clear. Both ends now use TLS over
+  TCP and refuse a transfer without certificates, as QEMU already did.
+  *Upgrading:* a node on Cloud Hypervisor with `VELSTRA_MIGRATION_ADDRESS` and
+  no `VELSTRA_MIGRATION_TLS_DIR` no longer receives guests until it has
+  certificates; upgrade both nodes before moving a guest between them. The
+  statically linked v53.0 release binary is stopped by its own seccomp filter
+  when it sends over TLS; a build linked against glibc is not.
 - **A QEMU receiver listens on the migration address only.** It was started
   with `tcp:0:<port>`, every address of the machine, while its peers were told
   `VELSTRA_MIGRATION_ADDRESS`. It now binds that address. *Upgrading:* the
