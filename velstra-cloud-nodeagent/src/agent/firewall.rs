@@ -175,6 +175,9 @@ impl Rulebook {
     }
 }
 
+/// Why a port keeps what it had although this node can read all there is.
+const NOT_LISTED: &str = "a guest here names it, and there is no such port";
+
 /// Every wire on this machine and what may cross it.
 #[derive(Debug, Default)]
 pub(super) struct Judged {
@@ -376,10 +379,13 @@ impl Agent {
                 Ok(None) => {
                     let before = recorded.as_ref().and_then(|r| r.guarded(name));
                     match before.filter(|_| cell.is_named_by_a_guest(name)) {
-                        Some(before) => judged.held.push(Guarded {
-                            tap: tap.clone(),
-                            ..before.clone()
-                        }),
+                        Some(before) => {
+                            judged.held.push(Guarded {
+                                tap: tap.clone(),
+                                ..before.clone()
+                            });
+                            judged.why.insert(name.clone(), NOT_LISTED.to_string());
+                        }
                         None => judged.guarded.push(Guarded::closed(name, tap)),
                     }
                 }

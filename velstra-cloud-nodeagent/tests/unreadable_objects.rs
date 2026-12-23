@@ -267,6 +267,11 @@ async fn a_wire_whose_port_is_gone_is_closed_unless_a_guest_names_it() {
     assert_eq!(claims.matches("oifname").count(), 1, "{claims}");
     assert!(claims.contains("ip saddr 10.0.0.5"), "{claims}");
     assert!(filter(&done).contains(&judged("10.0.0.5")));
+    // And that it does is said, on the node.
+    let said = node_condition(&cell).await.expect("it is said on the node");
+    assert_eq!(said.reason, "PortsHeld");
+    assert!(said.message.contains(PORT), "{said:?}");
+    assert!(!said.message.contains(OTHER_PORT), "{said:?}");
 }
 
 /// The first pass after an upgrade: there is a table, and nobody has written
