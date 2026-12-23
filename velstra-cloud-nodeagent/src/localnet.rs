@@ -193,6 +193,11 @@ pub struct LocalNet {
     /// exchanges nothing with its neighbours, because without that module an
     /// answer on the bridge cannot be told from a question. The port says so.
     same_segment: std::sync::atomic::AtomicBool,
+    /// Why the last attempt to make this node the first hop failed, if it did.
+    trouble: std::sync::Mutex<Option<String>>,
+    modprobe: String,
+    /// Where the kernel says which modules it has.
+    modules: std::path::PathBuf,
     /// Where [`Recorded`] is kept, next to nothing that outlives a reboot: the
     /// kernel's tables do not either.
     record: Option<std::path::PathBuf>,
@@ -385,6 +390,9 @@ impl LocalNet {
             ip: "ip".to_string(),
             nft: "nft".to_string(),
             settings: "/proc/sys/net".into(),
+            modprobe: "modprobe".to_string(),
+            modules: "/sys/module".into(),
+            trouble: std::sync::Mutex::new(None),
             advertising: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             filter_in_force: std::sync::Mutex::new(None),
             bridge_filter_in_force: std::sync::Mutex::new(None),
@@ -457,6 +465,8 @@ impl LocalNet {
             ip: tool("ip"),
             nft: tool("nft"),
             settings: dir.join("settings"),
+            modprobe: tool("modprobe"),
+            modules: dir.join("modules"),
             ..Self::new(prefix).recording_in(dir.join("in-force.json"))
         }
     }
@@ -476,16 +486,17 @@ impl LocalNet {
     /// not the module is loaded (checked on a real Debian 13), so a probe
     /// would say yes about a machine that would drop every reply.
     ///
-    /// Best effort on the `modprobe`: a machine without it, or a kernel that
-    /// built the module in, still gets the honest answer from `/sys/module`.
+    /// Best effort on the `modprobe`: a machine without it still gets the honest
+    /// answer from `/sys/module`.
     pub async fn verify_same_segment_filtering(&self) -> bool {
-        let _ = tokio::process::Command::new("modprobe")
-            .arg("nf_conntrack_bridge")
+        const MODULE: &str = "nf_conntrack_bridge";
+        let asked = tokio::process::Command::new(&self.modprobe)
+            .arg(MODULE)
             .output()
             .await;
-        let present = tokio::fs::metadata("/sys/module/nf_conntrack_bridge")
-            .await
-            .is_ok();
+        // It also says yes to one that is built in, which has no directory.
+        let loaded = asked.is_ok_and(|asked| asked.status.success());
+        let present = loaded || tokio::fs::metadata(self.modules.join(MODULE)).await.is_ok();
         self.same_segment
             .store(present, std::sync::atomic::Ordering::Relaxed);
         present
@@ -881,7 +892,15 @@ impl LocalNet {
     ) -> Result<()> {
         self.note(segments, guarded);
         let filtered = self.filter(segments, guarded).await;
-        self.wire(segments, unsure).await.and(filtered)
+        let done = self.wire(segments, unsure).await.and(filtered);
+        let trouble = done.as_ref().err().map(ToString::to_string);
+        *self.trouble.lock().expect("never poisoned") = trouble;
+        done
+    }
+
+    /// Why the last [`LocalNet::apply`] did not work, if it did not.
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.lock().expect("never poisoned").clone()
     }
 
     /// The bridges, the translation and the forwarding.

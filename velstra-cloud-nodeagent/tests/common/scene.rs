@@ -195,6 +195,7 @@ impl Machine {
     pub fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("failed-reads-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("settings/ipv4")).unwrap();
+        std::fs::create_dir_all(dir.join("modules/nf_conntrack_bridge")).unwrap();
         let log = dir.join("log");
         for (tool, body) in [
             // A machine without anything on it, as far as it says.
@@ -214,6 +215,24 @@ impl Machine {
             velstra_cloud_nodeagent::fake::write_script(&path, body);
         }
         Self { dir }
+    }
+
+    /// Whether the kernel can follow a connection across a bridge.
+    pub fn tracks_bridges(&self, can: bool) {
+        let module = self.dir.join("modules/nf_conntrack_bridge");
+        match can {
+            true => std::fs::create_dir_all(module).unwrap(),
+            false => std::fs::remove_dir(module).unwrap(),
+        }
+    }
+
+    /// Have `nft` there or not.
+    pub fn has_nft(&self, has: bool) {
+        let (here, away) = (self.dir.join("nft"), self.dir.join("nft.away"));
+        match has {
+            true => std::fs::rename(away, here).unwrap(),
+            false => std::fs::rename(here, away).unwrap(),
+        }
     }
 
     pub fn first_hop(&self) -> LocalNet {

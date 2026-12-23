@@ -299,6 +299,56 @@ async fn the_first_hop_is_left_as_it_is_while_a_read_fails() {
     }
 }
 
+/// A guest with rules on a machine that cannot apply them does not start, the
+/// machine says why, and what is running is not touched.
+#[tokio::test]
+async fn a_node_that_cannot_filter_starts_no_guest_with_rules_and_says_so() {
+    type Break = fn(&Machine, bool);
+    let cases: [(&str, Break, &str); 2] = [
+        (
+            "ModuleMissing",
+            Machine::tracks_bridges,
+            "nf_conntrack_bridge",
+        ),
+        ("NotWritten", Machine::has_nft, "nftables"),
+    ];
+    for (reason, works, named) in cases {
+        let cell = Cell::new().await;
+        let machine = Machine::new(&format!("cannot-{reason}"));
+        first_hop_agent(&cell, &machine).resync().await;
+        assert!(cell.vmm.is_running(GUEST));
+        let told = async || read_node(&cell.store, NODE).await.status.conditions;
+        assert!(told().await.iter().all(|c| c.kind != "GuestsFiltered"));
+
+        works(&machine, false);
+        cell.add_second_guest().await;
+        let agent = first_hop_agent(&cell, &machine);
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(!cell.vmm.is_running(OTHER), "{reason}");
+        assert!(cell.vmm.is_running(GUEST), "{reason}");
+        let said = told().await;
+        let said = condition(&said, "GuestsFiltered");
+        assert_eq!(
+            (said.status, said.reason.as_str()),
+            (ConditionStatus::False, reason)
+        );
+        assert!(said.message.contains(named), "{said:?}");
+
+        works(&machine, true);
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(cell.vmm.is_running(OTHER), "{reason}");
+        let said = told().await;
+        assert_eq!(
+            condition(&said, "GuestsFiltered").status,
+            ConditionStatus::True
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_new_agent_does_not_rewrite_a_firewall_it_cannot_work_out() {
     for kind in READ {

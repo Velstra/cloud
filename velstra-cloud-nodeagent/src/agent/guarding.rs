@@ -3,12 +3,20 @@
 
 use std::{
     net::SocketAddr,
-    sync::Mutex,
+    sync::{Mutex, atomic::Ordering},
     time::{Duration, Instant},
+};
+
+use velstra_cloud_model::{
+    meta::{Condition, ConditionStatus, set_condition},
+    resources::Node,
 };
 
 use super::Agent;
 use crate::hostguard::{Around, HostGuard};
+
+/// The condition on the node that says whether it can judge its guests' traffic.
+const FILTERED: &str = "GuestsFiltered";
 
 /// How long the list of the cell's machines is good for. It is asked for by every
 /// node, and a cell gets a new machine rarely.
@@ -26,8 +34,8 @@ struct Seen {
     /// Where the other machines of the cell answer, and when that was read.
     peers: Vec<String>,
     asked: Option<Instant>,
-    /// Whether the table is in force, or why not.
-    written: Result<(), String>,
+    /// Whether the table is in force, or why not. `None` until that was tried.
+    written: Option<Result<(), String>>,
 }
 
 impl Guarding {
@@ -45,7 +53,7 @@ impl Agent {
                 around: Around::default(),
                 peers: Vec::new(),
                 asked: None,
-                written: Err("nothing has been written yet".to_string()),
+                written: None,
             }),
         });
         self
@@ -75,7 +83,7 @@ impl Agent {
             }
         };
         let fine = written.is_ok();
-        guarding.seen().written = written;
+        guarding.seen().written = Some(written);
         fine
     }
 
@@ -126,12 +134,67 @@ impl Agent {
         held.keys().copied().collect()
     }
 
+    /// Why guests do not start on this node, or not all of them: a word for it, and
+    /// what an operator can do. Only what has been tried counts.
+    fn what_is_not_filtered(&self) -> Option<(&'static str, String)> {
+        let guarded = self
+            .guarding
+            .as_ref()
+            .and_then(|g| g.seen().written.clone());
+        if let Some(Err(why)) = guarded {
+            return Some((
+                "NotGuarded",
+                format!(
+                    "no guest starts here before the rules between guests and this node are in force: {why}"
+                ),
+            ));
+        }
+        let localnet = self.localnet.as_ref()?;
+        if let Some(why) = localnet.trouble() {
+            return Some((
+                "NotWritten",
+                format!(
+                    "guests whose rules are not in force do not start here, and what is \
+                     running stays as it is: {why}"
+                ),
+            ));
+        }
+        let asked = self.said_no_tracking.load(Ordering::Relaxed);
+        (asked && !localnet.filters_same_segment()).then(|| {
+            (
+                "ModuleMissing",
+                "the kernel module nf_conntrack_bridge is not there, so an answer between two \
+                 guests on one segment cannot be told from a question. Guests with \
+                 security-group rules do not start here, and those that run exchange nothing \
+                 with their neighbours. Load the module; it comes with the kernel"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// Put that on the node — once there was something, and from then on both ways.
+    pub(super) fn say_what_is_not_filtered(&self, node: &mut Node) {
+        let generation = node.meta.generation;
+        let said_before = node.status.conditions.iter().any(|c| c.kind == FILTERED);
+        let (status, reason, message) = match self.what_is_not_filtered() {
+            Some((reason, why)) => (ConditionStatus::False, reason, why),
+            None if said_before => {
+                let fine = "what guests may do here is in force".to_string();
+                (ConditionStatus::True, "InForce", fine)
+            }
+            None => return,
+        };
+        let condition = Condition::new(FILTERED, status, reason, &message, generation);
+        set_condition(&mut node.status.conditions, condition);
+    }
+
     /// Whether that table is in force, or why no guest may start.
     pub(super) fn host_is_guarded(&self) -> Result<(), String> {
         let Some(guarding) = &self.guarding else {
             return Ok(());
         };
         let written = guarding.seen().written.clone();
+        let written = written.unwrap_or_else(|| Err("nothing has been written yet".to_string()));
         written.map_err(|why| format!("this node is not guarded against its guests: {why}"))
     }
 }

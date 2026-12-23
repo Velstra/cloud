@@ -520,7 +520,14 @@ impl Agent {
         };
         judge(cell, name, tap)
             .and_then(|judged| judged.ok_or_else(|| "it is not in the store yet".to_string()))
-            .and_then(|guarded| localnet.enforces(&guarded))
+            .and_then(|guarded| match localnet.filters_same_segment() {
+                false if guarded.is_restricted() => Err(
+                    "nf_conntrack_bridge is not loaded, and without it nothing between two \
+                     guests on one segment can be judged"
+                        .to_string(),
+                ),
+                _ => localnet.enforces(&guarded),
+            })
             .map_err(|why| format!("the rules of {name} are not in force: {why}"))
     }
 }

@@ -320,8 +320,8 @@ impl Agent {
             && !self.said_no_tracking.swap(true, Ordering::Relaxed)
         {
             tracing::warn!(
-                "nf_conntrack_bridge is not loaded, so guests with security-group rules \
-                 exchange nothing with their neighbours on this node; the ports say so"
+                "nf_conntrack_bridge is not loaded, so guests with security-group rules do not \
+                 start on this node, and those that run exchange nothing with their neighbours"
             );
         }
         let judged = match self.guarded(cell, taps) {
@@ -669,6 +669,7 @@ impl Agent {
         let mut next = stored.clone();
         next.status.last_heartbeat = velstra_cloud_model::meta::Timestamp::now();
         self.say_what_cannot_be_read(&mut next);
+        self.say_what_is_not_filtered(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
             match sink.write_status("nodes", &value, &self.writer).await {
