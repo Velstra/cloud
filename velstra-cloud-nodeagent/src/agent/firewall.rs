@@ -65,6 +65,7 @@ impl Rulebook {
             if let Some(address) = port.spec.address.as_deref() {
                 counted.add(
                     address,
+                    port.spec.mac.as_deref(),
                     port.spec.security_groups.iter().map(String::as_str),
                 );
             }

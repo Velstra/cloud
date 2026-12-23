@@ -782,7 +782,7 @@ async fn a_group_naming_another_follows_its_members_as_they_arrive() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.5/24"],
+        vec!["10.0.0.5/32"],
         "the new member never reached the datapath"
     );
 }
@@ -1096,7 +1096,7 @@ async fn a_group_naming_another_expands_through_the_api_shaped_reader_too() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.5/24"],
+        vec!["10.0.0.5/32"],
         "a member on another machine never reached the datapath: the node worked membership \
          out from the ports it can see instead of reading what the API computed"
     );
@@ -1153,7 +1153,7 @@ async fn an_unbound_member_of_a_referenced_group_still_expands() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.9/24"],
+        vec!["10.0.0.9/32"],
         "an unbound member of the referenced group was dropped"
     );
 }

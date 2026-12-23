@@ -7975,3 +7975,26 @@ async fn the_mac_of_a_port_has_to_be_one() {
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{mac:?}");
     }
 }
+
+/// `+8` is a number in one language and an error in another.
+#[tokio::test]
+async fn a_prefix_length_that_is_not_digits_is_refused() {
+    let h = Harness::new();
+    let rules = |cidr: &str| {
+        json!({ "rules": [{
+            "direction": "ingress", "protocol": "tcp",
+            "ports": { "from": 22, "to": 22 }, "remote": { "cidr": cidr }
+        }] })
+    };
+    let bad = json!({ "id": "bad", "spec": rules("10.0.0.0/+8") });
+    let refused = h.post("projects/p1/security-groups", bad).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.field(), "spec.rules[0]", "{:?}", refused.body);
+
+    let good = json!({ "id": "good", "spec": rules("10.0.0.0/8") });
+    let made = h.post("projects/p1/security-groups", good).await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
+    let change = json!({ "spec": rules("10.0.0.0/+8") });
+    let refused = h.patch("projects/p1/security-groups/good", change).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+}
