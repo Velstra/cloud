@@ -4,8 +4,19 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
+
+/// Held while a port is looked for and while a process is started.
+///
+/// A process that is starting has every socket this one has open, for a moment.
+/// If one of them is another test's search for a free port, that port is open for
+/// as long: a connection to it is made, and is reset when the socket goes.
+///
+/// It holds the ports that were given out: a port is free again as soon as it was
+/// found, and two tests with the same one would answer for each other.
+static ONE_AT_A_TIME: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
 /// Killed when the test ends, however it ends.
 struct Api(Child);
@@ -18,6 +29,7 @@ impl Drop for Api {
 }
 
 fn start(listen: &str) -> Api {
+    let _alone = ONE_AT_A_TIME.lock().unwrap();
     Api(Command::new(env!("CARGO_BIN_EXE_velstra-cloud-api"))
         .args(["--store", "memory"])
         .env("VELSTRA_LISTEN", listen)
@@ -27,11 +39,15 @@ fn start(listen: &str) -> Api {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let mut given = ONE_AT_A_TIME.lock().unwrap();
+    loop {
+        let found = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = found.local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// What an HTTP server at `address` says, once there is one.
@@ -88,10 +104,13 @@ fn every_listener_stops_on_sigterm() {
     let port = free_port();
     let mut api = start(&format!("127.0.0.2:{port},127.0.0.3:{port}"));
     answer(&format!("127.0.0.3:{port}"));
-    let sent = Command::new("kill")
-        .args(["-TERM", &api.0.id().to_string()])
-        .status()
-        .unwrap();
+    let sent = {
+        let _alone = ONE_AT_A_TIME.lock().unwrap();
+        Command::new("kill")
+            .args(["-TERM", &api.0.id().to_string()])
+            .status()
+            .unwrap()
+    };
     assert!(sent.success());
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
