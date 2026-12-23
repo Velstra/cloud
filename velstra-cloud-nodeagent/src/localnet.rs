@@ -328,6 +328,8 @@ struct Table<'a> {
     family: &'static str,
     name: &'static str,
     text: String,
+    /// Which bridge each tap is on, for what a guest chose there.
+    bridges: BTreeMap<String, String>,
 }
 
 /// The file is there whole, or it is the one that was there before.
@@ -1174,6 +1176,11 @@ impl LocalNet {
         guarded: &[Guarded],
         routers: &[String],
     ) -> Vec<Table<'_>> {
+        let on = |s: &Segment| {
+            let bridge = self.bridge_for(&s.subnet);
+            let taps = s.taps.clone().into_iter();
+            taps.map(move |tap| (tap, bridge.clone()))
+        };
         vec![
             Table {
                 in_force: &self.antispoof_in_force,
@@ -1183,18 +1190,21 @@ impl LocalNet {
                     &bounds(guarded),
                     &taken(segments, guarded, routers),
                 ),
+                bridges: segments.iter().flat_map(on).collect(),
             },
             Table {
                 in_force: &self.bridge_filter_in_force,
                 family: "bridge",
                 name: crate::nftfilter::BRIDGE_TABLE,
                 text: crate::nftfilter::ruleset_bridge(guarded, self.filters_same_segment()),
+                bridges: BTreeMap::new(),
             },
             Table {
                 in_force: &self.filter_in_force,
                 family: "inet",
                 name: crate::nftfilter::TABLE,
                 text: crate::nftfilter::ruleset(guarded, &self.isolation(segments, guarded)),
+                bridges: BTreeMap::new(),
             },
         ]
     }
@@ -1302,6 +1312,7 @@ impl LocalNet {
             family,
             name,
             text: wanted,
+            bridges,
         } = table;
         let held = self.listed(family, name).await;
         let current = held.clone().map(without_what_changes);
@@ -1311,7 +1322,7 @@ impl LocalNet {
                 return Ok(());
             }
         }
-        self.write_with_what_was_chosen(name, &wanted, held.as_ref())
+        self.write_with_what_was_chosen(name, &wanted, &bridges, held.as_ref())
             .await?;
         // Only after it took: a remembered ruleset that was never applied is
         // the one way this cache could skip a write that mattered. And the
@@ -1331,11 +1342,12 @@ impl LocalNet {
         &self,
         name: &str,
         wanted: &str,
+        bridges: &BTreeMap<String, String>,
         held: Option<&serde_json::Value>,
     ) -> Result<()> {
         let chosen = held
             .filter(|_| name == crate::antispoof::TABLE)
-            .map(|held| crate::antispoof::carried_over(held, wanted))
+            .map(|held| crate::antispoof::carried_over(held, wanted, bridges))
             .unwrap_or_default();
         if !chosen.is_empty() {
             match self.nft(&format!("{wanted}{chosen}")).await {
