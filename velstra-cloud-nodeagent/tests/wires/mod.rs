@@ -409,6 +409,7 @@ pub fn guard(bridges: Option<&str>) -> HostGuard {
         routes_taps: false,
         metadata: "169.254.169.254:80".parse().unwrap(),
         denied: FORBIDDEN.map(|n| Cidr::parse(n).unwrap()).to_vec(),
+        allowed: Vec::new(),
         cell: Vec::new(),
         open_api: None,
     }

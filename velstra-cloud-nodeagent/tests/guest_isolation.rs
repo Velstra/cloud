@@ -8,6 +8,7 @@ use common::*;
 use velstra_cloud_model::{
     access::Writer,
     loadbalancer::{Listener, LoadBalancerSpec, LoadBalancerStatus, Protocol as Service},
+    network::Cidr,
     resources::Resource,
     security::{Direction, SecurityRule},
 };
@@ -133,6 +134,47 @@ async fn a_guest_is_kept_from_the_networks_its_operator_named() {
     // Those networks may still come to the guest, and are answered.
     assert!(site.lets_in("203.0.113.200", "10.0.0.5"));
     assert!(site.lets_in("2001:db8:113::f001", "fd00:10::6"));
+}
+
+/// A machine is on more networks than its guests are meant to see. What it is on
+/// is looked up with every pass and not once.
+#[tokio::test]
+async fn a_guest_is_kept_from_the_networks_its_node_is_on() {
+    if !in_a_namespace("a_guest_is_kept_from_the_networks_its_node_is_on") {
+        return;
+    }
+    let site = Site::new().await;
+    let _ssh = serve_here(SSH);
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    let storage = Host::behind("st0", "02:00:00:00:03:09");
+    run("ip addr add 198.51.100.1/24 dev st0; ip link set st0 up;
+         ip addr add 2001:db8:200::1/64 dev st0 nodad");
+    storage.address("198.51.100.9/24", "198.51.100.1");
+    storage.address("2001:db8:200::9/64", "2001:db8:200::1");
+    storage.serve(80);
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    assert!(web.reaches(FRIEND, 80) && db.reaches(FRIEND6, 80));
+    assert!(!web.reaches("198.51.100.9", 80) && !db.reaches("2001:db8:200::9", 80));
+    // What is on it may still come to the guest, and is answered.
+    assert!(storage.reaches_from("198.51.100.9", "10.0.0.5", 80));
+    assert!(storage.reaches_from("2001:db8:200::9", "fd00:10::6", 80));
+
+    run("ip addr add 192.0.2.1/24 dev st0");
+    storage.run("ip addr add 192.0.2.9/24 dev eth0");
+    agent.resync().await;
+    assert!(!web.reaches("192.0.2.9", 80));
+    assert!(!web.reaches("192.0.2.1", SSH) && !web.reaches("198.51.100.1", SSH));
+
+    // Somebody who wants one of them says so.
+    let told = first_hop(&site.store, &site.vmm).guarding_its_host(HostGuard {
+        allowed: vec![Cidr::parse("198.51.100.0/24").unwrap()],
+        ..guard(Some("vbr"))
+    });
+    told.resync().await;
+    assert!(web.reaches("198.51.100.9", 80) && !web.reaches("192.0.2.9", 80));
+    assert!(!web.reaches("198.51.100.1", SSH));
 }
 
 /// Have that node say where it answers.

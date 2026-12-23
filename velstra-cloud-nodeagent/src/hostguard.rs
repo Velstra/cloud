@@ -16,6 +16,7 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
+use serde_json::Value;
 use velstra_cloud_model::network::Cidr;
 
 /// The table this module owns, and nothing else writes.
@@ -38,6 +39,8 @@ pub struct HostGuard {
     pub metadata: SocketAddr,
     /// Networks no guest may be forwarded to.
     pub denied: Vec<Cidr>,
+    /// Networks guests may be forwarded to although this node is on them.
+    pub allowed: Vec<Cidr>,
     /// Where the cell's API and its store are, as `host:port`. No guest is
     /// forwarded there.
     pub cell: Vec<String>,
@@ -45,9 +48,14 @@ pub struct HostGuard {
     pub open_api: Option<String>,
 }
 
-/// What this node finds out by itself, and has to look at again on every pass.
+/// What this node finds out by itself, and has to look at again on every pass:
+/// an address added to it later is as much its own as the first one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Around {
+    /// The networks this machine is on, without the guests' own.
+    pub connected: Vec<Cidr>,
+    /// Those of them its default route leads through.
+    pub way_out: Vec<Cidr>,
     /// Where each endpoint of the cell leads.
     pub resolved: BTreeMap<String, Vec<SocketAddr>>,
 }
@@ -79,7 +87,20 @@ impl HostGuard {
 
     /// Look at this machine. `peers` are the other machines of the cell, and
     /// `before` is what was seen last time, for the names that do not resolve.
-    pub async fn look_around(&self, peers: &[String], before: &Around) -> Around {
+    pub async fn look_around(&self, peers: &[String], before: &Around) -> Result<Around, String> {
+        let addresses = ip(&["-j", "addr", "show"]).await?;
+        let own: Vec<&str> = self.own_interfaces().collect();
+        let on = networks(&addresses, &own);
+        let mut way_out = Vec::new();
+        for (family, v6) in [("-4", false), ("-6", true)] {
+            let routes = ip(&["-j", family, "route", "show", "default"]).await?;
+            let on: Vec<On> = on
+                .iter()
+                .filter(|n| n.range.address.is_ipv6() == v6)
+                .cloned()
+                .collect();
+            way_out.extend(leading_out(&routes, &on));
+        }
         let mut resolved = BTreeMap::new();
         for endpoint in self.cell.iter().chain(peers) {
             let found = match resolve(endpoint).await {
@@ -88,7 +109,11 @@ impl HostGuard {
             };
             resolved.insert(endpoint.clone(), found);
         }
-        Around { resolved }
+        Ok(Around {
+            connected: on.into_iter().map(|n| n.range).collect(),
+            way_out,
+            resolved,
+        })
     }
 
     /// The destinations guests are forwarded to and the ones they are not, for the
@@ -200,7 +225,9 @@ impl HostGuard {
 
     /// Where guests may be forwarded and where not, in the order it is asked.
     ///
-    /// The machines of the cell first, then what somebody wrote.
+    /// The machines of the cell first, then whatever names the destination most
+    /// closely, and of two that name it alike what somebody wrote before what this
+    /// node found out, and a no before a yes.
     fn destinations(&self, around: &Around) -> Vec<(Cidr, bool)> {
         let cell = around
             .resolved
@@ -210,7 +237,16 @@ impl HostGuard {
             .filter(|a| !a.is_loopback() && !a.is_unspecified())
             .map(|a| (Cidr::host(a), false));
         let mut ranges: Vec<(Cidr, bool)> = Vec::new();
-        ranges.extend(self.denied.iter().map(|c| (*c, false)));
+        for (of, passes) in [
+            (&self.denied, false),
+            (&self.allowed, true),
+            (&around.way_out, true),
+            (&around.connected, false),
+        ] {
+            ranges.extend(of.iter().map(|c| (*c, passes)));
+        }
+        // Stable, so what stands first above stays first among equals.
+        ranges.sort_by_key(|(range, _)| std::cmp::Reverse(range.prefix_len));
         let mut out: Vec<(Cidr, bool)> = Vec::new();
         for (range, passes) in cell.chain(ranges) {
             if !out.iter().any(|(r, _)| r.range() == range.range()) {
@@ -219,6 +255,69 @@ impl HostGuard {
         }
         out
     }
+}
+
+/// A network this machine is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct On {
+    interface: String,
+    range: Cidr,
+}
+
+/// The networks of a machine, from `ip -j addr show`, without the ones on
+/// interfaces that begin with one of `own`.
+fn networks(shown: &Value, own: &[&str]) -> Vec<On> {
+    let mut out = Vec::new();
+    for link in shown.as_array().into_iter().flatten() {
+        let name = link["ifname"].as_str().unwrap_or_default();
+        if own.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        for address in link["addr_info"].as_array().into_iter().flatten() {
+            // On a link between two machines the network is what is at the other
+            // end of it.
+            let at = address["address"].as_str().or(address["local"].as_str());
+            let length = address["prefixlen"].as_u64();
+            let (Some(at), Some(length), Some("global")) = (at, length, address["scope"].as_str())
+            else {
+                continue;
+            };
+            if let Ok(range) = Cidr::parse(&format!("{at}/{length}")) {
+                out.push(On {
+                    interface: name.to_string(),
+                    range,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The networks a default route leads through, from `ip -j route show default`.
+///
+/// The one its gateway is on. A gateway with a link-local address, as IPv6 has
+/// them, or none at all is on no network by its address, and then it is every
+/// one of `on` with that interface.
+fn leading_out(routes: &Value, on: &[On]) -> Vec<Cidr> {
+    let mut out = Vec::new();
+    for route in routes.as_array().into_iter().flatten() {
+        let several = route["nexthops"].as_array();
+        for hop in several.into_iter().flatten().chain([route]) {
+            let Some(interface) = hop["dev"].as_str() else {
+                continue;
+            };
+            let gateway = hop["gateway"].as_str().and_then(|g| g.parse().ok());
+            let there = on.iter().filter(|n| n.interface == interface);
+            let near = there
+                .clone()
+                .filter(|n| gateway.is_some_and(|g| n.range.contains(g)));
+            match near.clone().next() {
+                Some(_) => out.extend(near.map(|n| n.range)),
+                None => out.extend(there.map(|n| n.range)),
+            }
+        }
+    }
+    out
 }
 
 /// Where an endpoint leads, or `None` when its name does not resolve now.
@@ -271,9 +370,34 @@ fn set(name: &str, kind: &str, of: &[SocketAddr], v6: bool) -> String {
     format!("  set {name} {{ type {kind} . inet_service{body}; }}\n")
 }
 
+async fn ip(args: &[&str]) -> Result<Value, String> {
+    let said = |why: String| format!("`ip {}`: {why}", args.join(" "));
+    let output = tokio::process::Command::new("ip")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| said(e.to_string()))?;
+    if !output.status.success() {
+        return Err(said(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    // Nothing at all is how some versions say that there is nothing.
+    if output.stdout.trim_ascii().is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| said(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    fn cidrs(of: &[&str]) -> Vec<Cidr> {
+        of.iter().map(|c| Cidr::parse(c).unwrap()).collect()
+    }
 
     fn guard() -> HostGuard {
         HostGuard {
@@ -282,6 +406,7 @@ mod tests {
             routes_taps: false,
             metadata: "169.254.169.254:80".parse().unwrap(),
             denied: Vec::new(),
+            allowed: Vec::new(),
             cell: vec!["10.9.0.7:8443".into()],
             open_api: None,
         }
@@ -289,12 +414,22 @@ mod tests {
 
     fn around() -> Around {
         Around {
+            connected: cidrs(&["10.9.0.2/16", "192.168.1.2/24", "10.9.4.2/24"]),
+            way_out: cidrs(&["10.9.0.2/16"]),
             resolved: [(
                 "10.9.0.7:8443".into(),
                 vec!["10.9.0.7:8443".parse().unwrap()],
             )]
             .into(),
         }
+    }
+
+    fn destinations(guard: &HostGuard) -> Vec<String> {
+        let sign = |passes| if passes { "+" } else { "-" };
+        let of = guard.destinations(&around());
+        of.iter()
+            .map(|(range, passes)| format!("{}{}", sign(*passes), range.range()))
+            .collect()
     }
 
     #[test]
@@ -314,6 +449,71 @@ mod tests {
             );
         }
         assert!(guard().check().is_ok());
+    }
+
+    /// The network a node goes out through is open, the others it is on are not,
+    /// and the closest description of a destination decides.
+    #[test]
+    fn the_networks_of_the_node_are_closed_except_its_way_out() {
+        assert_eq!(
+            destinations(&guard()),
+            [
+                "-10.9.0.7/32",
+                "-192.168.1.0/24",
+                "-10.9.4.0/24",
+                "+10.9.0.0/16"
+            ]
+        );
+        let told = HostGuard {
+            denied: cidrs(&["10.9.0.0/16", "172.16.0.0/12"]),
+            allowed: cidrs(&["192.168.1.0/24", "10.9.0.7/32", "172.16.5.0/24"]),
+            ..guard()
+        };
+        assert_eq!(
+            destinations(&told),
+            [
+                "-10.9.0.7/32",
+                "+192.168.1.0/24",
+                "+172.16.5.0/24",
+                "-10.9.4.0/24",
+                "-10.9.0.0/16",
+                "-172.16.0.0/12"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_networks_of_a_machine_are_read_from_what_ip_says() {
+        let addresses = json!([
+            {"ifname": "lo", "addr_info": [{"local": "127.0.0.1", "prefixlen": 8, "scope": "host"}]},
+            {"ifname": "eth0", "addr_info": [
+                {"local": "10.9.0.2", "prefixlen": 16, "scope": "global"},
+                {"local": "10.8.0.2", "prefixlen": 24, "scope": "global"},
+                {"local": "2001:db8::2", "prefixlen": 64, "scope": "global"},
+                {"local": "fe80::1", "prefixlen": 64, "scope": "link"}]},
+            {"ifname": "wg0", "addr_info": [
+                {"local": "10.7.0.1", "address": "10.7.0.2", "prefixlen": 32, "scope": "global"}]},
+            {"ifname": "vbr1", "addr_info": [{"local": "10.0.0.1", "prefixlen": 24, "scope": "global"}]},
+        ]);
+        let on = networks(&addresses, &["vt", "vbr"]);
+        let ranges = |of: &[Cidr]| of.iter().map(Cidr::range).collect::<Vec<_>>();
+        let all: Vec<Cidr> = on.iter().map(|n| n.range).collect();
+        assert_eq!(
+            ranges(&all),
+            ["10.9.0.0/16", "10.8.0.0/24", "2001:db8::/64", "10.7.0.2/32"]
+        );
+        let out = |routes| ranges(&leading_out(&routes, &on));
+        let by = |gateway: &str| json!([{"dst": "default", "gateway": gateway, "dev": "eth0"}]);
+        assert_eq!(out(by("10.9.0.1")), ["10.9.0.0/16"]);
+        assert_eq!(
+            out(json!([{"dst": "default", "nexthops": [{"gateway": "10.8.0.1", "dev": "eth0"}]}])),
+            ["10.8.0.0/24"]
+        );
+        assert_eq!(
+            out(json!([{"dst": "default", "dev": "wg0"}])),
+            ["10.7.0.2/32"]
+        );
+        assert!(out(json!([])).is_empty());
     }
 
     #[test]

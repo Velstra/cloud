@@ -43,7 +43,9 @@ impl Site {
         }
         let outside = Host::behind("up0", "02:00:00:00:01:09");
         run("ip addr add 203.0.113.1/24 dev up0; ip link set up0 up;
-             ip addr add 2001:db8:113::1/64 dev up0 nodad");
+             ip addr add 2001:db8:113::1/64 dev up0 nodad;
+             ip route add default via 203.0.113.254;
+             ip -6 route add default via 2001:db8:113::fe");
         outside.address(&format!("{FRIEND}/24"), "203.0.113.1");
         outside.address(&format!("{FRIEND6}/64"), "2001:db8:113::1");
         outside.run(&format!(

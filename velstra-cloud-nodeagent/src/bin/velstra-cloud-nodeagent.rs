@@ -374,10 +374,22 @@ struct Args {
     #[arg(long, default_value = "vbr")]
     bridge_prefix: String,
 
-    /// Networks no guest may be forwarded to, separated by commas. The machines of
-    /// the cell are out of reach already.
+    /// More networks no guest may be forwarded to, separated by commas.
+    ///
+    /// Every network this machine is on is one of them already, except the one its
+    /// default route leads through, and so is every machine of the cell. This is
+    /// for what lies behind that way out: a management network, a storage network
+    /// somebody routes.
     #[arg(long, env = "VELSTRA_GUEST_DENY_NETWORKS", value_delimiter = ',')]
     guest_deny_network: Vec<String>,
+
+    /// Networks guests may be forwarded to although this machine is on them,
+    /// separated by commas.
+    ///
+    /// The closest description of a destination decides, and of two that are the
+    /// same the denied one.
+    #[arg(long, env = "VELSTRA_GUEST_ALLOW_NETWORKS", value_delimiter = ',')]
+    guest_allow_network: Vec<String>,
 
     /// Let guests reach the cell's API, at the address this node reaches it at.
     ///
@@ -878,6 +890,7 @@ fn host_guard(args: &Args, kind: DatapathKind) -> Result<hostguard::HostGuard, S
         routes_taps: kind == DatapathKind::Fabric,
         metadata: args.metadata_listen,
         denied: networks("--guest-deny-network", &args.guest_deny_network)?,
+        allowed: networks("--guest-allow-network", &args.guest_allow_network)?,
         cell: store
             .map(hostguard::endpoint_of)
             .chain(api.clone())

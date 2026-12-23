@@ -1,4 +1,5 @@
-//! Keeping the guests of this node away from the node itself. See [`crate::hostguard`].
+//! Keeping the guests of this node away from the node itself, and from the
+//! networks only the node is meant to be on. See [`crate::hostguard`].
 
 use std::{
     net::SocketAddr,
@@ -50,8 +51,9 @@ impl Agent {
         self
     }
 
-    /// Write that table. On every pass, because it is small and because an
-    /// operator's own rules may have been loaded over it. `nft` replaces it in one step.
+    /// Write that table. On every pass, because it is small, because the machine
+    /// may have got another address, and because an operator's own rules may have
+    /// been loaded over it. `nft` replaces it in one step.
     pub(super) async fn guard_host(&self) -> bool {
         let Some(guarding) = &self.guarding else {
             return true;
@@ -79,7 +81,7 @@ impl Agent {
 
     async fn write_guard(&self, guard: &HostGuard, before: &Seen) -> Result<Around, String> {
         guard.check()?;
-        let around = guard.look_around(&before.peers, &before.around).await;
+        let around = guard.look_around(&before.peers, &before.around).await?;
         let ruleset = guard.ruleset(&around, &self.listening_on());
         crate::localnet::load(&ruleset)
             .await
