@@ -149,6 +149,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   image or a backup that is not a whole number of GiB kept the size of that when
   the request was the next whole GiB. *Upgrading:* a volume that was made so gets
   its full size when it is next grown.
+- **Emptying a node sends no guest to a machine that is out of service.** One in an
+  open maintenance window, one that is not ready, one that has gone quiet and one
+  that is being emptied itself are left out, as in placement. `:explainMaintenance`
+  names the reason for each. *Upgrading:* nothing to do. If no other machine is
+  left, the guests stay until one is.
 - **A maintenance window can be declared while another one cannot be read.** The
   API answered 500 to every new window until that one was gone.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with

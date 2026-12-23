@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, ResourceName},
-    migration::{MigrationMode, MigrationSpec, MigrationStatus, evacuate},
+    migration::{MigrationMode, MigrationSpec, MigrationStatus, evacuate, out_of_service},
     reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
     resources::{
         Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
@@ -273,7 +273,17 @@ impl Reconciler for EvacuationController {
             footprints.get(&name).cloned().unwrap_or_default()
         };
 
-        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &footprint_of);
+        // A failed read fails the pass here too: a guest that waits for the next one
+        // is better off than one on a machine about to be switched off.
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        let closed = match &self.windows {
+            Some(windows) => crate::scheduler::closed_by(&windows.list_accounted().await?, now),
+            None => Vec::new(),
+        };
+        let out = |to: &Node| out_of_service(to, &closed, now);
+
+        let (going, stranded) =
+            evacuate(node, &mine, &others, &cached, &moving, &footprint_of, &out);
 
         for handover in going {
             let Ok(instance_name) = ResourceName::parse(&handover.instance) else {
@@ -504,13 +514,17 @@ mod tests {
 
     /// Declare a window over node-a, open now.
     async fn declare(f: &Fixture, drain: bool) {
+        declare_for(f, "node-a", drain).await;
+    }
+
+    async fn declare_for(f: &Fixture, node: &str, drain: bool) {
         let w: velstra_cloud_model::resources::MaintenanceWindow = Resource::new(
             Meta::new(
                 ResourceName::parse("maintenance-windows/dimm-swap").unwrap(),
                 Placement::new("eu", "cell-1"),
             ),
             velstra_cloud_model::maintenance::MaintenanceWindowSpec {
-                node: "node-a".into(),
+                node: node.into(),
                 // A minute ago, so it is open without depending on how long the
                 // test takes to get here.
                 starts_at: Timestamp(Timestamp::now().0.saturating_sub(60_000)),
@@ -614,6 +628,43 @@ mod tests {
             f.asked().await.is_empty(),
             "a four-minute firmware window started migrating guests"
         );
+    }
+
+    /// Where a guest is sent is where one would be placed: not into a window, not to
+    /// a machine that is not ready, and not to one that has gone quiet.
+    #[tokio::test]
+    async fn no_guest_is_sent_to_a_machine_that_is_out_of_service() {
+        let f = fixture(true, false).await;
+        declare_for(&f, "node-b", false).await;
+        f.pass().await;
+        assert!(f.asked().await.is_empty(), "sent into a window");
+
+        type Broken = fn(&mut NodeStatus);
+        let breaks: [Broken; 2] = [
+            |s| s.conditions.clear(),
+            |s| s.last_heartbeat = Timestamp(Timestamp::now().0 - 3_600_000),
+        ];
+        for broken in breaks {
+            let f = fixture(true, false).await;
+            let mut node = f.nodes.get("nodes/node-b").await.unwrap().unwrap();
+            let before = node.status.clone();
+            broken(&mut node.status);
+            f.nodes
+                .update(&node, &Writer::agent("node-b"))
+                .await
+                .unwrap();
+            f.pass().await;
+            assert!(f.asked().await.is_empty());
+            // And it goes once the machine is back.
+            let mut node = f.nodes.get("nodes/node-b").await.unwrap().unwrap();
+            node.status = before;
+            f.nodes
+                .update(&node, &Writer::agent("node-b"))
+                .await
+                .unwrap();
+            f.pass().await;
+            assert_eq!(f.asked().await.len(), 1);
+        }
     }
 
     /// A guest bound to its machine is left, and the rest of the node still

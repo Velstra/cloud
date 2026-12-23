@@ -47,6 +47,28 @@ pub(crate) fn window_view(
     }
 }
 
+/// The nodes these windows keep out of service. One nobody can read closes the node
+/// it names.
+pub(crate) fn closed_by(
+    all: &Accounted<
+        velstra_cloud_model::maintenance::MaintenanceWindowSpec,
+        velstra_cloud_model::maintenance::MaintenanceWindowStatus,
+    >,
+    now: velstra_cloud_model::meta::Timestamp,
+) -> Vec<velstra_cloud_model::maintenance::Closed> {
+    let mut windows: Vec<_> = all.objects.iter().map(window_view).collect();
+    for unread in &all.unreadable {
+        match velstra_cloud_model::maintenance::made_out(unread, now) {
+            Some(window) => windows.push(window),
+            None => tracing::warn!(
+                window = %unread,
+                "a maintenance window cannot be read and does not say for which node"
+            ),
+        }
+    }
+    velstra_cloud_model::maintenance::closed_now(&windows, now)
+}
+
 pub struct Scheduler {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
@@ -177,19 +199,7 @@ impl Scheduler {
         };
         let now = velstra_cloud_model::meta::Timestamp::now();
         match store.list_accounted().await {
-            Ok(all) => {
-                let mut windows: Vec<_> = all.objects.iter().map(window_view).collect();
-                for unread in &all.unreadable {
-                    match velstra_cloud_model::maintenance::made_out(unread, now) {
-                        Some(window) => windows.push(window),
-                        None => tracing::warn!(
-                            window = %unread,
-                            "a maintenance window cannot be read and does not say for which node"
-                        ),
-                    }
-                }
-                velstra_cloud_model::maintenance::closed_now(&windows, now)
-            }
+            Ok(all) => closed_by(&all, now),
             Err(e) => {
                 tracing::warn!(error = %e, "could not read this cell's maintenance windows");
                 Vec::new()

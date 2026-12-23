@@ -2244,6 +2244,10 @@ else, because the migration machinery already knows when moving a guest is
 safe, and a second path that also moved guests would be a second set of rules
 about that. The emptiest destination wins by free memory: first-fit would move
 every guest to the same machine, which is how emptying one node fills another.
+A node that placement would pass over is no destination either: one in an open
+maintenance window, one that is not ready, one that has not reported for a while,
+and one that is being emptied itself. A migration you create yourself may still
+name a node in a window.
 
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that

@@ -8271,6 +8271,7 @@ impl Api {
             let footprint_of = |guest: &Instance| {
                 velstra_cloud_model::reconcile::Footprint::of(guest, &all, &ports, &subnets)
             };
+            let closed = velstra_cloud_model::maintenance::closed_now(&views, now);
             velstra_cloud_model::migration::evacuate(
                 &node,
                 &mine,
@@ -8278,6 +8279,7 @@ impl Api {
                 &cached,
                 &moving,
                 &footprint_of,
+                &|to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
             )
         } else {
             (Vec::new(), Vec::new())
