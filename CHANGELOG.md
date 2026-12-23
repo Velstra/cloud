@@ -28,6 +28,13 @@ is. A tag makes that revision a real one instead of `dirty`.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- **New and grown volumes on LVM without a thin pool are zeroed.** That is done
+  before a guest can see the space, and the volume says `Preparing` or `Growing`
+  with a percentage meanwhile. A disk that can zero by itself is done quickly;
+  any other is written once, measured at 300 to 400 MiB/s on a virtual disk.
+  Other volumes of the pool go on. A pool agent turns zeroing on in a thin pool
+  that has it off. Volumes that exist are left as they are. *Upgrading:* the
+  machine of an LVM pool needs `blkdiscard` (`util-linux`).
 - A backup records its format in `status.format`. An older one is what the pool
   that made it writes.
 - A resource name may no longer contain a segment that is `.` or `..`.
@@ -135,6 +142,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   now named with `+` for each `/`, which reads back for every name. *Upgrading:*
   volumes that are in use keep the name they have. What the earlier version made
   for a name with a `-` is not used; the volume names it and says what to do.
+- **A pool in an LVM thin pool makes volumes.** `lvcreate` refused an option that
+  only a new thin pool takes. The node image brings LVM's tools for its pool
+  agent.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name

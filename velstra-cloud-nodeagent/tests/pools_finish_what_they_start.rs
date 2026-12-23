@@ -39,7 +39,9 @@ async fn an_lvm_volume_counts_only_once_it_is_full() {
         eprintln!("skipped: no VELSTRA_TEST_VG");
         return;
     };
-    let pool = LvmPool::new(LvmConfig::new(&group));
+    let mut config = LvmConfig::new(&group);
+    config.patience = std::time::Duration::from_secs(120);
+    let pool = LvmPool::new(config);
     let id = format!("cut{}", std::process::id());
     let volume = format!("projects/p1/volumes/{id}");
     let leave_one_behind = || {

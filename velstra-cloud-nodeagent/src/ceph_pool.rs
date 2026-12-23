@@ -514,6 +514,7 @@ impl Storage for CephPool {
             capacity_gib: parse_capacity(&self.config.pool, &String::from_utf8_lossy(&df))?,
             backend: "ceph".to_string(),
             snapshots,
+            preparing: BTreeMap::new(),
         })
     }
 

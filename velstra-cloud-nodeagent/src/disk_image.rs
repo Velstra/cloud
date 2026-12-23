@@ -10,11 +10,14 @@
 //!   backup or volume, and `qemu-img` is never left to work it out.
 //! * A qcow2 source is self-contained, and an image is what its record says.
 //!   See [`velstra_cloud_model::disk_image`].
+//! * A block device that a new disk begins on is cleared where nothing is copied
+//!   to. See [`clear`].
 //! * The conversion runs with little more than the two files: no network, one
 //!   capability, no other part of the filesystem, and limits on memory and on
 //!   how much it writes. It ends with the agent, or when it gets no further.
 //!   See [`confine`].
 
+mod clear;
 mod confine;
 
 use std::{
@@ -23,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) use clear::clear;
 pub(crate) use confine::as_written;
 use confine::{Limits, find_program};
 use velstra_cloud_model::{disk_image, resources::ImageFormat};
@@ -175,13 +179,19 @@ fn unrecorded(path: &Path) -> Cached {
 /// A raw one is not looked at. Its first sector belongs to a guest, so it says
 /// nothing about the disk.
 pub async fn convert(qemu_img: &str, from: Disk<'_>, to: Disk<'_>) -> Result<()> {
-    let format = from.format;
-    let bytes = on_file(from.path, move |path| match format {
+    let bytes = size_of(from).await?;
+    convert_within(qemu_img, from, to, &Limits::for_disk(bytes, to.format)).await
+}
+
+/// How large the disk is that a guest would see. A conversion writes that much
+/// of its target, also where the disk is empty, and nothing behind it.
+pub(crate) async fn size_of(disk: Disk<'_>) -> Result<u64> {
+    let format = disk.format;
+    on_file(disk.path, move |path| match format {
         ImageFormat::Qcow2 => judged_size(Disk::qcow2(path)),
         ImageFormat::Raw => length_of(path),
     })
-    .await?;
-    convert_within(qemu_img, from, to, &Limits::for_disk(bytes, to.format)).await
+    .await
 }
 
 /// End a conversion to `target` that an earlier life of this agent left behind.
@@ -486,7 +496,7 @@ mod tests {
         let tight = Limits {
             stall: Duration::from_secs(60),
             output_bytes: 1 << 20,
-            memory_bytes: 1 << 30,
+            ..Limits::for_disk(4 << 20, ImageFormat::Raw)
         };
         convert_within("qemu-img", Disk::raw(&from), Disk::raw(&to), &tight)
             .await

@@ -244,12 +244,16 @@ in
           # PATH regardless of the backend: a pool that was reconfigured and
           # restarted must not fail on a missing binary it had a moment ago.
           pkgs.qemu-utils
+          # `blkdiscard`, which clears the space of a new logical volume.
+          pkgs.util-linux
         ]
         # With `fromSeed` the backend is not known until the machine is
         # installed, so both sets of tools ship. An appliance that had to be
         # rebuilt to change a pool from directory to Ceph would not be an
         # appliance.
         ++ lib.optional (cfg.fromSeed || cfg.backend == "ceph") pkgs.ceph-client
+        # Only a seed can ask for the lvm backend.
+        ++ lib.optional cfg.fromSeed pkgs.lvm2
         ++ cfg.extraPackages;
       serviceConfig = {
         Restart = "on-failure";

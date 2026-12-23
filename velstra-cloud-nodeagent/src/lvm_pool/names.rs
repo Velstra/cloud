@@ -24,11 +24,12 @@ use crate::{
 
 const VOLUME: &str = "velstra+";
 const SNAPSHOT: &str = "velstrasnap+";
+const GROWTH: &str = "velstragrow+";
 const EARLIER_VOLUME: &str = "velstra-";
 const EARLIER_SNAPSHOT: &str = "velstrasnap-";
 
 /// What `lvs` is asked for, and [`Listing::parse`] reads.
-pub(super) const COLUMNS: &str = "lv_name,lv_size,origin,lv_tags";
+pub(super) const COLUMNS: &str = "lv_name,lv_size,origin,pool_lv,lv_tags";
 /// In no name and no tag that LVM takes.
 pub(super) const SEPARATOR: &str = "|";
 
@@ -40,6 +41,11 @@ pub fn lv_name(volume: &str) -> String {
 /// The same for a snapshot, under a prefix of its own.
 pub fn snap_lv_name(snapshot: &str) -> String {
     format!("{SNAPSHOT}{}", snapshot.replace('/', "+"))
+}
+
+/// The space that is about to be added to a volume.
+pub(super) fn growth_lv_name(volume: &str) -> String {
+    format!("{GROWTH}{}", volume.replace('/', "+"))
 }
 
 fn earlier_lv_name(volume: &str) -> String {
@@ -82,6 +88,8 @@ pub(super) struct Lv {
     pub bytes: u64,
     /// What it is a snapshot of, by its name in the group.
     pub origin: Option<String>,
+    /// The thin pool it is in, if it is thin.
+    pub thin_pool: Option<String>,
     pub is_unfinished: bool,
 }
 
@@ -93,7 +101,7 @@ impl Lv {
     }
 
     fn is_ours(&self) -> bool {
-        [VOLUME, SNAPSHOT, EARLIER_VOLUME, EARLIER_SNAPSHOT]
+        [VOLUME, SNAPSHOT, GROWTH, EARLIER_VOLUME, EARLIER_SNAPSHOT]
             .iter()
             .any(|prefix| self.name.starts_with(prefix))
     }
@@ -110,13 +118,14 @@ impl Listing {
             .filter(|line| !line.is_empty())
             .map(|line| {
                 let columns: Vec<&str> = line.split(SEPARATOR).collect();
-                let [name, size, origin, tags] = columns[..] else {
+                let [name, size, origin, pool, tags] = columns[..] else {
                     return Err(unreadable(line));
                 };
                 Ok(Lv {
                     name: name.to_string(),
                     bytes: size.parse().map_err(|_| unreadable(line))?,
-                    origin: (!origin.is_empty()).then(|| origin.to_string()),
+                    origin: said(origin),
+                    thin_pool: said(pool),
                     is_unfinished: tags.split(',').any(|tag| tag == UNFINISHED),
                 })
             })
@@ -212,6 +221,10 @@ fn source_of(snapshot: &str) -> Option<String> {
         .map(|parent| parent.to_string())
 }
 
+fn said(column: &str) -> Option<String> {
+    (!column.is_empty()).then(|| column.to_string())
+}
+
 fn unreadable(line: &str) -> HostError {
     HostError::failed(format!("lvs said nothing readable: {line:?}"))
 }
@@ -246,6 +259,7 @@ mod tests {
             let lv = snap_lv_name(&snapshot);
             assert_eq!(snapshot_of(&lv), Some(snapshot));
             assert_eq!(volume_of(&lv), None);
+            assert_eq!(volume_of(&growth_lv_name(volume)), None);
         }
     }
 
@@ -277,11 +291,12 @@ mod tests {
     #[test]
     fn a_volume_that_is_not_full_yet_is_told_apart() {
         let seen = listing(&[
-            "  velstra+projects+p1+volumes+a|10737418240||",
-            "  velstra+projects+p1+volumes+b|10737418241||velstra.unfinished",
-            "  velstra+projects+p1+volumes+c|1073741824||other,velstra.unfinished",
-            "  velstra+projects+p1+volumes+d|1073741825||velstra.unfinished-not",
-            "  root|1073741824||",
+            "  velstra+projects+p1+volumes+a|10737418240|||",
+            "  velstra+projects+p1+volumes+b|10737418241|||velstra.unfinished",
+            "  velstra+projects+p1+volumes+c|1073741824|||other,velstra.unfinished",
+            "  velstra+projects+p1+volumes+d|1073741825|||velstra.unfinished-not",
+            "  velstragrow+projects+p1+volumes+d|1073741824|||velstra.unfinished",
+            "  root|1073741824|||",
         ]);
         let volumes = seen.volumes();
         assert_eq!(
@@ -297,13 +312,13 @@ mod tests {
                 .unwrap()
                 .is_unfinished
         );
-        assert_eq!(seen.bytes_taken(), (10 + 11 + 1 + 2) << 30);
+        assert_eq!(seen.bytes_taken(), (10 + 11 + 1 + 2 + 1) << 30);
     }
 
     #[test]
     fn a_volume_is_found_under_the_name_it_has() {
-        let earlier = "velstra-projects-p1-volumes-data|1073741824||";
-        let ours = "velstra+projects+p1+volumes+data|2147483648||";
+        let earlier = "velstra-projects-p1-volumes-data|1073741824|||";
+        let ours = "velstra+projects+p1+volumes+data|2147483648|||";
         for one in [earlier, ours] {
             let seen = listing(&[one]);
             let found = seen.volume(DATA).unwrap().unwrap();
@@ -320,7 +335,7 @@ mod tests {
     #[test]
     fn an_earlier_name_that_fits_more_than_one_is_nobodys() {
         let lv = "velstra-projects-p1-volumes-my-data";
-        let seen = listing(&[&format!("{lv}|1073741824||")]);
+        let seen = listing(&[&format!("{lv}|1073741824|||")]);
         let volume = "projects/p1/volumes/my-data";
         let why = seen.volume(volume).unwrap_err().to_string();
         assert!(why.contains(lv) && why.contains(&lv_name(volume)), "{why}");
@@ -332,13 +347,13 @@ mod tests {
     #[test]
     fn every_copy_that_is_read_through_a_volume_is_counted() {
         let seen = listing(&[
-            "velstra+projects+p1+volumes+data|1073741824||",
-            "velstrasnap+projects+p1+volumes+data+snapshots+s-1|1073741824|velstra+projects+p1+volumes+data|",
-            "velstrasnap-projects-p1-volumes-data-snapshots-backup-b1|1073741824|velstra+projects+p1+volumes+data|",
-            "by-hand|1073741824|velstra+projects+p1+volumes+data|",
-            "other|1073741824|root|",
+            "velstra+projects+p1+volumes+data|1073741824|||",
+            "velstrasnap+projects+p1+volumes+data+snapshots+s-1|1073741824|velstra+projects+p1+volumes+data||",
+            "velstrasnap-projects-p1-volumes-data-snapshots-backup-b1|1073741824|velstra+projects+p1+volumes+data||",
+            "by-hand|1073741824|velstra+projects+p1+volumes+data||",
+            "other|1073741824|root||",
             // A thin one, whose volume is gone.
-            "velstrasnap+projects+p1+volumes+gone+snapshots+s1|1073741824||",
+            "velstrasnap+projects+p1+volumes+gone+snapshots+s1|1073741824|||",
         ]);
         let copies = seen.snapshots();
         let of_data = copies.values().filter(|copy| copy.volume == DATA).count();
@@ -351,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_listing_that_cannot_be_read_is_not_an_empty_one() {
-        for line in ["velstra+a", "velstra+a|1.00g||", "a b c"] {
+        for line in ["velstra+a", "velstra+a|1.00g|||", "a b c"] {
             Listing::parse(line).unwrap_err();
         }
     }

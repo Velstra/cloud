@@ -58,6 +58,10 @@ pub struct PoolState {
     /// this is what makes destroying a volume safe or unsafe, and the backend is
     /// the only place that knows about a copy somebody took with a shell.
     pub snapshots: BTreeMap<String, SnapshotInPool>,
+    /// The volumes whose space is being cleared before it is used, and how far
+    /// that is in percent. A new one is not in `volumes` yet; one that grows is,
+    /// with the size it has.
+    pub preparing: BTreeMap<String, u8>,
 }
 
 /// One copy, as the pool holds it.
@@ -85,6 +89,7 @@ impl PoolState {
                 .values()
                 .filter(|copy| copy.volume == volume)
                 .count() as u32,
+            preparing: self.preparing.get(volume).copied(),
         }
     }
 
@@ -2203,6 +2208,7 @@ struct FakeInner {
     /// Every copy this fake holds.
     snapshots: BTreeMap<String, SnapshotInPool>,
     encrypted: BTreeMap<String, String>,
+    preparing: BTreeMap<String, u8>,
     /// Every copy that has left this pool, by the path it was written to. A
     /// test asks this the way an operator would ask a target: is it there, and
     /// what is it a copy of.
@@ -2243,6 +2249,15 @@ impl FakePool {
             .unwrap()
             .faults
             .remove(&format!("{what}:{target}"));
+    }
+
+    /// Say that this volume's space is being cleared, or that it no longer is.
+    pub fn prepare(&self, volume: &str, percent: Option<u8>) {
+        let mut inner = self.inner.lock().unwrap();
+        match percent {
+            Some(percent) => inner.preparing.insert(volume.to_string(), percent),
+            None => inner.preparing.remove(volume),
+        };
     }
 
     pub fn has(&self, volume: &str) -> bool {
@@ -2308,6 +2323,7 @@ impl Storage for FakePool {
             capacity_gib: inner.capacity_gib,
             backend: "fake".to_string(),
             snapshots: inner.snapshots.clone(),
+            preparing: inner.preparing.clone(),
         })
     }
 
@@ -2388,7 +2404,9 @@ impl Storage for FakePool {
     }
 
     async fn clear_unfinished(&self, volume: &str) -> Result<()> {
-        self.fault("clear_unfinished", volume)
+        self.fault("clear_unfinished", volume)?;
+        self.inner.lock().unwrap().preparing.remove(volume);
+        Ok(())
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {
@@ -3218,6 +3236,27 @@ mod tests {
         cell.fake.heal("clear_unfinished", VOLUME);
         agent.resync().await;
         assert_eq!(say("Released").await.status, ConditionStatus::True);
+    }
+
+    #[tokio::test]
+    async fn a_volume_whose_space_is_being_cleared_says_so_and_is_left_alone() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.prepare(VOLUME, Some(40));
+        agent.resync().await;
+        agent.resync().await;
+        assert!(!cell.fake.has(VOLUME), "it was made twice");
+        let volume = cell.reload().await;
+        assert!(!volume.status.provisioned && volume.status.at.is_none());
+        let ready = volume.status.conditions.iter().find(|c| c.kind == "Ready");
+        let ready = ready.unwrap();
+        assert_eq!(ready.reason, "Preparing");
+        assert!(ready.message.contains("40 %"), "{}", ready.message);
+
+        cell.fake.prepare(VOLUME, None);
+        agent.resync().await;
+        assert!(cell.reload().await.status.provisioned);
     }
 
     #[tokio::test]

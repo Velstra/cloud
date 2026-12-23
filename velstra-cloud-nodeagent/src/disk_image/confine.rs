@@ -1,4 +1,5 @@
-//! Running one conversion: what it may see and take, and when it ends.
+//! Running one conversion: what it may see and take, and when it ends. Clearing a
+//! device is one as well, from nothing.
 //!
 //! It runs in a unit of its own, which the system's manager owns. So its end has
 //! to be arranged: the unit is named after what it writes and stopped before
@@ -81,6 +82,9 @@ const FIXED: [&str; 15] = [
 pub(super) struct Limits {
     /// Without getting further, not altogether.
     pub stall: Duration,
+    /// Whether the program says how far it is. One that does not is a single
+    /// step, and has got no further until it ends.
+    pub is_reported: bool,
     pub output_bytes: u64,
     pub memory_bytes: u64,
 }
@@ -99,6 +103,17 @@ impl Limits {
                 .unwrap_or(u64::MAX)
                 .saturating_add(metadata),
             memory_bytes: MEMORY_BYTES,
+            is_reported: true,
+        }
+    }
+
+    /// For writing `bytes` of zeroes in one step.
+    pub fn for_clearing(bytes: u64) -> Self {
+        Self {
+            stall: STALL_BASE + Duration::from_secs(bytes / SLOWEST_BYTES_PER_SECOND),
+            output_bytes: bytes,
+            memory_bytes: MEMORY_BYTES,
+            is_reported: false,
         }
     }
 
@@ -212,7 +227,7 @@ async fn run_for(
         command
     };
     let mut left_running = StopWhenDropped(is_confined.then(|| unit_for(place)));
-    let done = watched(&mut command, limits.stall).await;
+    let done = watched(&mut command, limits).await;
     if done.is_ok() {
         left_running.0 = None;
     } else if is_confined {
@@ -223,8 +238,9 @@ async fn run_for(
     done
 }
 
-/// Wait for a program that reports its progress, as long as there is some.
-async fn watched(command: &mut Command, stall: Duration) -> Result<()> {
+/// Wait for a program as long as it gets further.
+async fn watched(command: &mut Command, limits: &Limits) -> Result<()> {
+    let stall = limits.stall;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -247,7 +263,7 @@ async fn watched(command: &mut Command, stall: Duration) -> Result<()> {
         .wait()
         .await
         .map_err(|e| HostError::failed(format!("it could not be waited for: {e}")))?;
-    if status.success() && reached >= 100.0 {
+    if status.success() && (reached >= 100.0 || !limits.is_reported) {
         return Ok(());
     }
     if status.success() {
@@ -425,6 +441,14 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// Room enough, and this long without getting further.
+    fn within(stall: Duration) -> Limits {
+        Limits {
+            stall,
+            ..Limits::for_disk(1 << 20, ImageFormat::Raw)
+        }
+    }
+
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
@@ -519,7 +543,7 @@ mod tests {
             &mut shell(
                 "for n in 1 2 3 4 5 100; do printf '    (%s.00/100%%)\\r' $n; sleep 0.7; done",
             ),
-            stall,
+            &within(stall),
         )
         .await
         .unwrap();
@@ -531,7 +555,7 @@ mod tests {
         let started = std::time::Instant::now();
         let why = watched(
             &mut shell("while :; do printf '    (5.00/100%%)\\r'; sleep 0.1; done"),
-            Duration::from_secs(2),
+            &within(Duration::from_secs(2)),
         )
         .await
         .unwrap_err()
@@ -618,11 +642,7 @@ mod tests {
         std::fs::write(&from, b"x").unwrap();
         std::fs::write(&to, b"").unwrap();
         let wait: [OsString; 2] = ["-c".into(), WAIT.into()];
-        let patient = Limits {
-            stall: Duration::from_secs(600),
-            output_bytes: 1 << 20,
-            memory_bytes: MEMORY_BYTES,
-        };
+        let patient = within(Duration::from_secs(600));
         let start = |limits: Limits| {
             let (from, to, wait) = (from.clone(), to.clone(), wait.clone());
             tokio::spawn(async move {
@@ -662,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn one_that_ends_early_has_not_succeeded() {
         let half = "printf '    (0.00/100%%)\\r    (50.00/100%%)\\r'";
-        let why = watched(&mut shell(half), STALL_BASE)
+        let why = watched(&mut shell(half), &within(STALL_BASE))
             .await
             .unwrap_err()
             .to_string();
@@ -670,11 +690,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_that_fails_is_quoted() {
-        let why = watched(&mut shell("echo no such disk >&2; exit 1"), STALL_BASE)
+    async fn one_that_says_nothing_has_succeeded_when_it_ends_so() {
+        let limits = Limits::for_clearing(GIB);
+        assert_eq!(limits.stall, STALL_BASE + Duration::from_secs(1024));
+        watched(&mut shell("true"), &limits).await.unwrap();
+        watched(&mut shell("false"), &limits).await.unwrap_err();
+        let limits = Limits {
+            stall: Duration::from_secs(1),
+            ..limits
+        };
+        let why = watched(&mut shell("sleep 60"), &limits)
             .await
             .unwrap_err()
             .to_string();
+        assert!(why.contains("no further"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn one_that_fails_is_quoted() {
+        let why = watched(
+            &mut shell("echo no such disk >&2; exit 1"),
+            &within(STALL_BASE),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(why.contains("no such disk"), "{why}");
     }
 }

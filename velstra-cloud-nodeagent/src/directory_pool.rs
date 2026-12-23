@@ -375,6 +375,7 @@ impl Storage for DirectoryPool {
             capacity_gib: self.available_gib().await? + mine_gib,
             backend: "directory".to_string(),
             snapshots,
+            preparing: BTreeMap::new(),
         })
     }
 

@@ -69,6 +69,7 @@ impl Cell {
         if let Ok(group) = std::env::var("VELSTRA_TEST_VG") {
             let mut config = LvmConfig::new(&group);
             config.images = Some(images.clone());
+            config.patience = std::time::Duration::from_secs(120);
             pools.push(("lvm", Box::new(LvmPool::new(config))));
         }
         if let Ok(both) = std::env::var("VELSTRA_TEST_CEPH") {

@@ -35,6 +35,14 @@ Use [Join a node](joining.md) for registration. A remote compute agent uses its 
 
 A volume is one logical volume, named `velstra+` and the volume's name with `+` for each `/`. Volumes with a name from version 0.1.0 (`velstra-projects-p1-volumes-data`) keep it and stay in use. Where such a name fits more than one volume, the pool does nothing with it and says so on the volume. `lvrename` it to the name in that message if it is this volume, or `lvremove` it if nobody needs it.
 
+A new or grown volume begins empty. Without a thin pool its space is cleared first:
+
+- A disk that can do this by itself, as many SSDs can, is done quickly. Any other is written in full: 100 GiB take between five and six minutes at 300 MiB/s.
+- The volume says `Preparing` or `Growing` with a percentage meanwhile, and other volumes go on. At most four are cleared at once.
+- A pool agent that restarts begins again with the volumes that were not done.
+
+A volume cannot grow while it has snapshots, unless it is in a thin pool. A thin pool clears its blocks itself when they are first used. The pool agent turns that on (`lvchange --zero y`) if it is off, and notes it in its log.
+
 ### Identifiers and shared storage
 
 The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host. [Storage operations](operations.md#ceph-pools-for-the-cell)

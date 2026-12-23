@@ -210,6 +210,7 @@ fn pools(dir: &Path) -> Vec<(&'static str, Option<Box<dyn Storage>>)> {
         Ok(group) => {
             let mut config = LvmConfig::new(&group);
             config.images = Some(images.clone());
+            config.patience = std::time::Duration::from_secs(120);
             pools.push(("lvm", Some(Box::new(LvmPool::new(config)))));
         }
         Err(_) => eprintln!("skipped lvm: no VELSTRA_TEST_VG"),
