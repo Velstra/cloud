@@ -5115,6 +5115,42 @@ async fn what_an_unreadable_object_names_is_not_deleted_from_under_it() {
     assert!(free.status.is_success(), "{:?}", free.body);
 }
 
+/// The scheduler places nothing on a node whose window cannot be read, and the
+/// API says the same of it: whoever plans with the capacity, and whoever waits
+/// for that node to be emptied, is told which window it is.
+#[tokio::test]
+async fn a_node_whose_window_cannot_be_read_is_reported_as_closed() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let usable = async || {
+        let room = h.get("nodes:explainCapacity").await;
+        room.body["usableNodes"].as_u64().unwrap()
+    };
+    let before = usable().await;
+    let window = json!({
+        "meta": { "name": "maintenance-windows/w" },
+        "spec": { "node": "node-a", "starts_at": 1, "minutes": "long", "drain": true },
+    });
+    h.store
+        .put(
+            "/cell-1/maintenance-windows/maintenance-windows/w",
+            window.to_string().into_bytes(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usable().await, before - 1);
+
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["open"]["window"], "maintenance-windows/w", "{told}");
+    // Not "it does not drain": nobody can say, and until then nothing moves.
+    assert_eq!(told["open"]["drain"], Value::Null, "{told}");
+    assert_eq!(told["draining"], false);
+    assert_eq!(told["unreadableWindows"], json!(["maintenance-windows/w"]));
+    let other = h.get("nodes/node-b:explainMaintenance").await.body;
+    assert_eq!(other["unreadableWindows"], json!([]), "{other}");
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances

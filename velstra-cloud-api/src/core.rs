@@ -5492,13 +5492,31 @@ impl Api {
         // resolving, and whoever finds out is an agent that cannot program a
         // port, or a guest with no image, at a moment nobody connects to this
         // request.
-        let held_by = self.holders(name).await?;
+        let unread = self.is_unreadable(name).await?;
+        if forced && !unread {
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!("{name} can be read, so its delete is not one to force"),
+            ));
+        }
+        let holders = self.holders(name, unread).await?;
+        let held_by = match forced {
+            true => holders.known,
+            false => [holders.known, holders.possible.clone()].concat(),
+        };
         if !held_by.is_empty() {
+            let way_out = match unread && !holders.possible.is_empty() {
+                true => {
+                    " An operator of the cell can force the delete of an object that cannot be \
+                     read."
+                }
+                false => "",
+            };
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
                     "{name} is still named by {}{}. Delete those first, or change what they \
-                     point at.",
+                     point at.{way_out}",
                     held_by
                         .iter()
                         .take(5)
@@ -5573,7 +5591,17 @@ impl Api {
         Ok(deleted)
     }
 
-    /// Everything that still names `target`.
+    /// Whether this is stored and cannot be read.
+    async fn is_unreadable(&self, name: &ResourceName) -> ApiResult<bool> {
+        let found = self.collection(name.collection())?.list_accounted().await?;
+        let name = name.to_string();
+        Ok(found.unreadable.iter().any(|u| u.name == name))
+    }
+
+    /// Everything that still names `target`, and what may.
+    ///
+    /// `unread` is whether `target` itself cannot be read; see
+    /// [`crate::refs::may_reference`].
     ///
     /// Read from the objects rather than from a reference count, for the reason
     /// every other total in this system is counted rather than tracked: a count
@@ -7355,12 +7383,34 @@ impl Api {
     /// machines are out and when they come back rather than leaving an operator
     /// to work out that the node they can see is deliberately unavailable.
     async fn closed_nodes(&self) -> ApiResult<Vec<velstra_cloud_model::maintenance::Closed>> {
-        let windows: Vec<velstra_cloud_model::resources::MaintenanceWindow> =
-            self.typed_list("", "maintenance-windows").await?;
-        Ok(velstra_cloud_model::maintenance::closed_now(
-            &windows.iter().map(window_view).collect::<Vec<_>>(),
-            velstra_cloud_model::meta::Timestamp::now(),
-        ))
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        let (windows, _) = self.windows(now).await?;
+        Ok(velstra_cloud_model::maintenance::closed_now(&windows, now))
+    }
+
+    /// Every maintenance window, and which of them cannot be read. Those are here
+    /// as far as they can be made out, which is how the scheduler takes them.
+    async fn windows(
+        &self,
+        now: velstra_cloud_model::meta::Timestamp,
+    ) -> ApiResult<(
+        Vec<velstra_cloud_model::maintenance::WindowView>,
+        Vec<Unread>,
+    )> {
+        let page = self
+            .collection("maintenance-windows")?
+            .list_accounted()
+            .await?;
+        let mut views = Vec::new();
+        for document in page.documents {
+            let window: velstra_cloud_model::resources::MaintenanceWindow =
+                serde_json::from_value(document)
+                    .map_err(|e| ApiError::internal(format!("a stored maintenance window: {e}")))?;
+            views.push(window_view(&window));
+        }
+        let made_out = |w| velstra_cloud_model::maintenance::made_out(w, now);
+        views.extend(page.unreadable.iter().filter_map(made_out));
+        Ok((views, page.unreadable))
     }
 
     /// Where this address is, who says so, and what the guest should have.
@@ -8039,9 +8089,8 @@ impl Api {
         let here = node.meta.name.id().to_string();
         let now = velstra_cloud_model::meta::Timestamp::now();
 
-        let windows: Vec<velstra_cloud_model::resources::MaintenanceWindow> =
-            self.typed_list("", "maintenance-windows").await?;
-        let views: Vec<_> = windows.iter().map(window_view).collect();
+        let (views, unread) = self.windows(now).await?;
+        let is_unread = |name: &str| unread.iter().any(|u| u.name == name);
         let open = velstra_cloud_model::maintenance::open_on(&here, &views, now);
         let next = velstra_cloud_model::maintenance::next_on(&here, &views, now);
 
@@ -8051,7 +8100,8 @@ impl Api {
                 "startsAt": w.starts_at.0,
                 "endsAt": w.ends_at().0,
                 "minutes": w.minutes,
-                "drain": w.drain,
+                // `null` is "nobody can say", and then no guest is moved.
+                "drain": (!is_unread(&w.name)).then_some(w.drain),
                 "note": w.note,
                 "opensInMinutes": velstra_cloud_model::maintenance::opens_in_minutes(w, now),
             })
@@ -8117,6 +8167,13 @@ impl Api {
             // either source: the switch an operator flipped, or a window that
             // is open with `drain` set.
             "draining": open.map(|w| w.drain).unwrap_or(false) || node.spec.evacuate,
+            // Windows that may be this node's and cannot be read. Somebody who
+            // waits for a drain has to be told that none is coming from these.
+            "unreadableWindows": unread
+                .iter()
+                .filter(|u| u.may_be("spec/node", &here))
+                .map(|u| u.name.as_str())
+                .collect::<Vec<_>>(),
             "willMove": going.iter().map(|h| json!({
                 "instance": h.instance,
                 "to": h.to_node,

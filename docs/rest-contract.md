@@ -2753,10 +2753,15 @@ GET /api/v1/nodes/node-b:explainMaintenance
             "minutes": 60, "drain": false, "note": "…", "opensInMinutes": null },
   "next": null,
   "draining": false,
+  "unreadableWindows": [],
   "willMove": [ { "instance": "projects/p1/instances/web-1", "to": "node-a" } ],
   "cannotMove": [ { "instance": "projects/p1/instances/gpu-1",
                     "why": [ { "node": "node-a", "detail": "…holds a passed-through device…" } ] } ] }
 ```
+
+`unreadableWindows` names the windows that may be this node's and cannot be read. One
+that names the node closes it to new guests, but no guest is moved for it, and its
+`drain` is `null`.
 
 `cannotMove` is the half that decides whether tonight goes well: a guest that
 cannot move is stopped when the machine is, and every node's verdict is on the
