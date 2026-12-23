@@ -46,7 +46,13 @@ impl Cidr {
     pub fn parse(s: &str) -> Result<Self, CidrError> {
         let (address, prefix) = s.split_once('/').ok_or(CidrError::NotCidr)?;
         let address: IpAddr = address.trim().parse().map_err(|_| CidrError::BadAddress)?;
-        let prefix_len: u8 = prefix.trim().parse().map_err(|_| CidrError::NotCidr)?;
+        // Digits, because Rust reads `+8` as a number and other readers of the
+        // same text do not.
+        let prefix = prefix.trim();
+        if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CidrError::NotCidr);
+        }
+        let prefix_len: u8 = prefix.parse().map_err(|_| CidrError::NotCidr)?;
         let max = Self::max_prefix(&address);
         if prefix_len > max {
             return Err(CidrError::BadPrefix { max });
@@ -55,6 +61,22 @@ impl Cidr {
             address,
             prefix_len,
         })
+    }
+
+    /// The range as this platform writes it: `10.0.0.0/8` for `10.1.2.3/8`.
+    ///
+    /// What is handed to another program is this and never the text somebody
+    /// wrote, so that program cannot read it differently.
+    pub fn range(&self) -> String {
+        format!("{}/{}", self.network(), self.prefix_len)
+    }
+
+    /// The range that holds this address and nothing else.
+    pub fn host(address: IpAddr) -> Self {
+        Self {
+            address,
+            prefix_len: Self::max_prefix(&address),
+        }
     }
 
     fn max_prefix(address: &IpAddr) -> u8 {
@@ -165,6 +187,28 @@ fn mask128(prefix_len: u8) -> u128 {
     }
 }
 
+/// The address a port holds, which may be written with the length of its subnet:
+/// `10.0.0.5` or `10.0.0.5/24`. Nothing if it is neither.
+pub fn host_address(s: &str) -> Option<IpAddr> {
+    match s.contains('/') {
+        true => Cidr::parse(s).ok().map(|c| c.address),
+        false => s.trim().parse().ok(),
+    }
+}
+
+/// The address a guest on an IPv6 `/64` makes for itself, out of the prefix its
+/// node advertises and its MAC (EUI-64). Nothing else tells such a guest its
+/// address, so this one is as much its own as `given`, which has the prefix.
+pub fn self_made(given: IpAddr, mac: &[u8; 6]) -> Option<IpAddr> {
+    let IpAddr::V6(given) = given else {
+        return None;
+    };
+    let [a, b, c, d, e, f] = *mac;
+    let mut octets = given.octets();
+    octets[8..].copy_from_slice(&[a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
+    Some(IpAddr::V6(octets.into()))
+}
+
 /// The lowest address in `cidr` that nothing has taken.
 ///
 /// `taken` is everything that must not be handed out — the gateway, whatever
@@ -267,6 +311,36 @@ mod tests {
         assert!(c("2001:db8::/48").overlaps(&c("2001:db8:0:1::/64")));
         // The same bits in two families are two different addresses.
         assert!(!c("0.0.0.0/0").overlaps(&c("::/0")));
+    }
+
+    /// `+8` is a number to Rust and an error to `nft`.
+    #[test]
+    fn a_prefix_length_is_digits_and_a_range_is_written_one_way() {
+        for text in ["10.0.0.0/+8", "10.0.0.0/-8", "10.0.0.0/", "10.0.0.0/8 8"] {
+            assert!(Cidr::parse(text).is_err(), "{text}");
+        }
+        let range = |s: &str| Cidr::parse(s).unwrap().range();
+        assert_eq!(range("10.1.2.3/08"), "10.0.0.0/8");
+        assert_eq!(range(" 10.0.0.0/8 "), "10.0.0.0/8");
+        assert_eq!(range("FD00:0::1/64"), "fd00::/64");
+        assert_eq!(Cidr::host(ip("fd00::1")).range(), "fd00::1/128");
+    }
+
+    #[test]
+    fn the_address_of_a_port_is_read_with_and_without_its_subnet() {
+        assert_eq!(host_address("10.0.0.5/24"), Some(ip("10.0.0.5")));
+        assert_eq!(host_address("10.0.0.5"), Some(ip("10.0.0.5")));
+        assert_eq!(host_address("10.0.0.5, 10.0.0.6"), None);
+        assert_eq!(host_address("10.0.0.5/+24"), None);
+    }
+
+    #[test]
+    fn an_ipv6_guest_makes_itself_one_address_and_an_ipv4_guest_none() {
+        let mac = parse_mac("52:54:00:12:34:56").unwrap();
+        let made = ip("fd00:10::5054:ff:fe12:3456");
+        assert_eq!(self_made(ip("fd00:10::5"), &mac), Some(made));
+        assert_eq!(self_made(made, &mac), Some(made));
+        assert_eq!(self_made(ip("10.0.0.5"), &mac), None);
     }
 
     #[test]
