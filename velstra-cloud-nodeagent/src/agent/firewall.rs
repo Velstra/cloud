@@ -476,7 +476,7 @@ impl Agent {
     /// next pass means waiting past the whole of a stock image's cloud-init.
     pub(super) async fn far_end(&self, cell: &CellView, port: &str) -> Result<(), String> {
         if self.localnet.is_none() {
-            return Ok(());
+            return self.host_is_guarded();
         }
         let now = self.datapath.observe().await.map_err(|e| e.to_string())?;
         let taps = taps_of(&now);
@@ -505,6 +505,7 @@ impl Agent {
         name: &str,
         taps: &BTreeMap<String, String>,
     ) -> Result<(), String> {
+        self.host_is_guarded()?;
         let Some(localnet) = &self.localnet else {
             return Ok(());
         };

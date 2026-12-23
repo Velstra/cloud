@@ -62,6 +62,7 @@ use crate::{
 
 mod ceph;
 mod firewall;
+mod guarding;
 mod known;
 mod migrate;
 mod reading;
@@ -446,6 +447,8 @@ pub struct Agent {
     /// one bridge exchange. See
     /// [`crate::localnet::LocalNet::verify_same_segment_filtering`].
     said_no_tracking: AtomicBool,
+    /// What this node keeps its guests from. See [`guarding`].
+    guarding: Option<guarding::Guarding>,
     /// The ports the local datapath last refused a segment, by name, because
     /// their range overlaps one already on this node. Written by the pass that
     /// lays the segments out and read by the two that must agree with it: the
@@ -562,6 +565,7 @@ impl Agent {
             datapath,
             localnet: None,
             said_no_tracking: AtomicBool::new(false),
+            guarding: None,
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
@@ -1181,6 +1185,11 @@ impl Agent {
 
     pub async fn resync(&self) -> Pass {
         let mut pass = Pass::default();
+        // Before anything that can end the pass early: this one depends on nothing
+        // the cell says.
+        if !self.guard_host().await {
+            pass.failures += 1;
+        }
 
         let mut host = match self.vmm.observe().await {
             Ok(host) => host,
@@ -1266,8 +1275,13 @@ impl Agent {
         if !self.ensure_first_hop(&cell, &taps_now).await {
             pass.failures += 1;
         }
-        // And the listeners in front of them, once the addresses are held.
+        // And the listeners in front of them, once the addresses are held. What a
+        // guest may reach on this node follows from the listeners there are.
+        let before = self.listening_on();
         self.balance(&cell).await;
+        if self.listening_on() != before && !self.guard_host().await {
+            pass.failures += 1;
+        }
 
         let mut mine = Vec::new();
         // This node's too, and nothing is done about them. See

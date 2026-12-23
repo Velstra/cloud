@@ -18,7 +18,10 @@ use std::{
     time::Duration,
 };
 
-use velstra_cloud_nodeagent::{Agent, AgentConfig, datapath::TapDatapath, fake::FakeVmm};
+use velstra_cloud_model::network::Cidr;
+use velstra_cloud_nodeagent::{
+    Agent, AgentConfig, datapath::TapDatapath, fake::FakeVmm, hostguard::HostGuard,
+};
 use velstra_cloud_store::Store;
 
 use crate::common::{ApiShaped, CELL, REGION};
@@ -382,6 +385,7 @@ pub fn first_hop_reading(store: &Arc<dyn Store>, vmm: &FakeVmm, cell: ApiShaped)
         Arc::new(cell),
     )
     .as_first_hop("vbr")
+    .guarding_its_host(guard(Some("vbr")))
 }
 
 /// An agent whose node gives a wire and nothing else.
@@ -393,6 +397,21 @@ pub fn bare_tap(store: &Arc<dyn Store>, vmm: &FakeVmm) -> Agent {
         Arc::new(TapDatapath::new("vt", None)),
         Arc::new(ApiShaped::new(store.clone(), NODE)),
     )
+    .guarding_its_host(guard(None))
+}
+
+/// What the program would make of its flags. Kept from nothing named but
+/// [`FORBIDDEN`].
+pub fn guard(bridges: Option<&str>) -> HostGuard {
+    HostGuard {
+        taps: "vt".into(),
+        bridges: bridges.map(str::to_string),
+        routes_taps: false,
+        metadata: "169.254.169.254:80".parse().unwrap(),
+        denied: FORBIDDEN.map(|n| Cidr::parse(n).unwrap()).to_vec(),
+        cell: Vec::new(),
+        open_api: None,
+    }
 }
 
 /// Networks beyond the uplink that no guest may be forwarded to.

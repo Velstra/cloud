@@ -16,6 +16,7 @@ use velstra_cloud_nodeagent::{
     datapath::TapDatapath,
     dhcp,
     fabric::{FabricDatapath, Underlay},
+    hostguard,
     localnet::LocalNet,
     metadata,
     qemu::QemuVmm,
@@ -373,6 +374,26 @@ struct Args {
     #[arg(long, default_value = "vbr")]
     bridge_prefix: String,
 
+    /// Networks no guest may be forwarded to, separated by commas. The machines of
+    /// the cell are out of reach already.
+    #[arg(long, env = "VELSTRA_GUEST_DENY_NETWORKS", value_delimiter = ',')]
+    guest_deny_network: Vec<String>,
+
+    /// Let guests reach the cell's API, at the address this node reaches it at.
+    ///
+    /// Off, because a guest has no business there unless somebody runs automation
+    /// in one. It opens that one address and port, and nothing else of the
+    /// machine it is on.
+    #[arg(
+        long,
+        env = "VELSTRA_GUEST_API",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = truthy,
+    )]
+    guest_api: bool,
+
     /// The uid created taps are owned by, so a guest running as that user can
     /// open one. Unset means this process's own, which is what a root agent
     /// running root guests wants.
@@ -506,10 +527,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // remembered tap does not exist on the machine, and both backends name the
     // tap on their command line and require it to be there, so an instance with
     // a port could not start at all.
-    let datapath: Arc<dyn Datapath> = match args.datapath.unwrap_or(match args.vmm {
+    let kind = args.datapath.unwrap_or(match args.vmm {
         VmmKind::Fake => DatapathKind::Fake,
         VmmKind::CloudHypervisor | VmmKind::Qemu => DatapathKind::Tap,
-    }) {
+    });
+    let datapath: Arc<dyn Datapath> = match kind {
         DatapathKind::Fake => Arc::new(FakeDatapath::new()),
         DatapathKind::Tap => {
             let tap = TapDatapath::new(&args.tap_prefix, args.tap_owner);
@@ -662,6 +684,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     } else {
         agent
+    };
+
+    // Guests that are none have nothing to be kept from.
+    let agent = match kind {
+        DatapathKind::Fake => agent,
+        DatapathKind::Tap | DatapathKind::Fabric => {
+            agent.guarding_its_host(host_guard(&args, kind)?)
+        }
     };
 
     // The console service, before the agent starts reporting: what it binds is
@@ -835,6 +865,43 @@ async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::S
     let store = EtcdStore::connect(&endpoints).await?;
     tracing::info!(endpoints = %spec, "state store connected");
     Ok(Arc::new(store))
+}
+
+/// What this node keeps its guests from.
+fn host_guard(args: &Args, kind: DatapathKind) -> Result<hostguard::HostGuard, String> {
+    let api = args.api.as_deref().map(hostguard::endpoint_of);
+    let store = args.store.split(',').map(str::trim);
+    let store = store.filter(|at| !at.is_empty() && *at != "memory");
+    let guard = hostguard::HostGuard {
+        taps: args.tap_prefix.clone(),
+        bridges: args.local_network.then(|| args.bridge_prefix.clone()),
+        routes_taps: kind == DatapathKind::Fabric,
+        metadata: args.metadata_listen,
+        denied: networks("--guest-deny-network", &args.guest_deny_network)?,
+        cell: store
+            .map(hostguard::endpoint_of)
+            .chain(api.clone())
+            .collect(),
+        open_api: api.filter(|_| args.guest_api),
+    };
+    guard.check()?;
+    Ok(guard)
+}
+
+/// The networks a setting names. One that cannot be read stops the start: a
+/// network somebody meant to close must not be open because of a typo.
+fn networks(
+    setting: &str,
+    named: &[String],
+) -> Result<Vec<velstra_cloud_model::network::Cidr>, String> {
+    let named = named.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
+    named
+        .map(|network| {
+            velstra_cloud_model::network::Cidr::parse(network).map_err(|e| {
+                format!("{setting} {network}: {e}; write it as 10.0.0.0/24, or fd00::/64")
+            })
+        })
+        .collect()
 }
 
 /// A yes or a no, spelled the way a shell-sourced seed spells them.
