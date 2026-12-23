@@ -16,6 +16,7 @@
 //! | rule | when |
 //! |---|---|
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
+//! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
 //! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point at which its guests are certainly stopped ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
@@ -103,8 +104,9 @@ use serde::Serialize;
 use tracing::{info, warn};
 use velstra_cloud_model::{
     allowance::dimensions,
+    filtering::GUESTS_FILTERED,
     ha::{NodeView, is_fenced},
-    meta::{Timestamp, condition},
+    meta::{ConditionStatus, Timestamp, condition},
     resources::{NodeSpec, NodeStatus, PoolSpec, PoolStatus, ProjectSpec, ProjectStatus, Resource},
 };
 
@@ -220,6 +222,8 @@ pub const RULES: &[(&str, Severity)] = &[
     // *lost* — but it is the shape that looks like a working cell and is not,
     // and an operator who does not know will spend the day on the guest.
     ("node-wires-nowhere", Severity::Warning),
+    // Guests wait there, or get no new neighbours. What runs keeps its rules.
+    ("node-cannot-filter", Severity::Warning),
     // Data is being carried on fewer disks than it should be, or the cluster
     // says it is in trouble. One more failure is the whole point.
     ("ceph-error", Severity::Critical),
@@ -463,6 +467,16 @@ pub fn evaluate(
                 node.meta.name
             ),
         });
+    }
+
+    for node in nodes {
+        let said = condition(&node.status.conditions, GUESTS_FILTERED)
+            .filter(|c| c.status == ConditionStatus::False);
+        out.extend(said.map(|said| Alert {
+            rule: "node-cannot-filter",
+            subject: node.meta.name.to_string(),
+            message: format!("{}: {} ({})", node.meta.name, said.message, said.reason),
+        }));
     }
 
     for pool in pools {
@@ -967,7 +981,7 @@ mod tests {
     };
 
     use velstra_cloud_model::{
-        meta::{Meta, Placement, ResourceName},
+        meta::{Condition, Meta, Placement, ResourceName},
         reconcile::DivergenceReason,
         resources::Quota,
     };
@@ -1910,6 +1924,26 @@ mod tests {
             "the alert does not name the setting that fixes it: {}",
             alerts[0].message
         );
+    }
+
+    #[test]
+    fn a_node_that_cannot_filter_is_named_with_what_it_says() {
+        let saying = |name: &str, status: ConditionStatus| {
+            let mut node = node(name, 30, NOW.0 - 1_000);
+            let said = Condition::new(GUESTS_FILTERED, status, "NotWritten", "nft is missing", 1);
+            node.status.conditions.push(said);
+            node
+        };
+        let nodes = [
+            saying("broken", ConditionStatus::False),
+            saying("fine", ConditionStatus::True),
+            node("older-agent", 30, NOW.0 - 1_000),
+        ];
+        let alerts = evaluate(&nodes, &[], &[], &[], &[], &[], &[], &Rules::default(), NOW);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, "node-cannot-filter");
+        assert_eq!(alerts[0].subject, "nodes/broken");
+        assert!(alerts[0].message.contains("nft is missing (NotWritten)"));
     }
 
     /// A machine somebody declared out of service does not page anybody for

@@ -446,6 +446,11 @@ pub enum Rejected {
         /// How long since it last said anything, in milliseconds.
         quiet_ms: u64,
     },
+    /// The node says that it cannot judge its guests' traffic, and would not start
+    /// this one.
+    CannotFilter {
+        why: crate::filtering::CannotFilter,
+    },
     InsufficientVcpus {
         free: u32,
         want: u32,
@@ -552,6 +557,8 @@ pub struct Footprint {
     /// on one — both, while the two differ, because a guest on its way
     /// somewhere still holds the segment it is leaving.
     pub held: Vec<(String, Range)>,
+    /// Whether one of this guest's ports is in a security group.
+    pub has_rules: bool,
 }
 
 impl Footprint {
@@ -586,6 +593,10 @@ impl Footprint {
                 })
                 .collect()
         };
+        let own = instance.spec.ports.iter().filter_map(|p| ports.get(p));
+        let has_rules = own
+            .into_iter()
+            .any(|port| !port.spec.security_groups.is_empty());
         let mut held = Vec::new();
         for other in instances {
             // A guest being deleted is on its way off the node, and its
@@ -612,6 +623,7 @@ impl Footprint {
         Self {
             wants: ranges(instance),
             held,
+            has_rules,
         }
     }
 
@@ -733,6 +745,15 @@ pub fn place(
             rejected.push(Explanation {
                 node: id,
                 why: Rejected::StartsNoGuests,
+            });
+            continue;
+        }
+        // Like a node that is not ready, and for the same reason: a guest sent there
+        // does not start, and an empty node is the one that is preferred.
+        if let Some(why) = crate::filtering::cannot_take(node, footprint.has_rules) {
+            rejected.push(Explanation {
+                node: id,
+                why: Rejected::CannotFilter { why },
             });
             continue;
         }
@@ -1013,6 +1034,7 @@ pub fn headroom(
             || node.status.starts_no_guests()
             || node.spec.evacuate
             || out_of_service
+            || crate::filtering::cannot_take(node, false).is_some()
         {
             out.unusable_nodes += 1;
             continue;
@@ -1169,6 +1191,7 @@ fn describe(why: &Rejected) -> String {
         Rejected::NotReady => "not ready".to_string(),
         Rejected::StartsNoGuests => "its hypervisor starts no guests".to_string(),
         Rejected::Silent { quiet_ms } => format!("silent for {}s", quiet_ms / 1000),
+        Rejected::CannotFilter { why } => why.to_string(),
         Rejected::InsufficientVcpus { free, want } => format!("{free} vcpus free, {want} wanted"),
         Rejected::InsufficientMemory { free_mib, want_mib } => {
             format!("{free_mib} MiB free, {want_mib} MiB wanted")
@@ -2115,6 +2138,84 @@ mod tests {
         assert!(!said.contains("too old"), "a tenant reads this: {said}");
         let room = headroom(&[says(ConditionStatus::False)], &[], now());
         assert_eq!((room.usable_nodes, room.unusable_nodes), (0, 1));
+    }
+
+    /// `node`, saying `GuestsFiltered=False` for this reason.
+    fn that_cannot_filter(mut node: Node, reason: &str) -> Node {
+        node.status.conditions.push(Condition::new(
+            crate::filtering::GUESTS_FILTERED,
+            ConditionStatus::False,
+            reason,
+            "projects/p2/ports/x: nft refused it",
+            1,
+        ));
+        node
+    }
+
+    /// An empty node that starts no guest would otherwise be the first choice.
+    #[test]
+    fn a_node_that_cannot_filter_is_given_no_guest_it_would_not_start() {
+        use crate::filtering::*;
+        let i = inst("projects/p1/instances/i1");
+        let placed = |reason: &str, has_rules: bool| {
+            let nodes = [
+                that_cannot_filter(node("a", 64, 65536), reason),
+                node("b", 8, 16384),
+            ];
+            let footprint = Footprint {
+                has_rules,
+                ..Default::default()
+            };
+            place(
+                &i,
+                &nodes,
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &footprint,
+            )
+            .unwrap()
+        };
+        for (reason, without_rules, with_rules) in [
+            (NOT_GUARDED, "b", "b"),
+            (NOT_WRITTEN, "b", "b"),
+            (MODULE_MISSING, "a", "b"),
+            (PORTS_SHUT, "a", "a"),
+        ] {
+            assert_eq!(placed(reason, false), without_rules, "{reason}");
+            assert_eq!(placed(reason, true), with_rules, "{reason}");
+        }
+    }
+
+    /// And the guest says why, without what the node wrote about somebody's port.
+    #[test]
+    fn a_guest_that_finds_no_node_that_filters_says_so() {
+        let why = place(
+            &inst("projects/p1/instances/i1"),
+            &[that_cannot_filter(node("a", 8, 16384), "NotWritten")],
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            now(),
+            &Footprint::default(),
+        )
+        .unwrap_err();
+        let said = describe(&why[0].why);
+        assert!(said.contains("GuestsFiltered=False, NotWritten"), "{said}");
+        assert!(!said.contains("projects/p2"), "{said}");
+    }
+
+    #[test]
+    fn a_node_that_cannot_filter_is_headroom_only_while_it_starts_guests() {
+        let usable = |reason: &str| {
+            let broken = that_cannot_filter(node("a", 8, 16384), reason);
+            headroom(&[broken], &[], now()).usable_nodes
+        };
+        assert_eq!(usable("NotGuarded") + usable("NotWritten"), 0);
+        assert_eq!(usable("ModuleMissing") + usable("PortsShut"), 2);
     }
 
     /// The same machine is not counted as room a tenant can be promised.

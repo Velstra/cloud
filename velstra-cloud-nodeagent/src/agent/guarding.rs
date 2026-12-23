@@ -8,15 +8,16 @@ use std::{
 };
 
 use velstra_cloud_model::{
+    filtering::{GUESTS_FILTERED, MODULE_MISSING, NOT_GUARDED, NOT_WRITTEN, PORTS_SHUT},
     meta::{Condition, ConditionStatus, set_condition},
     resources::Node,
 };
 
 use super::Agent;
-use crate::hostguard::{Around, HostGuard};
-
-/// The condition on the node that says whether it can judge its guests' traffic.
-const FILTERED: &str = "GuestsFiltered";
+use crate::{
+    hostguard::{Around, HostGuard},
+    localnet::Trouble,
+};
 
 /// How long the list of the cell's machines is good for. It is asked for by every
 /// node, and a cell gets a new machine rarely.
@@ -143,16 +144,22 @@ impl Agent {
             .and_then(|g| g.seen().written.clone());
         if let Some(Err(why)) = guarded {
             return Some((
-                "NotGuarded",
+                NOT_GUARDED,
                 format!(
                     "no guest starts here before the rules between guests and this node are in force: {why}"
                 ),
             ));
         }
         let localnet = self.localnet.as_ref()?;
-        if let Some(why) = localnet.trouble() {
+        if let Some(Trouble { why, only_ports }) = localnet.trouble() {
+            if only_ports {
+                return Some((
+                    PORTS_SHUT,
+                    format!("every other guest has its rules, but these ports are {why}"),
+                ));
+            }
             return Some((
-                "NotWritten",
+                NOT_WRITTEN,
                 format!(
                     "guests whose rules are not in force do not start here, and what is \
                      running stays as it is: {why}"
@@ -162,7 +169,7 @@ impl Agent {
         let asked = self.said_no_tracking.load(Ordering::Relaxed);
         (asked && !localnet.filters_same_segment()).then(|| {
             (
-                "ModuleMissing",
+                MODULE_MISSING,
                 "the kernel module nf_conntrack_bridge is not there, so an answer between two \
                  guests on one segment cannot be told from a question. Guests with \
                  security-group rules do not start here, and those that run exchange nothing \
@@ -175,7 +182,11 @@ impl Agent {
     /// Put that on the node — once there was something, and from then on both ways.
     pub(super) fn say_what_is_not_filtered(&self, node: &mut Node) {
         let generation = node.meta.generation;
-        let said_before = node.status.conditions.iter().any(|c| c.kind == FILTERED);
+        let said_before = node
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.kind == GUESTS_FILTERED);
         let (status, reason, message) = match self.what_is_not_filtered() {
             Some((reason, why)) => (ConditionStatus::False, reason, why),
             None if said_before => {
@@ -184,7 +195,7 @@ impl Agent {
             }
             None => return,
         };
-        let condition = Condition::new(FILTERED, status, reason, &message, generation);
+        let condition = Condition::new(GUESTS_FILTERED, status, reason, &message, generation);
         set_condition(&mut node.status.conditions, condition);
     }
 

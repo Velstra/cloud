@@ -194,7 +194,7 @@ pub struct LocalNet {
     /// answer on the bridge cannot be told from a question. The port says so.
     same_segment: std::sync::atomic::AtomicBool,
     /// Why the last attempt to make this node the first hop failed, if it did.
-    trouble: std::sync::Mutex<Option<String>>,
+    trouble: std::sync::Mutex<Option<Trouble>>,
     modprobe: String,
     /// Where the kernel says which modules it has.
     modules: std::path::PathBuf,
@@ -260,6 +260,15 @@ impl Recorded {
             })
             .collect()
     }
+}
+
+/// Why this node is not the first hop its guests need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trouble {
+    pub why: String,
+    /// Everything is in force, except that some ports are shut because `nft` refused
+    /// their rules.
+    pub only_ports: bool,
 }
 
 /// One running router advertiser, and how to stop it.
@@ -897,14 +906,20 @@ impl LocalNet {
     ) -> Result<()> {
         self.note(segments, guarded);
         let filtered = self.filter(segments, guarded).await;
-        let done = self.wire(segments, unsure).await.and(filtered);
-        let trouble = done.as_ref().err().map(ToString::to_string);
+        let wired = self.wire(segments, unsure).await;
+        // Written all the same, so what is missing are only the ports it names.
+        let only_ports = wired.is_ok() && self.written().is_some();
+        let done = wired.and(filtered);
+        let trouble = done.as_ref().err().map(|e| Trouble {
+            why: e.to_string(),
+            only_ports,
+        });
         *self.trouble.lock().expect("never poisoned") = trouble;
         done
     }
 
     /// Why the last [`LocalNet::apply`] did not work, if it did not.
-    pub fn trouble(&self) -> Option<String> {
+    pub fn trouble(&self) -> Option<Trouble> {
         self.trouble.lock().expect("never poisoned").clone()
     }
 
