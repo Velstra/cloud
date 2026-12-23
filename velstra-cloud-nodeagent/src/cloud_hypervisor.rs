@@ -75,6 +75,7 @@ pub use crate::hostfs::Layout;
 use crate::{
     disk_image,
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL},
+    guest_units,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, slug, unslug},
     options::{Options, checked_path},
@@ -150,6 +151,11 @@ impl CloudHypervisorVmm {
     /// otherwise would mean asking a socket nobody is holding.
     fn incoming_unit(&self, instance: &str) -> String {
         format!("velstra-in-{}", hostfs::unit_slug(instance))
+    }
+
+    /// Every unit this guest may run in.
+    fn units(&self, instance: &str) -> [String; 2] {
+        [self.unit(instance), self.incoming_unit(instance)]
     }
 
     async fn incoming_socket(&self, instance: &str) -> PathBuf {
@@ -670,10 +676,9 @@ impl Vmm for CloudHypervisorVmm {
         // `vm.shutdown` here is the hard one: Cloud Hypervisor's `vm.power-button`
         // is the ACPI press that `stop` already made and this guest ignored.
         let _ = self.api(instance, "PUT", "/api/v1/vm.shutdown", "").await;
-        hostfs::stop_unit(self.layout.scope, &self.unit(instance)).await;
-        // A guest that arrived by migration runs in this one for the rest of
-        // its life here.
-        hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
+        // Both: a guest that arrived by migration runs in the second one for the
+        // rest of its life here.
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
         // And the sockets go, for the same reason they do in the QEMU backend:
         // `observe` reads a socket file's presence as "a VMM was asked for
         // here", and a socket outlives the process that listened on it. A kill
@@ -696,8 +701,7 @@ impl Vmm for CloudHypervisorVmm {
         hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
         // Both, because a guest that arrived by migration runs under the
         // incoming unit and stopping only the ordinary one would leave it up.
-        hostfs::stop_unit(self.layout.scope, &self.unit(instance)).await;
-        hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
         self.layout.forget_sockets(instance);
         let dir = self.dir(instance);
         if dir.exists() {

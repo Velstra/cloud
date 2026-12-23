@@ -46,6 +46,7 @@ use crate::{
     cephadm::CephAdmin,
     disk_image,
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
+    guest_units,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, Layout, unslug},
     options::{Options, checked_path, checked_transfer_url},
@@ -118,6 +119,11 @@ impl QemuVmm {
     /// life on this node: a transient unit cannot be renamed.
     fn incoming_unit(&self, instance: &str) -> String {
         format!("velstra-in-{}", hostfs::unit_slug(instance))
+    }
+
+    /// Every unit this guest may run in.
+    fn units(&self, instance: &str) -> [String; 2] {
+        [self.unit(instance), self.incoming_unit(instance)]
     }
 
     async fn incoming_monitor(&self, instance: &str) -> PathBuf {
@@ -823,15 +829,7 @@ impl Vmm for QemuVmm {
         // guest to. The unit goes with it; the disk and the directory stay,
         // because this is a stop and not a delete.
         let _ = self.qmp(instance, "quit", json!({})).await;
-        hostfs::stop_unit(self.layout.scope, &self.unit(instance)).await;
-        hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
-        if hostfs::unit_is_active(self.layout.scope, &self.unit(instance)).await
-            || hostfs::unit_is_active(self.layout.scope, &self.incoming_unit(instance)).await
-        {
-            return Err(HostError::failed(
-                "the guest process is still active after stopping it",
-            ));
-        }
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
         // And the sockets go, because a socket file outlives the process
         // listening on it and `observe` reads its presence as "a VMM was asked
         // for here".
@@ -852,7 +850,9 @@ impl Vmm for QemuVmm {
         if self.live(instance).await.1.exists() {
             let _ = self.qmp(instance, "quit", json!({})).await;
         }
-        hostfs::stop_unit(self.layout.scope, &self.unit(instance)).await;
+        // Both, because a guest that arrived by migration runs in the incoming
+        // one. And before the disk goes: nothing may have it open by then.
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
         self.layout.forget_sockets(instance);
         let dir = self.layout.dir(instance);
         if dir.exists() {
@@ -2579,7 +2579,18 @@ mod tests {
         std::fs::write(dir.join("root.raw"), b"disk").expect("a root disk");
         std::fs::write(dir.join("console.log"), b"last words").expect("a console log");
 
-        vmm.kill(instance).await.expect("killing an orphan");
+        let killed = vmm.kill(instance).await;
+        if hostfs::known_units(vmm.layout.scope, &UNIT_PREFIXES)
+            .await
+            .is_none()
+        {
+            // Nobody here can say that the VMM has ended, so nothing is taken
+            // for the leftovers of one that has.
+            assert!(killed.is_err() && sockets.iter().all(|socket| socket.exists()));
+            let _ = std::fs::remove_dir_all(&run);
+            return;
+        }
+        killed.expect("killing an orphan");
 
         assert!(
             sockets.iter().all(|socket| !socket.exists()),
