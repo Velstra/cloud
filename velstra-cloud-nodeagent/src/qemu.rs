@@ -293,6 +293,20 @@ impl QemuVmm {
         answer.get("status")?.as_str().map(str::to_string)
     }
 
+    /// End the guest wherever it runs. What was noted of a VMM ends with it: the
+    /// next one listens in the same place.
+    async fn end(&self, instance: &str) -> Result<()> {
+        let sockets = [
+            self.monitor(instance).await,
+            self.incoming_monitor(instance).await,
+        ];
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        for socket in &sockets {
+            self.silences.heard(socket);
+        }
+        Ok(())
+    }
+
     /// Before a guest is started: whether it still has to be. Reconciliation may
     /// ask for a start from a status observation that raced with QEMU or with
     /// another pass, so one that is here is left alone, with its sockets: once
@@ -324,10 +338,13 @@ impl QemuVmm {
             }
             idle.push(unit);
         }
-        for monitor in silent {
-            self.silences.missed(&monitor, self.layout.patience)?;
+        for monitor in &silent {
+            self.silences.missed(monitor, self.layout.patience)?;
         }
         guest_units::end(self.layout.scope, &idle).await?;
+        for monitor in &silent {
+            self.silences.heard(monitor);
+        }
         Ok(true)
     }
 
@@ -825,7 +842,7 @@ impl Vmm for QemuVmm {
         // guest to. The unit goes with it; the disk and the directory stay,
         // because this is a stop and not a delete.
         let _ = self.qmp(instance, "quit", json!({})).await;
-        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        self.end(instance).await?;
         // And the sockets go, because a socket file outlives the process
         // listening on it and `observe` reads its presence as "a VMM was asked
         // for here".
@@ -848,7 +865,7 @@ impl Vmm for QemuVmm {
         }
         // Both, because a guest that arrived by migration runs in the incoming
         // one. And before the disk goes: nothing may have it open by then.
-        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        self.end(instance).await?;
         self.layout.forget_sockets(instance);
         let dir = self.layout.dir(instance);
         if dir.exists() {

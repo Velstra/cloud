@@ -63,7 +63,7 @@ struct Silence {
 }
 
 impl Silences {
-    /// It showed its guest, or it is gone.
+    /// It showed its guest, or it has ended: the next one there waits anew.
     pub fn heard(&self, socket: &Path) {
         self.0.lock().unwrap().remove(socket);
     }

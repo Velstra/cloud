@@ -236,19 +236,39 @@ async fn a_guest_that_stays_silent_is_started_again() {
         return;
     };
     for hypervisor in HYPERVISORS {
-        let node = Node::with(hypervisor, "quiet-3", &guest).await;
-        node.has_it_arrive().await;
-        node.systemctl(&["kill", "--signal=STOP"], "velstra-in-");
-        let started = Instant::now();
-        while node.vmm.start(&node.request).await.is_err() {
-            assert!(!node.is_up("velstra-vm-").await, "two VMMs have one disk");
-            assert!(started.elapsed() < PATIENCE * 3, "{hypervisor}: never");
+        for arrived in [false, true] {
+            let node = Node::with(hypervisor, "quiet-3", &guest).await;
+            let mut prefix = "velstra-vm-";
+            if arrived {
+                node.has_it_arrive().await;
+                prefix = "velstra-in-";
+            }
+            let silent = node.pid(prefix).await;
+            node.systemctl(&["kill", "--signal=STOP"], prefix);
+            let started = Instant::now();
+            while node.vmm.start(&node.request).await.is_err() {
+                assert_eq!(node.pid(prefix).await, silent, "ended, and none begun");
+                assert!(!arrived || !node.is_up("velstra-vm-").await, "two VMMs");
+                assert!(started.elapsed() < PATIENCE * 3, "{hypervisor}: never");
+            }
+            assert!(started.elapsed() >= PATIENCE, "{hypervisor}: too soon");
+            assert!(!node.is_up("velstra-in-").await, "two VMMs have one disk");
+
+            // Its replacement is slow as well, and is given as much time of its own.
+            node.systemctl(&["kill", "--signal=STOP"], "velstra-vm-");
+            let slow = node.pid("velstra-vm-").await;
+            assert_ne!(slow, silent);
+            let again = node.vmm.start(&node.request).await;
+            assert_eq!(
+                node.pid("velstra-vm-").await,
+                slow,
+                "{hypervisor}: too soon"
+            );
+            again.unwrap_err();
+            node.systemctl(&["kill", "--signal=CONT"], "velstra-vm-");
+            node.until(InstanceState::Running).await;
+            node.vmm.delete(node.instance()).await.unwrap();
+            eprintln!("ok: {hypervisor}, arrived: {arrived}");
         }
-        assert!(started.elapsed() >= PATIENCE, "{hypervisor}: too soon");
-        assert!(!node.is_up("velstra-in-").await, "two VMMs have one disk");
-        node.until(InstanceState::Running).await;
-        assert!(node.is_up("velstra-vm-").await);
-        node.vmm.delete(node.instance()).await.unwrap();
-        eprintln!("ok: {hypervisor}");
     }
 }

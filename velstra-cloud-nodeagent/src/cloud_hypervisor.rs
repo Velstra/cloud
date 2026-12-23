@@ -236,6 +236,20 @@ impl CloudHypervisorVmm {
         Answer::Guest(body)
     }
 
+    /// End the guest wherever it runs. What was noted of a VMM ends with it: the
+    /// next one listens in the same place.
+    async fn end(&self, instance: &str) -> Result<()> {
+        let sockets = [
+            self.socket(instance).await,
+            self.incoming_socket(instance).await,
+        ];
+        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        for socket in &sockets {
+            self.silences.heard(socket);
+        }
+        Ok(())
+    }
+
     /// Before a guest is started: whether it still has to be. One that is here
     /// is left alone, with its sockets. A VMM without one is ended first, the one
     /// it arrived in like the ordinary one, because a disk has one VMM at a time.
@@ -261,10 +275,13 @@ impl CloudHypervisorVmm {
             }
             idle.push(unit);
         }
-        for socket in silent {
-            self.silences.missed(&socket, self.layout.patience)?;
+        for socket in &silent {
+            self.silences.missed(socket, self.layout.patience)?;
         }
         guest_units::end(self.layout.scope, &idle).await?;
+        for socket in &silent {
+            self.silences.heard(socket);
+        }
         Ok(true)
     }
 
@@ -721,7 +738,7 @@ impl Vmm for CloudHypervisorVmm {
         let _ = self.api(instance, "PUT", "/api/v1/vm.shutdown", "").await;
         // Both: a guest that arrived by migration runs in the second one for the
         // rest of its life here.
-        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        self.end(instance).await?;
         // And the sockets go, for the same reason they do in the QEMU backend:
         // `observe` reads a socket file's presence as "a VMM was asked for
         // here", and a socket outlives the process that listened on it. A kill
@@ -744,7 +761,7 @@ impl Vmm for CloudHypervisorVmm {
         hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
         // Both, because a guest that arrived by migration runs under the
         // incoming unit and stopping only the ordinary one would leave it up.
-        guest_units::end(self.layout.scope, &self.units(instance)).await?;
+        self.end(instance).await?;
         self.layout.forget_sockets(instance);
         let dir = self.dir(instance);
         if dir.exists() {
@@ -895,6 +912,7 @@ impl Vmm for CloudHypervisorVmm {
         // The VMM before what waits for it, so that nothing lands in between.
         if !has_guest {
             guest_units::end(self.layout.scope, &[self.incoming_unit(instance)]).await?;
+            self.silences.heard(&socket);
             let _ = std::fs::remove_file(self.layout.socket(instance, INCOMING_API));
         }
         hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
