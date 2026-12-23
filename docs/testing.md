@@ -97,6 +97,50 @@ directory and LVM. QEMU and Ceph are not in it. `guests_use_every_pool` covers
 both when it is run as root on a machine that has them; a cluster is given as
 `VELSTRA_TEST_CEPH=<volume pool>,<image pool>`.
 
+### Before a release: every hypervisor on every kind of storage
+
+No check covers QEMU on LVM or Ceph, so this is run by hand. It takes a machine,
+or a privileged container with its own systemd, that has `/dev/kvm`, QEMU,
+Cloud Hypervisor on the `PATH`, LVM with `dm_snapshot`, and a Ceph client. All of
+it as root, on storage that holds nothing else:
+
+```sh
+# A volume group in a file.
+truncate -s 6G /var/tmp/pv.img
+vgcreate velstratest "$(losetup -f --show /var/tmp/pv.img)"
+# Two pools in a test cluster, reached as client.admin.
+for pool in vtvol vtimg; do
+  ceph osd pool create $pool 8 && ceph osd pool application enable $pool rbd
+done
+# A guest that says what is on its disks: a kernel, and busybox with one script.
+mkdir -p guest/root/{bin,proc,sys,dev}
+cp /boot/vmlinuz-"$(uname -r)" guest/vmlinuz   # with virtio_blk and virtio_pci built in
+cp "$(command -v busybox)" guest/root/bin/     # statically linked
+cat > guest/root/init <<'INIT'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+while :; do
+  for d in vda vdb; do
+    [ -b /dev/$d ] && echo "DISK $d $(head -c 519 /dev/$d | tail -c 7)"
+  done
+  sleep 1
+done
+INIT
+chmod +x guest/root/init
+(cd guest/root && find . | cpio -o -H newc | gzip -1) > guest/initrd.gz
+
+export VELSTRA_TEST_GUEST=$PWD/guest VELSTRA_TEST_VG=velstratest VELSTRA_TEST_CEPH=vtvol,vtimg
+cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
+  --test pools_finish_what_they_start --test a_disk_is_only_itself -- --nocapture
+```
+
+The first of the three prints one `ok:` line for each case, and 14 of them are a
+pass: QEMU and Cloud Hypervisor, raw and qcow2, on local storage, a directory
+and LVM, and QEMU on Ceph. A line that begins with `skipped` is not one. Once for
+each QEMU a release supports; `PATH` decides which. Remove the volume group, the
+loop device and the two pools afterwards.
+
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual
 VM checks from [flake.nix](../flake.nix) to execute them. The complete CI lane
