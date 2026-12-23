@@ -193,7 +193,6 @@ pub struct Machine {
 
 impl Machine {
     pub fn new(name: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("failed-reads-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("settings/ipv4")).unwrap();
         let log = dir.join("log");
@@ -212,8 +211,7 @@ impl Machine {
             ),
         ] {
             let path = dir.join(tool);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            velstra_cloud_nodeagent::fake::write_script(&path, body);
         }
         Self { dir }
     }

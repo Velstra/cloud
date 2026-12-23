@@ -782,11 +782,9 @@ mod tests {
 
     #[tokio::test]
     async fn default_client_uses_the_cluster_image() {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("cephadm-client");
-        std::fs::write(&path, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fake::write_script(&path, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
         let admin = CephAdmin {
             cephadm: path.to_string_lossy().into_owned(),
             ..CephAdmin::default()
@@ -801,11 +799,12 @@ mod tests {
 
     #[tokio::test]
     async fn distro_build_without_version_metadata_is_installed() {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("cephadm-probe");
-        std::fs::write(&path, "#!/bin/sh\ncase \"$1\" in version) echo 'cephadm version UNKNOWN'; exit 1;; --help) exit 0;; *) exit 2;; esac\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fake::write_script(
+            &path,
+            "#!/bin/sh\ncase \"$1\" in version) echo 'cephadm version UNKNOWN'; exit 1;; --help) exit 0;; *) exit 2;; esac\n",
+        );
         let admin = CephAdmin {
             cephadm: path.to_string_lossy().into_owned(),
             ..CephAdmin::default()
@@ -823,7 +822,7 @@ mod tests {
             panic!("installed probe failed; version={version:?}, help={help:?}");
         }
         assert!(report.version.is_empty(), "do not invent a version");
-        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        crate::fake::write_script(&path, "#!/bin/sh\nexit 1\n");
         assert!(
             !admin.installed().await.installed,
             "a broken executable is unavailable"
@@ -837,11 +836,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_stuck_ceph_command_cannot_stop_the_agent_pass() {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("ceph-stuck");
-        std::fs::write(&path, "#!/bin/sh\nsleep 10\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fake::write_script(&path, "#!/bin/sh\nsleep 10\n");
         let admin = CephAdmin {
             ceph: path.to_string_lossy().into_owned(),
             ..CephAdmin::default()

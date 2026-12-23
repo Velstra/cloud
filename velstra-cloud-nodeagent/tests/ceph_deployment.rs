@@ -86,7 +86,7 @@ impl Recorder {
         // options such as `--connect-timeout` in front of it, and those are
         // not the command.
         let script = dir.join("record");
-        std::fs::write(
+        velstra_cloud_nodeagent::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -96,13 +96,7 @@ impl Recorder {
                  exit 0\n",
                 dir = dir.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         Self { dir }
     }
 

@@ -547,19 +547,16 @@ mod tests {
 
     #[tokio::test]
     async fn osd_only_observation_does_not_spawn_unconfigured_cluster_clients() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
         let command = dir.path().join("cephadm");
-        std::fs::write(
+        crate::fake::write_script(
             &command,
             format!(
                 "#!/bin/sh\nprintf 'call\\n' >> '{}'\nprintf '[]\\n'\n",
                 calls.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut admin = CephAdmin::default();
         admin.cephadm = command.to_string_lossy().into_owned();
         admin.ceph_conf = dir.path().join("ceph.conf").to_string_lossy().into_owned();

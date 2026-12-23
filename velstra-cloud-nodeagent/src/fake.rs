@@ -1146,6 +1146,25 @@ impl crate::bgp::BgpSpeaker for FakeBgp {
     }
 }
 
+/// Put a script a test is about to run where it is looked for.
+///
+/// Written by another process. A file this one has open for writing is
+/// inherited by whatever another test starts in that moment, and until that is
+/// through its own `exec`, running the file fails with "Text file busy".
+pub fn write_script(path: &std::path::Path, script: impl AsRef<[u8]>) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("a shell");
+    let mut into = writer.stdin.take().expect("it was asked for");
+    into.write_all(script.as_ref()).expect("the shell reads it");
+    drop(into);
+    assert!(writer.wait().expect("the shell ends").success());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

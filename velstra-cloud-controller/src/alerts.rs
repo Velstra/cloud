@@ -975,7 +975,6 @@ mod tests {
     use super::*;
 
     fn mail_fixture(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let directory = std::env::temp_dir().join(format!(
             "velstra-mail-{name}-{}-{}",
             std::process::id(),
@@ -986,12 +985,21 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         let program = directory.join("sendmail");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\nprintf '%s' \"$$\" > \"${{0}}.pid\"\n{body}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // By another process: a file this one has open for writing is inherited
+        // by whatever another test starts, and cannot be run until that is gone.
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(&program)
+            .arg(format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"${{0}}.pid\"\n{body}\n"
+            ))
+            .status()
+            .unwrap();
+        assert!(written.success());
         (directory, program)
     }
 

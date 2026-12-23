@@ -616,21 +616,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_foreign_tap_is_neither_adopted_nor_deleted() {
-        use std::os::unix::fs::PermissionsExt;
-
         let scratch = tempfile::tempdir().unwrap();
         let script = scratch.path().join("ip");
         let port = "projects/p2/ports/web";
         let mut dp = TapDatapath::new("vt", None);
         let tap = dp.tap_for(port);
-        std::fs::write(
+        crate::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = '-o' ]; then\n  printf '%s\\n' '3: {tap}: <BROADCAST,UP> mtu 1500\\    alias projects/p1/ports/web'\n  exit 0\nfi\nexit 99\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         dp.ip = script.to_string_lossy().into_owned();
 
         let error = dp
@@ -644,19 +640,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unlabelled_existing_tap_is_not_adopted() {
-        use std::os::unix::fs::PermissionsExt;
-
         let scratch = tempfile::tempdir().unwrap();
         let script = scratch.path().join("ip");
         let port = "projects/p2/ports/web";
         let mut dp = TapDatapath::new("vt", None);
         let tap = dp.tap_for(port);
-        std::fs::write(
+        crate::fake::write_script(
             &script,
             format!("#!/bin/sh\nprintf '%s\\n' '3: {tap}: <BROADCAST,UP> mtu 1500'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         dp.ip = script.to_string_lossy().into_owned();
 
         let error = dp
@@ -668,20 +660,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_tap_is_removed_if_it_cannot_be_labelled() {
-        use std::os::unix::fs::PermissionsExt;
-
         let scratch = tempfile::tempdir().unwrap();
         let script = scratch.path().join("ip");
         let removed = scratch.path().join("removed");
-        std::fs::write(
+        crate::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = '-o' ]; then exit 1; fi\nif [ \"$1\" = 'tuntap' ] && [ \"$2\" = 'del' ]; then touch '{}'; exit 0; fi\nif [ \"$1\" = 'link' ]; then exit 1; fi\nexit 0\n",
                 removed.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let mut dp = TapDatapath::new("vt", None);
         dp.ip = script.to_string_lossy().into_owned();
         assert!(
@@ -699,32 +687,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_label_on_the_wrong_tap_does_not_report_a_ready_port() {
-        use std::os::unix::fs::PermissionsExt;
-
         let scratch = tempfile::tempdir().unwrap();
         let script = scratch.path().join("ip");
         let port = "projects/p1/ports/web";
         let dp = TapDatapath::new("vt", None);
         let expected = dp.tap_for(port);
         let wrong = format!("{}x", &expected[..expected.len() - 1]);
-        std::fs::write(
+        crate::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' '3: {wrong}: <BROADCAST,UP> mtu 1500\\    alias {port}'\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let mut dp = dp;
         dp.ip = script.to_string_lossy().into_owned();
         assert!(dp.observe().await.unwrap().is_empty());
-        std::fs::write(
+        crate::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' '3: {expected}: <BROADCAST,UP> mtu 1500\\    alias {port}'\n"
             ),
-        )
-        .unwrap();
+        );
         assert_eq!(dp.observe().await.unwrap().get(port).unwrap().tap, expected);
     }
 
