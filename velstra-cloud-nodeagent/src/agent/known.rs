@@ -17,8 +17,10 @@ use std::{
 };
 
 use velstra_cloud_model::{
+    assignment::concerns,
     meta::{Condition, ConditionStatus},
     resources::Resource,
+    unread::Unread,
 };
 
 use crate::{host::Result, listed::Listed};
@@ -41,11 +43,18 @@ pub(super) const CELL_READ: &str = "CellRead";
 
 pub(super) trait Named {
     fn name(&self) -> String;
+
+    /// Whether `node` has any business with it.
+    fn concerns(&self, node: &str) -> bool;
 }
 
-impl<S, T> Named for Resource<S, T> {
+impl<S: serde::Serialize, T: serde::Serialize> Named for Resource<S, T> {
     fn name(&self) -> String {
         self.meta.name.to_string()
+    }
+
+    fn concerns(&self, node: &str) -> bool {
+        serde_json::to_value(self).is_ok_and(|object| concerns(&object, node))
     }
 }
 
@@ -68,8 +77,15 @@ pub(crate) struct Reading<T> {
     pub objects: BTreeMap<String, T>,
     pub answer: Answer,
     /// Objects that exist, could not be read, and never were. Something that
-    /// refers to one of these cannot be worked out.
-    pub unseen: BTreeSet<String>,
+    /// depends on one of these cannot be worked out.
+    pub unseen: BTreeMap<String, Unread>,
+    /// The ones in `objects` that cannot be read any more and are what they
+    /// were when they last could be.
+    ///
+    /// Good enough to leave alone what is there: a wire, a rule. **Not good
+    /// enough to act on**: the object may have changed since, and a guest that
+    /// was given to another node would be started here from it.
+    pub stale: BTreeSet<String>,
 }
 
 impl<T> Reading<T> {
@@ -81,6 +97,14 @@ impl<T> Reading<T> {
     /// Whether what is missing from it is known not to exist.
     pub fn is_whole(&self) -> bool {
         self.answer == Answer::Now && self.unseen.is_empty()
+    }
+
+    /// What was read just now, without the copies of what no longer can be.
+    pub fn fresh(&self) -> impl Iterator<Item = &T> {
+        self.objects
+            .iter()
+            .filter(|(name, _)| !self.stale.contains(*name))
+            .map(|(_, object)| object)
     }
 
     pub fn get(&self, name: &str) -> Option<&T> {
@@ -98,6 +122,8 @@ pub(super) struct Kept<T> {
     last: Mutex<Option<BTreeMap<String, T>>>,
     /// When each object that dropped out of the list was first missed.
     missed: Mutex<BTreeMap<String, Instant>>,
+    /// Objects that were asked for by name and are another node's.
+    elsewhere: Mutex<BTreeSet<String>>,
 }
 
 impl<T: Clone + Named> Kept<T> {
@@ -106,57 +132,81 @@ impl<T: Clone + Named> Kept<T> {
             what,
             last: Mutex::new(None),
             missed: Mutex::new(BTreeMap::new()),
+            elsewhere: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Note whose an object turned out to be that this node's list did not have.
+    ///
+    /// "It is another node's" and "nobody could tell" are two answers. On
+    /// storage every node reaches, each machine sees the guests of all the
+    /// others, and to it they are all guests it was told nothing about.
+    pub fn answered(&self, object: &T, node: &str) {
+        let mut elsewhere = self.elsewhere.lock().expect("the set is never poisoned");
+        if object.concerns(node) {
+            elsewhere.remove(&object.name());
+        } else {
+            elsewhere.insert(object.name());
+        }
+    }
+
+    pub fn stop_doubting(&self) {
+        let Some(long_ago) = Instant::now().checked_sub(DOUBTED_FOR) else {
+            return;
+        };
+        let mut missed = self.missed.lock().expect("the map is never poisoned");
+        missed.values_mut().for_each(|since| *since = long_ago);
+    }
+
+    /// Whether this is known to be another node's.
+    pub fn is_elsewhere(&self, name: &str) -> bool {
+        self.elsewhere
+            .lock()
+            .expect("the set is never poisoned")
+            .contains(name)
     }
 
     /// What a read comes to, given what was known before it.
     pub fn settle(&self, read: Result<Listed<T>>) -> Reading<T> {
         let mut last = self.last.lock().expect("the map is never poisoned");
         let Ok(listed) = read else {
-            return match &*last {
-                Some(objects) => Reading {
-                    objects: objects.clone(),
-                    answer: Answer::Before,
-                    unseen: BTreeSet::new(),
+            return Reading {
+                objects: last.clone().unwrap_or_default(),
+                answer: match &*last {
+                    Some(_) => Answer::Before,
+                    None => Answer::Never,
                 },
-                None => Reading {
-                    objects: BTreeMap::new(),
-                    answer: Answer::Never,
-                    unseen: BTreeSet::new(),
-                },
+                unseen: BTreeMap::new(),
+                stale: BTreeSet::new(),
             };
         };
         let mut objects: BTreeMap<String, T> =
             listed.items.into_iter().map(|o| (o.name(), o)).collect();
-        let mut unseen = BTreeSet::new();
-        for name in listed.unreadable {
-            if objects.contains_key(&name) {
+        let mut unseen = BTreeMap::new();
+        let mut stale = BTreeSet::new();
+        for unread in listed.unreadable {
+            if objects.contains_key(&unread.name) {
                 continue;
             }
-            match last.as_ref().and_then(|before| before.get(&name)) {
+            match last.as_ref().and_then(|before| before.get(&unread.name)) {
                 Some(before) => {
-                    objects.insert(name, before.clone());
+                    objects.insert(unread.name.clone(), before.clone());
+                    stale.insert(unread.name);
                 }
                 None => {
-                    unseen.insert(name);
+                    unseen.insert(unread.name.clone(), unread);
                 }
             }
         }
         *last = Some(objects.clone());
+        let mut elsewhere = self.elsewhere.lock().expect("the set is never poisoned");
+        elsewhere.retain(|name| !unseen.contains_key(name) && !stale.contains(name));
         Reading {
             objects,
             answer: Answer::Now,
             unseen,
+            stale,
         }
-    }
-
-    /// Whether an object of this name was known before.
-    pub fn has(&self, name: &str) -> bool {
-        self.last
-            .lock()
-            .expect("the map is never poisoned")
-            .as_ref()
-            .is_some_and(|objects| objects.contains_key(name))
     }
 
     /// Objects known before, or `expected`, that this list neither has nor
@@ -169,7 +219,7 @@ impl<T: Clone + Named> Kept<T> {
             .iter()
             .flat_map(BTreeMap::keys)
             .chain(expected)
-            .filter(|name| !present.contains(*name) && !listed.unreadable.contains(name))
+            .filter(|name| !present.contains(*name) && !listed.leaves_out(name))
             .collect();
         missed.retain(|name, _| gone.contains(name));
         gone.into_iter()
@@ -190,6 +240,8 @@ impl<T: Clone + Named> Kept<T> {
 pub(super) struct Reads {
     failing: Mutex<BTreeMap<&'static str, Failing>>,
     left_out: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    /// Ports whose rules cannot be worked out, and why.
+    held: Mutex<BTreeMap<String, String>>,
 }
 
 struct Failing {
@@ -244,6 +296,18 @@ impl Reads {
         all.insert(what, left_out);
     }
 
+    /// The ports that keep what they had, or stay closed, because what they
+    /// should have cannot be worked out.
+    pub fn held(&self, ports: BTreeMap<String, String>) {
+        let mut held = self.held.lock().expect("the map is never poisoned");
+        for (port, why) in &ports {
+            if held.get(port) != Some(why) {
+                tracing::error!(%port, "its rules cannot be worked out: {why}");
+            }
+        }
+        *held = ports;
+    }
+
     /// What to say on the node, or `None` when every read answers in full.
     pub fn trouble(&self, generation: u64) -> Option<Condition> {
         let failing: Vec<String> = self
@@ -261,7 +325,14 @@ impl Reads {
             .iter()
             .map(|(what, names)| format!("{what}: {}", listing(names)))
             .collect();
-        let (reason, message) = match (failing.is_empty(), left_out.is_empty()) {
+        let held: BTreeSet<String> = self
+            .held
+            .lock()
+            .expect("the map is never poisoned")
+            .iter()
+            .map(|(port, why)| format!("{port} ({why})"))
+            .collect();
+        let (reason, mut message) = match (failing.is_empty(), left_out.is_empty()) {
             (true, true) => return None,
             (false, _) => (
                 "ReadsFailing",
@@ -281,6 +352,13 @@ impl Reads {
                 ),
             ),
         };
+        if !held.is_empty() {
+            message.push_str(&format!(
+                ". These ports cannot be judged; each keeps the rules it had, or stays closed \
+                 if it had none: {}",
+                listing(&held)
+            ));
+        }
         Some(Condition::new(
             CELL_READ,
             ConditionStatus::False,
@@ -313,6 +391,10 @@ mod tests {
         fn name(&self) -> String {
             self.0.to_string()
         }
+
+        fn concerns(&self, _node: &str) -> bool {
+            self.1 > 0
+        }
     }
 
     fn kept() -> Kept<Thing> {
@@ -326,7 +408,7 @@ mod tests {
     fn listed(items: Vec<Thing>, unreadable: &[&str]) -> Result<Listed<Thing>> {
         Ok(Listed::new(
             items,
-            unreadable.iter().map(ToString::to_string).collect(),
+            unreadable.iter().copied().map(Unread::named).collect(),
         ))
     }
 
@@ -366,7 +448,9 @@ mod tests {
             let reading = kept.settle(listed(vec![Thing("b", 2)], &["a", "c"]));
             assert_eq!(reading.get("a"), Some(&Thing("a", 1)));
             assert_eq!(reading.get("b"), Some(&Thing("b", 2)));
-            assert_eq!(reading.unseen, BTreeSet::from(["c".to_string()]));
+            assert!(reading.unseen.keys().eq(["c"]));
+            assert!(reading.stale.iter().eq(["a"]));
+            assert!(reading.fresh().eq([&Thing("b", 2)]));
         }
         // And gone once a list says so.
         let reading = kept.settle(listed(vec![Thing("b", 2)], &[]));
@@ -380,9 +464,20 @@ mod tests {
             vec![Thing("a", 1), Thing("b", 1), Thing("c", 1)],
             &[],
         ));
-        let next = Listed::new(vec![Thing("c", 1)], vec!["b".to_string()]);
+        let next = Listed::new(vec![Thing("c", 1)], vec![Unread::named("b")]);
         let expected = BTreeSet::from(["c".to_string(), "d".to_string()]);
         assert_eq!(kept.doubtful(&next, &expected), ["a", "d"]);
+    }
+
+    #[test]
+    fn another_nodes_is_an_answer_until_it_cannot_be_read() {
+        let kept = kept();
+        assert!(!kept.is_elsewhere("a"));
+        kept.answered(&Thing("a", 0), "node-a");
+        kept.answered(&Thing("b", 1), "node-a");
+        assert!(kept.is_elsewhere("a") && !kept.is_elsewhere("b"));
+        kept.settle(listed(vec![], &["a"]));
+        assert!(!kept.is_elsewhere("a"));
     }
 
     #[test]

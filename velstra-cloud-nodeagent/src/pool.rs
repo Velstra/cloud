@@ -874,13 +874,13 @@ impl PoolAgent {
                 (Default::default(), Some(e.to_string()))
             }
         };
-        let left_out: Vec<&str> = [&backups.unreadable, &targets.unreadable, &images.unreadable]
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let left_out = velstra_cloud_model::unread::names(
+            [&backups.unreadable, &targets.unreadable, &images.unreadable]
+                .into_iter()
+                .flatten(),
+        );
         if unread.is_none() && !left_out.is_empty() {
-            unread = Some(format!("{} cannot be read", left_out.join(", ")));
+            unread = Some(format!("{left_out} cannot be read"));
         }
         Copies {
             // A copy whose target cannot be read is left for a later pass.
@@ -888,7 +888,7 @@ impl PoolAgent {
             backups: backups
                 .items
                 .into_iter()
-                .filter(|b| !targets.unreadable.contains(&b.spec.target))
+                .filter(|b| !targets.leaves_out(&b.spec.target))
                 .collect(),
             targets: targets.items,
             images: images.items,

@@ -102,7 +102,7 @@ impl Agent {
                 // missing, two machines work it out differently.
                 Ok(nodes) if !nodes.is_whole() => {
                     tracing::warn!(
-                        nodes = %nodes.unreadable.join(", "),
+                        nodes = %velstra_cloud_model::unread::names(&nodes.unreadable),
                         "some nodes cannot be read; no Ceph step this pass"
                     );
                     pass.failures += 1;

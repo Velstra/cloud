@@ -12,11 +12,11 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, Timestamp, set_condition},
-    resources::{Assigned, Capacity, Instance, Observed, Port, Resource},
+    resources::{Assigned, Instance, Observed, Port, Resource},
 };
 use velstra_cloud_store::{StoreError, TypedStore, typed::TypedError};
 
-use super::{Agent, Pass, known::CELL_READ};
+use super::{Agent, Pass, known::CELL_READ, reading::CellView};
 use crate::{guests, host::HostState};
 
 impl Agent {
@@ -41,7 +41,13 @@ impl Agent {
     /// goes through [`crate::sink::StatusSink`] as this node's own token, and the
     /// API authenticates it and refuses anything that is not this node's. See
     /// `docs/rest-contract.md`, "Node agents, and the two ways they write".
-    pub(super) async fn node_pass(&self, mine: &[&Instance], host: &HostState, pass: &mut Pass) {
+    pub(super) async fn node_pass(
+        &self,
+        mine: &[&Instance],
+        cell: &CellView,
+        host: &HostState,
+        pass: &mut Pass,
+    ) {
         let stored = match self.own_node().await {
             Ok(Some(node)) => node,
             // A node that was never registered is not this agent's to invent.
@@ -61,7 +67,7 @@ impl Agent {
             }
         };
 
-        let mut allocated = Capacity::default();
+        let mut allocated = super::room::of_the_unread(cell, &self.config.node, host);
         for instance in mine.iter().filter(|i| !i.meta.is_deleting()) {
             allocated.vcpus += instance.spec.vcpus;
             allocated.memory_mib += instance.spec.memory_mib;
@@ -224,7 +230,7 @@ impl Agent {
             match sink.write_status("nodes", &value, &self.writer).await {
                 SinkOutcome::Wrote => {
                     pass.reports += 1;
-                    self.heard();
+                    self.heard(&next);
                 }
                 SinkOutcome::Conflict => pass.conflicts += 1,
                 SinkOutcome::Refused(_) => {
@@ -257,16 +263,19 @@ impl Agent {
             // shouting into a dead store has *not* reported, and treating the
             // attempt as success is how a partitioned node keeps its guests
             // running past the moment somebody else is told they stopped.
-            self.heard();
+            self.heard(&next);
         }
     }
 
-    /// Note that this agent managed to report.
-    pub(super) fn heard(&self) {
-        self.last_report.store(
-            velstra_cloud_model::meta::Timestamp::now().0,
-            Ordering::Relaxed,
-        );
+    /// Note that this agent was heard from, and as of when: at the heartbeat
+    /// the store has just taken, and not at the moment it answered.
+    ///
+    /// The control plane waits from exactly that number before it lets a guest
+    /// be started elsewhere (see [`velstra_cloud_model::ha`]). Counted from any
+    /// other, the two deadlines would be apart by however long the write took.
+    pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node) {
+        self.last_report
+            .store(node.status.last_heartbeat.0, Ordering::Relaxed);
     }
 
     /// Warn, once per process, that this node cannot write its own status — a
@@ -321,7 +330,7 @@ impl Agent {
         &self,
         mine: &[&Instance],
         taps: &BTreeMap<String, String>,
-        cell: &super::CellView,
+        cell: &CellView,
     ) {
         let ports = &cell.ports;
         // The public addresses this node's ports hold: a routed address is

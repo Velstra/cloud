@@ -5014,7 +5014,7 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
                     "finalizers": [],
                     "labels": {}
                 },
-                "spec": { "vcpus": "not a number" },
+                "spec": { "vcpus": "not a number", "user_data": "a password", "node": "node-7" },
                 "status": {}
             }))
             .unwrap(),
@@ -5045,10 +5045,11 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
         "an object that cannot be deserialised was handed to a caller"
     );
 
-    // But whoever reads the list is told that something is missing from it.
+    // But whoever reads the list is told that something is missing from it, and
+    // what it holds — not what else is in it.
     assert_eq!(
         listed.body["unreadable"],
-        json!(["projects/p1/instances/broken"])
+        json!([{ "name": "projects/p1/instances/broken", "spec": { "node": "node-7" } }])
     );
     let elsewhere = h.get("projects/p1/ports").await;
     assert!(

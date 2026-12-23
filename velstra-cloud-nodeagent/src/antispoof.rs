@@ -38,6 +38,10 @@
 //! hostname and options. This table sees the real ingress tap, so it is where
 //! the second half of the pair is checked.
 //!
+//! **A tap nobody can judge is closed**, in both directions: what the guest
+//! sends before anything looks at it, and what is meant for it on its way out
+//! of the bridge, which is also where a frame the host itself routed passes.
+//!
 //! **A tap with no address is not filtered.** A port the platform has not
 //! addressed yet, or one on a network whose addresses are somebody else's
 //! (a host bridge), has nothing to check against, and a chain that dropped
@@ -62,6 +66,8 @@ pub struct Bound {
     pub addresses: Vec<String>,
     /// The MAC the platform gave the guest, when it chose one.
     pub mac: Option<String>,
+    /// Nothing crosses this tap at all. See [`crate::nftfilter::Guarded::closed`].
+    pub closed: bool,
 }
 
 /// What a tap was caught claiming.
@@ -99,9 +105,14 @@ pub fn chain(tap: &str) -> String {
 /// this guest claim something that is not its own" is the question an operator
 /// asks after an incident, and it cannot be answered afterwards.
 pub fn ruleset(bound: &[Bound]) -> String {
+    let closed: Vec<&str> = bound
+        .iter()
+        .filter(|b| b.closed && !b.tap.is_empty())
+        .map(|b| b.tap.as_str())
+        .collect();
     let bound: Vec<&Bound> = bound
         .iter()
-        .filter(|b| !b.tap.is_empty() && !b.addresses.is_empty())
+        .filter(|b| !b.closed && !b.tap.is_empty() && !b.addresses.is_empty())
         .collect();
 
     let mut out = String::new();
@@ -115,6 +126,15 @@ pub fn ruleset(bound: &[Bound]) -> String {
     out.push_str(&format!("add table bridge {TABLE}\n"));
     out.push_str(&format!("delete table bridge {TABLE}\n"));
     out.push_str(&format!("table bridge {TABLE} {{\n"));
+    if !closed.is_empty() {
+        out.push_str(
+            "  chain closed {\n    type filter hook postrouting priority 0; policy accept;\n",
+        );
+        for tap in &closed {
+            out.push_str(&format!("    oifname \"{tap}\" counter drop\n"));
+        }
+        out.push_str("  }\n");
+    }
     // Priority below the bridge filter's default so this runs before anything
     // an operator adds there, and on `prerouting` because the question is
     // about a frame's *origin* — asked as it arrives, before any decision
@@ -122,6 +142,9 @@ pub fn ruleset(bound: &[Bound]) -> String {
     out.push_str(
         "  chain claims {\n    type filter hook prerouting priority dstnat; policy accept;\n",
     );
+    for tap in &closed {
+        out.push_str(&format!("    iifname \"{tap}\" counter drop\n"));
+    }
     if bound.is_empty() {
         out.push_str("  }\n}\n");
         return out;
@@ -204,7 +227,7 @@ pub fn ruleset(bound: &[Bound]) -> String {
 pub fn spoofed(listing: &serde_json::Value, bound: &[Bound]) -> BTreeMap<String, Spoofed> {
     let mut out: BTreeMap<String, Spoofed> = bound
         .iter()
-        .filter(|b| !b.tap.is_empty() && !b.addresses.is_empty())
+        .filter(|b| !b.closed && !b.tap.is_empty() && !b.addresses.is_empty())
         .map(|b| (b.port.clone(), Spoofed::default()))
         .collect();
     let by_chain: BTreeMap<String, &Bound> = bound.iter().map(|b| (chain(&b.tap), b)).collect();
@@ -265,7 +288,30 @@ mod tests {
             tap: tap.to_string(),
             addresses: vec![address.to_string()],
             mac: mac.map(str::to_string),
+            closed: false,
         }
+    }
+
+    /// Nothing is known of the guest, so nothing about it can be matched on
+    /// but the wire it is on.
+    #[test]
+    fn a_tap_nobody_can_judge_is_closed_both_ways_and_its_neighbour_is_not() {
+        let shut = Bound {
+            port: "projects/p1/ports/shut".into(),
+            tap: "vtshut".into(),
+            closed: true,
+            ..Default::default()
+        };
+        let rules = ruleset(&[shut.clone(), bound("vtopen", "10.0.0.5", None)]);
+        assert!(rules.contains("iifname \"vtshut\" counter drop"), "{rules}");
+        assert!(rules.contains("oifname \"vtshut\" counter drop"), "{rules}");
+        assert!(rules.contains("hook postrouting"), "{rules}");
+        assert!(
+            rules.contains("iifname \"vtopen\" jump claim-vtopen"),
+            "{rules}"
+        );
+        assert!(!rules.contains("oifname \"vtopen\""), "{rules}");
+        assert!(ruleset(&[shut]).contains("iifname \"vtshut\" counter drop"));
     }
 
     /// A guest may claim its own address and nothing else — and the claim is

@@ -75,7 +75,7 @@
 //! the view anyway — has [`Engine::all_waiting`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -86,6 +86,7 @@ use tracing::{debug, warn};
 use velstra_cloud_model::{
     meta::Revision,
     resources::{Observed, Resource},
+    unread::Unread,
 };
 
 use crate::{Entry, Event, Store, TypedStore, WATCH_QUEUE, parse_key};
@@ -174,10 +175,10 @@ struct Subscriber {
 /// What a view holds, at one moment.
 pub struct View<V> {
     pub objects: Vec<Arc<V>>,
-    /// The names of the objects the store holds and this could not read. A
-    /// caller that takes things away because they are "no longer there" has to
-    /// know them: they are there.
-    pub unreadable: Vec<String>,
+    /// The objects the store holds and this could not read. A caller that takes
+    /// things away because they are "no longer there" has to know them: they
+    /// are there. See [`velstra_cloud_model::unread`].
+    pub unreadable: Vec<Unread>,
     /// What it is current as of.
     pub revision: Revision,
 }
@@ -185,8 +186,8 @@ pub struct View<V> {
 struct State<V> {
     /// Resource name to the object.
     objects: BTreeMap<String, Arc<V>>,
-    /// Names whose stored object could not be read.
-    unreadable: BTreeSet<String>,
+    /// By name, what could not be read.
+    unreadable: BTreeMap<String, Unread>,
     /// The revision the view is current as of. A list served from here reports
     /// it, so a watch that starts there starts exactly where the list ended —
     /// the same contract the store gives, which is what lets a caller not care
@@ -207,7 +208,7 @@ impl<V> State<V> {
     fn new() -> Self {
         Self {
             objects: BTreeMap::new(),
-            unreadable: BTreeSet::new(),
+            unreadable: BTreeMap::new(),
             revision: Revision(0),
             recent: VecDeque::new(),
             floor: Revision(0),
@@ -228,7 +229,7 @@ impl<V> State<V> {
     fn relisted(
         &mut self,
         objects: BTreeMap<String, Arc<V>>,
-        unreadable: BTreeSet<String>,
+        unreadable: BTreeMap<String, Unread>,
         at: Revision,
     ) {
         if self.ready {
@@ -337,7 +338,7 @@ impl<V: Send + Sync + 'static> Engine<V> {
         state.current()?;
         Ok(View {
             objects: state.objects.values().cloned().collect(),
-            unreadable: state.unreadable.iter().cloned().collect(),
+            unreadable: state.unreadable.values().cloned().collect(),
             revision: state.revision,
         })
     }
@@ -350,12 +351,12 @@ impl<V: Send + Sync + 'static> Engine<V> {
         (state.objects.values().cloned().collect(), state.revision)
     }
 
-    /// The names of what could not be read, on the terms of
+    /// What could not be read, on the terms of
     /// [`Self::all_waiting`].
-    pub async fn unreadable_waiting(&self) -> Vec<String> {
+    pub async fn unreadable_waiting(&self) -> Vec<Unread> {
         self.wait().await;
         let state = self.state.read().unwrap();
-        state.unreadable.iter().cloned().collect()
+        state.unreadable.values().cloned().collect()
     }
 
     /// One object, or `None`, on the terms of [`Self::all_waiting`].
@@ -431,7 +432,7 @@ impl<V: Send + Sync + 'static> Engine<V> {
                 }
             };
             let mut objects = BTreeMap::new();
-            let mut unreadable = BTreeSet::new();
+            let mut unreadable = BTreeMap::new();
             for entry in &entries {
                 let Some((_, _, name)) = parse_key(&entry.key) else {
                     continue;
@@ -442,7 +443,7 @@ impl<V: Send + Sync + 'static> Engine<V> {
                     }
                     Err(error) => {
                         warn!(%error, name, what, "cache left out an object it cannot read");
-                        unreadable.insert(name.to_string());
+                        unreadable.insert(name.to_string(), Unread::stored(name, &entry.value));
                     }
                 }
             }
@@ -471,7 +472,7 @@ impl<V: Send + Sync + 'static> Engine<V> {
     fn apply<Src: Source<Value = V>>(&self, source: &Src, event: Event) {
         // Decoded before the lock, so readers are not held up behind it.
         let decoded = match &event {
-            Event::Put(entry) => Some(source.decode(entry)),
+            Event::Put(entry) => Some(source.decode(entry).map_err(|e| (e, entry))),
             Event::Delete { .. } => None,
         };
         let Some((_, _, name)) = parse_key(event.key()) else {
@@ -492,9 +493,11 @@ impl<V: Send + Sync + 'static> Engine<V> {
             }
             // Something is there and this cannot read it. Leaving the old copy
             // would have the view answer with a version that no longer exists.
-            Some(Err(error)) => {
+            Some(Err((error, entry))) => {
                 warn!(%error, name, "cache could not decode an object");
-                state.unreadable.insert(name.to_string());
+                state
+                    .unreadable
+                    .insert(name.to_string(), Unread::stored(name, &entry.value));
                 state.objects.remove(name);
             }
             None => {
@@ -583,10 +586,10 @@ where
         self.engine.all_waiting().await
     }
 
-    /// Names the store holds and this could not read. For a caller about to
+    /// What the store holds and this could not read. For a caller about to
     /// take something away because no object asks for it any more: one of these
     /// may.
-    pub async fn unreadable(&self) -> Vec<String> {
+    pub async fn unreadable(&self) -> Vec<Unread> {
         self.engine.unreadable_waiting().await
     }
 
@@ -626,6 +629,7 @@ mod tests {
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName},
         resources::{InstanceSpec, InstanceStatus},
+        unread::names,
     };
 
     use super::*;
@@ -698,7 +702,7 @@ mod tests {
             .unwrap();
         let view = unreadable(1).await;
         assert!(view.objects.is_empty());
-        assert_eq!(view.unreadable, [name]);
+        assert_eq!(names(&view.unreadable), name);
 
         raw.put(&key, good.value, Expect::Revision(bad))
             .await
@@ -1203,7 +1207,7 @@ mod tests {
     #[test]
     fn history_is_bounded_and_the_floor_follows_it() {
         let mut state: State<()> = State::new();
-        state.relisted(BTreeMap::new(), BTreeSet::new(), Revision(10));
+        state.relisted(BTreeMap::new(), BTreeMap::new(), Revision(10));
         for r in 11..(11 + HISTORY as u64 + 5) {
             state.remember(&Event::Delete {
                 key: key("i1"),
@@ -1245,7 +1249,7 @@ mod tests {
     #[test]
     fn a_view_that_cannot_follow_the_store_for_too_long_stops_answering() {
         let mut state: State<()> = State::new();
-        state.relisted(BTreeMap::new(), BTreeSet::new(), Revision(1));
+        state.relisted(BTreeMap::new(), BTreeMap::new(), Revision(1));
         assert_eq!(state.current(), Ok(()));
         state.stale_since = Some(Instant::now());
         assert_eq!(state.current(), Ok(()), "refused at the first hiccup");

@@ -1,0 +1,385 @@
+//! What each port on this node is allowed, decided port by port.
+//!
+//! The firewall is one table that is replaced whole. It is not worked out
+//! whole: one port nobody can read, in one project, is no reason for the other
+//! tenants on the machine to wait.
+//!
+//! So every port is judged on its own, and there are three answers:
+//!
+//! * it can be told what it is allowed, and that is written;
+//! * it cannot, and this node has put something in force for it before, which
+//!   is **held**: the same is written again. See [`crate::localnet::Recorded`];
+//! * it cannot, and it has nothing: it is **closed**. A guest that has not
+//!   started yet does not start; see [`Agent::may_wire`].
+//!
+//! Never "no rules", which is what a port has that needs none.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use velstra_cloud_model::{
+    members::Members,
+    public::Delivery,
+    resources::{FloatingIp, Port, PortSpec},
+    security::{Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with},
+    unread::{Told, Unread},
+};
+
+use super::{Agent, known::Reading, reading::CellView};
+use crate::nftfilter::Guarded;
+
+/// The security groups of one pass and who is in them, worked out once.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rulebook {
+    groups: BTreeMap<String, SecurityGroupSpec>,
+    /// As the groups say it, where they do.
+    told: BTreeMap<String, Vec<String>>,
+    /// As the ports this node sees say it.
+    counted: Members,
+    /// Groups that exist and were never read.
+    unread: BTreeSet<String>,
+    known: bool,
+}
+
+impl Rulebook {
+    /// Membership comes from the group where the group has it, and is worked
+    /// out from the ports only where it does not.
+    ///
+    /// Which source answers is not a detail. Reading the store directly, a
+    /// node sees every port in the cell and can work it out; reading the
+    /// API, it sees only its own — so working it out there yields *fewer*
+    /// members, and a rule naming a group whose members live on other
+    /// machines quietly expands to nothing. The API computes this centrally
+    /// and puts it on the group for exactly that reason. An empty
+    /// `status.members` is not evidence of an empty group, so it falls
+    /// through to counting rather than being taken as an answer.
+    pub fn new(
+        groups: &Reading<SecurityGroup>,
+        ports: &BTreeMap<String, Port>,
+        unread_ports: &BTreeMap<String, Unread>,
+    ) -> Self {
+        let mut counted = Members::default();
+        for port in ports.values() {
+            if let Some(address) = port.spec.address.as_deref() {
+                counted.add(
+                    address,
+                    port.spec.security_groups.iter().map(String::as_str),
+                );
+            }
+        }
+        for port in unread_ports.values() {
+            counted.add_unread(port);
+        }
+        let told = groups
+            .objects
+            .iter()
+            .filter(|(_, group)| !group.status.members.is_empty())
+            .map(|(name, group)| (name.clone(), group.status.members.clone()));
+        Self {
+            told: told.collect(),
+            counted,
+            groups: groups
+                .objects
+                .iter()
+                .map(|(name, g)| (name.clone(), g.spec.clone()))
+                .collect(),
+            unread: groups.unseen.keys().cloned().collect(),
+            known: groups.is_known(),
+        }
+    }
+
+    /// Who is in this group, or `None` when nobody can tell all of them.
+    fn members(&self, group: &str) -> Option<&[String]> {
+        match self.told.get(group) {
+            Some(told) => Some(told),
+            None => self.counted.of(group),
+        }
+    }
+
+    /// Whether there is anything to go by at all.
+    pub fn is_known(&self) -> bool {
+        self.known
+    }
+
+    /// What this port's security groups currently come to, or why that cannot
+    /// be said.
+    ///
+    /// Recomputed from the objects rather than remembered, because it depends on
+    /// which ports hold which addresses right now: a guest joining a group
+    /// changes what its neighbours are allowed without any of their objects
+    /// being touched. Pure, so the same question asked twice in one pass gives
+    /// the same answer, which is what makes comparing it with the datapath's
+    /// observation meaningful.
+    ///
+    /// An error is not "no rules". No rules is what a port has that names no
+    /// group or whose groups allow nothing, and it is programmed as that.
+    pub fn rules_for(&self, spec: &PortSpec) -> Result<Vec<ResolvedRule>, String> {
+        if spec.security_groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.known {
+            return Err("this cell's security groups cannot be read".to_string());
+        }
+        if let Some(group) = self.unread_group(spec) {
+            return Err(format!(
+                "the security group {group} cannot be read, or not who is in it"
+            ));
+        }
+        let members =
+            |group: &str| -> Vec<String> { self.members(group).unwrap_or_default().to_vec() };
+        let effective = effective_rules_with(spec, &self.groups, &members);
+        if !effective.unknown_groups.is_empty() {
+            tracing::warn!(
+                "port names security groups that do not exist: {}",
+                effective.unknown_groups.join(", ")
+            );
+        }
+        Ok(effective.rules)
+    }
+
+    /// The first group this port's rules depend on that nobody can tell enough
+    /// about: one it is in and that was never read, or one a rule admits and
+    /// whose members are not all known.
+    fn unread_group<'a>(&'a self, spec: &'a PortSpec) -> Option<&'a str> {
+        let named = spec.security_groups.iter().map(String::as_str);
+        let admitted = spec
+            .security_groups
+            .iter()
+            .filter_map(|name| self.groups.get(name))
+            .flat_map(|group| &group.rules)
+            .filter_map(|rule| match &rule.remote {
+                Remote::Group(group) => Some(group.as_str()),
+                Remote::Cidr(_) => None,
+            });
+        named
+            .filter(|name| self.unread.contains(*name))
+            .chain(
+                admitted.filter(|name| self.unread.contains(*name) || self.members(name).is_none()),
+            )
+            .next()
+    }
+}
+
+/// Every wire on this machine and what may cross it.
+#[derive(Debug, Default)]
+pub(super) struct Judged {
+    /// As it is to be written, the held and the closed ones included.
+    pub guarded: Vec<Guarded>,
+    /// The ones that keep what they had.
+    pub held: Vec<Guarded>,
+    /// Every port that could not be judged, and why.
+    pub why: BTreeMap<String, String>,
+}
+
+/// Public addresses nobody could read as a whole, taken as far as they go.
+///
+/// One that still says whose it is and what it is counts like any other: its
+/// port is guarded for it. One that does not leaves in doubt what its port
+/// holds; see [`doubted_address`].
+pub(super) fn made_out(unread: &Unread) -> Option<FloatingIp> {
+    let (Told::Is(port), Told::Is(address)) =
+        (unread.text("spec/port"), unread.text("spec/address"))
+    else {
+        return None;
+    };
+    let delivery = match unread.text("spec/delivery") {
+        Told::Is("Routed") => Delivery::Routed,
+        Told::Is("Nat") => Delivery::Nat,
+        _ => return None,
+    };
+    let mut fip = FloatingIp::new(
+        velstra_cloud_model::meta::Meta::new(
+            velstra_cloud_model::meta::ResourceName::parse(&unread.name).ok()?,
+            velstra_cloud_model::meta::Placement::new("", ""),
+        ),
+        Default::default(),
+        Default::default(),
+    );
+    fip.spec.port = port.to_string();
+    fip.spec.address = Some(address.to_string());
+    fip.spec.delivery = delivery;
+    Some(fip)
+}
+
+/// A public address this port may hold, that nobody can say enough about.
+pub(super) fn doubted_address<'a>(
+    unread: impl IntoIterator<Item = &'a Unread>,
+    port: &str,
+) -> Option<&'a str> {
+    unread
+        .into_iter()
+        .filter(|fip| match fip.text("spec/port") {
+            Told::Is(of) => of == port,
+            Told::Nothing => false,
+            Told::Unknown => fip
+                .project()
+                .is_none_or(|p| port.starts_with(&format!("{p}/"))),
+        })
+        // An address that is not there, or that is translated at the edge, is
+        // none the guest holds.
+        .find(|fip| {
+            fip.text("spec/address") != Told::Nothing
+                && fip.text("spec/delivery") != Told::Is("Nat")
+                && made_out(fip).is_none()
+        })
+        .map(|fip| fip.name.as_str())
+}
+
+/// What the guest actually holds. The firewall matches on the address rather
+/// than the wire — see `crate::nftfilter` — because a tap enslaved to a bridge
+/// is not what the forward hook sees. One tenant address per port, which is what
+/// the model gives it (a dual-stack guest gets a second port), plus every routed
+/// public address bound to it: the guest holds those too, so the anti-spoof
+/// table has to let it claim them and the filter has to judge traffic to them.
+fn held_addresses(name: &str, port: &Port, floating: &[FloatingIp]) -> Vec<String> {
+    let mut addresses: Vec<String> = port.spec.address.iter().cloned().collect();
+    for fip in floating {
+        if fip.spec.delivery == Delivery::Routed
+            && fip.spec.port == name
+            && let Some(a) = fip.spec.address.as_deref().filter(|a| !a.is_empty())
+            && !addresses.iter().any(|held| held == a)
+        {
+            addresses.push(a.to_string());
+        }
+    }
+    addresses
+}
+
+/// A port on this node as the firewall is to have it, `None` when the cell has
+/// no such port any more, or why it cannot be said.
+fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, String> {
+    if cell.unread_ports.contains_key(name) {
+        return Err("it cannot be read".to_string());
+    }
+    let Some(port) = cell.ports.get(name).or(cell.arriving_ports.get(name)) else {
+        return Ok(None);
+    };
+    if !cell.floating.is_known() {
+        return Err("this cell's public addresses cannot be read".to_string());
+    }
+    if let Some(address) = doubted_address(cell.floating.unseen.values(), name) {
+        return Err(format!(
+            "{address} may be its public address and cannot be read"
+        ));
+    }
+    if let Some(unread) = [&port.spec.network, &port.spec.subnet]
+        .into_iter()
+        .find(|segment| cell.unread_segments.contains(*segment))
+    {
+        return Err(format!("it is on {unread}, which cannot be read"));
+    }
+    Ok(Some(Guarded {
+        port: name.to_string(),
+        tap: tap.to_string(),
+        addresses: held_addresses(name, port, &cell.floating_for_ports()),
+        mac: port.spec.mac.clone(),
+        rules: cell.rules.rules_for(&port.spec)?,
+        closed: false,
+    }))
+}
+
+fn closed(port: &str, tap: &str) -> Guarded {
+    Guarded {
+        port: port.to_string(),
+        tap: tap.to_string(),
+        closed: true,
+        ..Default::default()
+    }
+}
+
+/// An address without the length of its prefix.
+fn bare(address: &str) -> &str {
+    address.split('/').next().unwrap_or(address)
+}
+
+/// What is held, without the addresses that are somebody else's by now. A port
+/// left with none has nothing that could be matched on, and is closed.
+fn still_its_own(held: Guarded, taken: &BTreeSet<&str>) -> Guarded {
+    let addresses: Vec<String> = held
+        .addresses
+        .iter()
+        .filter(|a| !taken.contains(bare(a)))
+        .cloned()
+        .collect();
+    if addresses.is_empty() && !held.addresses.is_empty() {
+        return closed(&held.port, &held.tap);
+    }
+    Guarded { addresses, ..held }
+}
+
+impl Agent {
+    /// Every port on this node, its wire, and what it is allowed.
+    ///
+    /// One place, so the firewall and the datapath cannot disagree about which
+    /// rules are in force. A port with no tap yet is left out rather than
+    /// guarded on a name nothing carries.
+    ///
+    /// An error only where nothing can be held because nobody knows what is
+    /// there: a table this agent finds and no agent has recorded, which is what
+    /// a node has on its first pass after an upgrade. It is then left as it is
+    /// until every port can be judged once.
+    pub(super) fn guarded(
+        &self,
+        cell: &CellView,
+        taps: &BTreeMap<String, String>,
+    ) -> Result<Judged, String> {
+        let recorded = self.localnet.as_ref().and_then(|l| l.recorded());
+        let mut judged = Judged::default();
+        for (name, tap) in taps {
+            match judge(cell, name, tap) {
+                Ok(Some(guarded)) => judged.guarded.push(guarded),
+                Ok(None) => {}
+                Err(why) => {
+                    let Some(recorded) = &recorded else {
+                        return Err(format!("{name}: {why}"));
+                    };
+                    judged.held.push(match recorded.guarded(name) {
+                        Some(before) => Guarded {
+                            tap: tap.clone(),
+                            ..before.clone()
+                        },
+                        None => closed(name, tap),
+                    });
+                    judged.why.insert(name.clone(), why);
+                }
+            }
+        }
+        let taken: BTreeSet<&str> = judged
+            .guarded
+            .iter()
+            .flat_map(|g| g.addresses.iter().map(|a| bare(a)))
+            .collect();
+        let held: Vec<Guarded> = judged
+            .held
+            .into_iter()
+            .map(|held| still_its_own(held, &taken))
+            .collect();
+        judged.guarded.extend(held.iter().cloned());
+        judged.held = held;
+        Ok(judged)
+    }
+
+    /// Whether a wire may be made for this port now, or what stands in the way.
+    ///
+    /// Only where this node is its guests' first hop. There a wire is made and
+    /// the firewall is written after it, so a wire for a port that cannot be
+    /// judged would be one that leads nowhere until it can; the guest waits
+    /// instead, and says for what.
+    pub(super) fn may_wire(
+        &self,
+        cell: &CellView,
+        taps: &BTreeMap<String, String>,
+        port: &str,
+    ) -> Result<(), String> {
+        if self.localnet.is_none() {
+            return Ok(());
+        }
+        // The rest of the table has to be one that can be written, too.
+        self.guarded(cell, taps)
+            .and_then(|_| judge(cell, port, "").map(|_| ()))
+            .map_err(|why| {
+                format!(
+                    "{port} gets no wire yet, because nothing could be put in front of it: {why}"
+                )
+            })
+    }
+}

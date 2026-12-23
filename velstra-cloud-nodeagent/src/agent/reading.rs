@@ -12,6 +12,10 @@
 //! * what the plan *refers to* — security groups, images, balancers, public
 //!   addresses. Without one of these the pass goes on with what it last knew,
 //!   and leaves alone what it cannot work out.
+//!
+//! A single object nobody can read is a third thing. It stops nothing but what
+//! depends on it, by the rule in [`velstra_cloud_model::unread`]; which that is
+//! is answered by [`CellView`], one question at a time.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,25 +23,24 @@ use std::{
 };
 
 use velstra_cloud_model::{
-    loadbalancer::LoadBalancer,
+    loadbalancer::{LoadBalancer, LoadBalancerSpec},
+    meta::{Meta, Placement, ResourceName},
     migration::Migration,
-    resources::{
-        FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, PortSpec, Subnet,
-    },
-    security::{
-        Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with, members_in,
-    },
+    resources::{FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Subnet},
+    security::SecurityGroup,
+    unread::{Told, Unread},
 };
 
 use super::{
     Agent, Pass,
+    firewall::{Rulebook, doubted_address, made_out},
     known::{Answer, Kept, Named, Reading, Reads},
 };
-use crate::{host::Result as HostResult, listed::Listed, nftfilter::Guarded};
+use crate::{host::Result as HostResult, listed::Listed, localnet::Unsure};
 
 /// What the agent last knew, per collection.
 pub(super) struct Known {
-    instances: Kept<Instance>,
+    pub instances: Kept<Instance>,
     ports: Kept<Port>,
     migrations: Kept<Migration>,
     networks: Kept<Network>,
@@ -69,17 +72,15 @@ impl Known {
 /// What one pass has read about the cell, handed down whole.
 pub(super) struct CellView {
     pub ports: BTreeMap<String, Port>,
+    /// The ports of the guests on their way here, which are still the other
+    /// node's. Their wires are made before the guest is, and are guarded from
+    /// then on.
+    pub arriving_ports: BTreeMap<String, Port>,
     /// Ports that exist, may be this node's, and could not be read.
-    pub unread_ports: BTreeSet<String>,
-    /// The whole group object, not just its spec.
-    ///
-    /// `status.members` is the part that matters and it is easy to drop: the
-    /// API computes, once and centrally, every address in a group, precisely so
-    /// a node does not have to read every port in the cell to expand a rule
-    /// that names another group. Working it out from the ports this node can
-    /// see is *narrower* through the API, which hands a node only its own
-    /// ports.
-    pub groups: Reading<SecurityGroup>,
+    pub unread_ports: BTreeMap<String, Unread>,
+    /// The security groups and who is in them. From the whole group object:
+    /// `status.members` is the part that matters and it is easy to drop.
+    pub rules: Rulebook,
     /// A port's segment is a fact about the cell, and looking it up again per
     /// port would be the same answer fetched many times.
     pub networks: BTreeMap<String, NetworkSpec>,
@@ -92,7 +93,7 @@ pub(super) struct CellView {
     /// the same pass that makes the wire. See [`crate::localnet`].
     pub subnets: BTreeMap<String, Subnet>,
     /// Networks and subnets that exist and could not be read.
-    unread_segments: BTreeSet<String>,
+    pub unread_segments: BTreeSet<String>,
     /// The registered images, by name — where an image's bytes come from.
     ///
     /// A node can verify an image from the digest in its name but cannot invent
@@ -104,14 +105,31 @@ pub(super) struct CellView {
     /// The start order needs it — whether a guest may start is a question about
     /// the machine, not about the guest, and it can only be answered with the
     /// whole list in hand.
+    ///
+    /// With the ones that cannot be read any more, as they last were: their
+    /// wires and what they are told stay. Nothing is *done* from such a copy;
+    /// see [`CellView::untouchable`].
     pub instances: Vec<Instance>,
+    stale_instances: BTreeSet<String>,
+    /// Guests that exist, may be this node's, and could not be read.
+    unread_instances: BTreeMap<String, Unread>,
     pub migrations: Vec<Migration>,
+    stale_migrations: BTreeSet<String>,
+    unread_migrations: BTreeMap<String, Unread>,
     /// The first hop needs their addresses on the bridge, the balancing needs
     /// the objects themselves, and the probes need their members.
     pub balancers: Reading<LoadBalancer>,
     /// The firewall guards the ones this node's guests hold, the first hop
     /// routes them, and a guest is told about its own.
     pub floating: Reading<FloatingIp>,
+}
+
+/// What [`Agent::add_arrivals`] adds to.
+struct Arrivals {
+    ports: BTreeMap<String, Port>,
+    unread_ports: BTreeMap<String, Unread>,
+    instances: Vec<Instance>,
+    unread_instances: BTreeMap<String, Unread>,
 }
 
 impl CellView {
@@ -123,7 +141,7 @@ impl CellView {
         // "The cell does not have it" is a statement about the cell, and one
         // that nobody made while the images could not be read.
         Err(
-            if self.images.is_known() && !self.images.unseen.contains(name) {
+            if self.images.is_known() && !self.images.unseen.contains_key(name) {
                 format!(
                     "{name} is not a registered image in this cell, so this node has nowhere \
                      to fetch it from"
@@ -142,13 +160,183 @@ impl CellView {
             && self.unread_ports.is_empty()
     }
 
+    /// The ports whose rules can be worked out. A member behind a rule nobody
+    /// can read is not one to send anybody to.
+    pub fn judged_ports(&self) -> std::borrow::Cow<'_, BTreeMap<String, Port>> {
+        let unjudged = |port: &Port| self.rules.rules_for(&port.spec).is_err();
+        if !self.ports.values().any(unjudged) {
+            return std::borrow::Cow::Borrowed(&self.ports);
+        }
+        std::borrow::Cow::Owned(
+            self.ports
+                .iter()
+                .filter(|(_, port)| !unjudged(port))
+                .map(|(name, port)| (name.clone(), port.clone()))
+                .collect(),
+        )
+    }
+
     pub fn balancers(&self) -> Vec<LoadBalancer> {
         self.balancers.values().cloned().collect()
+    }
+
+    /// The balancers, with those nobody could read as far as they say which
+    /// address they are on — and the subnets where one of them may be on an
+    /// address it does not say.
+    pub fn balancers_for_addresses(&self) -> (Vec<LoadBalancer>, Unsure) {
+        if !self.balancers.is_known() {
+            return (self.balancers(), Unsure::Everywhere);
+        }
+        let mut found = self.balancers();
+        let mut unsure = BTreeSet::new();
+        for unread in self.balancers.unseen.values() {
+            match (unread.text("spec/subnet"), unread.text("spec/vip")) {
+                (_, Told::Nothing) => {}
+                (Told::Is(subnet), Told::Is(vip)) => {
+                    found.extend(balancer_at(&unread.name, subnet, vip));
+                }
+                (Told::Is(subnet), _) => {
+                    unsure.insert(subnet.to_string());
+                }
+                // Any of its project's.
+                _ => unsure.extend(
+                    self.subnets
+                        .keys()
+                        .filter(|s| in_project_of(unread, s))
+                        .cloned(),
+                ),
+            }
+        }
+        let unsure = match unsure.is_empty() {
+            true => Unsure::None,
+            false => Unsure::On(unsure),
+        };
+        (found, unsure)
     }
 
     pub fn floating(&self) -> Vec<FloatingIp> {
         self.floating.values().cloned().collect()
     }
+
+    /// The public addresses as far as they say which port holds them: enough
+    /// to guard and to route them, and for a guest to be told of them.
+    pub fn floating_for_ports(&self) -> Vec<FloatingIp> {
+        let unread = self.floating.unseen.values().filter_map(made_out);
+        self.floating.values().cloned().chain(unread).collect()
+    }
+
+    /// A public address one of these ports may hold and nobody can tell.
+    pub fn doubted_address(&self, ports: &[String]) -> Option<&str> {
+        ports
+            .iter()
+            .find_map(|port| doubted_address(self.floating.unseen.values(), port))
+    }
+
+    /// Why this node may do nothing to this guest: not start it, not stop it,
+    /// not claim it.
+    ///
+    /// Two objects have a say in where a guest runs, itself and a migration of
+    /// it. While one of them exists and cannot be read, it may say that the
+    /// guest is another node's by now, and a guest that is started from what
+    /// was once true is a second writer on one disk. What runs goes on running;
+    /// only the deadline by which a node that is not heard from stops its
+    /// guests is above this.
+    pub fn untouchable(&self, guest: &str) -> Option<String> {
+        if self.stale_instances.contains(guest) {
+            return Some(format!("{guest} cannot be read"));
+        }
+        let moving = self
+            .migrations
+            .iter()
+            .filter(|m| self.is_stale(m))
+            .find(|m| m.spec.instance == guest)
+            .map(|m| m.meta.name.to_string());
+        moving
+            .or_else(|| {
+                self.unread_migrations
+                    .values()
+                    .find(|m| match m.text("spec/instance") {
+                        Told::Is(instance) => instance == guest,
+                        Told::Nothing => false,
+                        Told::Unknown => in_project_of(m, guest),
+                    })
+                    .map(|m| m.name.clone())
+            })
+            .map(|migration| format!("{migration} may be moving it and cannot be read"))
+    }
+
+    /// Whether this migration is only what it once was. It still stands for a
+    /// transfer that may be under way — nothing of it is taken down — and
+    /// nothing is done for it.
+    pub fn is_stale(&self, migration: &Migration) -> bool {
+        self.stale_migrations
+            .contains(&migration.meta.name.to_string())
+    }
+
+    /// Whether a guest nobody can read may be using this port, or bringing it.
+    pub fn may_be_in_use(&self, port: &str) -> bool {
+        if self.unread_ports.contains_key(port) {
+            return true;
+        }
+        let used = self
+            .unread_instances
+            .values()
+            .any(|guest| match guest.texts("spec/ports") {
+                Told::Is(ports) => ports.contains(&port),
+                Told::Nothing => false,
+                Told::Unknown => in_project_of(guest, port),
+            });
+        used || self
+            .unread_migrations
+            .values()
+            .any(|migration| in_project_of(migration, port))
+    }
+
+    /// The guests nobody could read that may be this node's.
+    pub fn unread_guests(&self) -> impl Iterator<Item = &Unread> {
+        self.unread_instances.values()
+    }
+
+    pub fn is_unread_guest(&self, name: &str) -> bool {
+        self.unread_instances.contains_key(name)
+    }
+
+    /// The images guests nobody could read are made from, or `None` when that
+    /// cannot be told of all of them.
+    pub fn images_of_unread_guests(&self) -> Option<Vec<&str>> {
+        self.unread_instances
+            .values()
+            .map(|guest| match guest.text("spec/image") {
+                Told::Is(image) => Some(image),
+                Told::Nothing => Some(""),
+                Told::Unknown => None,
+            })
+            .collect()
+    }
+}
+
+fn names(unread: &[Unread]) -> BTreeSet<String> {
+    unread.iter().map(|u| u.name.clone()).collect()
+}
+
+/// Whether both are of one project, or the project cannot be told.
+fn in_project_of(unread: &Unread, name: &str) -> bool {
+    unread.project().is_none_or(|project| {
+        name.strip_prefix(project)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {
+    Some(LoadBalancer::new(
+        Meta::new(ResourceName::parse(name).ok()?, Placement::new("", "")),
+        LoadBalancerSpec {
+            subnet: subnet.to_string(),
+            vip: Some(vip.to_string()),
+            ..Default::default()
+        },
+        Default::default(),
+    ))
 }
 
 impl Agent {
@@ -218,58 +406,97 @@ impl Agent {
             }
         }
 
-        let mut instances: Vec<Instance> = instances.objects.into_values().collect();
-        let migrations: Vec<Migration> = migrations.objects.into_values().collect();
-        self.add_arrivals(&migrations, &mut instances, pass).await?;
-
-        Some(CellView {
+        let mut found = Arrivals {
+            ports: BTreeMap::new(),
             unread_ports: ports.unseen,
+            instances: instances.objects.into_values().collect(),
+            unread_instances: instances.unseen,
+        };
+        self.add_arrivals(migrations.fresh(), &ports.objects, &mut found, pass)
+            .await;
+
+        let rules = Rulebook::new(&groups, &ports.objects, &found.unread_ports);
+        Some(CellView {
+            arriving_ports: found.ports,
+            unread_ports: found.unread_ports,
+            rules,
             ports: ports.objects,
-            groups,
             networks: networks
                 .objects
                 .iter()
                 .map(|(name, network)| (name.clone(), network.spec.clone()))
                 .collect(),
             network_objects: networks.objects,
-            unread_segments: networks.unseen.union(&subnets.unseen).cloned().collect(),
+            unread_segments: networks
+                .unseen
+                .keys()
+                .chain(subnets.unseen.keys())
+                .cloned()
+                .collect(),
             subnets: subnets.objects,
             images,
-            instances,
-            migrations,
+            instances: found.instances,
+            stale_instances: instances.stale,
+            unread_instances: found.unread_instances,
+            migrations: migrations.objects.into_values().collect(),
+            stale_migrations: migrations.stale,
+            unread_migrations: migrations.unseen,
             balancers,
             floating,
         })
     }
 
     /// The guests on their way here, which are still somebody else's and so not
-    /// in this node's list.
+    /// in this node's list, and their ports.
+    ///
+    /// One that cannot be read stops nothing but its own arrival.
     async fn add_arrivals(
         &self,
-        migrations: &[Migration],
-        instances: &mut Vec<Instance>,
+        migrations: impl Iterator<Item = &Migration>,
+        ports: &BTreeMap<String, Port>,
+        found: &mut Arrivals,
         pass: &mut Pass,
-    ) -> Option<()> {
-        for migration in migrations.iter().filter(|m| {
+    ) {
+        for migration in migrations.filter(|m| {
             !m.meta.is_deleting()
                 && m.status.completed_at.is_none()
                 && m.spec.to_node == self.config.node
         }) {
             let name = &migration.spec.instance;
-            if instances.iter().any(|i| i.name() == *name) {
-                continue;
+            if !found.instances.iter().any(|i| i.name() == *name) {
+                match self.cell.instance(name).await {
+                    Ok(Some(instance)) => found.instances.push(instance),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not read incoming instance");
+                        pass.failures += 1;
+                        found
+                            .unread_instances
+                            .insert(name.clone(), Unread::named(name));
+                    }
+                }
             }
-            match self.cell.instance(name).await {
-                Ok(Some(instance)) => instances.push(instance),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not read incoming instance");
-                    pass.failures += 1;
-                    return None;
+            let wires: Vec<String> = found
+                .instances
+                .iter()
+                .filter(|i| i.name() == *name)
+                .flat_map(|i| i.spec.ports.clone())
+                .filter(|port| !ports.contains_key(port))
+                .collect();
+            for wire in wires {
+                match self.cell.port(&wire).await {
+                    Ok(Some(port)) => {
+                        found.ports.insert(wire, port);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not read a port of an incoming instance");
+                        pass.failures += 1;
+                        found.unread_ports.insert(wire.clone(), Unread::named(wire));
+                    }
                 }
             }
         }
-        Some(())
     }
 
     /// A collection the cell declares and every node reads the same.
@@ -283,7 +510,7 @@ impl Agent {
             Ok(listed) => self
                 .known
                 .reads
-                .answered(kept.what, listed.unreadable.iter().cloned().collect()),
+                .answered(kept.what, names(&listed.unreadable)),
             Err(e) => {
                 self.known.reads.failed(kept.what, &e.to_string());
                 pass.failures += 1;
@@ -318,213 +545,29 @@ impl Agent {
                 return kept.settle(Err(e));
             }
         };
+        // Told apart here, once: what says it is another node's is none of this
+        // node's business, whoever handed it over.
+        let node = self.config.node.as_str();
+        listed
+            .unreadable
+            .retain(|u| u.may_concern_node(node) || expected.contains(&u.name));
         for name in kept.doubtful(&listed, expected) {
             match by_name(name.clone()).await {
-                Ok(Some(object)) => listed.items.push(object),
+                Ok(Some(object)) => {
+                    kept.answered(&object, node);
+                    listed.items.push(object);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "{name} is in none of the {} listed and could not be asked for", kept.what);
                     pass.failures += 1;
-                    listed.unreadable.push(name);
+                    listed.unreadable.push(Unread::named(name));
                 }
             }
         }
-        // Which node an unreadable object belongs to is part of what cannot be
-        // read. Only what this node had, or has, is its own to complain about.
-        let mine = listed
-            .unreadable
-            .iter()
-            .filter(|name| expected.contains(*name) || kept.has(name))
-            .cloned()
-            .collect();
-        self.known.reads.answered(kept.what, mine);
+        self.known
+            .reads
+            .answered(kept.what, names(&listed.unreadable));
         kept.settle(Ok(listed))
     }
-
-    /// What this port's security groups currently come to, or why that cannot
-    /// be said.
-    ///
-    /// Recomputed from the objects rather than remembered, because it depends on
-    /// which ports hold which addresses right now: a guest joining a group
-    /// changes what its neighbours are allowed without any of their objects
-    /// being touched. Pure, so the same question asked twice in one pass gives
-    /// the same answer, which is what makes comparing it with the datapath's
-    /// observation meaningful.
-    ///
-    /// An error is not "no rules". No rules is what a port has that names no
-    /// group or whose groups allow nothing, and it is programmed as that.
-    pub(super) fn rules_for(
-        &self,
-        spec: &PortSpec,
-        groups: &Reading<SecurityGroup>,
-        ports: &BTreeMap<String, Port>,
-    ) -> Result<Vec<ResolvedRule>, String> {
-        if spec.security_groups.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !groups.is_known() {
-            return Err("this cell's security groups cannot be read".to_string());
-        }
-        if let Some(group) = unread_group(spec, groups) {
-            return Err(format!("the security group {group} cannot be read"));
-        }
-        let specs: BTreeMap<String, PortSpec> = ports
-            .iter()
-            .map(|(name, p)| (name.clone(), p.spec.clone()))
-            .collect();
-        let group_specs: BTreeMap<String, SecurityGroupSpec> = groups
-            .objects
-            .iter()
-            .map(|(name, g)| (name.clone(), g.spec.clone()))
-            .collect();
-        // Membership comes from the group where the group has it, and is worked
-        // out from the ports only where it does not.
-        //
-        // Which source answers is not a detail. Reading the store directly, a
-        // node sees every port in the cell and can work it out; reading the
-        // API, it sees only its own — so working it out there yields *fewer*
-        // members, and a rule naming a group whose members live on other
-        // machines quietly expands to nothing. The API computes this centrally
-        // and puts it on the group for exactly that reason. An empty
-        // `status.members` is not evidence of an empty group, so it falls
-        // through to counting rather than being taken as an answer.
-        let members = |group: &str| -> Vec<String> {
-            match groups.get(group) {
-                Some(g) if !g.status.members.is_empty() => g.status.members.clone(),
-                _ => members_in(group, &specs),
-            }
-        };
-        let effective = effective_rules_with(spec, &group_specs, &members);
-        if !effective.unknown_groups.is_empty() {
-            tracing::warn!(
-                "port names security groups that do not exist: {}",
-                effective.unknown_groups.join(", ")
-            );
-        }
-        Ok(effective.rules)
-    }
-
-    /// Every port on this node, its wire, and what it is allowed — or why that
-    /// cannot be said of all of them.
-    ///
-    /// All or nothing, because it is written that way: the firewall is one table
-    /// that is replaced whole, and a port left out of it is a port nothing
-    /// filters. So while one wire on this machine cannot be judged and never
-    /// was by this agent, what is in the kernel is better than anything that
-    /// could be written over it.
-    ///
-    /// One place, so the firewall and the datapath cannot disagree about which
-    /// rules are in force. A port with no tap yet is left out rather than
-    /// guarded on a name nothing carries.
-    pub(super) fn guarded(
-        &self,
-        cell: &CellView,
-        taps: &BTreeMap<String, String>,
-    ) -> Result<Vec<Guarded>, String> {
-        let mut guarded = Vec::with_capacity(taps.len());
-        for (name, tap) in taps {
-            if cell.unread_ports.contains(name) {
-                return Err(format!("{name} is on this node and cannot be read"));
-            }
-            let Some(port) = cell.ports.get(name) else {
-                continue;
-            };
-            if !cell.floating.is_known() {
-                return Err("this cell's public addresses cannot be read".to_string());
-            }
-            if let Some(unread) = [&port.spec.network, &port.spec.subnet]
-                .into_iter()
-                .find(|segment| cell.unread_segments.contains(*segment))
-            {
-                return Err(format!("{name} is on {unread}, which cannot be read"));
-            }
-            let rules = match self.rules_for(&port.spec, &cell.groups, &cell.ports) {
-                Ok(rules) => rules,
-                Err(why) => self
-                    .in_force
-                    .lock()
-                    .expect("the map is never poisoned")
-                    .get(name)
-                    .map(|before| before.rules.clone())
-                    .ok_or(why)?,
-            };
-            guarded.push(Guarded {
-                port: name.clone(),
-                tap: tap.clone(),
-                addresses: held_addresses(name, port, &cell.floating),
-                mac: port.spec.mac.clone(),
-                rules,
-            });
-        }
-        Ok(guarded)
-    }
-
-    /// Whether a wire may be made for this port now, or what stands in the way.
-    ///
-    /// Only where this node is its guests' first hop: what a guest there is
-    /// allowed is written in the same table as every other guest's, so a wire
-    /// made while that table must not be touched is a wire with nothing in front
-    /// of it.
-    pub(super) fn may_wire(
-        &self,
-        cell: &CellView,
-        taps: &BTreeMap<String, String>,
-        port: &str,
-    ) -> Result<(), String> {
-        if self.localnet.is_none() {
-            return Ok(());
-        }
-        let mut with = taps.clone();
-        with.entry(port.to_string()).or_default();
-        self.guarded(cell, &with).map(|_| ()).map_err(|why| {
-            format!("{port} gets no wire yet, because nothing could be put in front of it: {why}")
-        })
-    }
-
-    /// Note what was written, for a pass that cannot work it out again.
-    pub(super) fn now_in_force(&self, guarded: &[Guarded]) {
-        *self.in_force.lock().expect("the map is never poisoned") = guarded
-            .iter()
-            .map(|g| (g.port.clone(), g.clone()))
-            .collect();
-    }
-}
-
-/// The first group this port's rules depend on that exists and was never read:
-/// one it is in, or one whose members a rule admits.
-fn unread_group<'a>(spec: &'a PortSpec, groups: &'a Reading<SecurityGroup>) -> Option<&'a str> {
-    let named = spec.security_groups.iter();
-    let admitted = spec
-        .security_groups
-        .iter()
-        .filter_map(|name| groups.get(name))
-        .flat_map(|group| &group.spec.rules)
-        .filter_map(|rule| match &rule.remote {
-            Remote::Group(group) => Some(group),
-            Remote::Cidr(_) => None,
-        });
-    named
-        .chain(admitted)
-        .find(|name| groups.unseen.contains(*name))
-        .map(String::as_str)
-}
-
-/// What the guest actually holds. The firewall matches on the address rather
-/// than the wire — see `crate::nftfilter` — because a tap enslaved to a bridge
-/// is not what the forward hook sees. One tenant address per port, which is what
-/// the model gives it (a dual-stack guest gets a second port), plus every routed
-/// public address bound to it: the guest holds those too, so the anti-spoof
-/// table has to let it claim them and the filter has to judge traffic to them.
-fn held_addresses(name: &str, port: &Port, floating: &Reading<FloatingIp>) -> Vec<String> {
-    let mut addresses: Vec<String> = port.spec.address.iter().cloned().collect();
-    for fip in floating.values() {
-        if fip.spec.delivery == velstra_cloud_model::public::Delivery::Routed
-            && fip.spec.port == name
-            && let Some(a) = fip.spec.address.as_deref().filter(|a| !a.is_empty())
-            && !addresses.iter().any(|held| held == a)
-        {
-            addresses.push(a.to_string());
-        }
-    }
-    addresses
 }

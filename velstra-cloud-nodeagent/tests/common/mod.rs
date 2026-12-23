@@ -9,6 +9,8 @@
 //! one of them does not use looks unused to that one. Hence the allow.
 #![allow(dead_code)]
 
+pub mod scene;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -815,7 +817,8 @@ pub async fn create_port_in_groups(
 ///
 /// So this reproduces the two real differences and nothing else:
 ///
-/// * `ports()` returns only ports this node holds or has been given.
+/// * `ports()` and `instances()` return only what this node holds or has been
+///   given; by name, any instance can be asked for.
 /// * `security_groups()` returns groups with `status.members` filled in from
 ///   **all** ports, which is what the API computes.
 ///
@@ -873,6 +876,7 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
     ) -> Result<Option<velstra_cloud_model::resources::Instance>, velstra_cloud_nodeagent::HostError>
     {
         Ok(self
+            .inner
             .instances()
             .await?
             .into_iter()
@@ -912,7 +916,11 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
     async fn instances(
         &self,
     ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Instance>> {
-        self.inner.instances().await
+        let me = Some(self.node.as_str());
+        let all = self.inner.instances().await?.into_iter();
+        Ok(all
+            .filter(|i| i.status.node.as_deref() == me || i.spec.node.as_deref() == me)
+            .collect())
     }
     async fn attachments(
         &self,

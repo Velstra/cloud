@@ -27,7 +27,10 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
-use velstra_cloud_model::meta::{ResourceName, Revision, Timestamp};
+use velstra_cloud_model::{
+    meta::{ResourceName, Revision, Timestamp},
+    unread::Unread,
+};
 
 use crate::{
     auth::{Identity, identify},
@@ -1565,9 +1568,11 @@ async fn read(
                 body["nextPageToken"] = json!(token);
             }
             // Only when there is something to say. Whoever takes away what is no
-            // longer listed needs it: these are there.
+            // longer listed needs it: these are there. With what they hold, as
+            // far as it can be made out, and with nothing else of them.
             if !listing.unreadable.is_empty() {
-                body["unreadable"] = json!(listing.unreadable);
+                let told = listing.unreadable.iter().map(Unread::told);
+                body["unreadable"] = velstra_cloud_wire::to_wire(told.collect());
             }
             // …but say that the answer was cut, so a caller asking for the
             // fifty newest of two hundred is not left thinking there were

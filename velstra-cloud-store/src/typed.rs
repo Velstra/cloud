@@ -14,6 +14,7 @@ use velstra_cloud_model::{
     access::{Changed, Ownership, Writer, judge, judge_create, judge_delete},
     meta::Revision,
     resources::{Assigned, Observed, Resource},
+    unread::Unread,
 };
 
 use crate::{Expect, Store, StoreError};
@@ -55,9 +56,9 @@ pub type Result<T> = std::result::Result<T, TypedError>;
 #[derive(Clone, Debug)]
 pub struct Accounted<S, T> {
     pub objects: Vec<Resource<S, T>>,
-    /// The names of the objects that were left out, from their keys: the object
-    /// itself is what could not be read.
-    pub unreadable: Vec<String>,
+    /// The objects that were left out: their names, from their keys, and what
+    /// can be made out of them. See [`velstra_cloud_model::unread`].
+    pub unreadable: Vec<Unread>,
 }
 
 /// One page of a collection.
@@ -235,7 +236,8 @@ where
         for entry in entries {
             match self.decoded_or_complained(&entry.value, entry.revision) {
                 Some(object) => objects.push(object),
-                None => unreadable.extend(name_in(&entry.key)),
+                None => unreadable
+                    .extend(name_in(&entry.key).map(|name| Unread::stored(name, &entry.value))),
             }
         }
         Accounted {
@@ -487,6 +489,7 @@ mod tests {
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName, Timestamp},
         resources::{InstanceSpec, InstanceState, InstanceStatus},
+        unread::names,
     };
 
     use super::*;
@@ -544,7 +547,7 @@ mod tests {
 
         let found = typed.list_accounted().await.unwrap();
         assert_eq!(found.objects.len(), 1);
-        assert_eq!(found.unreadable, ["projects/p1/instances/bad"]);
+        assert_eq!(names(&found.unreadable), "projects/p1/instances/bad");
         assert_eq!(typed.list().await.unwrap().len(), 1);
     }
 

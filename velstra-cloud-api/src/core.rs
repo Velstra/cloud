@@ -37,6 +37,7 @@ use velstra_cloud_model::{
     },
     security::{SecurityGroupSpec, SecurityGroupStatus, group_condition, validate},
     storage::{may_create_volume, may_snapshot},
+    unread::Unread,
 };
 use velstra_cloud_store::{Event, Expect, Refused, Store};
 
@@ -242,14 +243,14 @@ pub struct Listing {
     /// on every page after it. See [`crate::paging`] for why that, and not each
     /// page's own, is what keeps list-then-watch correct.
     pub revision: Revision,
-    /// The names of objects that belong in this list and could not be read.
+    /// The objects that belong in this list and could not be read.
     ///
     /// Left out of `items`, because there is nothing to put there, and named,
     /// because a reader that removes what is no longer listed would remove
-    /// exactly these. Not filtered the way the items are: what an object is
-    /// assigned to is part of what could not be read. Told only to those who may
-    /// read the whole collection.
-    pub unreadable: Vec<String>,
+    /// exactly these. An agent is told of the ones that may be its own: all but
+    /// those that still say they are somebody else's. Told only to those who
+    /// may read the whole collection.
+    pub unreadable: Vec<Unread>,
     /// Present exactly when there is more to fetch. Absent means the walk is
     /// over, so a caller loops until it is `None` and never has to guess.
     pub next_page_token: Option<String>,
@@ -445,6 +446,17 @@ impl Filter {
         }
         who_reads::concerns_assignee(document, who)
     }
+
+    /// Whether an object nobody could read may be one of those.
+    fn may_admit(&self, kind: &str, unread: &Unread) -> bool {
+        use velstra_cloud_model::assignment as who_reads;
+        let Some(who) = &self.assignee else {
+            return true;
+        };
+        who_reads::is_shared_collection(kind)
+            || (who_reads::is_assigned_to(kind, who)
+                && who_reads::may_concern_assignee(unread, who))
+    }
 }
 
 /// Whether an agent has any use for this console session: it is for a guest on
@@ -599,6 +611,8 @@ struct Inner {
     /// Empty until [`Api::serve_nodes`] is called, so a process that has no node
     /// agents talking to it — a test, a one-shot tool — pays nothing.
     served: RwLock<BTreeMap<&'static str, Served>>,
+    /// Who is in each security group, and at which revision of the ports.
+    membership: std::sync::Mutex<Option<(Revision, Arc<Membership>)>>,
     placement: Placement,
     verifier: Arc<dyn TokenVerifier>,
     /// The two collections the API stores and never serves — a user's password
@@ -982,6 +996,7 @@ impl Api {
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
+                membership: std::sync::Mutex::new(None),
                 placement: Placement::new(region, cell),
                 verifier: verifier.clone(),
                 identity: crate::sessions::IdentityStore::new(store.clone(), region, cell),
@@ -2531,17 +2546,27 @@ impl Api {
 
     /// Who is in each security group, from the ports of the whole cell — from
     /// memory where this process keeps them, because every node asks.
-    async fn membership(&self) -> ApiResult<Membership> {
+    ///
+    /// And once per revision rather than once per node: it is the same answer
+    /// for all of them, worked out from every port there is.
+    async fn membership(&self) -> ApiResult<Arc<Membership>> {
         let served = self.inner.served.read().unwrap().get("ports").cloned();
-        if let Some(ports) = served {
-            let view = ports.all().await?;
-            return Ok(Membership::of(
-                view.objects.iter().map(AsRef::as_ref),
-                &view.unreadable,
-            ));
+        let Some(ports) = served else {
+            let page = self.collection("ports")?.list_accounted().await?;
+            return Ok(Arc::new(Membership::of(&page.documents, &page.unreadable)));
+        };
+        let view = ports.all().await?;
+        if let Some((at, known)) = &*self.inner.membership.lock().unwrap()
+            && *at == view.revision
+        {
+            return Ok(known.clone());
         }
-        let page = self.collection("ports")?.list_accounted().await?;
-        Ok(Membership::of(&page.documents, &page.unreadable))
+        let now = Arc::new(Membership::of(
+            view.objects.iter().map(AsRef::as_ref),
+            &view.unreadable,
+        ));
+        *self.inner.membership.lock().unwrap() = Some((view.revision, now.clone()));
+        Ok(now)
     }
 
     pub async fn list(&self, parent: &str, kind: &str) -> ApiResult<Listing> {
@@ -3034,7 +3059,8 @@ impl Api {
                 unreadable.extend(
                     page.unreadable
                         .into_iter()
-                        .filter(|name| name_under(name, parent)),
+                        .filter(|u| parent.is_empty() || u.is_under(parent))
+                        .filter(|u| filter.may_admit(kind, u)),
                 );
             }
             for mut document in page.documents {
@@ -3089,7 +3115,7 @@ impl Api {
                     match membership.tell(document) {
                         Ok(told) => document = told,
                         Err(name) => {
-                            unreadable.push(name);
+                            unreadable.push(Unread::named(name));
                             continue;
                         }
                     }
@@ -10842,15 +10868,11 @@ fn name_of(document: &Value) -> Option<String> {
 /// Whether a document's name sits under `parent`. An empty parent is the whole
 /// collection, which is what a root collection like `nodes` always is.
 fn under(document: &Value, parent: &str) -> bool {
-    parent.is_empty() || name_of(document).is_some_and(|name| name_under(&name, parent))
-}
-
-/// The same question about a name, for an object of which nothing else is known.
-fn name_under(name: &str, parent: &str) -> bool {
     parent.is_empty()
-        || name
-            .strip_prefix(parent)
-            .is_some_and(|rest| rest.starts_with('/'))
+        || name_of(document).is_some_and(|name| {
+            name.strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// The halves a client does not own.

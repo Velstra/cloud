@@ -326,8 +326,16 @@ fn collection_paths(
                         "nextPageToken": { "type": "string" },
                         "unreadable": {
                             "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Names of objects that exist and could not be read, so they are not in `items`. Absent when there are none.",
+                            "items": {
+                                "type": "object",
+                                "required": ["name"],
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "spec": { "type": "object" },
+                                    "status": { "type": "object" },
+                                },
+                            },
+                            "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
                         },
                     },
                 } } },

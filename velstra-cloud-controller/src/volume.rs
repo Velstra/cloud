@@ -75,12 +75,12 @@ impl VolumeController {
     async fn has_copies(&self, volume: &Volume) -> Result<bool> {
         let found = self.snapshots.list_accounted().await?;
         // A copy nobody can read is a copy, and its name says whose.
-        let under = format!("{}/", volume.meta.name);
+        let name = volume.meta.name.to_string();
         Ok(found
             .objects
             .iter()
             .any(|s| s.meta.name.is_under(&volume.meta.name))
-            || found.unreadable.iter().any(|name| name.starts_with(&under)))
+            || found.unreadable.iter().any(|copy| copy.is_under(&name)))
     }
 
     /// Put the snapshots' guard on, or take it off. One write, and only when

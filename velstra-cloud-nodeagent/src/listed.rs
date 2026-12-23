@@ -6,24 +6,27 @@
 //! by the store alike, and a list that is merely shorter says "gone".
 //!
 //! Every list an agent reads is therefore a [`Listed`]: the objects, and the
-//! names of those that belong among them and could not be read.
+//! those that belong among them and could not be read, as far as they can be made
+//! out. What follows from one of those is in [`velstra_cloud_model::unread`].
 
 use std::ops::Deref;
+
+use velstra_cloud_model::unread::Unread;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed<T> {
     pub items: Vec<T>,
-    /// Names of objects that exist and are not in `items`.
-    ///
-    /// They may be anybody's: which node an object belongs to is part of what
-    /// could not be read. So this says nothing about an object the agent has
-    /// never seen, and "still there" about one it has.
-    pub unreadable: Vec<String>,
+    /// Objects that exist and are not in `items`.
+    pub unreadable: Vec<Unread>,
 }
 
 impl<T> Listed<T> {
-    pub fn new(items: Vec<T>, unreadable: Vec<String>) -> Self {
+    pub fn new(items: Vec<T>, unreadable: Vec<Unread>) -> Self {
         Self { items, unreadable }
+    }
+
+    pub fn leaves_out(&self, name: &str) -> bool {
+        self.unreadable.iter().any(|u| u.name == name)
     }
 
     /// Whether everything there was could be read.

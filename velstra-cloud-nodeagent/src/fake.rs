@@ -331,6 +331,12 @@ impl FakeVmm {
     }
 
     /// Make the next attempt at `what` on `target` fail, until healed.
+    /// The same for hardware that can be handed to a guest.
+    pub fn with_pci_devices(self, devices: Vec<velstra_cloud_model::pci::PciDevice>) -> Self {
+        self.machine.lock().unwrap().pci_devices = devices;
+        self
+    }
+
     pub fn fail(&self, what: Fault, target: &str, why: &str) {
         self.machine
             .lock()

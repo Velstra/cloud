@@ -483,7 +483,7 @@ fn one_of<S, T>(
     list: Listed<Resource<S, T>>,
     name: &str,
 ) -> Result<Option<Resource<S, T>>> {
-    if list.unreadable.iter().any(|n| n == name) {
+    if list.leaves_out(name) {
         return Err(failed(
             what,
             format!("{name} is there and could not be read"),

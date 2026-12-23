@@ -521,8 +521,8 @@ async fn an_agent_is_told_what_a_list_had_to_leave_out() {
     let groups = node.security_groups().await.unwrap();
     assert_eq!((groups.len(), groups.unreadable.len()), (3, 1001));
     assert_eq!(
-        groups.unreadable[0],
-        "projects/p1/security-groups/a00000".to_string()
+        groups.unreadable[0].name,
+        "projects/p1/security-groups/a00000"
     );
     let ports = node.ports().await.unwrap();
     assert_eq!((ports.len(), ports.unreadable.len()), (3, 1001));

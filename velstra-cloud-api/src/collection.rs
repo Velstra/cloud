@@ -22,6 +22,7 @@ use velstra_cloud_model::{
     meta::{Revision, Timestamp},
     reconcile::may_delete,
     resources::{Assigned, Observed, Resource},
+    unread::Unread,
 };
 use velstra_cloud_store::{Entry, Event, Store, TypedStore};
 
@@ -77,8 +78,8 @@ pub struct Deleted {
 #[derive(Debug, Default)]
 pub struct DocumentPage {
     pub documents: Vec<Value>,
-    /// Names the store holds in this stretch whose object could not be read.
-    pub unreadable: Vec<String>,
+    /// What the store holds in this stretch and could not be read.
+    pub unreadable: Vec<Unread>,
     /// The last name of the page, readable or not: where the next one starts.
     pub last: Option<String>,
     /// Whether anything follows.

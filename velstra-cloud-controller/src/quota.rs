@@ -286,7 +286,7 @@ pub async fn sweep_orphaned_usage(
             .objects
             .iter()
             .map(|p| p.meta.name.to_string())
-            .chain(live.unreadable.iter().cloned())
+            .chain(live.unreadable.iter().map(|p| p.name.clone()))
             .collect();
         let mut gone = 0;
         for record in records {
@@ -919,7 +919,7 @@ mod recording {
         // One that is there and cannot be read keeps its readings.
         let unread = Accounted {
             objects: Vec::new(),
-            unreadable: vec!["projects/p2".to_string()],
+            unreadable: vec![velstra_cloud_model::Unread::named("projects/p2")],
         };
         assert_eq!(sweep_orphaned_usage(&usage, &unread).await, 0);
 

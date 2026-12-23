@@ -28,6 +28,7 @@ use velstra_cloud_model::{
     meta::{ConditionStatus, ResourceName, condition},
     reconcile::{FinalizerStep, finalizer_step},
     resources::{InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER, Port, PortSpec, PortStatus},
+    unread::Unread,
 };
 use velstra_cloud_store::{Cached, TypedStore, prefix_for};
 
@@ -230,14 +231,16 @@ impl PortController {
         }
     }
 
-    /// A guest of this port's project that is there and cannot be read.
-    async fn unreadable_guest_beside(&self, port: &ResourceName) -> Option<String> {
-        let project = format!("{}/", port.parent()?);
+    /// A guest that is there, cannot be read, and may be the one using this
+    /// port.
+    async fn unreadable_guest_beside(&self, port: &ResourceName) -> Option<Unread> {
+        let name = port.to_string();
+        let project = port.parent()?.to_string();
         self.instances
             .unreadable()
             .await
             .into_iter()
-            .find(|guest| guest.starts_with(&project))
+            .find(|guest| guest.is_under(&project) && guest.may_name("spec/ports", &name))
     }
 
     /// The node holding the guest that uses this port, if there is one.
@@ -332,7 +335,7 @@ impl Reconciler for PortController {
         {
             warn!(
                 port = name,
-                guest, "left where it is: this guest may use it and cannot be read"
+                %guest, "left where it is: this guest may use it and cannot be read"
             );
             return Ok(());
         }

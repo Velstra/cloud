@@ -25,6 +25,7 @@
 use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use serde_json::Value;
+use velstra_cloud_model::unread::Unread;
 
 use crate::{
     host::{HostError, Result},
@@ -55,9 +56,16 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Page {
     items: Vec<Value>,
-    unreadable: Vec<String>,
+    unreadable: Vec<Unread>,
     revision: Option<String>,
     next: Option<String>,
+}
+
+/// An object the API could not read, as it tells of it.
+fn unread(told: &Value) -> Option<Unread> {
+    let name = told.get("name")?.as_str()?;
+    let document = velstra_cloud_wire::from_wire(told.clone());
+    Some(Unread::document(name, document))
 }
 
 impl Page {
@@ -83,11 +91,18 @@ impl Page {
         };
         let unreadable = match document.get("unreadable") {
             None | Some(Value::Null) => Vec::new(),
-            Some(names) => serde_json::from_value(names.clone()).map_err(|e| {
-                HostError::failed(format!(
-                    "{kind}: what the answer left out is not names: {e}"
-                ))
+            Some(Value::Array(objects)) => objects
+                .iter()
+                .map(unread)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                HostError::failed(format!("{kind}: the answer left out something unnamed"))
             })?,
+            Some(other) => {
+                return Err(HostError::failed(format!(
+                    "{kind}: what the answer left out is not a list: {other}"
+                )));
+            }
         };
         Ok(Self {
             items,

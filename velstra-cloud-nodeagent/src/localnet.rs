@@ -73,7 +73,7 @@ pub struct Bridge {
 }
 
 /// One segment with a guest on this node: where it is, and who is on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     /// The subnet's resource name. Identity, and the bridge's alias.
     pub subnet: String,
@@ -186,13 +186,69 @@ pub struct LocalNet {
     /// bridge is untracked and dropped: a whole-cell outage, not a partial
     /// one. The port says so instead.
     same_segment: std::sync::atomic::AtomicBool,
+    /// Where [`Recorded`] is kept, next to nothing that outlives a reboot: the
+    /// kernel's tables do not either.
+    record: Option<std::path::PathBuf>,
+    /// `None` until something has been put in force by an agent that records
+    /// it, which on a node being upgraded is not the case for what is there.
+    recorded: std::sync::Mutex<Option<Recorded>>,
 }
 
-/// Whether the load balancers a layout was made from are all there are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Balancers {
-    All,
-    PerhapsNotAll,
+/// The segments whose balancer addresses are not all known: those of a load
+/// balancer nobody could read. None is taken off such a bridge, because it
+/// could be that one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Unsure {
+    #[default]
+    None,
+    /// These subnets.
+    On(BTreeSet<String>),
+    Everywhere,
+}
+
+/// What this node last put in force: every port's rules, and the segments the
+/// ports are on.
+///
+/// Kept because a port that cannot be judged keeps what it had, and each table
+/// is written whole: to leave one port's rules alone is to write them again.
+/// And kept in a file, because the agent that has to do it may not be the one
+/// that wrote them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Recorded {
+    pub guarded: Vec<crate::nftfilter::Guarded>,
+    pub segments: Vec<Segment>,
+}
+
+impl Recorded {
+    pub fn guarded(&self, port: &str) -> Option<&crate::nftfilter::Guarded> {
+        self.guarded.iter().find(|g| g.port == port)
+    }
+
+    /// The segments these ports are on, with nothing else on them: no balancer,
+    /// and of the public addresses only the ones the ports hold.
+    pub fn segments_of(&self, held: &[crate::nftfilter::Guarded]) -> Vec<Segment> {
+        self.segments
+            .iter()
+            .filter_map(|segment| {
+                let on: Vec<_> = held
+                    .iter()
+                    .filter(|g| segment.taps.contains(&g.tap))
+                    .collect();
+                (!on.is_empty()).then(|| Segment {
+                    taps: on.iter().map(|g| g.tap.clone()).collect(),
+                    vips: Vec::new(),
+                    public: segment
+                        .public
+                        .iter()
+                        .filter(|a| on.iter().any(|g| g.addresses.contains(&a.to_string())))
+                        .copied()
+                        .collect(),
+                    ..segment.clone()
+                })
+            })
+            .collect()
+    }
 }
 
 /// One running router advertiser, and how to stop it.
@@ -209,6 +265,20 @@ struct InForce {
     /// `None` when no account could be taken — an `nft` without `-j`, or the
     /// write happened through something a test substituted for it.
     kernel: Option<String>,
+}
+
+/// The file is there whole, or it is the one that was there before.
+fn write_whole(file: &std::path::Path, recorded: &Recorded) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(dir) = file.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let beside = file.with_extension("new");
+    std::fs::write(&beside, serde_json::to_vec(recorded)?)?;
+    std::fs::rename(&beside, file)
 }
 
 /// Whether `wanted` is already what the kernel holds.
@@ -269,7 +339,61 @@ impl LocalNet {
             bridge_filter_in_force: std::sync::Mutex::new(None),
             antispoof_in_force: std::sync::Mutex::new(None),
             same_segment: std::sync::atomic::AtomicBool::new(false),
+            record: None,
+            recorded: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Keep what is put in force in `file`, and begin with what an earlier
+    /// agent left there.
+    pub fn recording_in(self, file: std::path::PathBuf) -> Self {
+        let found = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, file = %file.display(), "what is in force was not recorded in a way this agent reads");
+                })
+                .ok(),
+            Err(_) => None,
+        };
+        Self {
+            record: Some(file),
+            recorded: std::sync::Mutex::new(found),
+            ..self
+        }
+    }
+
+    /// What was last put in force on this machine, by this agent or the one
+    /// before it. `None` when nobody can say.
+    pub fn recorded(&self) -> Option<Recorded> {
+        self.recorded
+            .lock()
+            .expect("the record is never poisoned")
+            .clone()
+    }
+
+    /// Note what is about to be put in force. Before it is, so that a table
+    /// never holds something for a port that the record does not know.
+    ///
+    /// A closed port is left out: it has no rules to keep.
+    fn note(&self, segments: &[Segment], guarded: &[crate::nftfilter::Guarded]) {
+        let now = Recorded {
+            guarded: guarded.iter().filter(|g| !g.closed).cloned().collect(),
+            segments: segments.to_vec(),
+        };
+        let mut recorded = self.recorded.lock().expect("the record is never poisoned");
+        if recorded.as_ref() == Some(&now) {
+            return;
+        }
+        if let Some(file) = &self.record
+            && let Err(error) = write_whole(file, &now)
+        {
+            // Without one the next agent leaves everything as it is while a
+            // port cannot be judged. With an old one it would put old rules
+            // back.
+            tracing::warn!(%error, file = %file.display(), "could not record what is in force on this node");
+            let _ = std::fs::remove_file(file);
+        }
+        *recorded = Some(now);
     }
 
     /// The same, on a machine that is not one: `ip`, `nft` and the kernel's
@@ -281,7 +405,7 @@ impl LocalNet {
             ip: tool("ip"),
             nft: tool("nft"),
             settings: dir.join("settings"),
-            ..Self::new(prefix)
+            ..Self::new(prefix).recording_in(dir.join("in-force.json"))
         }
     }
 
@@ -636,11 +760,17 @@ impl LocalNet {
     }
 
     /// [`Self::removals`], less the ones that would be a guess.
-    fn sweep(&self, segments: &[Segment], observed: &[Bridge], balancers: Balancers) -> Vec<Step> {
+    fn sweep(&self, segments: &[Segment], observed: &[Bridge], unsure: &Unsure) -> Vec<Step> {
+        let bridges: BTreeSet<String> = match unsure {
+            Unsure::None => BTreeSet::new(),
+            Unsure::On(subnets) => subnets.iter().map(|s| self.bridge_for(s)).collect(),
+            Unsure::Everywhere => observed.iter().map(|b| b.name.clone()).collect(),
+        };
         let mut steps = self.removals(segments, observed);
-        if balancers == Balancers::PerhapsNotAll {
-            steps.retain(|step| step.first().map(String::as_str) != Some("addr"));
-        }
+        steps.retain(|step| {
+            let is_address = step.first().is_some_and(|word| word == "addr");
+            !(is_address && step.last().is_some_and(|bridge| bridges.contains(bridge)))
+        });
         steps
     }
 
@@ -655,15 +785,15 @@ impl LocalNet {
     /// routed for before its rules are in force is a guest that was briefly
     /// open to everything.
     ///
-    /// `balancers` says whether the segments carry every address this node
-    /// answers on for a load balancer. When they may not, none is taken off a
-    /// bridge: it could be one of those nobody could read.
+    /// `unsure` names the segments that may be missing an address this node
+    /// answers on for a load balancer.
     pub async fn apply(
         &self,
         segments: &[Segment],
         guarded: &[crate::nftfilter::Guarded],
-        balancers: Balancers,
+        unsure: &Unsure,
     ) -> Result<()> {
+        self.note(segments, guarded);
         // Before anything else, and unconditionally: what a guest may claim to
         // be does not depend on whether it carries firewall rules, and a pass
         // that built the wires first would leave a window in which it could
@@ -679,7 +809,7 @@ impl LocalNet {
             // has to take its NAT rule *and* its bridge with it. "Nothing to do"
             // is how a stale rule outlives the segment it was written for, and
             // how a bridge holding a gateway outlives the network it was for.
-            for step in self.sweep(segments, &self.observed().await, balancers) {
+            for step in self.sweep(segments, &self.observed().await, unsure) {
                 let args: Vec<&str> = step.iter().map(String::as_str).collect();
                 if let Err(e) = self.ip(&args).await {
                     tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
@@ -691,7 +821,7 @@ impl LocalNet {
         }
         // Removals first: a bridge on its way out may be holding the very
         // address the bridge on its way in needs.
-        for step in self.sweep(segments, &self.observed().await, balancers) {
+        for step in self.sweep(segments, &self.observed().await, unsure) {
             let args: Vec<&str> = step.iter().map(String::as_str).collect();
             if let Err(e) = self.ip(&args).await {
                 // Not fatal. Something that could not be taken away is a stale
@@ -1089,6 +1219,7 @@ fn bounds(guarded: &[crate::nftfilter::Guarded]) -> Vec<crate::antispoof::Bound>
             tap: g.tap.clone(),
             addresses: g.addresses.clone(),
             mac: g.mac.clone(),
+            closed: g.closed,
         })
         .collect()
 }
@@ -1211,6 +1342,34 @@ pub fn layout(
     // Subnets whose bridge is up on this node with a guest on it.
     standing: &BTreeSet<String>,
 ) -> Layout {
+    layout_beside(
+        ports,
+        subnets,
+        networks,
+        taps,
+        balancers,
+        floating,
+        standing,
+        &[],
+    )
+}
+
+/// [`layout`], beside segments that are there and stay: those of ports nobody
+/// can judge now, as [`Recorded::segments_of`] has them.
+///
+/// They count as standing. A newcomer whose range overlaps one of them is the
+/// one that is refused, whether or not anybody can read who holds it.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_beside(
+    ports: &BTreeMap<String, velstra_cloud_model::resources::Port>,
+    subnets: &BTreeMap<String, velstra_cloud_model::resources::Subnet>,
+    networks: &BTreeMap<String, velstra_cloud_model::resources::NetworkSpec>,
+    taps: &BTreeMap<String, String>,
+    balancers: &[velstra_cloud_model::loadbalancer::LoadBalancer],
+    floating: &[velstra_cloud_model::resources::FloatingIp],
+    standing: &BTreeSet<String>,
+    held: &[Segment],
+) -> Layout {
     let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
     for (name, port) in ports {
         let Some(tap) = taps.get(name) else {
@@ -1268,6 +1427,9 @@ pub fn layout(
         if age < candidate.oldest {
             candidate.oldest = age;
         }
+    }
+    for segment in held {
+        stay(&mut candidates, segment);
     }
     let (mut by_subnet, refused) = first_come(candidates);
     // The balancer addresses that belong to each segment this node holds. A
@@ -1328,6 +1490,39 @@ pub fn layout(
     Layout {
         segments: by_subnet.into_values().collect(),
         refused,
+    }
+}
+
+/// Put a segment that stays among the candidates, or its taps on the one that
+/// is there for the same subnet.
+fn stay(candidates: &mut BTreeMap<String, Candidate>, segment: &Segment) {
+    let Ok(cidr) = velstra_cloud_model::network::Cidr::parse(&segment.network) else {
+        return;
+    };
+    let candidate = candidates
+        .entry(segment.subnet.clone())
+        .or_insert_with(|| Candidate {
+            segment: Segment {
+                taps: Vec::new(),
+                public: Vec::new(),
+                ..segment.clone()
+            },
+            cidr,
+            ports: Vec::new(),
+            standing: true,
+            refused_before: false,
+            oldest: Default::default(),
+        });
+    candidate.standing = true;
+    for tap in &segment.taps {
+        if !candidate.segment.taps.contains(tap) {
+            candidate.segment.taps.push(tap.clone());
+        }
+    }
+    for address in &segment.public {
+        if !candidate.segment.public.contains(address) {
+            candidate.segment.public.push(*address);
+        }
     }
 }
 
@@ -2302,10 +2497,10 @@ mod balancer_addresses {
         let unsure = net.sweep(
             std::slice::from_ref(&segment),
             std::slice::from_ref(&held),
-            Balancers::PerhapsNotAll,
+            &Unsure::Everywhere,
         );
         assert!(unsure.is_empty(), "taken off on a guess: {unsure:?}");
-        let sure = net.sweep(std::slice::from_ref(&segment), &[held], Balancers::All);
+        let sure = net.sweep(std::slice::from_ref(&segment), &[held], &Unsure::None);
         assert!(
             !sure.is_empty(),
             "a deleted balancer's address stays for ever"
@@ -2344,6 +2539,7 @@ mod balancer_addresses {
         // ruleset is in force.
         net.nft = "/nonexistent/bin/nft".to_string();
         let guarded = vec![crate::nftfilter::Guarded {
+            closed: false,
             mac: None,
             port: "projects/p1/ports/web".into(),
             tap: "vtweb1a2b".into(),
@@ -2413,6 +2609,7 @@ mod segment_isolation {
 
     fn guarded(port: &str, tap: &str, mac: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
         crate::nftfilter::Guarded {
+            closed: false,
             port: port.into(),
             tap: tap.into(),
             mac: Some(mac.into()),

@@ -5,9 +5,8 @@
 //! writes a security group. And this one is not presentation: a rule that
 //! admits a group is enforced by address, and a node sees no ports but its own.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use serde_json::{Value, json};
+use velstra_cloud_model::{members::Members, unread::Unread};
 
 use crate::json::joined;
 
@@ -15,46 +14,24 @@ use crate::json::joined;
 pub(crate) const GROUPS: &str = "security-groups";
 
 #[derive(Debug, Default)]
-pub(crate) struct Membership {
-    /// Group name to the addresses of the ports in it.
-    addresses: BTreeMap<String, Vec<String>>,
-    /// Projects with a port nobody can read, which may be in any of their
-    /// groups.
-    in_doubt: BTreeSet<String>,
-}
-
-/// The collection a name is in: everything before its own two segments.
-fn parent_of(name: &str) -> String {
-    let mut segments: Vec<&str> = name.split('/').collect();
-    segments.truncate(segments.len().saturating_sub(2));
-    segments.join("/")
-}
+pub(crate) struct Membership(Members);
 
 impl Membership {
-    /// From every port in the cell, and the names of those that could not be
-    /// read.
-    pub fn of<'a>(ports: impl IntoIterator<Item = &'a Value>, unreadable: &[String]) -> Self {
-        let mut addresses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    /// From every port in the cell, and those that could not be read.
+    pub fn of<'a>(ports: impl IntoIterator<Item = &'a Value>, unreadable: &[Unread]) -> Self {
+        let mut found = Members::default();
         for port in ports {
             let spec = &port["spec"];
             let Some(address) = spec["address"].as_str() else {
                 continue;
             };
-            let groups: BTreeSet<&str> = spec["security_groups"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            for group in groups {
-                let members = addresses.entry(group.to_string()).or_default();
-                members.push(address.to_string());
-            }
+            let groups = spec["security_groups"].as_array().into_iter().flatten();
+            found.add(address, groups.filter_map(Value::as_str));
         }
-        Self {
-            addresses,
-            in_doubt: unreadable.iter().map(|name| parent_of(name)).collect(),
+        for port in unreadable {
+            found.add_unread(port);
         }
+        Self(found)
     }
 
     /// The group with its members in it, or its name when they cannot all be
@@ -63,10 +40,10 @@ impl Membership {
         let Some(name) = joined(&group["meta"]["name"]) else {
             return Ok(group);
         };
-        if self.in_doubt.contains(&parent_of(&name)) {
+        let Some(members) = self.0.of(&name) else {
             return Err(name);
-        }
-        group["status"]["members"] = json!(self.addresses.get(&name).cloned().unwrap_or_default());
+        };
+        group["status"]["members"] = json!(members);
         Ok(group)
     }
 }

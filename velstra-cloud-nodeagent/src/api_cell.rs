@@ -35,6 +35,7 @@ use velstra_cloud_model::{
     migration::Migration,
     resources::{Attachment, Image, Instance, Network, Port, Subnet},
     security::SecurityGroup,
+    unread::Unread,
 };
 
 use crate::{
@@ -232,19 +233,17 @@ impl ApiCell {
         );
         for item in answered.items {
             let name = crate::pages::name_of(&item);
+            let document = velstra_cloud_wire::from_wire(item);
             // Contract shape in, model shape out — the same conversion the
             // API does on the way out, run backwards. Sharing the code is
             // what stops the two ends of a contract drifting.
-            match (
-                serde_json::from_value(velstra_cloud_wire::from_wire(item)),
-                name,
-            ) {
+            match (T::deserialize(&document), name) {
                 (Ok(object), _) => listed.items.push(object),
                 // One object an older agent does not understand is not a reason
                 // to stop reading the others, and it is not gone either.
                 (Err(error), Some(name)) => {
                     tracing::error!(kind, name, %error, "left out an object this agent cannot read");
-                    listed.unreadable.push(name);
+                    listed.unreadable.push(Unread::document(name, document));
                 }
                 (Err(error), None) => {
                     return Err(HostError::failed(format!("{kind}: {error}")));

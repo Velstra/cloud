@@ -140,30 +140,96 @@ async fn a_node_is_told_the_members_of_a_group_wherever_they_run() {
     assert_eq!(one["status"]["conditions"], json!([]));
 }
 
-/// Whether a port is in a group is part of what cannot be read of it. A group
-/// it may be in is not handed out one member short: that is a rule taken away
-/// from a guest. It is named as unreadable, and the node keeps what it had.
+impl Cell {
+    /// Put this in place of a port, and say which groups are then in doubt.
+    async fn in_doubt_with(&self, port: serde_json::Value) -> Vec<String> {
+        let key = key_for(CELL, "ports", "projects/p1/ports/there");
+        let entry = self.store.get(&key).await.unwrap().unwrap();
+        let bytes = serde_json::to_vec(&port).unwrap();
+        self.store
+            .put(&key, bytes, Expect::Revision(entry.revision))
+            .await
+            .unwrap();
+        // A serving process hears of it through its watch.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let listing = self.groups().await;
+        listing.unreadable.into_iter().map(|u| u.name).collect()
+    }
+}
+
+/// A group a port may be in is not handed out one member short: that is a rule
+/// taken away from a guest. It is named as unreadable, and the node keeps what
+/// it had. And only such a group: a port nobody can read as a whole mostly still
+/// says which groups it is in, and one tenant's port must not stop the machines
+/// of all the others.
 #[tokio::test]
-async fn a_group_whose_members_cannot_all_be_told_is_not_told_short() {
+async fn an_unreadable_port_leaves_only_the_groups_it_may_be_in_untold() {
     for served in [false, true] {
         let cell = Cell::new().await;
         if served {
             cell.api.serve_agents();
         }
-        let key = key_for(CELL, "ports", "projects/p1/ports/there");
-        let entry = cell.store.get(&key).await.unwrap().unwrap();
-        cell.store
-            .put(&key, b"{}".to_vec(), Expect::Revision(entry.revision))
-            .await
-            .unwrap();
-        let listing = cell.groups().await;
-        assert_eq!(listing.unreadable, [DB, WEB], "served: {served}");
-        // Another project's have nothing to do with it.
-        assert_eq!(listing.items.len(), 1);
+        // Everything that matters can still be read: it is simply in the group.
+        let whole = json!({ "spec": {
+            "address": "10.0.0.6", "security_groups": [WEB], "mtu": "large",
+        }});
+        assert_eq!(cell.in_doubt_with(whole).await, [""; 0], "served: {served}");
+        assert_eq!(cell.members(WEB).await, json!(["10.0.0.7", "10.0.0.6"]));
+
+        let no_address = json!({ "spec": { "address": 7, "security_groups": [WEB] } });
+        assert_eq!(cell.in_doubt_with(no_address).await, [WEB]);
         let one = cell
             .api
             .get(&ResourceName::parse(WEB).unwrap(), &cell.agent)
             .await;
         assert!(one.is_err());
+
+        let in_none = json!({ "spec": { "address": 7, "security_groups": [] } });
+        assert_eq!(cell.in_doubt_with(in_none).await, [""; 0]);
+
+        // Nothing can be made out: any group of its project, and of no other.
+        assert_eq!(cell.in_doubt_with(json!({})).await, [DB, WEB]);
+        assert_eq!(cell.groups().await.items.len(), 1);
     }
+}
+
+/// An agent is told of what may be its own, and not of what says it is not.
+#[tokio::test]
+async fn an_agent_is_told_of_the_unreadable_objects_that_may_be_its_own() {
+    let cell = Cell::new().await;
+    for (id, spec) in [
+        (
+            "on-a",
+            json!({ "node": "node-a", "user_data": "a password" }),
+        ),
+        ("on-b", json!({ "node": "node-b" })),
+        ("unknown", json!({ "node": 7 })),
+    ] {
+        let key = key_for(CELL, "instances", &format!("projects/p1/instances/{id}"));
+        let object = json!({ "spec": spec, "status": { "node": null } });
+        cell.store
+            .put(&key, serde_json::to_vec(&object).unwrap(), Expect::Absent)
+            .await
+            .unwrap();
+    }
+    let listing = cell
+        .api
+        .list_for("", "instances", &Filter::for_node("node-a"), &cell.agent)
+        .await
+        .unwrap();
+    let told: Vec<_> = listing.unreadable.iter().map(|u| u.told()).collect();
+    assert_eq!(
+        json!(told),
+        json!([
+            {
+                "name": "projects/p1/instances/on-a",
+                "spec": { "node": "node-a" },
+                "status": { "node": null },
+            },
+            {
+                "name": "projects/p1/instances/unknown",
+                "status": { "node": null },
+            },
+        ])
+    );
 }

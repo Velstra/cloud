@@ -147,11 +147,12 @@ impl Agent {
 
     pub(super) async fn source_pass(
         &self,
-        migrations: &[Migration],
+        cell: &super::CellView,
         host: &HostState,
         pass: &mut Pass,
     ) -> Moving {
         let mut moving = Moving::default();
+        let migrations = &cell.migrations;
         self.disk_copies.lock().unwrap().retain(|uid, task| {
             let keep = migrations
                 .iter()
@@ -162,6 +163,9 @@ impl Agent {
             keep
         });
         for migration in migrations {
+            if cell.is_stale(migration) {
+                continue;
+            }
             // A cold move leaves a private root-disk copy behind on its source.
             // Keep that copy until the destination has recorded completion, so
             // an interrupted handover can still recover here. After the receipt,
@@ -696,13 +700,13 @@ impl Agent {
     /// down in the same sweep rather than the next one.
     pub(super) async fn destination_pass(
         &self,
-        migrations: &[Migration],
         taps: &BTreeMap<String, String>,
         cell: &super::CellView,
         seen: &HostState,
         pass: &mut Pass,
     ) {
-        let mine: Vec<&Migration> = migrations
+        let mine: Vec<&Migration> = cell
+            .migrations
             .iter()
             .filter(|m| m.spec.to_node == self.config.node && m.status.completed_at.is_none())
             .collect();
@@ -722,6 +726,8 @@ impl Agent {
             .receivers
             .keys()
             .filter(|i| !mine.iter().any(|m| &&m.spec.instance == i))
+            // Nor one a migration nobody can read may be sending through.
+            .filter(|i| cell.untouchable(i).is_none())
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -753,7 +759,7 @@ impl Agent {
             }
         };
 
-        for migration in mine {
+        for migration in mine.into_iter().filter(|m| !cell.is_stale(m)) {
             match self.ownership(
                 migration.status.node.as_deref(),
                 Some(migration.spec.to_node.as_str()),
@@ -945,27 +951,21 @@ impl Agent {
                 .map_err(|e| e.to_string())?;
         }
 
+        // Node-scoped lists still assign these ports to the source; the pass
+        // has asked for them by name.
         let mut ports = ports.clone();
-        // Node-scoped lists still assign these ports to the source. Read only
-        // the incoming guest's ports explicitly before preparing its receiver.
-        for name in &instance.spec.ports {
-            if !ports.contains_key(name) {
-                let port = self
-                    .cell
-                    .port(name)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("{name} is not in the store yet"))?;
-                ports.insert(name.clone(), port);
-            }
-        }
+        ports.extend(cell.arriving_ports.clone());
         let mut taps = taps.clone();
         for port in &instance.spec.ports {
             if taps.contains_key(port) {
                 continue;
             }
             let Some(stored) = ports.get(port) else {
-                return Err(format!("{port} is not in the store yet"));
+                self.may_wire(cell, &taps, port)?;
+                return Err(match cell.unread_ports.contains_key(port) {
+                    true => format!("{port} cannot be read"),
+                    false => format!("{port} is not in the store yet"),
+                });
             };
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
@@ -978,7 +978,8 @@ impl Agent {
             };
             // A port the guest arrives on as it left: rules nobody can read
             // are a reason to wait, not to begin without them.
-            let rules = self.rules_for(&stored.spec, &cell.groups, &ports)?;
+            self.may_wire(cell, &taps, port)?;
+            let rules = cell.rules.rules_for(&stored.spec)?;
             let tap = self
                 .datapath
                 .prepare_incoming(port, &stored.spec, network, &rules)
