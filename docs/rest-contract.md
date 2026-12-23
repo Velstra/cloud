@@ -240,6 +240,45 @@ counts elsewhere. Deliberately not zero: zero says "nothing was dropped", and
 the truth there is "nothing was judged". It is the one number that tells a
 firewall apart from a route and from a service that is not listening.
 
+### Pages
+
+**A list is a page, and a page may not be the list.** An answer carries at most
+`pageSize` objects: 100 when nobody says, 1000 at most, whatever is asked for.
+When there are more it carries a `nextPageToken`, to be sent back as
+`pageToken`. A client that needs the whole collection follows the tokens until an
+answer has none, and treats an error on any page as an error for the whole list:
+the pages before it are not a smaller answer, they are a wrong one. Every page
+reports the `revision` of the *first*, so a watch started from it misses nothing
+that happened between two pages. The walk is in name order, so an object that is
+there throughout is in it exactly once, whatever else comes and goes.
+
+**An object that is there and cannot be read is named.** An object written under
+a shape this build does not understand is not in `items`; one of them does not
+take the list down for everybody else. The answer then carries them apart, and
+leaves the field out when there are none:
+
+```json
+"unreadable": [
+  {"name": "projects/p1/ports/web",
+   "spec": {"node": "node-a", "subnet": "projects/p1/subnets/s1", "address": "10.0.0.7"},
+   "status": {"node": "node-a"}}
+]
+```
+
+`spec` and `status` hold the fields that say what the object holds and where, as
+far as they can be made out, and nothing else of it. **A field that is missing
+there is unknown, not empty**; a `null` is empty. A client that removes what is
+no longer listed has to treat these objects as still there. They are given to
+operators and to the cell's own machines; a machine is told of all that may be
+its own, which is all but those that still say they are another's. A `GET` of
+such an object is an error, never `NOT_FOUND`, and a `DELETE` removes it.
+
+What such an object names, or may name, is not deleted. If two of them keep each
+other, an operator of the cell can send `DELETE …?force=true` for one. It is refused
+with `PERMISSION_DENIED` for anybody else, and with `FAILED_PRECONDITION` for an
+object that can be read, or that a readable object still names. The answer names in
+`passedOver` the unreadable objects that may still name what is gone.
+
 ### Narrowing a list by time
 
 Every object carries `meta.createdAt`, so every collection takes the same
@@ -638,6 +677,11 @@ so a second connection presenting it is refused.
 A `console-sessions` object is therefore a record rather than something to
 create by hand: posting to the collection is possible and pointless, because a
 session whose ticket nobody knows opens nothing.
+
+A session somebody attached to is kept for a day. One that was never used is
+removed ten minutes after its ticket has expired: it records no visit. A node
+that lists the collection (`?node=`) is given the sessions for its own guests
+whose ticket can still be spent, and no others.
 
 ### Templates: capture a guest, stamp out copies
 
@@ -2715,10 +2759,15 @@ GET /api/v1/nodes/node-b:explainMaintenance
             "minutes": 60, "drain": false, "note": "…", "opensInMinutes": null },
   "next": null,
   "draining": false,
+  "unreadableWindows": [],
   "willMove": [ { "instance": "projects/p1/instances/web-1", "to": "node-a" } ],
   "cannotMove": [ { "instance": "projects/p1/instances/gpu-1",
                     "why": [ { "node": "node-a", "detail": "…holds a passed-through device…" } ] } ] }
 ```
+
+`unreadableWindows` names the windows that may be this node's and cannot be read. One
+that names the node closes it to new guests, but no guest is moved for it, and its
+`drain` is `null`.
 
 `cannotMove` is the half that decides whether tonight goes well: a guest that
 cannot move is stopped when the machine is, and every node's verdict is on the

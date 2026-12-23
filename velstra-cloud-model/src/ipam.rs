@@ -33,6 +33,7 @@ use crate::{
     meta::{Condition, ConditionStatus},
     network::{Cidr, allocate, mac_for},
     resources::{FloatingIp, Port, Subnet},
+    unread::{Told, Unread},
 };
 
 /// What is missing from a port and can be filled in.
@@ -183,6 +184,42 @@ pub fn taken(
                 .filter_map(|a| a.parse().ok()),
         )
         .collect()
+}
+
+/// This subnet with the addresses reserved that objects nobody can read hold in
+/// it — or, as the error, the object that may hold any of them.
+///
+/// One that says its address takes that one, whatever else is wrong with it.
+/// One that says only its subnet stops that subnet, and one that says neither
+/// stops them all: an address that may be somebody's is not given out.
+pub fn beside_unread(
+    subnet: &Subnet,
+    ports: &[Unread],
+    floating: &[Unread],
+    balancers: &[Unread],
+) -> Result<Subnet, String> {
+    let name = subnet.meta.name.to_string();
+    let holders = ports
+        .iter()
+        .chain(floating)
+        .map(|holder| (holder, "spec/address"))
+        .chain(balancers.iter().map(|holder| (holder, "spec/vip")));
+    let mut next = subnet.clone();
+    for (holder, field) in holders {
+        if !holder.may_be("spec/subnet", &name) {
+            continue;
+        }
+        let held = match holder.text(field) {
+            Told::Nothing => continue,
+            Told::Is(address) => address.split('/').next().unwrap_or(address),
+            Told::Unknown => return Err(holder.name.clone()),
+        };
+        if held.parse::<std::net::IpAddr>().is_err() {
+            return Err(holder.name.clone());
+        }
+        next.spec.reserved.push(held.to_string());
+    }
+    Ok(next)
 }
 
 /// Decide what address a floating IP should be given, or why it cannot have one.
@@ -393,6 +430,47 @@ mod tests {
             },
             crate::resources::FloatingIpStatus::default(),
         )
+    }
+
+    #[test]
+    fn what_an_unreadable_object_holds_is_not_given_out_and_nothing_else_is_stopped() {
+        use serde_json::json;
+        let told = |spec: serde_json::Value| {
+            vec![Unread::document(
+                "projects/p1/ports/x",
+                json!({ "spec": spec }),
+            )]
+        };
+        let subnet = subnet("10.20.0.0/24");
+        let first = |unread: &[Unread]| {
+            beside_unread(&subnet, unread, &[], &[]).map(|subnet| {
+                assign(&port("a", None, None), Some(&subnet), &[], &[], &[])
+                    .unwrap()
+                    .address
+                    .unwrap()
+            })
+        };
+        let holds = told(json!({ "subnet": SUBNET, "address": "10.20.0.3/24" }));
+        assert_eq!(first(&holds).unwrap(), "10.20.0.4");
+        assert_eq!(
+            first(&told(json!({ "address": "10.20.0.3" }))).unwrap(),
+            "10.20.0.4"
+        );
+        let nothing_yet = told(json!({ "subnet": SUBNET, "address": null }));
+        assert_eq!(first(&nothing_yet).unwrap(), "10.20.0.3");
+        let elsewhere = told(json!({ "subnet": "projects/p1/subnets/sub-b" }));
+        assert_eq!(first(&elsewhere).unwrap(), "10.20.0.3");
+        for doubt in [
+            json!({ "subnet": SUBNET }),
+            json!({}),
+            json!({ "address": "ten" }),
+        ] {
+            assert_eq!(first(&told(doubt)).unwrap_err(), "projects/p1/ports/x");
+        }
+        let vip = json!({ "spec": { "subnet": SUBNET, "vip": "10.20.0.9" } });
+        let balancer = [Unread::document("projects/p1/load-balancers/l", vip)];
+        let beside = beside_unread(&subnet, &[], &[], &balancer).unwrap();
+        assert!(beside.spec.reserved.contains(&"10.20.0.9".to_string()));
     }
 
     /// The whole reason floating IPs are counted here: a port must never be

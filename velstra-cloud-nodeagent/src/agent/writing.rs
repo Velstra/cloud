@@ -12,11 +12,11 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, Timestamp, set_condition},
-    resources::{Assigned, Capacity, Instance, Observed, Port, Resource},
+    resources::{Assigned, Instance, Observed, Port, Resource},
 };
 use velstra_cloud_store::{StoreError, TypedStore, typed::TypedError};
 
-use super::{Agent, Pass};
+use super::{Agent, Pass, known::CELL_READ, reading::CellView};
 use crate::{guests, host::HostState};
 
 impl Agent {
@@ -41,7 +41,13 @@ impl Agent {
     /// goes through [`crate::sink::StatusSink`] as this node's own token, and the
     /// API authenticates it and refuses anything that is not this node's. See
     /// `docs/rest-contract.md`, "Node agents, and the two ways they write".
-    pub(super) async fn node_pass(&self, mine: &[&Instance], host: &HostState, pass: &mut Pass) {
+    pub(super) async fn node_pass(
+        &self,
+        mine: &[&Instance],
+        cell: &CellView,
+        host: &HostState,
+        pass: &mut Pass,
+    ) {
         let stored = match self.own_node().await {
             Ok(Some(node)) => node,
             // A node that was never registered is not this agent's to invent.
@@ -61,7 +67,7 @@ impl Agent {
             }
         };
 
-        let mut allocated = Capacity::default();
+        let mut allocated = super::room::of_the_unread(cell, &self.config.node, host);
         for instance in mine.iter().filter(|i| !i.meta.is_deleting()) {
             allocated.vcpus += instance.spec.vcpus;
             allocated.memory_mib += instance.spec.memory_mib;
@@ -207,6 +213,8 @@ impl Agent {
             ),
         );
 
+        self.say_what_cannot_be_read(&mut next);
+
         // Nothing changed, nothing written — through either door. The direct
         // store path had this via `reporting::report`; the sink path posted
         // every pass regardless, and an unconditional write per pass is half
@@ -222,7 +230,7 @@ impl Agent {
             match sink.write_status("nodes", &value, &self.writer).await {
                 SinkOutcome::Wrote => {
                     pass.reports += 1;
-                    self.heard();
+                    self.heard(&next);
                 }
                 SinkOutcome::Conflict => pass.conflicts += 1,
                 SinkOutcome::Refused(_) => {
@@ -255,16 +263,19 @@ impl Agent {
             // shouting into a dead store has *not* reported, and treating the
             // attempt as success is how a partitioned node keeps its guests
             // running past the moment somebody else is told they stopped.
-            self.heard();
+            self.heard(&next);
         }
     }
 
-    /// Note that this agent managed to report.
-    pub(super) fn heard(&self) {
-        self.last_report.store(
-            velstra_cloud_model::meta::Timestamp::now().0,
-            Ordering::Relaxed,
-        );
+    /// Note that this agent was heard from, and as of when: at the heartbeat
+    /// the store has just taken, and not at the moment it answered.
+    ///
+    /// The control plane waits from exactly that number before it lets a guest
+    /// be started elsewhere (see [`velstra_cloud_model::ha`]). Counted from any
+    /// other, the two deadlines would be apart by however long the write took.
+    pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node) {
+        self.last_report
+            .store(node.status.last_heartbeat.0, Ordering::Relaxed);
     }
 
     /// Warn, once per process, that this node cannot write its own status — a
@@ -313,37 +324,19 @@ impl Agent {
     /// away stops resolving here on the same pass. An entry that outlived its
     /// guest would hand the next tenant of that address somebody else's keys.
     ///
-    /// A subnet or network this node could not read costs a guest its gateway
-    /// and its mask for one pass, and the refresh happens anyway rather than
-    /// leaving the previous answer standing. That is the deliberate order of
-    /// the two risks: an incomplete configuration is visible and self-repairing,
-    /// and a stale *identity* is neither — it is somebody else's keys handed to
-    /// whoever holds a re-used address.
-    pub(super) async fn refresh_guests(
+    /// From what this pass read, and nothing asked for again: a second read
+    /// would be a second chance to fail.
+    pub(super) fn refresh_guests(
         &self,
         mine: &[&Instance],
-        ports: &BTreeMap<String, Port>,
         taps: &BTreeMap<String, String>,
-        pass: &mut Pass,
+        cell: &CellView,
     ) {
-        let subnets = self.shared(self.cell.subnets().await, "subnets", pass);
-        let networks = self.shared(self.cell.networks().await, "networks", pass);
-        // The public addresses this node's ports hold. A cell that hands out
-        // none reads an empty list and pays a list call; one that does needs
-        // them here, because a routed address is configured *by the guest* and
-        // this is where a guest is told what it has.
-        // Only where this node answers for the next hop a routed address is
-        // told to default through: its own bridges, or a fabric. A bare tap
-        // node handing out that route would take the guest off the network.
-        let delivers_public = self.localnet.is_some() || self.datapath.datapath_name() == "fabric";
-        let public = match self.cell.floating_ips().await {
-            Ok(floating) => guests::public_addresses(&floating, delivers_public),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read the cell's public addresses");
-                pass.failures += 1;
-                Default::default()
-            }
-        };
+        let ports = &cell.ports;
+        // The public addresses this node's ports hold: a routed address is
+        // configured *by the guest*, and this is where a guest is told what it
+        // has.
+        let public = guests::public_addresses(&cell.floating(), self.delivers_public());
         // A port the local datapath refused a segment is not a wire this node
         // answers on. Left in, its address would be one the tenant already on
         // that range also holds, and two guests on one address is answered
@@ -370,30 +363,32 @@ impl Agent {
             &carried
         };
         self.guests.replace(guests::derive(
-            mine, ports, &subnets, &networks, taps, &public,
+            mine,
+            ports,
+            &cell.subnets,
+            &cell.network_objects,
+            taps,
+            &public,
         ));
     }
 
-    /// A collection this node only reads, keyed by name. An unreadable one is a
-    /// counted failure and an empty map — see [`Agent::refresh_guests`] for why
-    /// that is better here than keeping what was read last time.
-    fn shared<S, T>(
-        &self,
-        read: crate::host::Result<Vec<Resource<S, T>>>,
-        what: &str,
-        pass: &mut Pass,
-    ) -> BTreeMap<String, Resource<S, T>> {
-        match read {
-            Ok(objects) => objects
-                .into_iter()
-                .map(|o| (o.meta.name.to_string(), o))
-                .collect(),
-            Err(e) => {
-                tracing::error!(error = %e, "could not list {what}; guests will be told less");
-                pass.failures += 1;
-                BTreeMap::new()
-            }
-        }
+    /// Put on the node whether it can read the cell — once there was a time it
+    /// could not, and from then on both ways.
+    pub(super) fn say_what_cannot_be_read(&self, node: &mut velstra_cloud_model::resources::Node) {
+        let generation = node.meta.generation;
+        let said_before = node.status.conditions.iter().any(|c| c.kind == CELL_READ);
+        let condition = match self.known.reads.trouble(generation) {
+            Some(trouble) => trouble,
+            None if said_before => Condition::new(
+                CELL_READ,
+                ConditionStatus::True,
+                "Answered",
+                "this node can read the cell",
+                generation,
+            ),
+            None => return,
+        };
+        set_condition(&mut node.status.conditions, condition);
     }
 
     // ---- writing ---------------------------------------------------------

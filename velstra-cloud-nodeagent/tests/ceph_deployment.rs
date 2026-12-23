@@ -86,7 +86,7 @@ impl Recorder {
         // options such as `--connect-timeout` in front of it, and those are
         // not the command.
         let script = dir.join("record");
-        std::fs::write(
+        velstra_cloud_nodeagent::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -96,13 +96,7 @@ impl Recorder {
                  exit 0\n",
                 dir = dir.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         Self { dir }
     }
 
@@ -224,55 +218,81 @@ impl velstra_cloud_nodeagent::CellReader for CountingCell {
     }
     async fn nodes(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Node>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Node>,
+    > {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.nodes().await
     }
     async fn ceph_clusters(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::ceph::CephCluster>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::ceph::CephCluster>,
+    > {
         self.inner.ceph_clusters().await
     }
     async fn instances(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Instance>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Instance>,
+    > {
         self.inner.instances().await
     }
     async fn attachments(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Attachment>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Attachment>,
+    > {
         self.inner.attachments().await
     }
     async fn ports(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Port>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Port>,
+    > {
         self.inner.ports().await
     }
     async fn migrations(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::migration::Migration>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::migration::Migration>,
+    > {
         self.inner.migrations().await
     }
     async fn security_groups(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::security::SecurityGroup>>
-    {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::security::SecurityGroup>,
+    > {
         self.inner.security_groups().await
+    }
+    async fn load_balancers(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::loadbalancer::LoadBalancer>,
+    > {
+        self.inner.load_balancers().await
     }
     async fn subnets(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Subnet>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Subnet>,
+    > {
         self.inner.subnets().await
     }
     async fn networks(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Network>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Network>,
+    > {
         self.inner.networks().await
     }
     async fn images(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Image>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Image>,
+    > {
         self.inner.images().await
     }
     async fn wake(&self) -> tokio::sync::mpsc::Receiver<()> {

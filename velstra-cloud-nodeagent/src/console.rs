@@ -171,8 +171,17 @@ async fn attach(
     Query(query): Query<Attach>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let sessions = match consoles.cell.console_sessions().await {
-        Ok(sessions) => sessions,
+    // Checked before it is asked for: this string comes from whoever is knocking,
+    // and it is about to become part of a request made with this node's own
+    // credentials. A session's name and nothing else gets that far.
+    let is_a_session = velstra_cloud_model::meta::ResourceName::parse(&query.session)
+        .is_ok_and(|name| name.collection() == "console-sessions");
+    if !is_a_session {
+        tracing::debug!("a console attach named something that is not a session");
+        return refusal();
+    }
+    let session = match consoles.cell.console_session(&query.session).await {
+        Ok(session) => session,
         Err(e) => {
             // Said out loud: a node that cannot read the cell refuses every
             // console, and "the button does nothing" is the worst way to learn
@@ -185,10 +194,7 @@ async fn attach(
                 .into_response();
         }
     };
-    let Some(session) = sessions
-        .iter()
-        .find(|s| s.meta.name.to_string() == query.session)
-    else {
+    let Some(session) = session else {
         // The same answer as a wrong ticket, deliberately: a caller must not be
         // able to learn which sessions exist by asking.
         tracing::debug!(session = %query.session, "no such console session");

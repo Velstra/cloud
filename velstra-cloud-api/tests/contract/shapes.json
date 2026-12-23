@@ -297,6 +297,7 @@
     "next": "null",
     "node": "string",
     "open": "null",
+    "unreadableWindows": [],
     "willMove": []
   },
   "nodes/node-b:explainMaintenance": {
@@ -313,6 +314,7 @@
       "startsAt": "number",
       "window": "string"
     },
+    "unreadableWindows": [],
     "willMove": []
   },
   "nodes:explainCapacity": {

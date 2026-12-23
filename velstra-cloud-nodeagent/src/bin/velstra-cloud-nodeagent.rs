@@ -16,6 +16,7 @@ use velstra_cloud_nodeagent::{
     datapath::TapDatapath,
     dhcp,
     fabric::{FabricDatapath, Underlay},
+    localnet::LocalNet,
     metadata,
     qemu::QemuVmm,
     signals::{GRACE, stop_within},
@@ -643,7 +644,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let agent = if args.local_network {
         tracing::info!(prefix = %args.bridge_prefix, "this node is the first hop for its guests");
-        agent.as_first_hop(&args.bridge_prefix)
+        // On the volatile root: what is in the kernel does not outlive a
+        // reboot, and a record of it must not either.
+        let record = PathBuf::from("/run/velstra-first-hop");
+        agent.with_first_hop(
+            LocalNet::new(&args.bridge_prefix)
+                .recording_in(record.join(format!("{}.json", args.bridge_prefix))),
+        )
     } else {
         agent
     };

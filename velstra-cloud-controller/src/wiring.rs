@@ -46,14 +46,17 @@ const ALERT_SCAN_COMPLETE: &str = "alert_drift_scan_complete";
 /// Missing observations cannot establish recovery. Keep the previous complete
 /// notification state until every scanned collection can be observed again.
 fn complete_alert_scan<E: std::fmt::Display>(
-    scans: impl IntoIterator<Item = Result<Vec<drift::Divergent>, E>>,
+    scans: impl IntoIterator<Item = Result<drift::Scanned, E>>,
     metrics: &Metrics,
-) -> Option<Vec<drift::Divergent>> {
+) -> Option<drift::Scanned> {
     let mut complete = true;
-    let mut divergent = Vec::new();
+    let mut all = drift::Scanned::default();
     for scan in scans {
         match scan {
-            Ok(found) => divergent.extend(found),
+            Ok(found) => {
+                all.divergent.extend(found.divergent);
+                all.unreadable.extend(found.unreadable);
+            }
             Err(error) => {
                 complete = false;
                 error!(%error, "drift scan failed; retaining the previous complete alert state");
@@ -61,7 +64,7 @@ fn complete_alert_scan<E: std::fmt::Display>(
         }
     }
     metrics.set(ALERT_SCAN_COMPLETE, &[], if complete { 1.0 } else { 0.0 });
-    complete.then_some(divergent)
+    complete.then_some(all)
 }
 
 /// The cell the controllers work for.
@@ -513,6 +516,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
         velstra_cloud_model::backup::BackupTargetStatus,
     > = TypedStore::new(store.clone(), id, "backup-targets");
     let scanned_targets = backup_targets.clone();
+    let (scanned_store, scanned_cell) = (store.clone(), id.to_string());
     out.push((
         "drift",
         Box::pin(async move {
@@ -546,13 +550,17 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                             // And the cluster the volumes live on.
                             drift::scan("ceph-clusters", &scanned_ceph, &scan_metrics, now).await,
                         ];
-                        let Some(divergent) = complete_alert_scan(scans, &scan_metrics) else {
+                        let rest =
+                            drift::unreadable_elsewhere(&scanned_store, &scanned_cell, &scan_metrics)
+                                .await;
+                        let scans = scans.into_iter().chain(rest);
+                        let Some(scanned) = complete_alert_scan(scans, &scan_metrics) else {
                             continue;
                         };
                         let listed = tokio::try_join!(
                             scanned_nodes.list(),
                             pools.list(),
-                            scanned_projects.list(),
+                            scanned_projects.list_accounted(),
                             scanned_ceph.list(),
                             backup_targets.list(),
                         );
@@ -570,17 +578,18 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                                     .iter()
                                     .map(crate::scheduler::window_view)
                                     .collect();
-                                let alerts = crate::alerts::evaluate(
+                                let mut alerts = crate::alerts::evaluate(
                                     &nodes,
                                     &pools,
-                                    &projects,
+                                    &projects.objects,
                                     &ceph,
                                     &targets,
-                                    &divergent,
+                                    &scanned.divergent,
                                     &windows,
                                     notifier.rules(),
                                     now,
                                 );
+                                alerts.extend(crate::alerts::for_unreadable(&scanned.unreadable));
                                 // A lost lease won back before this pass reads
                                 // `true` both times; only the change says that
                                 // this process stood down in between.
@@ -638,10 +647,10 @@ mod alert_scan_tests {
                 .len(),
             1
         );
-        let scans: [Result<Vec<drift::Divergent>, &str>; 3] = [
-            Ok(Vec::new()),
+        let scans: [Result<drift::Scanned, &str>; 3] = [
+            Ok(Default::default()),
             Err("attachment store read failed"),
-            Ok(Vec::new()),
+            Ok(Default::default()),
         ];
         assert!(
             complete_alert_scan(scans, &metrics).is_none(),
@@ -652,7 +661,8 @@ mod alert_scan_tests {
         let unchanged = notifier.observe(vec![alert], false).await;
         assert!(unchanged.fired.is_empty());
         assert!(unchanged.resolved.is_empty());
-        let healthy: [Result<Vec<drift::Divergent>, &str>; 2] = [Ok(Vec::new()), Ok(Vec::new())];
+        let healthy: [Result<drift::Scanned, &str>; 2] =
+            [Ok(Default::default()), Ok(Default::default())];
         assert!(complete_alert_scan(healthy, &metrics).is_some());
         assert_eq!(metrics.get(ALERT_SCAN_COMPLETE, &[]), Some(1.0));
         let recovery = notifier.observe(Vec::new(), false).await;

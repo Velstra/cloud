@@ -36,10 +36,11 @@ use velstra_cloud_model::{
         Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
         PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
     },
+    unread::Told,
 };
-use velstra_cloud_store::TypedStore;
+use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, runner::Reconciler};
+use crate::{Result, rollout::may_run_on, runner::Reconciler};
 
 const WHO: &str = "evacuation";
 
@@ -140,6 +141,13 @@ fn migration_name(instance: &ResourceName, from: &str) -> String {
     format!("{}-off-{}", instance.id(), from)
 }
 
+fn nothing_read<S, T>() -> Accounted<S, T> {
+    Accounted {
+        objects: Vec::new(),
+        unreadable: Vec::new(),
+    }
+}
+
 impl Reconciler for EvacuationController {
     type Spec = NodeSpec;
     type Status = NodeStatus;
@@ -163,8 +171,20 @@ impl Reconciler for EvacuationController {
             return Ok(());
         }
 
-        let all = self.instances.list().await?;
+        let all = self.instances.list_accounted().await?;
+        // Nothing moves a guest nobody can read: which node could take it is not
+        // known, and its own node touches it no more than this does. The node
+        // says so on itself, a rollout says it on the machine's row, and there
+        // is an alert for the object.
+        for guest in all.unreadable.iter().filter(|g| may_run_on(g, &here)) {
+            warn!(
+                node = %name,
+                instance = %guest,
+                "a guest cannot be moved off a node being emptied: it cannot be read"
+            );
+        }
         let mine: Vec<&Instance> = all
+            .objects
             .iter()
             .filter(|i| {
                 i.status.node.as_deref() == Some(here.as_str())
@@ -199,12 +219,26 @@ impl Reconciler for EvacuationController {
                 .unwrap_or_default()
         };
 
-        let migrations = self.migrations.list().await?;
-        let moving: Vec<String> = migrations
+        let migrations = self.migrations.list_accounted().await?;
+        let mut moving: Vec<String> = migrations
+            .objects
             .iter()
             .filter(|m| !m.meta.is_deleting())
             .map(|m| m.spec.instance.clone())
             .collect();
+        // A guest an unreadable migration may be about may be on its way
+        // already, and a second one would send it twice.
+        let names = mine.iter().map(|i| i.meta.name.to_string());
+        moving.extend(names.filter(|guest| {
+            migrations
+                .unreadable
+                .iter()
+                .any(|m| match m.text("spec/instance") {
+                    Told::Is(instance) => instance == guest,
+                    Told::Nothing => false,
+                    Told::Unknown => m.is_beside(guest),
+                })
+        }));
 
         // Read only when a destination could refuse on it. A failed read
         // fails the pass rather than moving guests blind.
@@ -212,11 +246,32 @@ impl Reconciler for EvacuationController {
             .iter()
             .any(|n| n.status.datapath == LOCAL_NETWORK_DATAPATH)
         {
-            (self.ports.list().await?, self.subnets.list().await?)
+            (
+                self.ports.list_accounted().await?,
+                self.subnets.list_accounted().await?,
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (nothing_read(), nothing_read())
         };
-        let footprint_of = |guest: &Instance| Footprint::of(guest, &all, &ports, &subnets);
+        // A guest whose own port or subnet cannot be read stays: which range it
+        // brings to another node is not known. The others go.
+        let mut footprints = std::collections::BTreeMap::new();
+        for guest in &mine {
+            match crate::scheduler::footprint_of(guest, &all, &ports, &subnets, &nodes) {
+                Ok(footprint) => {
+                    footprints.insert(guest.meta.name.to_string(), footprint);
+                }
+                Err(why) => warn!(node = %name, instance = %guest.meta.name, %why, "not moved"),
+            }
+        }
+        let mine: Vec<&Instance> = mine
+            .into_iter()
+            .filter(|guest| footprints.contains_key(&guest.meta.name.to_string()))
+            .collect();
+        let footprint_of = |guest: &Instance| -> Footprint {
+            let name = guest.meta.name.to_string();
+            footprints.get(&name).cloned().unwrap_or_default()
+        };
 
         let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &footprint_of);
 

@@ -27,6 +27,7 @@ use velstra_cloud_model::{
     reconcile::{TargetView, operation_condition, operation_progress},
     resources::{Operation, OperationSpec, OperationStatus, PortSpec, PortStatus},
     security::group_condition,
+    unread::Told,
 };
 use velstra_cloud_store::{Expect, Store, TypedStore, cell_prefix, key_for};
 
@@ -87,16 +88,33 @@ impl OperationsController {
         let Some(entry) = self.store.get(&key).await? else {
             return Ok(TargetView::Gone);
         };
-        let Ok(peek) = serde_json::from_slice::<Peek>(&entry.value) else {
-            return Ok(TargetView::Gone);
-        };
+        // There, and not readable: the operation waits. "Gone" would have
+        // finished it with an answer about an object that is still in the store.
+        let peek = serde_json::from_slice::<Peek>(&entry.value).map_err(|error| {
+            velstra_cloud_store::typed::TypedError::Corrupt {
+                kind: "object",
+                source: error,
+            }
+        })?;
         let kind = name.collection();
         let computed;
         let ready = if kind == "security-groups" {
             let ports: TypedStore<PortSpec, PortStatus> =
                 TypedStore::new(self.store.clone(), &self.cell, "ports");
-            let ports = ports.list().await?;
+            let ports = ports.list_accounted().await?;
+            // A port nobody can read may be in this group, and then nobody can
+            // say that it has the rules.
+            let unread: Vec<_> = ports
+                .unreadable
+                .iter()
+                .filter(|port| match port.texts("spec/security_groups") {
+                    Told::Is(groups) => groups.contains(&target),
+                    Told::Nothing => false,
+                    Told::Unknown => port.is_beside(target),
+                })
+                .collect();
             let naming: Vec<_> = ports
+                .objects
                 .iter()
                 .filter(|port| {
                     port.spec
@@ -105,7 +123,7 @@ impl OperationsController {
                         .any(|group| group == target)
                 })
                 .collect();
-            let referenced = naming.len();
+            let referenced = naming.len() + unread.len();
             let carried: Vec<_> = naming
                 .into_iter()
                 .filter(|port| port.status.node.is_some())
@@ -117,7 +135,25 @@ impl OperationsController {
                     )
                 })
                 .collect();
-            computed = group_condition(peek.meta.generation, &carried, referenced);
+            let silent: Vec<&str> = unread
+                .iter()
+                .filter(|port| port.text("status/node") != Told::Nothing)
+                .map(|port| port.name.as_str())
+                .collect();
+            computed = if silent.is_empty() {
+                group_condition(peek.meta.generation, &carried, referenced)
+            } else {
+                Condition::new(
+                    "Applied",
+                    ConditionStatus::Unknown,
+                    "PortUnreadable",
+                    &format!(
+                        "{} may be in this group and cannot be read",
+                        silent.join(", ")
+                    ),
+                    peek.meta.generation,
+                )
+            };
             Some(&computed)
         } else {
             condition(&peek.status.conditions, operation_condition(kind))

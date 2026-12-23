@@ -2455,6 +2455,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -2496,6 +2517,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -2666,6 +2696,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -2803,6 +2854,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3035,6 +3095,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -3172,6 +3253,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3404,6 +3494,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -3541,6 +3652,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3773,6 +3893,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -3910,6 +4051,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -4142,6 +4292,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -4464,6 +4635,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -4601,6 +4793,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -4833,6 +5034,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -4970,6 +5192,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5202,6 +5433,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -5339,6 +5591,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5571,6 +5832,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -5708,6 +5990,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5976,6 +6267,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -6225,6 +6537,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -6872,6 +7193,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -7121,6 +7463,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -7406,6 +7757,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -7543,6 +7915,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -7879,6 +8260,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -8034,6 +8436,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8355,6 +8766,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -8510,6 +8942,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8769,6 +9210,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -8924,6 +9386,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -9112,6 +9583,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -9267,6 +9759,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -9455,6 +9956,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -9610,6 +10132,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -9869,6 +10400,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -10024,6 +10576,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -10335,6 +10896,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -10490,6 +11072,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -10749,6 +11340,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -10904,6 +11516,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -11522,6 +12143,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -11677,6 +12319,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -11936,6 +12587,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -12091,6 +12763,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -12279,6 +12960,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -12434,6 +13136,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -12693,6 +13404,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -12885,6 +13617,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -13040,6 +13793,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -13361,6 +14123,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -13516,6 +14299,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -13775,6 +14567,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -13930,6 +14743,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -14189,6 +15011,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -14344,6 +15187,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -14603,6 +15455,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -14758,6 +15631,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -15017,6 +15899,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -15172,6 +16075,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -15431,6 +16343,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -15623,6 +16556,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -15778,6 +16732,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16090,6 +17053,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -16271,6 +17255,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16503,6 +17496,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -16640,6 +17654,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16872,6 +17895,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -17009,6 +18053,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -17395,6 +18448,27 @@
                     },
                     "revision": {
                       "type": "string"
+                    },
+                    "unreadable": {
+                      "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "spec": {
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -17766,6 +18840,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

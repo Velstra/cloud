@@ -331,6 +331,12 @@ impl FakeVmm {
     }
 
     /// Make the next attempt at `what` on `target` fail, until healed.
+    /// The same for hardware that can be handed to a guest.
+    pub fn with_pci_devices(self, devices: Vec<velstra_cloud_model::pci::PciDevice>) -> Self {
+        self.machine.lock().unwrap().pci_devices = devices;
+        self
+    }
+
     pub fn fail(&self, what: Fault, target: &str, why: &str) {
         self.machine
             .lock()
@@ -1138,6 +1144,25 @@ impl crate::bgp::BgpSpeaker for FakeBgp {
             .as_ref()
             .is_some_and(|d| !d.sessions.is_empty())
     }
+}
+
+/// Put a script a test is about to run where it is looked for.
+///
+/// Written by another process. A file this one has open for writing is
+/// inherited by whatever another test starts in that moment, and until that is
+/// through its own `exec`, running the file fails with "Text file busy".
+pub fn write_script(path: &std::path::Path, script: impl AsRef<[u8]>) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("a shell");
+    let mut into = writer.stdin.take().expect("it was asked for");
+    into.write_all(script.as_ref()).expect("the shell reads it");
+    drop(into);
+    assert!(writer.wait().expect("the shell ends").success());
 }
 
 #[cfg(test)]

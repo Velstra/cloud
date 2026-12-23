@@ -19,11 +19,17 @@ export type Listed = { rows: Resource[]; revision: string; truncated: boolean };
 const MOST_PAGES = 200;
 
 /** One collection in one project (or the cell), all pages — up to the cap. */
-export async function pages(c: Collection, project: string, query: Record<string, unknown> = {}): Promise<Listed> {
+export const pages = (c: Collection, project: string, query: Record<string, unknown> = {}): Promise<Listed> =>
+  everyPage(`list:${c.id}`, basePath(c, project), query);
+
+/** A list by its path, all pages — up to the cap. For the pickers as much as
+ *  for the boards: one that offers only the first page is a picker in which
+ *  something that exists cannot be picked, and nothing says so. */
+export async function everyPage(id: string, path: string, query: Record<string, unknown> = {}): Promise<Listed> {
   const rows: Resource[] = []; let token: string | undefined; let revision = "";
   let walked = 0; let truncated = false; let previous: string | undefined;
   do {
-    const a = await call(`list:${c.id}`, "GET", basePath(c, project), { pageSize: 200, ...query, pageToken: token });
+    const a = await call(id, "GET", path, { pageSize: 200, ...query, pageToken: token });
     rows.push(...(a.items ?? [])); revision = a.revision ?? revision;
     previous = token; token = a.nextPageToken;
     // A server that hands back the token it was given would spin here for ever.

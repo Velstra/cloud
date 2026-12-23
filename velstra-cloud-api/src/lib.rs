@@ -23,6 +23,7 @@ pub mod grpc;
 /// should not have two implementations of it.
 pub use velstra_cloud_wire as json;
 pub mod listen;
+mod membership;
 pub mod openapi;
 pub mod paging;
 pub mod proxy;

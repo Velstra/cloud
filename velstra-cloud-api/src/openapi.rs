@@ -324,6 +324,19 @@ fn collection_paths(
                         "items": { "type": "array", "items": { "$ref": format!("#/components/schemas/{schema}") } },
                         "revision": { "type": "string" },
                         "nextPageToken": { "type": "string" },
+                        "unreadable": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["name"],
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "spec": { "type": "object" },
+                                    "status": { "type": "object" },
+                                },
+                            },
+                            "description": "Objects that exist and could not be read, so they are not in `items`: the name, and of `spec` and `status` those fields that say what the object holds and could be made out. A field that is missing here is unknown, not empty. Absent when there are none.",
+                        },
                     },
                 } } },
             },
@@ -413,12 +426,19 @@ fn collection_paths(
         }));
     }
     if deletable {
+        let mut parameters = object_params.clone();
+        parameters.push(query_param(
+            "force",
+            "boolean",
+            "For a cell operator, and only for an object that cannot be read: delete it although \
+             other objects that cannot be read may name it.",
+        ));
         object.insert("delete".into(), json!({
             "tags": [title],
             "summary": format!("Delete one of {title}"),
             "description": "Marks the object for deletion; it is gone once every finalizer has released it.",
             "operationId": format!("delete-{kind}"),
-            "parameters": object_params,
+            "parameters": parameters,
             "responses": {
                 "202": { "description": "Deleting: the object exists until its finalizers release it." },
                 "204": { "description": "Gone." },

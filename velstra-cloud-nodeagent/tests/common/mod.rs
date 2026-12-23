@@ -9,6 +9,8 @@
 //! one of them does not use looks unused to that one. Hence the allow.
 #![allow(dead_code)]
 
+pub mod scene;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -630,6 +632,11 @@ pub fn condition<'a>(
 pub struct Brittle {
     inner: Arc<dyn Store>,
     dead: AtomicBool,
+    /// Collections that do not answer, however they are asked.
+    unanswered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Objects a list leaves out though they are there, as one answered from a
+    /// copy that is behind does.
+    behind_on: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Brittle {
@@ -637,12 +644,41 @@ impl Brittle {
         Arc::new(Self {
             inner,
             dead: AtomicBool::new(false),
+            unanswered: Default::default(),
+            behind_on: Default::default(),
         })
     }
 
     /// From here on, nothing this agent says reaches the cell.
     pub fn cut(&self) {
         self.dead.store(true, Ordering::SeqCst);
+    }
+
+    /// From here on, nothing in this collection can be read.
+    pub fn stop_answering(&self, kind: &str) {
+        self.unanswered.lock().unwrap().insert(kind.to_string());
+    }
+
+    pub fn answer_again(&self) {
+        self.unanswered.lock().unwrap().clear();
+    }
+
+    /// Lists do not have this object from here on; asked for by name, it is
+    /// there.
+    pub fn lag_behind_on(&self, name: &str) {
+        self.behind_on.lock().unwrap().insert(name.to_string());
+    }
+
+    pub fn catch_up(&self) {
+        self.behind_on.lock().unwrap().clear();
+    }
+
+    fn read(&self, key: &str) -> Result<(), StoreError> {
+        let kind = key.split('/').nth(2).unwrap_or_default();
+        if self.unanswered.lock().unwrap().contains(kind) {
+            return Err(StoreError::Backend(format!("{kind} do not answer")));
+        }
+        Ok(())
     }
 
     pub fn restore(&self) {
@@ -653,14 +689,24 @@ impl Brittle {
 #[async_trait]
 impl Store for Brittle {
     async fn get(&self, key: &str) -> Result<Option<Entry>, StoreError> {
+        self.read(key)?;
         self.inner.get(key).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>, StoreError> {
-        self.inner.list(prefix).await
+        self.read(prefix)?;
+        let behind_on = self.behind_on.lock().unwrap().clone();
+        let mut entries = self.inner.list(prefix).await?;
+        entries.retain(|e| {
+            !behind_on
+                .iter()
+                .any(|name| e.key.ends_with(&format!("/{name}")))
+        });
+        Ok(entries)
     }
 
     async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision), StoreError> {
+        self.read(prefix)?;
         self.inner.list_at(prefix).await
     }
 
@@ -670,6 +716,7 @@ impl Store for Brittle {
         after: Option<&str>,
         limit: usize,
     ) -> Result<velstra_cloud_store::Page, StoreError> {
+        self.read(prefix)?;
         self.inner.list_page(prefix, after, limit).await
     }
 
@@ -770,7 +817,8 @@ pub async fn create_port_in_groups(
 ///
 /// So this reproduces the two real differences and nothing else:
 ///
-/// * `ports()` returns only ports this node holds or has been given.
+/// * `ports()` and `instances()` return only what this node holds or has been
+///   given; by name, any instance can be asked for.
 /// * `security_groups()` returns groups with `status.members` filled in from
 ///   **all** ports, which is what the API computes.
 ///
@@ -828,12 +876,15 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
     ) -> Result<Option<velstra_cloud_model::resources::Instance>, velstra_cloud_nodeagent::HostError>
     {
         Ok(self
+            .inner
             .instances()
             .await?
             .into_iter()
             .find(|i| i.meta.name.to_string() == name))
     }
-    async fn ports(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Port>> {
+    async fn ports(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Port>> {
         let me = self.node.as_str();
         Ok(self
             .all_ports()
@@ -845,8 +896,9 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
 
     async fn security_groups(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::security::SecurityGroup>>
-    {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::security::SecurityGroup>,
+    > {
         let specs: std::collections::BTreeMap<String, PortSpec> = self
             .all_ports()
             .await
@@ -858,37 +910,64 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
             group.status.members =
                 velstra_cloud_model::security::members_in(&group.meta.name.to_string(), &specs);
         }
-        Ok(groups)
+        Ok(groups.into())
     }
 
-    async fn instances(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Instance>> {
-        self.inner.instances().await
+    async fn instances(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Instance>> {
+        let me = Some(self.node.as_str());
+        let all = self.inner.instances().await?.into_iter();
+        Ok(all
+            .filter(|i| i.status.node.as_deref() == me || i.spec.node.as_deref() == me)
+            .collect())
     }
-    async fn attachments(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Attachment>> {
+    async fn attachments(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Attachment>> {
         self.inner.attachments().await
     }
-    async fn migrations(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Migration>> {
+    async fn migrations(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Migration>> {
         self.inner.migrations().await
+    }
+    async fn load_balancers(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::loadbalancer::LoadBalancer>,
+    > {
+        self.inner.load_balancers().await
     }
     async fn subnets(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Subnet>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Subnet>,
+    > {
         self.inner.subnets().await
     }
     async fn networks(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::resources::Network>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::Network>,
+    > {
         self.inner.networks().await
     }
-    async fn images(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Image>> {
+    async fn images(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Image>> {
         self.inner.images().await
     }
-    async fn nodes(&self) -> velstra_cloud_nodeagent::HostResult<Vec<Node>> {
+    async fn nodes(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Node>> {
         self.inner.nodes().await
     }
     async fn ceph_clusters(
         &self,
-    ) -> velstra_cloud_nodeagent::HostResult<Vec<velstra_cloud_model::ceph::CephCluster>> {
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::ceph::CephCluster>,
+    > {
         self.inner.ceph_clusters().await
     }
     async fn wake(&self) -> tokio::sync::mpsc::Receiver<()> {

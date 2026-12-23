@@ -147,11 +147,12 @@ impl Agent {
 
     pub(super) async fn source_pass(
         &self,
-        migrations: &[Migration],
+        cell: &super::CellView,
         host: &HostState,
         pass: &mut Pass,
     ) -> Moving {
         let mut moving = Moving::default();
+        let migrations = &cell.migrations;
         self.disk_copies.lock().unwrap().retain(|uid, task| {
             let keep = migrations
                 .iter()
@@ -162,6 +163,9 @@ impl Agent {
             keep
         });
         for migration in migrations {
+            if cell.is_stale(migration) {
+                continue;
+            }
             // A cold move leaves a private root-disk copy behind on its source.
             // Keep that copy until the destination has recorded completion, so
             // an interrupted handover can still recover here. After the receipt,
@@ -198,8 +202,19 @@ impl Agent {
                 continue;
             }
             let name = migration.spec.instance.clone();
-            let Ok(Some(current)) = self.cell.instance(&name).await else {
-                continue;
+            let current = match self.cell.instance(&name).await {
+                Ok(Some(current)) => current,
+                Ok(None) => continue,
+                // Whose guest this is now cannot be said, so nothing here may
+                // start it: it may be running where it was sent.
+                Err(e) => {
+                    moving.trouble.insert(
+                        name.clone(),
+                        format!("a transfer of this guest is open and it cannot be read: {e}"),
+                    );
+                    moving.stalled.insert(name);
+                    continue;
+                }
             };
             // A reboot on a later host ends earlier migration requests. A
             // restart on this source while the request is still open is a
@@ -345,7 +360,21 @@ impl Agent {
             // handle is a placeholder and answers "no such object", which reads
             // here as "this node has already let go" — the moment a migration
             // exists, before the guest has moved anywhere.
-            let stored = self.cell.instance(&name).await.ok().flatten();
+            //
+            // Nor does a read that fails say it. Whether this node has let go is
+            // then open, and it goes on holding what it holds.
+            let stored = match self.cell.instance(&name).await {
+                Ok(stored) => stored,
+                Err(e) => {
+                    moving.trouble.insert(
+                        name.clone(),
+                        format!(
+                            "the guest is not running here any more and it cannot be read: {e}"
+                        ),
+                    );
+                    continue;
+                }
+            };
             let owner = stored.as_ref().and_then(|i| i.status.node.clone());
 
             match owner.as_deref() {
@@ -671,13 +700,13 @@ impl Agent {
     /// down in the same sweep rather than the next one.
     pub(super) async fn destination_pass(
         &self,
-        migrations: &[Migration],
         taps: &BTreeMap<String, String>,
-        cell: &super::CellView<'_>,
+        cell: &super::CellView,
         seen: &HostState,
         pass: &mut Pass,
     ) {
-        let mine: Vec<&Migration> = migrations
+        let mine: Vec<&Migration> = cell
+            .migrations
             .iter()
             .filter(|m| m.spec.to_node == self.config.node && m.status.completed_at.is_none())
             .collect();
@@ -697,6 +726,8 @@ impl Agent {
             .receivers
             .keys()
             .filter(|i| !mine.iter().any(|m| &&m.spec.instance == i))
+            // Nor one a migration nobody can read may be sending through.
+            .filter(|i| cell.untouchable(i).is_none())
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -728,7 +759,7 @@ impl Agent {
             }
         };
 
-        for migration in mine {
+        for migration in mine.into_iter().filter(|m| !cell.is_stale(m)) {
             match self.ownership(
                 migration.status.node.as_deref(),
                 Some(migration.spec.to_node.as_str()),
@@ -867,11 +898,11 @@ impl Agent {
         mode: MigrationMode,
         host: &HostState,
         taps: &BTreeMap<String, String>,
-        cell: &super::CellView<'_>,
+        cell: &super::CellView,
     ) -> Result<bool, String> {
         let name = migration.spec.instance.as_str();
         let from_node = migration.spec.from_node.as_str();
-        let (ports, groups) = (cell.ports, cell.groups);
+        let ports = &cell.ports;
         let Some(instance) = instance else {
             // Not an error on the machine — a thing to wait for, said out loud
             // so nobody has to guess which half is late.
@@ -886,8 +917,8 @@ impl Agent {
         }
 
         let want = cell
-            .images
-            .get(&instance.spec.image)
+            .image(&instance.spec.image)
+            .ok()
             .and_then(|i| crate::hostfs::stored_as(&i.digest));
         if instance.spec.boot_volume.is_empty()
             && !want.is_some_and(|name| host.images.contains(&name))
@@ -897,28 +928,15 @@ impl Agent {
             // cannot obtain its image, and finding that out here — before a
             // receiver is opened — is what keeps a half-prepared destination
             // from waiting for a transfer that will never be usable.
-            let (source, digest) = cell
-                .images
-                .get(&instance.spec.image)
-                .map(|i| (i.source_url.clone(), i.digest.clone()))
-                .ok_or_else(|| {
-                    format!(
-                        "{} is not a registered image in this cell, so this node \
-                         has nowhere to fetch it from",
-                        instance.spec.image
-                    )
-                })?;
+            let image = cell.image(&instance.spec.image)?;
+            let (source, digest) = (image.source_url.clone(), image.digest.clone());
             self.vmm
                 .pull_image(&instance.spec.image, &digest, &source)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         if instance.spec.boot_volume.is_empty() && !host.disks.contains(name) {
-            let image_format = cell
-                .images
-                .get(&instance.spec.image)
-                .map(|i| i.format)
-                .unwrap_or_default();
+            let image_format = cell.image(&instance.spec.image)?.format;
             self.vmm
                 // A destination makes the same disk from the same image, so it
                 // needs the same format — a raw copy of a qcow2 here would land
@@ -933,27 +951,21 @@ impl Agent {
                 .map_err(|e| e.to_string())?;
         }
 
+        // Node-scoped lists still assign these ports to the source; the pass
+        // has asked for them by name.
         let mut ports = ports.clone();
-        // Node-scoped lists still assign these ports to the source. Read only
-        // the incoming guest's ports explicitly before preparing its receiver.
-        for name in &instance.spec.ports {
-            if !ports.contains_key(name) {
-                let port = self
-                    .cell
-                    .port(name)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("{name} is not in the store yet"))?;
-                ports.insert(name.clone(), port);
-            }
-        }
+        ports.extend(cell.arriving_ports.clone());
         let mut taps = taps.clone();
         for port in &instance.spec.ports {
             if taps.contains_key(port) {
                 continue;
             }
             let Some(stored) = ports.get(port) else {
-                return Err(format!("{port} is not in the store yet"));
+                self.may_wire(cell, &taps, port)?;
+                return Err(match cell.unread_ports.contains_key(port) {
+                    true => format!("{port} cannot be read"),
+                    false => format!("{port} is not in the store yet"),
+                });
             };
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
@@ -964,7 +976,10 @@ impl Agent {
                     stored.spec.network
                 ));
             };
-            let rules = self.rules_for(&stored.spec, groups, &ports);
+            // A port the guest arrives on as it left: rules nobody can read
+            // are a reason to wait, not to begin without them.
+            self.may_wire(cell, &taps, port)?;
+            let rules = cell.rules.rules_for(&stored.spec)?;
             let tap = self
                 .datapath
                 .prepare_incoming(port, &stored.spec, network, &rules)
@@ -988,17 +1003,16 @@ impl Agent {
         // has already pointed the attachment at this node; if it has not yet,
         // this says so rather than building a receiver with the wrong disk.
         let boot_disk = self.boot_disk_for(instance).await?;
-        let cloud_init = self.cloud_init_seed(instance, &ports, &taps, cell).await;
+        let cloud_init = self.cloud_init_seed(instance, &ports, &taps, cell)?;
         let request = self.vm_request(
             instance,
             &taps,
             &ports,
-            cell.images
-                .get(&instance.spec.image)
+            cell.image(&instance.spec.image)
                 .map(|i| i.digest.as_str())
                 .unwrap_or_default(),
             super::Resolved {
-                baseline: self.declared_baseline().await,
+                baseline: self.declared_baseline().await?,
                 devices,
                 boot_disk,
             },

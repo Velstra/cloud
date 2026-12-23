@@ -56,6 +56,64 @@ velstra --project p1 explain instances web-1 recovery
 
 [Recovery, external fencing and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
 
+## When a node cannot read the cell
+
+A node agent asks the cell what should be on its machine. While an answer does
+not come, or does not come whole, it changes nothing about what is there: guests
+run on, and their addresses, security-group rules, balancers and public
+addresses stay as they were last known, also when the agent itself is restarted.
+
+That includes what has been taken away since. **A security-group rule you
+removed stays in force on a node for as long as that node cannot read the
+security groups.** So the node says so, from the third failure in a row on:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "CellRead")'
+```
+
+| `CellRead` | Meaning |
+|---|---|
+| absent, or `True` | The node reads everything it asks for. |
+| `False`, `ReadsFailing` | A collection has not answered three times in a row. The message names it and the error. Look at the API and at the way to it. |
+| `False`, `ObjectsUnreadable` | The cell answers, and these objects are in a shape the API or the agent does not understand, as after a restore from a newer version. Upgrade the older side, or delete the object and make it again. |
+
+What is new waits, or starts with less: a new guest whose security groups cannot
+be read starts with nothing allowed in, and gets its rules once they can be; on
+a node that filters its guests' traffic itself it does not start until then. A
+new guest from an image that cannot be looked up waits for the image. The agent's
+log has every failed read, with how often in a row.
+
+## When an object cannot be read
+
+An object can be stored in a shape the running version does not understand: after
+a restore from a newer version, during an upgrade, or after somebody wrote to the
+store by hand. The alert `object-unreadable` names each one, with its kind and
+project, and the gauge `objects_unreadable` counts them by `type`.
+
+Such an object counts as present. What it holds is not taken away and not given
+to anybody else, and only what depends on it waits:
+
+| Unreadable | What waits |
+|---|---|
+| Instance | Nothing starts, stops or moves it; a running guest runs on. Its node, devices, capacity, anti-affinity group and quota stay taken. A drain with *evacuate* waits for it, and the rollout names it on the machine's row. Move or stop it by hand. |
+| Port, floating IP, load balancer | Its address stays taken. If the address cannot be made out, no new address is given out in its subnet; if the subnet cannot either, in no subnet. A port on a node keeps the rules it has. |
+| Security group | Ports in it keep the rules they have. New guests in it do not start on a node that filters itself. |
+| Subnet | Its network stays on the fabric as it is. |
+| Pool | Open disks keep their limits. New disks from this pool do not open, unless its ceiling can still be made out. |
+| Node | Nothing new is placed there. A rollout that includes it stands still, and a Ceph cluster takes no step. |
+| Volume, or an instance, that does not say its image | No old image version is removed. |
+| Maintenance window | It closes the node it names to new guests, unless it still says that it is over or has not begun. It moves no guest away, also if it says `drain`; `velstra explain nodes <node> maintenance` names it in `unreadableWindows`. |
+| Anything that names another object | What it names, or may name in its own project, is not deleted. The refusal says which object cannot be read. Beside another object that cannot be read, a field that is missing holds nothing back. |
+
+Upgrade the side that is older. If the object is damaged, delete it and make it
+again; a delete works on an object that cannot be read, and frees what it held.
+Check on the node first that nothing of it still runs. If two damaged objects keep
+each other, an operator of the cell can delete one of them with
+`velstra delete <collection> <name> --force`. That passes over other unreadable
+objects only: one that can be read and names it has to be changed or deleted first.
+The answer names every object it passed over. The audit log has it as
+`force-delete`, names those of the same project and counts the others.
+
 ## Choose the right copy
 
 | Copy | Protects | What to verify |

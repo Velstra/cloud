@@ -86,7 +86,12 @@ pub const TABLE: &str = "velstra-filter";
 pub const BRIDGE_TABLE: &str = "velstra-filter-bridge";
 
 /// One port, its addresses, and what it is allowed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Written to a file as well as into the kernel — see
+/// `localnet::LocalNet::recorded` — and none of the fields has a default there.
+/// A record of another version that lacks one is a record this agent cannot
+/// read, and not one that says "no rules".
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Guarded {
     /// The port's full name, which is what a counter is reported against.
     pub port: String,
@@ -110,6 +115,10 @@ pub struct Guarded {
     pub addresses: Vec<String>,
     /// What the port may do. Empty leaves the port unfiltered.
     pub rules: Vec<ResolvedRule>,
+    /// Nothing passes, either way. For a port nobody can say anything about,
+    /// not even its address — so it is closed by its tap, in
+    /// [`crate::antispoof`], and the rest of this is empty.
+    pub closed: bool,
 }
 
 /// The chain every frame between two of this node's bridges goes through.
@@ -602,6 +611,7 @@ mod tests {
 
     fn guarded(rules: Vec<ResolvedRule>) -> Guarded {
         Guarded {
+            closed: false,
             mac: None,
             port: "projects/p1/ports/web".into(),
             tap: "vt0web1a2b".into(),
@@ -1087,6 +1097,7 @@ mod tests {
                 "0.0.0.0/0",
             )]),
             Guarded {
+                closed: false,
                 mac: None,
                 port: "projects/p1/ports/db".into(),
                 tap: "vt0db99ff".into(),

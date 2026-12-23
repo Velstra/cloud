@@ -53,6 +53,8 @@
 // code and more work, to avoid a dependency that costs nothing.
 use serde_json::Value;
 
+use crate::unread::Unread;
+
 /// Who is asking.
 ///
 /// An enum rather than two optional fields, so "both at once" cannot be written:
@@ -83,6 +85,15 @@ pub fn concerns_assignee(object: &Value, who: &Assignee) -> bool {
     match who {
         Assignee::Node(node) => concerns(object, node),
         Assignee::Pool(pool) => concerns_pool(object, pool),
+    }
+}
+
+/// The same question about an object nobody can read: `who` is told about it
+/// unless the object still says that it is somebody else's.
+pub fn may_concern_assignee(object: &Unread, who: &Assignee) -> bool {
+    match who {
+        Assignee::Node(node) => object.may_concern_node(node),
+        Assignee::Pool(pool) => object.may_concern_pool(pool),
     }
 }
 

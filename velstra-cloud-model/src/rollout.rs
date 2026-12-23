@@ -175,6 +175,9 @@ pub struct Seen {
     pub update_failed: Option<String>,
     /// Guests running here: what a drain waits for.
     pub running_guests: u32,
+    /// Guests nobody can read that may be running here. A drain waits for them
+    /// as well, and says which they are: nothing will move them off.
+    pub unreadable_guests: Vec<String>,
     /// This machine is the control plane the rollout itself runs on.
     pub control_plane: bool,
 }
@@ -190,6 +193,27 @@ pub enum Action {
     Want(String, Wanted),
     /// Back in service: schedulable, not evacuating, wanting nothing.
     Release(String),
+}
+
+/// What a drain is waiting for.
+fn still_here(seen: &Seen) -> String {
+    let n = seen.running_guests;
+    let moving = format!(
+        "{n} guest{} still here, moving off",
+        if n == 1 { "" } else { "s" }
+    );
+    if seen.unreadable_guests.is_empty() {
+        return moving;
+    }
+    let stuck = format!(
+        "{} may be running here and cannot be read, so nothing moves it off; repair it or \
+         stop it by hand",
+        seen.unreadable_guests.join(", ")
+    );
+    match n {
+        0 => stuck,
+        _ => format!("{moving}; {stuck}"),
+    }
 }
 
 /// What one pass decided.
@@ -322,15 +346,12 @@ pub fn plan(
                 }
             }
             NodePhase::Cordoned | NodePhase::Draining => {
-                if spec.evacuate && seen.running_guests > 0 {
+                if spec.evacuate && (seen.running_guests > 0 || !seen.unreadable_guests.is_empty())
+                {
                     if !seen.evacuating {
                         actions.push(Action::Evacuate(row.node.clone()));
                     }
-                    let n = seen.running_guests;
-                    let message = format!(
-                        "{n} guest{} still here, moving off",
-                        if n == 1 { "" } else { "s" }
-                    );
+                    let message = still_here(seen);
                     if row.phase != NodePhase::Draining {
                         move_to(row, NodePhase::Draining, &message, now);
                     } else {

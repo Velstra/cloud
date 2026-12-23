@@ -17,10 +17,11 @@ use velstra_cloud_model::{
     meta::{ConditionStatus, condition},
     reconcile::{FinalizerStep, finalizer_step},
     resources::{Attachment, AttachmentSpec, AttachmentStatus, NODE_RELEASE_FINALIZER},
+    unread::Told,
 };
-use velstra_cloud_store::TypedStore;
+use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, runner::Reconciler};
+use crate::{Error, Result, runner::Reconciler};
 
 pub struct AttachmentController {
     attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
@@ -92,11 +93,13 @@ impl AttachmentController {
             .unwrap_or_default();
         // The same move as `at`, and it has to happen here for the same
         // reason: the node is told about neither the volume nor its pool, and
-        // both are needed to know what this disk may take. A volume whose pool
-        // is not readable keeps its own limits — a ceiling nobody can read is
-        // not a reason to throttle somebody to zero.
+        // both are needed to know what this disk may take. While the pools
+        // cannot be read the disk keeps the limits it has: a ceiling nobody can
+        // read is neither a reason to throttle somebody to zero nor one to take
+        // the throttle off.
         let limits = match (&self.pools, volume.as_ref()) {
             (Some(pools), Some(volume)) => {
+                let pools = pools.list_accounted().await?;
                 // Either spelling: a volume's `spec.pool` is a bare id when a
                 // person wrote one and a full name when the API settled it,
                 // and the volume controller reads it both ways for the same
@@ -104,19 +107,20 @@ impl AttachmentController {
                 // find no ceiling — which reads exactly like a cell that has
                 // none.
                 let asked = volume.spec.pool.trim();
-                let ceiling = if asked.is_empty() {
-                    Default::default()
-                } else {
-                    pools
-                        .list()
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|p| p.meta.name.id() == asked || p.meta.name.to_string() == asked)
-                        .map(|p| p.spec.volume_ceiling)
-                        .unwrap_or_default()
-                };
-                velstra_cloud_model::throttle::effective(volume.spec.limits, ceiling)
+                match ceiling_of(&pools, asked) {
+                    Ok(ceiling) => {
+                        velstra_cloud_model::throttle::effective(volume.spec.limits, ceiling)
+                    }
+                    // A disk that is open keeps the limits it has. One that is
+                    // not opened yet has none to keep, and waits for its own
+                    // pool — not for anybody else's.
+                    Err(_) if !attachment.spec.at.is_empty() => attachment.spec.limits,
+                    Err(pool) => {
+                        return Err(Error::Refused(format!(
+                            "{pool} cannot be read, so it is not known what this disk may take"
+                        )));
+                    }
+                }
             }
             (_, Some(volume)) => volume.spec.limits,
             (_, None) => attachment.spec.limits,
@@ -146,6 +150,32 @@ impl AttachmentController {
             .update(&next, &Writer::controller("attachment"))
             .await?;
         Ok(true)
+    }
+}
+
+/// What the pool a volume names allows one volume to take, or the pool, when it
+/// is there and does not say. A pool that does not exist sets no ceiling.
+fn ceiling_of(
+    pools: &Accounted<
+        velstra_cloud_model::resources::PoolSpec,
+        velstra_cloud_model::resources::PoolStatus,
+    >,
+    asked: &str,
+) -> std::result::Result<velstra_cloud_model::throttle::Limits, String> {
+    let named = |name: &str| name == asked || name.rsplit('/').next() == Some(asked);
+    if asked.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut readable = pools.objects.iter();
+    if let Some(pool) = readable.find(|p| named(&p.meta.name.to_string())) {
+        return Ok(pool.spec.volume_ceiling);
+    }
+    let Some(pool) = pools.unreadable.iter().find(|p| named(&p.name)) else {
+        return Ok(Default::default());
+    };
+    match pool.part("spec/volume_ceiling") {
+        Told::Is(ceiling) => Ok(ceiling),
+        _ => Err(pool.name.clone()),
     }
 }
 

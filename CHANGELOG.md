@@ -115,6 +115,12 @@ is. A tag makes that revision a real one instead of `dirty`.
   `RESYNC` alone. Reads served from that cache answer `UNAVAILABLE` (503)
   once it has lost the store for 30 seconds.
 
+- **An alert for each object that cannot be read.** `object-unreadable` names
+  the kind, the project and the object, and the gauge `objects_unreadable`
+  counts them by type. See *When an object cannot be read* in
+  `docs/operating.md`. *Upgrading:* a receiver that filters by rule name needs
+  the new one.
+
 ### Fixed
 
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
@@ -234,6 +240,53 @@ is. A tag makes that revision a real one instead of `dirty`.
   address has to be one this machine holds, or a name that resolves to one. A
   node that names an address translated to it from elsewhere must name its own
   instead, or arriving guests are refused with QEMU's bind error.
+- **What an object that cannot be read may need is kept.** An object can be stored
+  in a shape the running version does not understand. It now counts as present for
+  everything it may hold: the wire of a guest, an address, a volume, an image, a
+  network on the fabric, a place on a node, a project's quota and usage. Only what
+  depends on it waits. See *When an object cannot be read* in `docs/operating.md`.
+- **What an object that cannot be read names, or may name, is not deleted.** Between
+  two such objects only what is written there counts, so neither keeps the other for
+  good. An operator of the cell can delete one with `?force=true`, or
+  `velstra delete --force`; the audit log names who did it. A maintenance window that
+  cannot be read closes the node it names to new guests, for the API's capacity
+  report as well, and `:explainMaintenance` lists it in `unreadableWindows`.
+- **One object that cannot be read holds up only what depends on it.** Disks, device
+  classes, addresses and networks of others go on, and a node agent judges each port
+  on its own. *Upgrading:* nodes that filter their guests' traffic themselves keep a
+  record of what is in force in `/run/velstra-first-hop/`. If an object cannot be
+  read at the first start of the new agent, before there is a record, that node
+  leaves its whole filter table as it is until everything on it could be read once.
+- **Nodes are told who is in a security group.** The members of a group come with it,
+  wherever they run. If a port cannot be read, the groups it may be in are named as
+  unreadable to the nodes. *Upgrading:* guests in such groups can reach each other
+  across nodes once the API is upgraded, which is what the rules say.
+- **A record that cannot be read changes nothing for running guests.** When a read of
+  the cell fails or is incomplete, a node agent leaves in force what is in force, also
+  right after it was restarted. A new guest whose rules cannot be read starts closed,
+  or waits. After three failures in a row the node says so in the new condition
+  `CellRead`, because a rule removed in the meantime is still in force there. A pool
+  agent that cannot read its pool, the images or the backups waits. See *When a node
+  cannot read the cell* in `docs/operating.md`. *Upgrading:* nothing to configure;
+  upgrade the API and the agents.
+- **Every heartbeat the cell accepted counts for `spec.fenceAfterS`,** also when the
+  agent cannot read one of its lists.
+- **A list says what it had to leave out.** Lists name the objects that cannot be read
+  in `unreadable`, and node agents treat those as they last knew them.
+- **An agent that reads the store directly serves load balancers.**
+- **Node agents read complete lists.** A list is followed to its last page, however
+  many objects it has. An error on any page fails the whole read, and so does a list
+  whose pages do not belong together or that never ends. The console's pickers for
+  projects, nodes, roles and releases show every entry. *Upgrading:* nothing to
+  configure; upgrade the agents as well as the API.
+- **A console does not depend on how many others were opened.** A node looks up the
+  one session a ticket names, and is given only sessions for its own guests that can
+  still be opened. Sessions nobody attached to are removed ten minutes after their
+  ticket has expired; those that were used are kept for a day as a record.
+- **An object counts as absent only when the API says so,** by the status and the
+  code of its answer.
+- **Retention keeps the current version of an image** also when two versions were
+  published in the same millisecond.
 - **One address, one holder, under concurrency.** Two writers that counted a
   subnet's free addresses before either wrote could both hand out the same
   one: two address-controller replicas on two ports, a port and a floating IP,

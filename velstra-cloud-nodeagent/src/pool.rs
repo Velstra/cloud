@@ -165,9 +165,22 @@ struct Copies {
     /// image is called on disk. A node files one under its digest, and the
     /// digest lives on the object rather than in the name.
     images: Vec<velstra_cloud_model::resources::Image>,
+    /// Why this is not all there is, when it is not. "There is no such image"
+    /// and "there is no such copy" are then not for this pass to say.
+    unread: Option<String>,
 }
 
 impl Copies {
+    /// `found`, or the reason nobody can say that it does not exist.
+    fn known<T>(&self, what: &str, found: Option<T>) -> Result<Option<T>> {
+        match (&found, &self.unread) {
+            (None, Some(why)) => Err(HostError::failed(format!(
+                "{what} could not be looked up: {why}"
+            ))),
+            _ => Ok(found),
+        }
+    }
+
     /// Where this backup's bytes are, if there are any.
     ///
     /// `None` when the backup is unknown, when its copy was never made, or when
@@ -187,6 +200,13 @@ impl Copies {
             .iter()
             .find(|i| i.meta.name.to_string() == image)?;
         velstra_cloud_model::images::stored_name(&object.spec.digest)
+    }
+
+    fn unread(why: &HostError) -> Self {
+        Self {
+            unread: Some(why.to_string()),
+            ..Self::default()
+        }
     }
 
     fn image(&self, name: &str) -> Option<&velstra_cloud_model::resources::Image> {
@@ -622,7 +642,18 @@ impl PoolAgent {
         // this before walking volumes: reporting the mismatch after an LVM
         // agent had already provisioned a volume meant the warning described
         // data that had just been written to the wrong place.
-        if let Ok(Some(stored)) = self.cell.pool(&self.config.pool).await
+        //
+        // And before anything is written where it cannot be checked: a read
+        // that fails says nothing about the backend.
+        let registered = match self.cell.pool(&self.config.pool).await {
+            Ok(registered) => registered,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read this pool's own object; doing nothing this pass");
+                pass.failures += 1;
+                return pass;
+            }
+        };
+        if let Some(stored) = registered
             && let Some(expected) = expected_backend(stored.spec.backend)
             && expected != seen.backend
         {
@@ -821,7 +852,7 @@ impl PoolAgent {
             Err(e) => {
                 tracing::error!(error = %e, "could not list backups");
                 pass.failures += 1;
-                return Copies::default();
+                return Copies::unread(&e);
             }
         };
         let targets = match self.cell.backup_targets().await {
@@ -829,18 +860,39 @@ impl PoolAgent {
             Err(e) => {
                 tracing::error!(error = %e, "could not list backup targets");
                 pass.failures += 1;
-                return Copies::default();
+                return Copies::unread(&e);
             }
         };
-        // Best effort and never fatal: an agent whose cell hands it no images
-        // still restores, snapshots and provisions blank volumes. Only a
-        // volume *from an image* needs this, and that one then refuses with
-        // the reason rather than guessing a filename.
-        let images = self.cell.images().await.unwrap_or_default();
+        // Not fatal: without the images this still restores, snapshots and
+        // provisions blank volumes. Only a volume *from an image* needs them,
+        // and that one waits and says why.
+        let (images, mut unread) = match self.cell.images().await {
+            Ok(images) => (images, None),
+            Err(e) => {
+                tracing::error!(error = %e, "could not list images");
+                pass.failures += 1;
+                (Default::default(), Some(e.to_string()))
+            }
+        };
+        let left_out = velstra_cloud_model::unread::names(
+            [&backups.unreadable, &targets.unreadable, &images.unreadable]
+                .into_iter()
+                .flatten(),
+        );
+        if unread.is_none() && !left_out.is_empty() {
+            unread = Some(format!("{left_out} cannot be read"));
+        }
         Copies {
-            backups,
-            targets,
-            images,
+            // A copy whose target cannot be read is left for a later pass.
+            // Judged now it would be told that its target does not exist.
+            backups: backups
+                .items
+                .into_iter()
+                .filter(|b| !targets.leaves_out(&b.spec.target))
+                .collect(),
+            targets: targets.items,
+            images: images.items,
+            unread,
         }
     }
 
@@ -940,11 +992,14 @@ impl PoolAgent {
         workers: &mut BackupWorkers,
         pass: &mut Pass,
     ) {
+        // What is not in a list nobody could read is not gone, and forgetting
+        // when it was last tried is trying it again at once.
         workers.attempted.retain(|name, _| {
-            copies
-                .backups
-                .iter()
-                .any(|b| b.meta.name.to_string() == *name)
+            copies.unread.is_some()
+                || copies
+                    .backups
+                    .iter()
+                    .any(|b| b.meta.name.to_string() == *name)
         });
         for backup in copies
             .backups
@@ -1747,7 +1802,7 @@ impl PoolAgent {
                     // it takes the image object and this pool has one, while a
                     // backend has neither.
                     VolumeSource::Image(image) => {
-                        let object = copies.image(image);
+                        let object = copies.known(image, copies.image(image))?;
                         Origin::Image {
                             name: image,
                             stored: stored.as_deref(),
@@ -1757,7 +1812,7 @@ impl PoolAgent {
                     }
                     VolumeSource::Snapshot(snapshot) => Origin::Snapshot(snapshot),
                     VolumeSource::Backup(backup) => {
-                        let Some(path) = copies.path_of(backup) else {
+                        let Some(path) = copies.known(backup, copies.path_of(backup))? else {
                             // Refused rather than made blank. A volume that was
                             // asked to be a restore and quietly came up empty
                             // is the worst outcome available: it boots, it is
@@ -1790,7 +1845,12 @@ impl PoolAgent {
     /// tracked as a running total — the same reason quota is counted. A total
     /// that is incremented and decremented drifts; a count of what exists
     /// cannot.
-    async fn pool_pass(&self, volumes: &[Volume], seen: &PoolState, pass: &mut Pass) {
+    async fn pool_pass(
+        &self,
+        volumes: &crate::listed::Listed<Volume>,
+        seen: &PoolState,
+        pass: &mut Pass,
+    ) {
         // Through the cell reader, not off a store handle. An agent talking to
         // the API has no store: this read came back "no such pool" from a
         // placeholder, the pass returned early, and the pool sat `unreported`
@@ -1814,11 +1874,18 @@ impl PoolAgent {
             }
         };
 
-        let allocated: u64 = volumes
+        let counted: u64 = volumes
             .iter()
             .filter(|v| v.spec.pool == self.config.pool && !v.meta.is_deleting())
             .map(|v| v.spec.size_gib)
             .sum();
+        // A volume that is there and cannot be read takes its room all the
+        // same, and leaving it out promises that room to somebody else.
+        let allocated = if volumes.is_whole() {
+            counted
+        } else {
+            counted.max(stored.status.allocated_gib)
+        };
 
         let mut next: Pool = stored.clone();
         next.status.observed_generation = stored.meta.generation;
@@ -1918,11 +1985,17 @@ impl PoolAgent {
         // Through the cell reader, for the same reason `pool_pass` reads that
         // way: an agent with no store of its own would otherwise report nothing
         // at exactly the moment it has something to report.
-        let Ok(Some(stored)) = self.cell.pool(&self.config.pool).await else {
+        let stored = match self.cell.pool(&self.config.pool).await {
+            Ok(Some(stored)) => stored,
             // A pool nobody registered is not this agent's to invent — the same
             // rule `pool_pass` holds to. There is nowhere to say this, and
             // saying it in a place of our own choosing would be worse.
-            return;
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read this pool's own object, so its state is said nowhere else");
+                pass.failures += 1;
+                return;
+            }
         };
         let mut next: Pool = stored.clone();
         next.status.observed_generation = stored.meta.generation;
@@ -4324,7 +4397,7 @@ mod tests {
         }
         agent
             .pool_pass(
-                &[],
+                &Default::default(),
                 &PoolState {
                     backend: "directory".into(),
                     ..Default::default()

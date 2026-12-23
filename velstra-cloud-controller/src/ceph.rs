@@ -50,7 +50,7 @@ use velstra_cloud_model::{
 use velstra_cloud_store::{TypedStore, prefix_for};
 
 use crate::{
-    Result,
+    Error, Result,
     runner::{Reconciler, Related, Wake},
     status::StatusWriter,
 };
@@ -90,8 +90,19 @@ impl CephController {
     /// — and a controller that computed "the cluster is finished" differently
     /// from the nodes computing "there is nothing left to do" would disagree
     /// exactly when somebody was watching.
+    ///
+    /// From every node or from none. With one missing, its monitor and its disks
+    /// look as if they were gone, and the cluster would be said to be back at
+    /// deploying them; the agents take no step either for as long as it is so.
     async fn observe(&self, cluster: &CephCluster) -> Result<(CephObserved, Vec<Node>)> {
-        let nodes: Vec<Node> = self.nodes.list().await?;
+        let found = self.nodes.list_accounted().await?;
+        if !found.unreadable.is_empty() {
+            return Err(Error::Refused(format!(
+                "what the cluster is made of cannot be told: {} cannot be read",
+                velstra_cloud_model::unread::names(&found.unreadable)
+            )));
+        }
+        let nodes: Vec<Node> = found.objects;
         // The published key is a monotonic witness that a cluster exists, where
         // "a monitor is running" is a daemon reading that can go false. See
         // [`CephObserved::with_published_key`].

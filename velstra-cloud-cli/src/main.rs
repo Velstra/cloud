@@ -133,6 +133,10 @@ enum What {
         /// Do not ask first.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Delete an object that cannot be read although others that cannot be
+        /// read may name it. For an operator of the cell.
+        #[arg(long)]
+        force: bool,
     },
     /// Ask the API to explain something: `velstra explain instances db-1 placement`.
     Explain {
@@ -274,6 +278,7 @@ async fn run(cli: Cli) -> Result<()> {
             collection,
             name,
             yes,
+            force,
         } => {
             let c = find(collection)?;
             let base = base_path(c, cli.project.as_deref())?;
@@ -289,8 +294,13 @@ async fn run(cli: Cli) -> Result<()> {
                     bail!("nothing was deleted");
                 }
             }
-            cell.delete(&format!("{base}/{name}")).await?;
+            let force = if *force { "?force=true" } else { "" };
+            let answer = cell.delete(&format!("{base}/{name}{force}")).await?;
             println!("{}/{name}: deletion asked for", c.id);
+            for other in answer["passedOver"].as_array().into_iter().flatten() {
+                let other = other.as_str().unwrap_or_default();
+                println!("{other} cannot be read either and may still name it");
+            }
             Ok(())
         }
         What::Explain {
@@ -351,10 +361,14 @@ impl Cellular {
                 url.push_str(&format!("&pageToken={page}"));
             }
             let answer = self.get(&url).await?;
-            if let Some(items) = answer["items"].as_array() {
-                out.extend(items.clone());
-            }
+            let Some(items) = answer["items"].as_array() else {
+                bail!("{base}: the answer carried no items");
+            };
+            out.extend(items.clone());
             match answer["nextPageToken"].as_str() {
+                Some(next) if token.as_deref() == Some(next) => {
+                    bail!("{base}: the list continues where it already was, so it has no end");
+                }
                 Some(next) if !next.is_empty() => token = Some(next.to_string()),
                 _ => return Ok(out),
             }

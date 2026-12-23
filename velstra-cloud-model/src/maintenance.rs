@@ -34,7 +34,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::Timestamp;
+use crate::{
+    meta::Timestamp,
+    unread::{Told, Unread},
+};
 
 /// A window longer than this is almost certainly a typo — somebody meaning four
 /// hours and typing minutes, or meaning to take a machine out permanently. Two
@@ -159,6 +162,34 @@ impl WindowView {
     fn covers(&self, other: &WindowView) -> bool {
         self.starts_at.0 < other.ends_at().0 && other.starts_at.0 < self.ends_at().0
     }
+}
+
+/// What a window nobody can read as a whole says, for whoever would give the
+/// machine work: it is in force unless it still says that it is not. `None` when
+/// it does not say which machine it is for.
+pub fn made_out(unread: &Unread, now: Timestamp) -> Option<WindowView> {
+    let Told::Is(node) = unread.text("spec/node") else {
+        return None;
+    };
+    let number = |path| match unread.number(path) {
+        Told::Is(n) => Some(n),
+        _ => None,
+    };
+    let starts_at = number("spec/starts_at").map_or(now, Timestamp);
+    let minutes = number("spec/minutes").and_then(|m| u32::try_from(m).ok());
+    let begun = starts_at.0 <= now.0;
+    Some(WindowView {
+        name: unread.name.clone(),
+        node: node.to_string(),
+        // One that has begun and does not say when it ends has not ended.
+        starts_at: match minutes {
+            None if begun => now,
+            _ => starts_at,
+        },
+        minutes: minutes.unwrap_or(1),
+        drain: false,
+        note: format!("{unread} cannot be read"),
+    })
 }
 
 fn minutes_in_millis(minutes: u32) -> u64 {
@@ -456,6 +487,26 @@ mod tests {
         assert_eq!(closed_now(&windows, at(149))[0].minutes_left, 1);
 
         assert!(closed_now(&windows, at(200)).is_empty());
+    }
+
+    #[test]
+    fn a_window_nobody_can_read_is_in_force_unless_it_says_otherwise() {
+        let open = |spec: serde_json::Value| {
+            let unread = Unread::document("w", serde_json::json!({ "spec": spec }));
+            made_out(&unread, at(65)).map(|w| w.is_open(at(65)))
+        };
+        let from = |start: u64, minutes: serde_json::Value| {
+            open(serde_json::json!({
+                "node": "node-a", "starts_at": at(start).0, "minutes": minutes,
+            }))
+        };
+        assert_eq!(from(60, 10.into()), Some(true));
+        assert_eq!(from(60, 2.into()), Some(false));
+        assert_eq!(from(70, 10.into()), Some(false));
+        assert_eq!(from(60, "ten".into()), Some(true));
+        assert_eq!(from(70, "ten".into()), Some(false));
+        assert_eq!(open(serde_json::json!({ "node": "node-a" })), Some(true));
+        assert_eq!(open(serde_json::json!({ "node": 7 })), None);
     }
 
     /// The distinction the whole `drain` field exists for: nothing new here, or

@@ -5014,7 +5014,7 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
                     "finalizers": [],
                     "labels": {}
                 },
-                "spec": { "vcpus": "not a number" },
+                "spec": { "vcpus": "not a number", "user_data": "a password", "node": "node-7" },
                 "status": {}
             }))
             .unwrap(),
@@ -5045,6 +5045,19 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
         "an object that cannot be deserialised was handed to a caller"
     );
 
+    // But whoever reads the list is told that something is missing from it, and
+    // what it holds — not what else is in it.
+    assert_eq!(
+        listed.body["unreadable"],
+        json!([{ "name": "projects/p1/instances/broken", "spec": { "node": "node-7" } }])
+    );
+    let elsewhere = h.get("projects/p1/ports").await;
+    assert!(
+        elsewhere.body.get("unreadable").is_none(),
+        "{:?}",
+        elsewhere.body
+    );
+
     // And it can be taken away, which is the part that used to be impossible:
     // the ordinary delete reads first, so the one thing that would have fixed
     // the cell was also the thing that could not be done.
@@ -5064,6 +5077,107 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
         h.store.get(key).await.expect("the store answers").is_none(),
         "the object is still there"
     );
+}
+
+/// What an object holds is held whether or not this build can read the object.
+#[tokio::test]
+async fn what_an_unreadable_object_names_is_not_deleted_from_under_it() {
+    let h = Harness::new();
+    h.post("projects", json!({ "id": "p1", "spec": {} })).await;
+    for id in ["held", "free"] {
+        let made = h
+            .post("projects/p1/networks", json!({ "id": id, "spec": {} }))
+            .await;
+        assert!(made.status.is_success(), "{:?}", made.body);
+    }
+    let port = json!({
+        "meta": { "name": "projects/p1/ports/broken" },
+        "spec": { "network": "projects/p1/networks/held", "subnet": "", "mtu": "large",
+                  "address": 7 },
+    });
+    h.store
+        .put(
+            "/cell-1/ports/projects/p1/ports/broken",
+            serde_json::to_vec(&port).unwrap(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    for held in ["projects/p1/networks/held", "projects/p1"] {
+        let refused = h.send("DELETE", held, None, &[]).await;
+        assert!(refused.status.is_client_error(), "{held} was deleted");
+        let said = refused.body.to_string();
+        assert!(said.contains("projects/p1/ports/broken"), "{said}");
+    }
+    let free = h
+        .send("DELETE", "projects/p1/networks/free", None, &[])
+        .await;
+    assert!(free.status.is_success(), "{:?}", free.body);
+}
+
+/// The scheduler places nothing on a node whose window cannot be read, and the
+/// API says the same of it: whoever plans with the capacity, and whoever waits
+/// for that node to be emptied, is told which window it is.
+#[tokio::test]
+async fn a_node_whose_window_cannot_be_read_is_reported_as_closed() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let usable = async || {
+        let room = h.get("nodes:explainCapacity").await;
+        room.body["usableNodes"].as_u64().unwrap()
+    };
+    let before = usable().await;
+    let window = json!({
+        "meta": { "name": "maintenance-windows/w" },
+        "spec": { "node": "node-a", "starts_at": 1, "minutes": "long", "drain": true },
+    });
+    h.store
+        .put(
+            "/cell-1/maintenance-windows/maintenance-windows/w",
+            window.to_string().into_bytes(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usable().await, before - 1);
+
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["open"]["window"], "maintenance-windows/w", "{told}");
+    // Not "it does not drain": nobody can say, and until then nothing moves.
+    assert_eq!(told["open"]["drain"], Value::Null, "{told}");
+    assert_eq!(told["draining"], false);
+    assert_eq!(told["unreadableWindows"], json!(["maintenance-windows/w"]));
+    let other = h.get("nodes/node-b:explainMaintenance").await.body;
+    assert_eq!(other["unreadableWindows"], json!([]), "{other}");
+}
+
+/// Beside a window that cannot be read, one that can be and asks for a drain
+/// still moves the guests, and the answer says so.
+#[tokio::test]
+async fn a_drain_is_reported_beside_a_window_that_cannot_be_read() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let now = velstra_cloud_model::meta::Timestamp::now().0;
+    let drain = json!({ "id": "d", "spec": {
+        "node": "node-a", "startsAt": now, "minutes": 60, "drain": true,
+    }});
+    let made = h.post("maintenance-windows", drain).await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+    let unreadable = json!({
+        "meta": { "name": "maintenance-windows/w" },
+        "spec": { "node": "node-a", "starts_at": now - 60_000, "minutes": 60, "note": 7 },
+    });
+    h.store
+        .put(
+            "/cell-1/maintenance-windows/maintenance-windows/w",
+            unreadable.to_string().into_bytes(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["open"]["window"], "maintenance-windows/w", "{told}");
+    assert_eq!(told["draining"], true, "{told}");
 }
 
 /// A port is one guest's NIC, and the API is where that is said.
@@ -5223,6 +5337,49 @@ async fn a_spent_console_session_is_kept_for_a_day_and_then_taken_away() {
         .expect("the sweep runs");
     assert_eq!(swept, 1, "the record outlived its day");
     assert_eq!(h.get(&session).await.status, StatusCode::NOT_FOUND);
+}
+
+/// A session nobody attached to records no visit. It is not kept for a day, or a
+/// page that asks for a console again and again leaves a day of them behind.
+#[tokio::test]
+async fn a_console_session_nobody_used_is_gone_minutes_after_its_ticket() {
+    use velstra_cloud_model::{
+        console::{ConsoleSessionSpec, ConsoleSessionStatus},
+        meta::Timestamp,
+        resources::ConsoleSession,
+    };
+    const EXPIRED_AT: u64 = 1_000_000_000_000;
+    let h = Harness::new();
+    let sessions: TypedStore<ConsoleSessionSpec, ConsoleSessionStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "console-sessions");
+    for (id, attached_at) in [("used", Some(Timestamp(EXPIRED_AT - 1))), ("unused", None)] {
+        let session = ConsoleSession::new(
+            Meta::new(
+                format!("projects/p1/console-sessions/{id}")
+                    .parse()
+                    .unwrap(),
+                Placement::new("eu-central", "cell-1"),
+            ),
+            ConsoleSessionSpec {
+                expires_at: Timestamp(EXPIRED_AT),
+                ..Default::default()
+            },
+            ConsoleSessionStatus {
+                attached_at,
+                ..Default::default()
+            },
+        );
+        sessions
+            .create(&session, &Writer::controller("test"))
+            .await
+            .unwrap();
+    }
+    let minutes = |n: u64| Timestamp(EXPIRED_AT + n * 60_000);
+    assert_eq!(h.api.sweep_spent_consoles(minutes(5)).await.unwrap(), 0);
+    assert_eq!(h.api.sweep_spent_consoles(minutes(11)).await.unwrap(), 1);
+    let left = sessions.list().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].meta.name.id(), "used");
 }
 
 /// A volume named a pool nothing holds and waited for ever.

@@ -195,6 +195,8 @@ struct Written {
     longest: Duration,
     /// When the last write that failed was begun.
     last_failed: Option<Instant>,
+    /// How long after the member went that was.
+    settled: Duration,
 }
 
 /// Write until told to stop, half of it with a compare and half without.
@@ -235,15 +237,73 @@ async fn write(store: EtcdStore, prefix: String, stop: Arc<AtomicBool>) -> Writt
     written
 }
 
-/// Write through one member going away, then hold what was said against what
-/// the store has.
-async fn through(
+/// How often a round is made again that measured something else.
+const ROUNDS: usize = 5;
+
+/// [`through`], in a round in which nothing but that member went away.
+///
+/// On a machine that has too much to do, one of the two that are left can stand
+/// still as well, and then there is no majority for a while. That is another
+/// outage, with a time to settle of its own. What a round says about the writes
+/// holds in any case; how long they may take is judged in one without.
+async fn alone_through(
     cluster: &mut Cluster,
     round: &str,
     member: usize,
     signal: &str,
     long: u64,
 ) -> Written {
+    for again in 0..ROUNDS {
+        let round = format!("{round}-{again}");
+        let (written, steady) = through(cluster, &round, member, signal, long).await;
+        if steady {
+            assert!(
+                written.settled < SETTLED,
+                "a write begun {:?} later still failed",
+                written.settled
+            );
+            return written;
+        }
+        println!("{round} m{member}: the two that are left stood still as well, so once more");
+        cluster.bring_back(member, signal).await;
+    }
+    panic!(
+        "in {ROUNDS} rounds the two that were left stood still as well: this machine is too slow"
+    );
+}
+
+/// How long etcd's members wait for their leader before they elect another.
+const ELECTION: Duration = Duration::from_secs(1);
+
+/// The leader and the term this member has from two elections after `gone` on, if
+/// it answers all the time and they stay the same.
+///
+/// Over a connection of its own: this is about etcd and not about the store.
+async fn one_leader(endpoint: String, gone: Instant, stop: Arc<AtomicBool>) -> Option<(u64, u64)> {
+    let connected = etcd_client::Client::connect([&endpoint], None);
+    let mut client = tokio::time::timeout(ELECTION, connected).await.ok()?.ok()?;
+    let mut has = None;
+    while !stop.load(Ordering::Relaxed) || has.is_none() {
+        let answer = tokio::time::timeout(ELECTION, client.status());
+        let status = answer.await.ok()?.ok()?;
+        let says = (status.leader(), status.raft_term());
+        if gone.elapsed() > 3 * ELECTION && (says.0 == 0 || *has.get_or_insert(says) != says) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    has
+}
+
+/// Write through one member going away, then hold what was said against what
+/// the store has. And whether the other two were there all the time.
+async fn through(
+    cluster: &mut Cluster,
+    round: &str,
+    member: usize,
+    signal: &str,
+    long: u64,
+) -> (Written, bool) {
     let store = cluster.store().await;
     let prefix = format!("/{round}/{member}/");
     let from = store.revision().await.unwrap();
@@ -262,6 +322,13 @@ async fn through(
         }
     }
     let gone = Instant::now();
+    let seen_enough = Arc::new(AtomicBool::new(false));
+    let beside = cluster.members.iter().enumerate();
+    let left: Vec<_> = beside
+        .filter(|(i, _)| *i != member)
+        .map(|(_, m)| one_leader(m.endpoint.clone(), gone, seen_enough.clone()))
+        .map(tokio::spawn)
+        .collect();
     tokio::time::sleep(Duration::from_secs(long)).await;
     stop.store(true, Ordering::Relaxed);
     let mut all = Written::default();
@@ -281,15 +348,19 @@ async fn through(
         all.longest
     );
 
+    // Watched until the last write has ended.
+    seen_enough.store(true, Ordering::Relaxed);
+    let mut leaders = Vec::new();
+    for member in left {
+        leaders.push(member.await.unwrap());
+    }
+    let steady = leaders[0].is_some() && leaders[0] == leaders[1];
     // What matters most: the outage of one member ends for its clients while the
     // member is still away.
-    if let Some(at) = all.last_failed {
-        let after = at.saturating_duration_since(gone);
-        assert!(
-            after < SETTLED,
-            "a write begun {after:?} later still failed"
-        );
-    }
+    all.settled = all
+        .last_failed
+        .map(|at| at.saturating_duration_since(gone))
+        .unwrap_or_default();
     let times = history(&store, &prefix, from).await;
     for key in &all.made {
         assert_eq!(times.get(key), Some(&1), "{key} was reported as written");
@@ -303,7 +374,7 @@ async fn through(
     for key in &all.refused {
         assert_eq!(times.get(key), None, "{key} was reported as not written");
     }
-    all
+    (all, steady)
 }
 
 /// How often each key under `prefix` was written since `from`.
@@ -354,7 +425,7 @@ async fn no_write_fails_while_one_member_is_stopped() {
     };
     for member in 0..3 {
         let led = cluster.leads(member).await;
-        let written = through(&mut cluster, "stopped", member, "-TERM", 8).await;
+        let written = alone_through(&mut cluster, "stopped", member, "-TERM", 8).await;
         assert!(written.made.len() > 100);
         assert_eq!(written.refused.len(), 0);
         let may_be_open = if led { WRITERS } else { 0 };
@@ -371,7 +442,7 @@ async fn a_member_that_is_killed_costs_no_more_than_the_writes_it_had() {
         return;
     };
     for member in 0..3 {
-        let written = through(&mut cluster, "killed", member, "-KILL", 10).await;
+        let written = alone_through(&mut cluster, "killed", member, "-KILL", 10).await;
         assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
         assert_eq!(written.refused.len(), 0);
         assert!(
@@ -391,7 +462,7 @@ async fn a_member_that_goes_silent_delays_a_write_and_does_not_hold_it() {
         return;
     };
     for member in 0..3 {
-        let written = through(&mut cluster, "paused", member, "-STOP", 12).await;
+        let written = alone_through(&mut cluster, "paused", member, "-STOP", 12).await;
         assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
         assert_eq!(written.refused.len(), 0);
         assert!(

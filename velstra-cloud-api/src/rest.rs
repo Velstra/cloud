@@ -27,7 +27,10 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
-use velstra_cloud_model::meta::{ResourceName, Revision, Timestamp};
+use velstra_cloud_model::{
+    meta::{ResourceName, Revision, Timestamp},
+    unread::Unread,
+};
 
 use crate::{
     auth::{Identity, identify},
@@ -1564,6 +1567,13 @@ async fn read(
             {
                 body["nextPageToken"] = json!(token);
             }
+            // Only when there is something to say. Whoever takes away what is no
+            // longer listed needs it: these are there. With what they hold, as
+            // far as it can be made out, and with nothing else of them.
+            if !listing.unreadable.is_empty() {
+                let told = listing.unreadable.iter().map(Unread::told);
+                body["unreadable"] = velstra_cloud_wire::to_wire(told.collect());
+            }
             // …but say that the answer was cut, so a caller asking for the
             // fifty newest of two hundred is not left thinking there were
             // fifty.
@@ -1748,9 +1758,20 @@ async fn patch(
     ))
 }
 
+/// `?force=true` on a delete. Anything that is not plainly a yes or a no is
+/// refused rather than guessed at.
+fn forced(query: &BTreeMap<String, String>) -> ApiResult<bool> {
+    match query.get("force").map(String::as_str) {
+        None | Some("" | "false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(ApiError::invalid("`force` is `true` or `false`").at("force")),
+    }
+}
+
 async fn delete(
     State(api): State<Api>,
     Path(path): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
     Extension(who): Extension<Identity>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -1759,7 +1780,18 @@ async fn delete(
             "a delete addresses one object, not a collection",
         ));
     };
-    let deleted = api.delete(&name, if_match(&headers)?, &who).await?;
+    let expect = if_match(&headers)?;
+    let deleted = match (forced(&query)?, expect) {
+        (false, expect) => api.delete(&name, expect, &who).await?,
+        (true, None) => api.force_delete(&name, &who).await?,
+        (true, Some(_)) => {
+            return Err(ApiError::invalid(
+                "a forced delete is for an object that cannot be read, and such an object has no \
+                 revision to match",
+            )
+            .at("If-Match"));
+        }
+    };
     // 202 whether or not anything still holds the object: the client asked, the
     // deletion is recorded, and "gone" is something it learns by getting a 404
     // rather than by reading a different success code.

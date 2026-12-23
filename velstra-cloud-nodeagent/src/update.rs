@@ -613,18 +613,21 @@ mod tests {
         // transiently busy while an inherited descriptor is still closing;
         // the required invariant is that it becomes clear, not that one
         // nonblocking attempt succeeds at a particular instant.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            match clear_attempt(&dir) {
-                Ok(()) => break,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+        fn soon<T>(attempt: impl Fn() -> Result<T, String>) -> T {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match attempt() {
+                    Ok(done) => return done,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the released lock stayed blocked: {error}"),
                 }
-                Err(error) => panic!("clearing the released lock stayed blocked: {error}"),
             }
         }
+        soon(|| clear_attempt(&dir));
         assert_eq!(read_attempt(&dir), Phase::Idle);
-        drop(record_attempt(&dir, &w).unwrap());
+        drop(soon(|| record_attempt(&dir, &w)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

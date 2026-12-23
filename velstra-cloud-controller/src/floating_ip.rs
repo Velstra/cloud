@@ -38,7 +38,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler, status::StatusWriter};
+use crate::{Result, address::beside_unread, runner::Reconciler, status::StatusWriter};
 
 const WHO: &str = "floating-ip";
 
@@ -95,10 +95,19 @@ impl FloatingIpController {
         // [`crate::address`] for the race this closes.
         let range = self.floating.ipam_admission(&fip.spec.subnet).await?;
         let subnet = self.subnets.get(&fip.spec.subnet).await?;
-        let ports = self.ports.list().await?;
-        let others = self.floating.list().await?;
-        let balancers = self.balancers.list().await?;
-        match assign_floating(fip, subnet.as_ref(), &ports, &others, &balancers) {
+        let ports = self.ports.list_accounted().await?;
+        let others = self.floating.list_accounted().await?;
+        let balancers = self.balancers.list_accounted().await?;
+        let subnet = subnet
+            .map(|subnet| beside_unread(&subnet, &ports, &others, &balancers))
+            .transpose()?;
+        match assign_floating(
+            fip,
+            subnet.as_ref(),
+            &ports.objects,
+            &others.objects,
+            &balancers.objects,
+        ) {
             Ok(None) => Ok(false),
             Ok(Some(address)) => {
                 let mut next = fip.clone();

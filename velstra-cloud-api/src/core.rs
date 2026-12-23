@@ -37,14 +37,16 @@ use velstra_cloud_model::{
     },
     security::{SecurityGroupSpec, SecurityGroupStatus, group_condition, validate},
     storage::{may_create_volume, may_snapshot},
+    unread::Unread,
 };
 use velstra_cloud_store::{Event, Expect, Refused, Store};
 
 use crate::{
     auth::{Identity, TokenVerifier},
-    collection::{Collection, Deleted, Patch, TypedCollection, merge},
+    collection::{Collection, Deleted, DocumentPage, Patch, TypedCollection, merge},
     error::{ApiError, ApiResult, Code},
     json::joined,
+    membership::{self, Membership},
     paging::{PageToken, Paging},
     served::{self, Served},
 };
@@ -187,6 +189,22 @@ const RECORDS_ARE_NOT_WRITTEN_HERE: &str = "usage records are readings taken by 
 /// proper is `audit`, which has its own retention.
 const CONSOLE_RECORD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long a console session nobody attached to is kept after its ticket has
+/// expired.
+///
+/// It records no visit: the button was pressed and no console came of it. Long
+/// enough to look at when somebody says "it did not open", and short enough that
+/// a page that asks again and again does not leave a day of them behind.
+const UNUSED_CONSOLE_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
+/// What keeps an object from being deleted.
+struct Holders {
+    /// Objects that name it, or are in it.
+    known: Vec<String>,
+    /// Objects that cannot be read and may name it.
+    possible: Vec<String>,
+}
+
 /// One stored maintenance window as the model's decisions see it.
 fn window_view(
     w: &velstra_cloud_model::resources::MaintenanceWindow,
@@ -233,6 +251,14 @@ pub struct Listing {
     /// on every page after it. See [`crate::paging`] for why that, and not each
     /// page's own, is what keeps list-then-watch correct.
     pub revision: Revision,
+    /// The objects that belong in this list and could not be read.
+    ///
+    /// Left out of `items`, because there is nothing to put there, and named,
+    /// because a reader that removes what is no longer listed would remove
+    /// exactly these. An agent is told of the ones that may be its own: all but
+    /// those that still say they are somebody else's. Told only to those who
+    /// may read the whole collection.
+    pub unreadable: Vec<Unread>,
     /// Present exactly when there is more to fetch. Absent means the walk is
     /// over, so a caller loops until it is `None` and never has to guess.
     pub next_page_token: Option<String>,
@@ -415,6 +441,9 @@ impl Filter {
         let Some(who) = &self.assignee else {
             return true;
         };
+        if kind == "console-sessions" {
+            return may_still_open(document, who, Timestamp::now());
+        }
         // Shared: nobody owns one, everybody reads them whole.
         if who_reads::is_shared_collection(kind) {
             return true;
@@ -425,6 +454,34 @@ impl Filter {
         }
         who_reads::concerns_assignee(document, who)
     }
+
+    /// Whether an object nobody could read may be one of those.
+    fn may_admit(&self, kind: &str, unread: &Unread) -> bool {
+        use velstra_cloud_model::assignment as who_reads;
+        let Some(who) = &self.assignee else {
+            return true;
+        };
+        who_reads::is_shared_collection(kind)
+            || (who_reads::is_assigned_to(kind, who)
+                && who_reads::may_concern_assignee(unread, who))
+    }
+}
+
+/// Whether an agent has any use for this console session: it is for a guest on
+/// that node, and its ticket can still be spent.
+///
+/// The collection is not a shared one: each session names the one node that can
+/// act on it, and after a minute nobody can. The objects are kept longer as a
+/// record of who opened what, and that record is for people.
+fn may_still_open(document: &Value, who: &Assignee, now: Timestamp) -> bool {
+    let Assignee::Node(node) = who else {
+        return false;
+    };
+    document["spec"]["node"].as_str() == Some(node.as_str())
+        && document["status"]["attached_at"].is_null()
+        && document["spec"]["expires_at"]
+            .as_u64()
+            .is_some_and(|expires| now.0 < expires)
 }
 
 /// What a batch of computed fields needs from *other* collections, read at most
@@ -562,6 +619,8 @@ struct Inner {
     /// Empty until [`Api::serve_nodes`] is called, so a process that has no node
     /// agents talking to it — a test, a one-shot tool — pays nothing.
     served: RwLock<BTreeMap<&'static str, Served>>,
+    /// Who is in each security group, and at which revision of the ports.
+    membership: std::sync::Mutex<Option<(Revision, Arc<Membership>)>>,
     placement: Placement,
     verifier: Arc<dyn TokenVerifier>,
     /// The two collections the API stores and never serves — a user's password
@@ -945,6 +1004,7 @@ impl Api {
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
+                membership: std::sync::Mutex::new(None),
                 placement: Placement::new(region, cell),
                 verifier: verifier.clone(),
                 identity: crate::sessions::IdentityStore::new(store.clone(), region, cell),
@@ -1105,6 +1165,12 @@ impl Api {
         // every pass, for ever.
         if crate::sessions::agent_node(who).is_none() {
             self.answer(&mut document, &mut Scratch::default()).await?;
+        } else if name.collection() == membership::GROUPS {
+            document = self.membership().await?.tell(document).map_err(|name| {
+                ApiError::internal(format!(
+                    "who is in {name} cannot be told: a port of its project cannot be read"
+                ))
+            })?;
         }
         self.redact_for(who, name.collection(), &mut document);
         Ok(document)
@@ -2486,6 +2552,31 @@ impl Api {
         self.inner.served.read().unwrap().get(kind).cloned()
     }
 
+    /// Who is in each security group, from the ports of the whole cell — from
+    /// memory where this process keeps them, because every node asks.
+    ///
+    /// And once per revision rather than once per node: it is the same answer
+    /// for all of them, worked out from every port there is.
+    async fn membership(&self) -> ApiResult<Arc<Membership>> {
+        let served = self.inner.served.read().unwrap().get("ports").cloned();
+        let Some(ports) = served else {
+            let page = self.collection("ports")?.list_accounted().await?;
+            return Ok(Arc::new(Membership::of(&page.documents, &page.unreadable)));
+        };
+        let view = ports.all().await?;
+        if let Some((at, known)) = &*self.inner.membership.lock().unwrap()
+            && *at == view.revision
+        {
+            return Ok(known.clone());
+        }
+        let now = Arc::new(Membership::of(
+            view.objects.iter().map(AsRef::as_ref),
+            &view.unreadable,
+        ));
+        *self.inner.membership.lock().unwrap() = Some((view.revision, now.clone()));
+        Ok(now)
+    }
+
     pub async fn list(&self, parent: &str, kind: &str) -> ApiResult<Listing> {
         self.list_filtered(parent, kind, &Filter::none()).await
     }
@@ -2679,6 +2770,7 @@ impl Api {
         Ok(Listing {
             items,
             revision: at,
+            unreadable: Vec::new(),
             next_page_token: None,
         })
     }
@@ -2778,11 +2870,13 @@ impl Api {
                 _ => start,
             });
             loop {
-                let (documents, has_more) = collection
+                let page = collection
                     .list_page(after.as_deref(), READINGS_PER_PAGE)
                     .await?;
-                let empty = documents.is_empty();
-                for mut document in documents {
+                let Some(end) = page.last else {
+                    break;
+                };
+                for mut document in page.documents {
                     let Some(name) = name_of(&document) else {
                         continue;
                     };
@@ -2792,7 +2886,6 @@ impl Api {
                     if !name.starts_with(&format!("audit/{prefix}-")) {
                         continue 'kinds;
                     }
-                    after = Some(name.clone());
                     if !under(&document, parent) {
                         continue;
                     }
@@ -2828,9 +2921,10 @@ impl Api {
                         break 'kinds;
                     }
                 }
-                if empty || !has_more {
+                if !page.more {
                     break;
                 }
+                after = Some(end);
             }
         }
         let next_page_token = more
@@ -2849,6 +2943,7 @@ impl Api {
         Ok(Listing {
             items,
             revision,
+            unreadable: Vec::new(),
             next_page_token,
         })
     }
@@ -2885,20 +2980,33 @@ impl Api {
         let want = paging.resolved_size();
 
         let mut items = Vec::new();
+        let mut unreadable = Vec::new();
         // One scratch for the whole listing, not one per item: that is the whole
         // difference between a list that costs the cell once and one that costs
         // it once per object.
         let mut scratch = Scratch::default();
+        let membership = if matches!(gate, Gate::Machine) && kind == membership::GROUPS {
+            Some(self.membership().await?)
+        } else {
+            None
+        };
         let mut after: Option<String> = paging.token.as_ref().map(|t| t.after.clone());
         let mut revision = None;
         let mut more;
 
         loop {
-            let (documents, has_more, at) = match self.served(kind, filter) {
+            let (page, at) = match self.served(kind, filter) {
                 // From memory, and no read of the store at all. This is the line
                 // that decides how many nodes a cell can hold.
                 Some(cache) => {
-                    let (held, at) = cache.all().await?;
+                    let view = cache.all().await?;
+                    let (held, at) = (view.objects, view.revision);
+                    // All of them with the first page, and not again.
+                    let unreadable = if after.is_none() {
+                        view.unreadable
+                    } else {
+                        Vec::new()
+                    };
                     // The cache holds a whole collection, so its page is a slice —
                     // and only the slice is copied out. It used to clone every
                     // held document and then keep a page of them, which on a
@@ -2926,18 +3034,22 @@ impl Api {
                     if !unpaged {
                         documents.truncate(want);
                     }
-                    (documents, has_more, at)
+                    let last = documents.last().and_then(name_of);
+                    let page = DocumentPage {
+                        documents,
+                        unreadable,
+                        last,
+                        more: has_more,
+                    };
+                    (page, at)
                 }
                 None if unpaged => (
-                    collection.list().await?,
-                    false,
+                    collection.list_accounted().await?,
                     collection.revision().await?,
                 ),
                 None => {
                     let at = collection.revision().await?;
-                    let (documents, has_more) =
-                        collection.list_page(after.as_deref(), want).await?;
-                    (documents, has_more, at)
+                    (collection.list_page(after.as_deref(), want).await?, at)
                 }
             };
             // The revision of the first page of this walk, and of no other — a
@@ -2949,10 +3061,17 @@ impl Api {
                     .map(|t| Revision(t.revision))
                     .unwrap_or(at),
             );
-            more = has_more;
-
-            let last = documents.last().and_then(name_of);
-            for mut document in documents {
+            more = page.more;
+            let last = page.last;
+            if !matches!(gate, Gate::Readable(_)) {
+                unreadable.extend(
+                    page.unreadable
+                        .into_iter()
+                        .filter(|u| parent.is_empty() || u.is_under(parent))
+                        .filter(|u| filter.may_admit(kind, u)),
+                );
+            }
+            for mut document in page.documents {
                 if !under(&document, parent) {
                     continue;
                 }
@@ -3000,6 +3119,14 @@ impl Api {
                 }
                 if !matches!(gate, Gate::Machine) {
                     self.answer(&mut document, &mut scratch).await?;
+                } else if let Some(membership) = &membership {
+                    match membership.tell(document) {
+                        Ok(told) => document = told,
+                        Err(name) => {
+                            unreadable.push(Unread::named(name));
+                            continue;
+                        }
+                    }
                 }
                 // The same trimming a single read gets. A list gated on the
                 // reader is a tenant's list, and their board is where the
@@ -3046,6 +3173,7 @@ impl Api {
         Ok(Listing {
             items,
             revision: revision.unwrap_or(Revision(0)),
+            unreadable,
             next_page_token,
         })
     }
@@ -5362,6 +5490,30 @@ impl Api {
         expect: Option<Revision>,
         who: &Identity,
     ) -> ApiResult<Deleted> {
+        self.delete_unless_held(name, expect, who, false).await
+    }
+
+    /// Take away an object nobody can read although others that cannot be read
+    /// either may name it.
+    ///
+    /// For a cell operator, who can look into the store and at the machines. What
+    /// can be read and names it still keeps it: that is known, and can be changed.
+    pub async fn force_delete(&self, name: &ResourceName, who: &Identity) -> ApiResult<Deleted> {
+        if !self.is_operator(who) {
+            return Err(ApiError::forbidden(
+                "only an operator of this cell can force a delete",
+            ));
+        }
+        self.delete_unless_held(name, None, who, true).await
+    }
+
+    async fn delete_unless_held(
+        &self,
+        name: &ResourceName,
+        expect: Option<Revision>,
+        who: &Identity,
+        forced: bool,
+    ) -> ApiResult<Deleted> {
         self.may_write_now(who)?;
         if name.collection() == "usage" {
             return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
@@ -5372,13 +5524,38 @@ impl Api {
         // resolving, and whoever finds out is an agent that cannot program a
         // port, or a guest with no image, at a moment nobody connects to this
         // request.
-        let held_by = self.holders(name).await?;
+        let unread = self.is_unreadable(name).await?;
+        if forced && !unread {
+            let kind = self.collection(name.collection())?;
+            if kind.get(&name.to_string()).await?.is_none() {
+                return Err(ApiError::not_found(name));
+            }
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!("{name} can be read, so its delete is not one to force"),
+            ));
+        }
+        let Holders { known, possible } = self.holders(name, unread).await?;
+        // Force helps where nothing that can be read stands in the way.
+        let force_would_do = unread && known.is_empty();
+        let mut held_by = known;
+        if !forced {
+            let unreadable = possible.iter();
+            held_by.extend(unreadable.map(|name| format!("{name} (which cannot be read)")));
+        }
         if !held_by.is_empty() {
+            let way_out = match force_would_do {
+                true => {
+                    " An operator of the cell can force the delete of an object that cannot be \
+                     read."
+                }
+                false => "",
+            };
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
                     "{name} is still named by {}{}. Delete those first, or change what they \
-                     point at.",
+                     point at.{way_out}",
                     held_by
                         .iter()
                         .take(5)
@@ -5436,12 +5613,17 @@ impl Api {
         // Recorded whether the object went now or is waiting on a finalizer:
         // both are "somebody asked for this to go", and that is the question
         // the line answers.
-        self.record_change(who, "delete", name).await;
+        let mut deleted = deleted;
+        if forced {
+            self.record_force(who, name, &possible).await;
+            deleted.resource["passed_over"] = json!(possible);
+        } else {
+            self.record_change(who, "delete", name).await;
+        }
         // Same reason as a patch: a delete that is waiting on a finalizer is
         // work in progress, and "did my volume actually go" had no handle. An
         // object that went on the spot mints nothing — there is nothing left
         // to follow.
-        let mut deleted = deleted;
         if !deleted.gone {
             let generation = deleted.resource["meta"]["generation"].as_u64().unwrap_or(0);
             deleted.operation = self
@@ -5453,7 +5635,53 @@ impl Api {
         Ok(deleted)
     }
 
-    /// Everything that still names `target`.
+    /// Note a forced delete, and every object that may still name what is gone:
+    /// those are what somebody has to look at next.
+    ///
+    /// The log of the API names all of them. The audit line is read by whoever may
+    /// read the target, so it names those of the target's project and counts the rest.
+    async fn record_force(&self, who: &Identity, name: &ResourceName, passed_over: &[String]) {
+        let past = passed_over.join(", ");
+        tracing::warn!(object = %name, by = %who.subject, passed_over = %past, "an unreadable object was deleted by force");
+        let of_the_project = name.project().map(|project| format!("projects/{project}/"));
+        let (near, far): (Vec<&str>, Vec<&str>) = passed_over
+            .iter()
+            .map(String::as_str)
+            .partition(|other| matches!(&of_the_project, Some(own) if other.starts_with(own)));
+        let mut said = String::from("deleted it by force: it could not be read");
+        if !near.is_empty() {
+            said += &format!(
+                ". These cannot be read either and may name it: {}",
+                near.join(", ")
+            );
+        }
+        if !far.is_empty() {
+            said += &format!(
+                ". Outside its project, {} that cannot be read may name it",
+                far.len()
+            );
+        }
+        self.record(
+            velstra_cloud_model::audit::AuditKind::Changed,
+            &who.subject,
+            "force-delete",
+            &name.to_string(),
+            &said,
+        )
+        .await;
+    }
+
+    /// Whether this is stored and cannot be read.
+    async fn is_unreadable(&self, name: &ResourceName) -> ApiResult<bool> {
+        let found = self.collection(name.collection())?.list_accounted().await?;
+        let name = name.to_string();
+        Ok(found.unreadable.iter().any(|u| u.name == name))
+    }
+
+    /// Everything that still names `target`, and what may.
+    ///
+    /// `unread` is whether `target` itself cannot be read; see
+    /// [`crate::refs::may_reference`].
     ///
     /// Read from the objects rather than from a reference count, for the reason
     /// every other total in this system is counted rather than tracked: a count
@@ -5464,9 +5692,10 @@ impl Api {
     /// A scan per delete, which is affordable precisely because a delete is rare
     /// and somebody is waiting for the answer — unlike a reconcile, which
     /// happens constantly and where the same shape was worth removing.
-    async fn holders(&self, target: &ResourceName) -> ApiResult<Vec<String>> {
+    async fn holders(&self, target: &ResourceName, unread: bool) -> ApiResult<Holders> {
         let wanted = target.to_string();
         let mut held_by = Vec::new();
+        let mut possible = Vec::new();
 
         // A project holds everything under it. Nothing names a project as a
         // *reference*, so this is its own question — and the answer somebody
@@ -5485,19 +5714,34 @@ impl Api {
                 if kind == "projects" || velstra_cloud_model::reconcile::is_a_record(kind) {
                     continue;
                 }
-                for document in self.collection(kind)?.list().await? {
+                let found = self.collection(kind)?.list_accounted().await?;
+                for document in &found.documents {
                     if let Some(name) = joined(&document["meta"]["name"])
                         && name.starts_with(&prefix)
                     {
                         held_by.push(name);
                     }
                 }
+                // Its name says where it is, whatever else cannot be read.
+                let unreadable = found.unreadable.into_iter().map(|u| u.name);
+                held_by.extend(unreadable.filter(|name| name.starts_with(&prefix)));
             }
-            return Ok(held_by);
+            return Ok(Holders {
+                known: held_by,
+                possible,
+            });
         }
 
         for kind in crate::refs::REFERRING_KINDS {
-            for document in self.collection(kind)?.list().await? {
+            let found = self.collection(kind)?.list_accounted().await?;
+            let minted_for = velstra_cloud_model::resources::MINTED_FOR;
+            let unreadable = found.unreadable.into_iter().filter(|u| {
+                u.name != wanted
+                    && u.label(minted_for) != Some(wanted.as_str())
+                    && crate::refs::may_reference(kind, u, target, unread)
+            });
+            possible.extend(unreadable.map(|u| u.name));
+            for document in found.documents {
                 let Some(name) = joined(&document["meta"]["name"]) else {
                     continue;
                 };
@@ -5531,7 +5775,10 @@ impl Api {
                 }
             }
         }
-        Ok(held_by)
+        Ok(Holders {
+            known: held_by,
+            possible,
+        })
     }
 
     // ---- watching ---------------------------------------------------------
@@ -7223,12 +7470,34 @@ impl Api {
     /// machines are out and when they come back rather than leaving an operator
     /// to work out that the node they can see is deliberately unavailable.
     async fn closed_nodes(&self) -> ApiResult<Vec<velstra_cloud_model::maintenance::Closed>> {
-        let windows: Vec<velstra_cloud_model::resources::MaintenanceWindow> =
-            self.typed_list("", "maintenance-windows").await?;
-        Ok(velstra_cloud_model::maintenance::closed_now(
-            &windows.iter().map(window_view).collect::<Vec<_>>(),
-            velstra_cloud_model::meta::Timestamp::now(),
-        ))
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        let (windows, _) = self.windows(now).await?;
+        Ok(velstra_cloud_model::maintenance::closed_now(&windows, now))
+    }
+
+    /// Every maintenance window, and which of them cannot be read. Those are here
+    /// as far as they can be made out, which is how the scheduler takes them.
+    async fn windows(
+        &self,
+        now: velstra_cloud_model::meta::Timestamp,
+    ) -> ApiResult<(
+        Vec<velstra_cloud_model::maintenance::WindowView>,
+        Vec<Unread>,
+    )> {
+        let page = self
+            .collection("maintenance-windows")?
+            .list_accounted()
+            .await?;
+        let mut views = Vec::new();
+        for document in page.documents {
+            let window: velstra_cloud_model::resources::MaintenanceWindow =
+                serde_json::from_value(document)
+                    .map_err(|e| ApiError::internal(format!("a stored maintenance window: {e}")))?;
+            views.push(window_view(&window));
+        }
+        let made_out = |w| velstra_cloud_model::maintenance::made_out(w, now);
+        views.extend(page.unreadable.iter().filter_map(made_out));
+        Ok((views, page.unreadable))
     }
 
     /// Where this address is, who says so, and what the guest should have.
@@ -7370,11 +7639,12 @@ impl Api {
     /// every click on Console leaves one behind for ever, and a cell that has
     /// been running a year holds a collection nothing reads.
     ///
-    /// Kept for a day rather than deleted at expiry, because the object is also
+    /// One that was used is kept for a day, because the object is also
     /// the record of **who opened a console into which guest** — which is what
     /// somebody investigating a machine actually needs, and it is worth more
     /// than the row costs. Anything older than that has been read or never will
-    /// be; the audit trail proper is `audit`.
+    /// be; the audit trail proper is `audit`. One that nobody ever attached to
+    /// records no visit, and goes minutes after its ticket has expired.
     pub async fn sweep_spent_consoles(&self, now: Timestamp) -> ApiResult<usize> {
         let collection = self.collection("console-sessions")?;
         let sessions: Vec<velstra_cloud_model::resources::ConsoleSession> =
@@ -7382,7 +7652,11 @@ impl Api {
         let mut swept = 0;
         for session in sessions {
             let over = now.0.saturating_sub(session.spec.expires_at.0);
-            if over < CONSOLE_RECORD_LIFETIME_MS {
+            let keep = match session.status.attached_at {
+                Some(_) => CONSOLE_RECORD_LIFETIME_MS,
+                None => UNUSED_CONSOLE_LIFETIME_MS,
+            };
+            if over < keep {
                 continue;
             }
             // A delete that loses a race is not a failure of this sweep: the row
@@ -7902,9 +8176,8 @@ impl Api {
         let here = node.meta.name.id().to_string();
         let now = velstra_cloud_model::meta::Timestamp::now();
 
-        let windows: Vec<velstra_cloud_model::resources::MaintenanceWindow> =
-            self.typed_list("", "maintenance-windows").await?;
-        let views: Vec<_> = windows.iter().map(window_view).collect();
+        let (views, unread) = self.windows(now).await?;
+        let is_unread = |name: &str| unread.iter().any(|u| u.name == name);
         let open = velstra_cloud_model::maintenance::open_on(&here, &views, now);
         let next = velstra_cloud_model::maintenance::next_on(&here, &views, now);
 
@@ -7914,7 +8187,8 @@ impl Api {
                 "startsAt": w.starts_at.0,
                 "endsAt": w.ends_at().0,
                 "minutes": w.minutes,
-                "drain": w.drain,
+                // `null` is "nobody can say", and then no guest is moved.
+                "drain": (!is_unread(&w.name)).then_some(w.drain),
                 "note": w.note,
                 "opensInMinutes": velstra_cloud_model::maintenance::opens_in_minutes(w, now),
             })
@@ -7923,10 +8197,11 @@ impl Api {
         // What the drain would cost, computed whether or not one is running:
         // the answer is only useful *before* somebody commits to the window,
         // and after it has opened it is too late to be told.
-        let draining = open.map(|w| w.drain).unwrap_or(false)
-            || next.map(|w| w.drain).unwrap_or(false)
-            || node.spec.evacuate;
-        let (going, stranded) = if draining {
+        //
+        // Any open window that says so drains the node, not only the one shown.
+        let draining =
+            velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
+        let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
             let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
             let mine: Vec<&Instance> = all
@@ -7979,7 +8254,14 @@ impl Api {
             // Whether the guests are being asked to leave right now, from
             // either source: the switch an operator flipped, or a window that
             // is open with `drain` set.
-            "draining": open.map(|w| w.drain).unwrap_or(false) || node.spec.evacuate,
+            "draining": draining,
+            // Windows that may be this node's and cannot be read. Somebody who
+            // waits for a drain has to be told that none is coming from these.
+            "unreadableWindows": unread
+                .iter()
+                .filter(|u| u.may_be("spec/node", &here))
+                .map(|u| u.name.as_str())
+                .collect::<Vec<_>>(),
             "willMove": going.iter().map(|h| json!({
                 "instance": h.instance,
                 "to": h.to_node,
@@ -10440,11 +10722,13 @@ impl Api {
         ));
         let mut found = Vec::new();
         loop {
-            let (page, more) = collection
+            let page = collection
                 .list_page(after.as_deref(), READINGS_PER_PAGE)
                 .await?;
-            let empty = page.is_empty();
-            for document in page {
+            let Some(end) = page.last else {
+                return Ok(found);
+            };
+            for document in page.documents {
                 // Through `joined`, because a stored name serialises as its
                 // segments and not as a string — the mistake that made this
                 // scan find nothing at all the first time.
@@ -10457,7 +10741,6 @@ impl Api {
                 if !name.starts_with(&under) {
                     return Ok(found);
                 }
-                after = Some(name);
                 let Ok(record) =
                     serde_json::from_value::<velstra_cloud_model::resources::UsageRecord>(document)
                 else {
@@ -10468,9 +10751,10 @@ impl Api {
                 }
                 found.push(record);
             }
-            if empty || !more {
+            if !page.more {
                 return Ok(found);
             }
+            after = Some(end);
         }
     }
 
@@ -10722,6 +11006,9 @@ enum Gate {
     /// pass, for ever. Found live as three writes a second on a settled cell:
     /// `answer_port` rewrote `Ready` on the way out, the agent rewrote it on
     /// the way back, and each write woke the watch that started the next pass.
+    ///
+    /// Except for who is in a security group, which nobody but the API can tell
+    /// it and which it never writes back. See [`crate::membership`].
     Machine,
     Readable(Identity),
 }
@@ -10738,12 +11025,11 @@ fn name_of(document: &Value) -> Option<String> {
 /// Whether a document's name sits under `parent`. An empty parent is the whole
 /// collection, which is what a root collection like `nodes` always is.
 fn under(document: &Value, parent: &str) -> bool {
-    if parent.is_empty() {
-        return true;
-    }
-    joined(&document["meta"]["name"])
-        .map(|name| name.starts_with(&format!("{parent}/")))
-        .unwrap_or(false)
+    parent.is_empty()
+        || name_of(document).is_some_and(|name| {
+            name.strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// The halves a client does not own.

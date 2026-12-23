@@ -22,12 +22,13 @@
 //! is still carrying — which is exactly the two-writers-on-one-object case the
 //! access rule exists to prevent.
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
-    meta::{ConditionStatus, condition},
+    meta::{ConditionStatus, ResourceName, condition},
     reconcile::{FinalizerStep, finalizer_step},
     resources::{InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER, Port, PortSpec, PortStatus},
+    unread::Unread,
 };
 use velstra_cloud_store::{Cached, TypedStore, prefix_for};
 
@@ -142,14 +143,10 @@ impl PortController {
         // does not lag. A guest created a moment ago is absent from a cache
         // that has not been told yet, and collecting its port on that basis
         // leaves it naming a wire that will never exist again.
-        if self
-            .stored_instances
-            .get(guest)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        //
+        // A question that is not answered is not "gone" either: it fails the
+        // pass, and the next one asks again.
+        if self.stored_instances.get(guest).await?.is_some() {
             return Ok(false);
         }
         // And the store can be right and still too early.
@@ -232,6 +229,18 @@ impl PortController {
                 Ok(true)
             }
         }
+    }
+
+    /// A guest that is there, cannot be read, and may be the one using this
+    /// port.
+    async fn unreadable_guest_beside(&self, port: &ResourceName) -> Option<Unread> {
+        let name = port.to_string();
+        let project = port.parent()?.to_string();
+        self.instances
+            .unreadable()
+            .await
+            .into_iter()
+            .find(|guest| guest.is_under(&project) && guest.may_name("spec/ports", &name))
     }
 
     /// The node holding the guest that uses this port, if there is one.
@@ -317,6 +326,17 @@ impl Reconciler for PortController {
         if port.spec.node == holder {
             // Level-triggered: the ordinary pass writes nothing at all, which is
             // what keeps a settled cell settled.
+            return Ok(());
+        }
+        // "No guest uses it" takes the wire away from whichever node has it, and
+        // it is not known while there is a guest nobody can read.
+        if holder.is_none()
+            && let Some(guest) = self.unreadable_guest_beside(&port.meta.name).await
+        {
+            warn!(
+                port = name,
+                %guest, "left where it is: this guest may use it and cannot be read"
+            );
             return Ok(());
         }
         let mut next = port.clone();

@@ -22,6 +22,7 @@ use velstra_cloud_model::{
     meta::{Revision, Timestamp},
     reconcile::may_delete,
     resources::{Assigned, Observed, Resource},
+    unread::Unread,
 };
 use velstra_cloud_store::{Entry, Event, Store, TypedStore};
 
@@ -73,6 +74,18 @@ pub struct Deleted {
     pub operation: Option<String>,
 }
 
+/// One page of a collection, as documents.
+#[derive(Debug, Default)]
+pub struct DocumentPage {
+    pub documents: Vec<Value>,
+    /// What the store holds in this stretch and could not be read.
+    pub unreadable: Vec<Unread>,
+    /// The last name of the page, readable or not: where the next one starts.
+    pub last: Option<String>,
+    /// Whether anything follows.
+    pub more: bool,
+}
+
 /// One collection, with its types erased. Every document in and out is
 /// model-shaped JSON — the wire spelling is applied a layer up.
 #[async_trait]
@@ -85,15 +98,19 @@ pub trait Collection: Send + Sync {
     async fn list(&self) -> ApiResult<Vec<Value>>;
     async fn list_strict(&self) -> ApiResult<Vec<Value>>;
 
+    /// The whole collection as one page: [`Self::list`], with the names of what
+    /// it had to leave out.
+    async fn list_accounted(&self) -> ApiResult<DocumentPage>;
+
     /// One page of the collection, resuming strictly after the object named
-    /// `after`, and whether anything follows it.
+    /// `after`, what could not be read in it, and whether anything follows.
     ///
     /// Separate from `list` rather than a parameter on it because the callers
     /// differ in kind: a controller reconciling a collection wants all of it and
     /// would only re-implement this loop, while an API answering a person wants
     /// a bounded read. Both are legitimate; conflating them is what produced an
     /// API whose cost grew with the cell.
-    async fn list_page(&self, after: Option<&str>, limit: usize) -> ApiResult<(Vec<Value>, bool)>;
+    async fn list_page(&self, after: Option<&str>, limit: usize) -> ApiResult<DocumentPage>;
 
     /// This collection's spec with every field at its default.
     ///
@@ -200,6 +217,10 @@ where
             kind,
             _marker: PhantomData,
         }
+    }
+
+    fn documents(resources: &[Resource<S, T>]) -> ApiResult<Vec<Value>> {
+        resources.iter().map(Self::document).collect()
     }
 
     fn document(resource: &Resource<S, T>) -> ApiResult<Value> {
@@ -421,13 +442,24 @@ where
             .collect()
     }
 
-    async fn list_page(&self, after: Option<&str>, limit: usize) -> ApiResult<(Vec<Value>, bool)> {
-        let (objects, more) = self.store.list_page(after, limit).await?;
-        let documents = objects
-            .iter()
-            .map(Self::document)
-            .collect::<ApiResult<Vec<_>>>()?;
-        Ok((documents, more))
+    async fn list_accounted(&self) -> ApiResult<DocumentPage> {
+        let found = self.store.list_accounted().await?;
+        Ok(DocumentPage {
+            documents: Self::documents(&found.objects)?,
+            unreadable: found.unreadable,
+            last: None,
+            more: false,
+        })
+    }
+
+    async fn list_page(&self, after: Option<&str>, limit: usize) -> ApiResult<DocumentPage> {
+        let page = self.store.list_page(after, limit).await?;
+        Ok(DocumentPage {
+            documents: Self::documents(&page.found.objects)?,
+            unreadable: page.found.unreadable,
+            last: page.last,
+            more: page.more,
+        })
     }
 
     fn empty_spec(&self) -> Value {

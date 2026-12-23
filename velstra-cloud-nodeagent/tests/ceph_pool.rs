@@ -66,7 +66,7 @@ impl Cluster {
         // flags are `--id x` (and possibly `--conf y`), so the subcommand is
         // never `$1`; the loop finds it rather than counting, because counting
         // would silently break the day another common flag is added.
-        std::fs::write(
+        velstra_cloud_nodeagent::fake::write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -89,13 +89,7 @@ impl Cluster {
                  exit 0\n",
                 dir = dir.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         let here = Self { dir };
         // A cluster that holds nothing and has room, which is what every test
         // here starts from unless it says otherwise.

@@ -407,16 +407,12 @@ mod tests {
 
 #[cfg(test)]
 mod probe_tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::{CephAccess, Rbd};
 
     fn fake_qemu_img(script: &str) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = dir.path().join("qemu-img");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("fake client");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .expect("executable fake client");
+        crate::fake::write_script(&path, format!("#!/bin/sh\n{script}\n"));
         (dir, path.to_string_lossy().into_owned())
     }
 
