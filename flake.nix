@@ -2155,6 +2155,38 @@
                 assert left == "404", f"a refused restore left a volume behind: {left}"
           '';
         };
+        # Images, volumes and guests on the hypervisors a node is given.
+        #   nix build .#checks.x86_64-linux.disks -L
+        disks = import ./nix/disks-check.nix {
+          inherit pkgs velstra-cloud;
+          inherit (pkgs) lib;
+          nodeModule = self.nixosModules.node;
+        };
+        # The packaged Cloud Hypervisor knows the option every disk is given.
+        #
+        # `disks` starts guests with it and needs KVM. This needs nothing, so it
+        # runs on every pull request.
+        #   nix build .#checks.x86_64-linux.hypervisor -L
+        hypervisor =
+          let
+            node = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.node
+                { velstra.cloud.node.package = velstra-cloud; }
+              ];
+            };
+          in
+          pkgs.runCommand "velstra-packaged-hypervisor"
+            { nativeBuildInputs = [ node.config.velstra.cloud.node.cloudHypervisor ]; }
+            ''
+              cloud-hypervisor --version
+              cloud-hypervisor --help | grep image_type || {
+                echo "the packaged Cloud Hypervisor does not take the agent's disks" >&2
+                exit 1
+              }
+              touch $out
+            '';
         # What is actually in the .deb, asked of the .deb.
         #
         # A package is a claim about a machine somebody else will run, and the

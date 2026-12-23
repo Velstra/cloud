@@ -17,7 +17,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use velstra_cloud_model::resources::ImageFormat;
@@ -80,7 +80,7 @@ impl Machine {
             binary: kind.into(),
             boot: Boot::Kernel {
                 kernel: guest.join("vmlinuz"),
-                cmdline: "console=ttyS0".into(),
+                cmdline: "console=ttyS0 quiet".into(),
                 initrd: Some(guest.join("initrd.gz")),
             },
             scope: Scope::System,
@@ -116,7 +116,8 @@ impl Machine {
     async fn reads(&self, instance: &str, disk: &str) -> Result<(), String> {
         let wanted = format!("DISK {disk} VELSTRA");
         let mut said = String::new();
-        for _ in 0..80 {
+        let started = Instant::now();
+        while started.elapsed() < patience() {
             said = std::fs::read_to_string(self.layout.console(instance)).unwrap_or_default();
             if said.contains(&wanted) {
                 return Ok(());
@@ -126,6 +127,13 @@ impl Machine {
         let tail = said.lines().rev().take(6).collect::<Vec<_>>().join(" | ");
         Err(format!("no {wanted:?} on the console: {tail}"))
     }
+}
+
+/// How long a guest may take to get to its disks. Seconds, where this machine
+/// has KVM to itself; minutes, where it is a guest of a guest.
+fn patience() -> Duration {
+    let told = std::env::var("VELSTRA_TEST_PATIENCE").ok();
+    Duration::from_secs(told.and_then(|secs| secs.parse().ok()).unwrap_or(20))
 }
 
 /// Boot from the image, attach a second volume made from it, detach nothing:
@@ -237,6 +245,10 @@ async fn a_guest_reads_its_disks_on_every_pool() {
         let stored = publish(&dir.path().join("images"), format);
         assert!(hostfs::stored_as(&stored.replace('-', ":")).is_some());
         for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
+            // Asked for by name where only one of them is worth the time.
+            if std::env::var("VELSTRA_TEST_HYPERVISOR").is_ok_and(|only| only != kind) {
+                continue;
+            }
             if !on_path(kind) {
                 eprintln!("skipped {kind}: not on this machine");
                 continue;
@@ -252,6 +264,8 @@ async fn a_guest_reads_its_disks_on_every_pool() {
                     Ok(()) => eprintln!("ok: {case}"),
                     Err(why) => wrong.push(format!("{case}: {why}")),
                 }
+                // Not worth waiting for the others, which are the same guest.
+                assert!(wrong.len() < 3, "{}", wrong.join("\n"));
             }
         }
     }

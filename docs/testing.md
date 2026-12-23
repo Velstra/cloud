@@ -83,6 +83,20 @@ cargo test -p velstra-cloud-nodeagent --locked \
 nix flake check --no-build
 ```
 
+Two checks hold the disks and the packaged hypervisors together:
+
+```sh
+nix build .#checks.x86_64-linux.hypervisor -L  # needs nothing, on every pull request
+nix build .#checks.x86_64-linux.disks -L       # needs KVM, with the other VM checks
+```
+
+`disks` runs the tests that an ordinary machine skips, because they need root,
+systemd and a volume group: what a conversion may see, when it ends, and guests
+of the packaged Cloud Hypervisor with raw and qcow2 images on local storage, a
+directory and LVM. QEMU and Ceph are not in it. `guests_use_every_pool` covers
+both when it is run as root on a machine that has them; a cluster is given as
+`VELSTRA_TEST_CEPH=<volume pool>,<image pool>`.
+
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual
 VM checks from [flake.nix](../flake.nix) to execute them. The complete CI lane

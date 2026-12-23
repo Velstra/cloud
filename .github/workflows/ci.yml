@@ -458,7 +458,7 @@ jobs:
       - name: Sandbox checks
         run: |
           set -euo pipefail
-          for check in deb setup console dev-smoke; do
+          for check in deb setup console dev-smoke hypervisor; do
             echo "::group::$check"
             nix build ".#checks.x86_64-linux.$check" --no-link -L
             echo "::endgroup::"
@@ -669,6 +669,7 @@ jobs:
           - register
           - guest
           - storage
+          - disks
           - maintenance
           - fabric-agent
           - wizard
