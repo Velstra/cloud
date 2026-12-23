@@ -42,11 +42,16 @@
 //! cluster or not at all; pretending otherwise would be a test that asserts a
 //! mock agrees with itself.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_model::{meta::ResourceName, resources::ImageFormat};
 
 use crate::{
+    disk_image::{Disk, check_image, convert},
+    file_calls::on_file,
     host::{HostError, Result},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
 };
@@ -58,6 +63,20 @@ use crate::{
 /// its own name would mean discovering that name before every clone. `base` is
 /// what OpenStack's Cinder uses against Glance-on-Ceph, for the same reason.
 pub const IMAGE_BASE_SNAPSHOT: &str = "base";
+
+/// On an image that was held against its record before it was imported. An
+/// earlier release did not, and its images are imported once more.
+const CHECKED: &str = "velstra.checked";
+
+/// After the name of what is still being imported. `rbd import` makes the image
+/// first and fills it then, so one that was cut short is there and not whole.
+///
+/// With a character that is in no resource name, so it is never the name of
+/// something else, and no listing takes it for a volume.
+const IMPORTING: &str = "_importing";
+
+/// The same for an image that another one took the place of.
+const REPLACED: &str = "_replaced";
 
 /// How this agent reaches its cluster.
 #[derive(Clone, Debug)]
@@ -384,11 +403,83 @@ impl CephPool {
     }
 }
 
+/// A file that exists only while something is being imported.
+///
+/// Locked for as long, so that one an agent left behind when it was killed can
+/// be told from one that another agent is filling.
+struct Scratch {
+    path: PathBuf,
+    _locked: std::fs::File,
+}
+
+/// In the name of every [`Scratch`].
+const SCRATCH: &str = ".ceph-import-";
+
+/// Remove what agents that were killed left in `dir`.
+fn remove_leftovers(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains(SCRATCH) || !name.ends_with(".raw") {
+            continue;
+        }
+        let path = entry.path();
+        let is_abandoned = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .is_ok_and(|file| locked(&file));
+        if is_abandoned && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    Ok(removed)
+}
+
+fn locked(file: &std::fs::File) -> bool {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+}
+
+impl Scratch {
+    fn create(beside: &Path) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut name = beside.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(
+            "{SCRATCH}{}-{}.raw",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let path = beside.with_file_name(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::File::create_new(&path)
+            .map_err(|e| HostError::failed(format!("creating a temporary image: {e}")))?;
+        if !locked(&file) {
+            tracing::warn!(path = %path.display(), "a temporary image could not be locked");
+        }
+        Ok(Self {
+            path,
+            _locked: file,
+        })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[async_trait::async_trait]
 impl Storage for CephPool {
+    /// `rbd export` writes the sectors out as they are.
+    fn backup_format(&self) -> ImageFormat {
+        ImageFormat::Raw
+    }
+
     /// `rbd:<pool>/<image>`, which is what QEMU's rbd driver takes — not a
     /// path: nothing on this machine's filesystem is the volume.
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(format!("rbd:{}/{}", self.config.pool, rbd_name(volume)))
     }
 
@@ -423,6 +514,7 @@ impl Storage for CephPool {
             capacity_gib: parse_capacity(&self.config.pool, &String::from_utf8_lossy(&df))?,
             backend: "ceph".to_string(),
             snapshots,
+            preparing: BTreeMap::new(),
         })
     }
 
@@ -457,6 +549,7 @@ impl Storage for CephPool {
                 stored,
                 digest,
                 source,
+                format,
             } => {
                 let parent = rbd_name(image);
                 if !self.image_present(image).await? {
@@ -468,7 +561,7 @@ impl Storage for CephPool {
                     // it here is the same act an operator would have performed
                     // by hand — just at the moment somebody actually needs it,
                     // which is the only moment anybody knows they do.
-                    self.bring_in(image, stored).await?;
+                    self.bring_in(image, stored, format).await?;
                 }
                 // The whole point of this backend: copy-on-write, no bytes
                 // moved, ready when the command returns. The clone lands in the
@@ -514,18 +607,35 @@ impl Storage for CephPool {
             }
             // A restore: bytes from outside the cluster entirely. `rbd import`
             // creates the image from the file, which is why there is no
-            // `create` before it — and why a half-finished import leaves no
-            // image rather than an empty one under the right name.
+            // `create` before it — and does so before it has read the file, so
+            // it gets its name only once it is whole.
             Origin::File(from) => {
-                if !std::path::Path::new(from).exists() {
+                if !from.path.exists() {
                     return Err(HostError::failed(format!(
-                        "{from} is not on this machine, so nothing can be restored from it. Is \
-                         the target mounted here?"
+                        "{} is not on this machine, so nothing can be restored from it. Is \
+                         the target mounted here?",
+                        from.path.display()
                     )));
                 }
-                self.rbd(&["import", from, &target]).await?;
+                // Beside this machine's own images, because the target may be
+                // full or read-only and the raw disk is the larger of the two.
+                let beside = self
+                    .scratch_dir()
+                    .join(format!("restore-{}", rbd_name(volume)));
+                self.clear_unfinished(volume).await?;
+                let unfinished = format!("{target}{IMPORTING}");
+                self.import(from, &beside, &unfinished).await?;
+                self.rbd(&["mv", &unfinished, &target]).await?;
                 self.grow(volume, gib).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        let name = format!("{}{IMPORTING}", rbd_name(volume));
+        if self.is_in(&self.config.pool, &name).await? {
+            self.rbd(&["rm", &spec(&self.config.pool, &name)]).await?;
         }
         Ok(())
     }
@@ -656,29 +766,96 @@ impl Storage for CephPool {
 /// Publishing the name last means the name never exists unfinished, which is the
 /// same discipline `directory_pool` gets from writing `.partial` and renaming.
 impl CephPool {
+    /// Where a disk is unpacked before it is imported.
+    fn scratch_dir(&self) -> PathBuf {
+        self.config
+            .images
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Remove the disks an agent was unpacking when it was killed. For when one
+    /// starts; those another agent of this machine is filling stay.
+    pub async fn remove_leftovers(&self) {
+        match on_file(&self.scratch_dir(), remove_leftovers).await {
+            Ok(removed) => {
+                for path in removed {
+                    tracing::info!(path = %path.display(), "removed what an earlier import left");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not look for what earlier imports left"),
+        }
+    }
+
     /// The image pool this publishes into.
     pub fn image_pool(&self) -> &str {
         &self.config.image_pool
     }
 
-    /// Whether this image is already in the cluster and clonable.
+    /// Whether this image is already in the cluster, checked and clonable.
     ///
-    /// Both halves: an image that exists without its protected snapshot is not
+    /// All of it: an image that exists without its protected snapshot is not
     /// importable-as-done, it is half-imported, and reporting it present would
-    /// leave it that way for ever.
+    /// leave it that way for ever. One without the mark was never held against
+    /// its record.
     pub async fn image_present(&self, image: &str) -> Result<bool> {
         let name = rbd_name(image);
-        let listing = self
-            .rbd(&["ls", "--format", "json", &self.config.image_pool])
-            .await?;
+        Ok(self.is_in(&self.config.image_pool, &name).await?
+            && self.image_is_clonable(&name).await?
+            && self.image_is_checked(&name).await?)
+    }
+
+    async fn is_in(&self, pool: &str, name: &str) -> Result<bool> {
+        let listing = self.rbd(&["ls", "--format", "json", pool]).await?;
         // Junk is an error, not "no images": an unreadable listing read as empty
         // would report the image absent and re-import it over a copy that exists.
         let names: Vec<String> = serde_json::from_slice(&listing)
             .map_err(|e| HostError::failed(format!("`rbd ls` did not answer with json: {e}")))?;
-        if !names.iter().any(|n| n == &name) {
+        Ok(names.iter().any(|n| n == name))
+    }
+
+    async fn image_is_checked(&self, name: &str) -> Result<bool> {
+        let image = spec(&self.config.image_pool, name);
+        let out = self
+            .rbd(&["image-meta", "list", &image, "--format", "json"])
+            .await?;
+        // Nothing at all, and not `{}`, is how it says that there is none.
+        if out.trim_ascii().is_empty() {
             return Ok(false);
         }
-        self.image_is_clonable(&name).await
+        let marks: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&out).map_err(|e| {
+                HostError::failed(format!("`rbd image-meta` did not answer with json: {e}"))
+            })?;
+        Ok(marks.contains_key(CHECKED))
+    }
+
+    /// Move an image out of the way of the one that replaces it.
+    ///
+    /// Its volumes read through it and find it under any name. Without one it is
+    /// removed.
+    async fn set_aside(&self, name: &str) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let aside = format!("{name}{REPLACED}-{now}");
+        let pool = &self.config.image_pool;
+        self.rbd(&["mv", &spec(pool, name), &spec(pool, &aside)])
+            .await?;
+        if self.discard_image(&aside).await.is_err() {
+            tracing::info!(image = %aside, "kept, because volumes were cloned from it");
+        }
+        Ok(())
+    }
+
+    /// Remove an image and its base snapshot. Fails while a volume hangs off it.
+    async fn discard_image(&self, name: &str) -> Result<()> {
+        let base = snap_spec(&self.config.image_pool, name, IMAGE_BASE_SNAPSHOT);
+        let _ = self.rbd(&["snap", "unprotect", &base]).await;
+        let _ = self.rbd(&["snap", "rm", &base]).await;
+        self.rbd(&["rm", &spec(&self.config.image_pool, name)])
+            .await
+            .map(|_| ())
     }
 
     /// Publish `file` as `image`, verifying it against the digest in its name.
@@ -691,7 +868,7 @@ impl CephPool {
     /// import from: which image, where it was looked for, and what has to
     /// happen instead. "No protected snapshot" was true and useless — it named
     /// a Ceph concept and no action.
-    async fn bring_in(&self, image: &str, stored: Option<&str>) -> Result<()> {
+    async fn bring_in(&self, image: &str, stored: Option<&str>, format: ImageFormat) -> Result<()> {
         let Some(dir) = &self.config.images else {
             return Err(HostError::failed(format!(
                 "{image} is not in pool {}, and this pool agent was not told where images live \
@@ -714,7 +891,7 @@ impl CephPool {
         let file = dir.join(stored);
         if !file.exists() {
             return Err(HostError::failed(format!(
-                "{image} is not in pool {} and this machine has no copy of it at {} to import. \
+                "{image} is not in pool {} as an image that was checked, and this machine has no copy of it at {} to import. \
                  The node agent fetches an image when a guest needs it; a volume made from one \
                  the cluster has never seen has to wait for that, or for an operator to import \
                  it.",
@@ -725,7 +902,7 @@ impl CephPool {
         // The digest that was handed in, not one parsed back out of the name.
         // `stored` is `<algorithm>-<hex>`, derived from the image's **spec** by
         // whoever knows the object; the name is for people.
-        self.import_image(image, stored, &file).await?;
+        self.import_image(image, stored, &file, format).await?;
         Ok(())
     }
 
@@ -745,8 +922,10 @@ impl CephPool {
         &self,
         image: &str,
         digest: &str,
-        file: &std::path::Path,
+        file: &Path,
+        format: ImageFormat,
     ) -> Result<bool> {
+        let image_file = Disk { path: file, format };
         let expected = crate::hostfs::digest_of(digest).ok_or_else(|| {
             HostError::failed(format!(
                 "{image} carries no digest this pool can read ({digest:?}), so there is nothing \
@@ -767,54 +946,30 @@ impl CephPool {
             .await
             .map_err(|e| HostError::failed(format!("hashing {}: {e}", file.display())))?;
         if actual != expected.hex {
+            tracing::warn!(
+                image,
+                actual,
+                "the bytes to import are not what the image says"
+            );
             return Err(HostError::failed(format!(
-                "{} hashes to {}:{actual}, and {image} commits to {expected}. \
+                "{} is not what {image} commits to, which is {expected}. \
                  Refused: publishing it would put the wrong bytes behind a name every future \
                  volume trusts.",
-                file.display(),
-                expected.algorithm.as_str()
+                file.display()
             )));
         }
 
         let final_name = rbd_name(image);
-        let staging = format!("{final_name}.importing");
+        let staging = format!("{final_name}{IMPORTING}");
         let staged = spec(&self.config.image_pool, &staging);
 
         // A staging image from a previous attempt is exactly as unfinished as
         // this one is about to be, and removing it is safe for that reason.
-        let _ = self.rbd(&["rm", &staged]).await;
+        // With its snapshot, if it got that far.
+        let _ = self.discard_image(&staging).await;
 
-        // RBD stores guest sectors, not a qcow2 container. Verify the original
-        // artifact above, then convert only the bytes used for import.
-        static IMPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let raw = file.with_extension(format!(
-            "ceph-import-{}-{}.raw",
-            std::process::id(),
-            IMPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        struct Temporary(std::path::PathBuf);
-        impl Drop for Temporary {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let mut cleanup = None;
-        let converted = crate::hostfs::looks_like_qcow2(file);
-        if converted {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&raw)
-                .map_err(|e| HostError::failed(format!("creating temporary image: {e}")))?;
-            cleanup = Some(Temporary(raw.clone()));
-            crate::hostfs::convert_to_raw(file, &raw).await?;
-        }
-        let input = if converted { raw.as_path() } else { file };
-        let imported = self
-            .rbd(&["import", &input.to_string_lossy(), &staged])
-            .await;
-        drop(cleanup);
-        imported?;
+        check_image(image_file).await?;
+        self.import(image_file, file, &staged).await?;
         self.rbd(&[
             "snap",
             "create",
@@ -827,6 +982,11 @@ impl CephPool {
             &snap_spec(&self.config.image_pool, &staging, IMAGE_BASE_SNAPSHOT),
         ])
         .await?;
+        self.rbd(&["image-meta", "set", &staged, CHECKED, "1"])
+            .await?;
+        if self.is_in(&self.config.image_pool, &final_name).await? {
+            self.set_aside(&final_name).await?;
+        }
         // The name appears finished or not at all.
         self.rbd(&["mv", &staged, &spec(&self.config.image_pool, &final_name)])
             .await?;
@@ -870,27 +1030,29 @@ impl CephPool {
                 if still.len() > 3 { ", …" } else { "" }
             )));
         }
-        let _ = self
-            .rbd(&[
-                "snap",
-                "unprotect",
-                &snap_spec(&self.config.image_pool, &name, IMAGE_BASE_SNAPSHOT),
-            ])
-            .await;
-        let _ = self
-            .rbd(&[
-                "snap",
-                "rm",
-                &snap_spec(&self.config.image_pool, &name, IMAGE_BASE_SNAPSHOT),
-            ])
-            .await;
-        self.rbd(&["rm", &spec(&self.config.image_pool, &name)])
-            .await
-            .map(|_| ())
+        self.discard_image(&name).await
     }
 }
 
 impl CephPool {
+    /// `rbd import` a file, as the raw disk an RBD image is.
+    ///
+    /// A qcow2 is converted first, into a file named after `beside` that is gone
+    /// again whatever happens.
+    async fn import(&self, from: Disk<'_>, beside: &Path, target: &str) -> Result<()> {
+        let scratch = match from.format {
+            ImageFormat::Raw => None,
+            ImageFormat::Qcow2 => Some(Scratch::create(beside)?),
+        };
+        if let Some(raw) = &scratch {
+            convert("qemu-img", from, Disk::raw(&raw.path)).await?;
+        }
+        let input = scratch.as_ref().map_or(from.path, |raw| raw.path.as_path());
+        self.rbd(&["import", &input.to_string_lossy(), target])
+            .await
+            .map(|_| ())
+    }
+
     /// `rbd export` one image or snapshot out to `path`.
     async fn export_to(&self, from: &str, path: &str) -> Result<u64> {
         // `rbd export` writes the image out as a flat file. It returns when the
@@ -931,6 +1093,38 @@ mod tests {
         CephPool::new(config)
     }
 
+    /// Every resource name is somebody's to choose, also one that looks like
+    /// what this pool calls an unfinished one.
+    #[test]
+    fn what_is_unfinished_has_a_name_no_volume_can_have() {
+        let named = |image: &str| {
+            let json = format!(r#"[{{"image":"{image}","size":1073741824}}]"#);
+            parse_volumes(&json).unwrap().into_keys().next()
+        };
+        for id in ["x", "x.importing", "x.replaced-1"] {
+            let volume = format!("projects/p1/volumes/{id}");
+            assert_eq!(named(&rbd_name(&volume)), Some(volume.clone()));
+            for suffix in [IMPORTING, REPLACED] {
+                assert_eq!(named(&format!("{}{suffix}", rbd_name(&volume))), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_scratch_file_nobody_fills_is_a_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sha256-abc");
+        std::fs::write(&image, b"an image").unwrap();
+        let held = Scratch::create(&image).unwrap();
+        let left = dir.path().join("restore-v.x.ceph-import-1-0.raw");
+        std::fs::write(&left, b"half a disk").unwrap();
+        assert_eq!(remove_leftovers(dir.path()).unwrap(), [left]);
+        assert!(held.path.exists() && image.exists());
+        let path = held.path.clone();
+        drop(held);
+        assert!(!path.exists());
+    }
+
     /// A volume from an image the cluster has never been given used to fail
     /// with a sentence about a protected snapshot — true, and naming a Ceph
     /// concept rather than an action. Now the pool brings the image in from
@@ -948,6 +1142,7 @@ mod tests {
             .bring_in(
                 &format!("projects/p1/images/sha256-{hex}"),
                 Some(&format!("sha256-{hex}")),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -968,6 +1163,7 @@ mod tests {
             .bring_in(
                 &format!("images/sha256-{}", "c".repeat(64)),
                 Some("sha256-c"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -1004,6 +1200,7 @@ mod tests {
                 "projects/p1/images/debian-13-cbf3e1f5",
                 &format!("sha256-{}", "a".repeat(64)),
                 std::path::Path::new("/dev/null"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();
@@ -1020,6 +1217,7 @@ mod tests {
                 "projects/p1/images/ubuntu-24.04",
                 "ubuntu-24.04",
                 std::path::Path::new("/dev/null"),
+                ImageFormat::Raw,
             )
             .await
             .unwrap_err();

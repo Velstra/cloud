@@ -22,8 +22,8 @@ use velstra_cloud_model::{
     access::Writer,
     meta::{Condition, ConditionStatus, Placement, Timestamp, set_condition},
     resources::{
-        POOL_RELEASE_FINALIZER, Pool, PoolBackend, PoolSpec, PoolStatus, Snapshot, SnapshotSpec,
-        SnapshotStatus, Volume, VolumeSpec, VolumeStatus,
+        ImageFormat, POOL_RELEASE_FINALIZER, Pool, PoolBackend, PoolSpec, PoolStatus, Snapshot,
+        SnapshotSpec, SnapshotStatus, Volume, VolumeSpec, VolumeStatus,
     },
     storage::{
         SeenInPool, SeenSnapshot, SnapshotAction, VolumeAction, VolumeSource, reconcile_snapshot,
@@ -35,7 +35,9 @@ use velstra_cloud_store::{Store, TypedStore};
 use crate::{
     agent::Pass,
     cell::PoolReader,
+    disk_image::Disk,
     host::{HostError, Result},
+    hostfs::ImageSource,
     reporting,
 };
 
@@ -56,6 +58,10 @@ pub struct PoolState {
     /// this is what makes destroying a volume safe or unsafe, and the backend is
     /// the only place that knows about a copy somebody took with a shell.
     pub snapshots: BTreeMap<String, SnapshotInPool>,
+    /// The volumes whose space is being cleared before it is used, and how far
+    /// that is in percent. A new one is not in `volumes` yet; one that grows is,
+    /// with the size it has.
+    pub preparing: BTreeMap<String, u8>,
 }
 
 /// One copy, as the pool holds it.
@@ -83,6 +89,7 @@ impl PoolState {
                 .values()
                 .filter(|copy| copy.volume == volume)
                 .count() as u32,
+            preparing: self.preparing.get(volume).copied(),
         }
     }
 
@@ -156,6 +163,15 @@ fn free_gib(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// What a pool of this backend writes a backup as.
+fn format_written_by(backend: &str) -> Option<ImageFormat> {
+    match backend {
+        "directory" | "lvm" => Some(ImageFormat::Qcow2),
+        "ceph" => Some(ImageFormat::Raw),
+        _ => None,
+    }
+}
+
 /// The cell's backups and targets, as one pass has them.
 #[derive(Default)]
 struct Copies {
@@ -215,11 +231,22 @@ impl Copies {
             .find(|image| image.meta.name.to_string() == name)
     }
 
-    fn path_of(&self, backup: &str) -> Option<String> {
-        let backup = self
-            .backups
+    fn backup(&self, name: &str) -> Option<&velstra_cloud_model::resources::Backup> {
+        self.backups
             .iter()
-            .find(|b| b.meta.name.to_string() == backup)?;
+            .find(|backup| backup.meta.name.to_string() == name)
+    }
+
+    /// The directories a `file://` image may come from: where captures go.
+    fn target_paths(&self) -> Vec<std::path::PathBuf> {
+        self.targets
+            .iter()
+            .map(|target| target.spec.path.clone().into())
+            .collect()
+    }
+
+    fn path_of(&self, backup: &str) -> Option<String> {
+        let backup = self.backup(backup)?;
         if !backup.status.taken {
             return None;
         }
@@ -267,11 +294,13 @@ pub enum Origin<'a> {
         name: &'a str,
         stored: Option<&'a str>,
         digest: Option<&'a str>,
-        source: Option<&'a str>,
+        source: Option<ImageSource<'a>>,
+        /// What the image's record says it is.
+        format: ImageFormat,
     },
     Snapshot(&'a str),
     /// A file on this machine — a backup on a target that is mounted here.
-    File(&'a str),
+    File(Disk<'a>),
 }
 
 /// Fetch an image before a pool reads it. The node and pool agents share the
@@ -281,7 +310,7 @@ pub async fn image_on_disk(
     name: &str,
     stored: Option<&str>,
     digest: Option<&str>,
-    source: Option<&str>,
+    source: Option<ImageSource<'_>>,
 ) -> Result<std::path::PathBuf> {
     let Some(stored) = stored else {
         return Err(HostError::failed(format!(
@@ -338,6 +367,11 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// What [`copy_out_snapshot`](Self::copy_out_snapshot) writes.
+    fn backup_format(&self) -> ImageFormat {
+        ImageFormat::Qcow2
+    }
+
     async fn observe(&self) -> Result<PoolState>;
     /// Create the backing store, from whatever `source` says it starts as.
     ///
@@ -366,10 +400,18 @@ pub trait Storage: Send + Sync {
     /// because deriving it means every backend agreeing on a layout none of them
     /// share — which is precisely the mistake that left attaching a disk broken:
     /// the node built `…/instances/<guest>/<volume>`, a path nothing ever writes.
-    fn at(&self, volume: &str) -> Option<String>;
+    async fn at(&self, volume: &str) -> Option<String>;
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()>;
     async fn destroy(&self, volume: &str) -> Result<()>;
+    /// Remove what is left of a volume that was being made and never was one.
+    ///
+    /// [`Storage::observe`] does not count such a volume, so nothing would ask
+    /// to destroy it when its object goes. A backend that leaves nothing behind
+    /// has nothing to do.
+    async fn clear_unfinished(&self, _volume: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Copy `volume` as it stands, under this name.
     ///
@@ -419,6 +461,8 @@ pub struct PoolConfig {
     pub placement: Placement,
     pub resync: Duration,
     pub agent_version: String,
+    /// What a backup is when neither it nor the pool that made it can say.
+    pub unrecorded_backups: Option<ImageFormat>,
 }
 
 impl PoolConfig {
@@ -428,6 +472,7 @@ impl PoolConfig {
             placement: Placement::new(region, cell),
             resync: Duration::from_secs(30),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            unrecorded_backups: None,
         }
     }
 }
@@ -766,6 +811,15 @@ impl PoolAgent {
 
         let mut next = stored.clone();
         let mut trouble = None;
+        // Before it is reported as released, or its space is never given back.
+        if stored.meta.is_deleting()
+            && !here.exists
+            && let Err(e) = self.storage.clear_unfinished(&name).await
+        {
+            tracing::warn!(volume = %name, error = %e, "what is left of this volume could not be removed");
+            pass.failures += 1;
+            trouble = Some(e.to_string());
+        }
         for action in reconcile_volume(stored, here) {
             match self.perform(&action, copies).await {
                 Ok(()) => pass.actions += 1,
@@ -795,8 +849,12 @@ impl PoolAgent {
         // exist: a path to a volume that is not provisioned yet is a promise
         // this pool cannot keep, and a node acting on it fails in the confusing
         // way rather than waiting in the obvious one.
-        next.status.at = after.exists.then(|| self.storage.at(&name)).flatten();
+        next.status.at = match after.exists {
+            true => self.storage.at(&name).await,
+            false => None,
+        };
         next.status.observed_generation = stored.meta.generation;
+        let is_gone = !after.exists && trouble.is_none();
         set_condition(
             &mut next.status.conditions,
             match trouble {
@@ -818,11 +876,7 @@ impl PoolAgent {
         // disagree the first time a volume failed to provision.
         set_condition(
             &mut next.status.conditions,
-            release_condition(
-                !after.exists,
-                stored.meta.is_deleting(),
-                stored.meta.generation,
-            ),
+            release_condition(is_gone, stored.meta.is_deleting(), stored.meta.generation),
         );
         reporting::report(
             &self.volumes,
@@ -1464,6 +1518,7 @@ impl PoolAgent {
         next.status.taken = true;
         next.status.size_gib = size_gib;
         next.status.stored_bytes = written;
+        next.status.format = Some(self.storage.backup_format());
         next.status.digest = digest;
         next.status.taken_at = Some(Timestamp::now());
         next.status.observed_generation = stored.meta.generation;
@@ -1780,6 +1835,33 @@ impl PoolAgent {
         .await;
     }
 
+    /// What a backup is, from its record.
+    ///
+    /// One made before the record said so is what its pool writes: this one, or
+    /// the one that is named on it.
+    async fn format_of(&self, name: &str, copies: &Copies) -> Result<ImageFormat> {
+        let backup = copies
+            .backup(name)
+            .ok_or_else(|| HostError::failed(format!("{name} is not a backup in this cell")))?;
+        if let Some(format) = backup.status.format {
+            return Ok(format);
+        }
+        let pool = &backup.spec.pool;
+        if *pool == self.config.pool {
+            return Ok(self.storage.backup_format());
+        }
+        let theirs = self.cell.pool(pool).await?.map(|pool| pool.status.backend);
+        format_written_by(theirs.as_deref().unwrap_or_default())
+            .or(self.config.unrecorded_backups)
+            .ok_or_else(|| {
+                HostError::failed(format!(
+                    "{name} does not say what format it is in, and neither does the pool that \
+                     made it ({pool:?}); restore it into that pool, or start this pool agent with \
+                     --unrecorded-backups"
+                ))
+            })
+    }
+
     async fn perform(&self, action: &VolumeAction, copies: &Copies) -> Result<()> {
         match action {
             VolumeAction::Provision {
@@ -1796,6 +1878,7 @@ impl PoolAgent {
                     VolumeSource::Image(image) => copies.stored_name_of(image),
                     _ => None,
                 };
+                let local_roots = copies.target_paths();
                 let origin = match source {
                     VolumeSource::Blank => Origin::Blank,
                     // Resolved here and nowhere else, exactly as a backup is:
@@ -1803,11 +1886,21 @@ impl PoolAgent {
                     // backend has neither.
                     VolumeSource::Image(image) => {
                         let object = copies.known(image, copies.image(image))?;
+                        if object.is_some_and(|image| image.status.is_outdated_for(&image.spec)) {
+                            return Err(HostError::failed(format!(
+                                "{image} was changed after it was verified, and is used once it \
+                                 is again"
+                            )));
+                        }
                         Origin::Image {
                             name: image,
                             stored: stored.as_deref(),
                             digest: object.map(|object| object.spec.digest.as_str()),
-                            source: object.map(|object| object.spec.source_url.as_str()),
+                            source: object.map(|object| ImageSource {
+                                url: &object.spec.source_url,
+                                local_roots: &local_roots,
+                            }),
+                            format: object.map(|object| object.spec.format).unwrap_or_default(),
                         }
                     }
                     VolumeSource::Snapshot(snapshot) => Origin::Snapshot(snapshot),
@@ -1824,9 +1917,13 @@ impl PoolAgent {
                                  target is not mounted here, is not an empty volume."
                             )));
                         };
+                        let copy = Disk {
+                            path: std::path::Path::new(&path),
+                            format: self.format_of(backup, copies).await?,
+                        };
                         return self
                             .storage
-                            .provision(volume, *gib, Origin::File(&path), encryption_key.as_deref())
+                            .provision(volume, *gib, Origin::File(copy), encryption_key.as_deref())
                             .await;
                     }
                 };
@@ -2102,6 +2199,8 @@ struct FakeInner {
     /// What each volume was cloned from, so a test can prove a bootable volume
     /// was never briefly blank.
     from_image: BTreeMap<String, String>,
+    /// Where the source of each of those was allowed to be, if it is a file.
+    image_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     /// The same, for volumes made from a snapshot.
     from_snapshot: BTreeMap<String, String>,
     /// And for volumes restored from a file on a target.
@@ -2109,6 +2208,7 @@ struct FakeInner {
     /// Every copy this fake holds.
     snapshots: BTreeMap<String, SnapshotInPool>,
     encrypted: BTreeMap<String, String>,
+    preparing: BTreeMap<String, u8>,
     /// Every copy that has left this pool, by the path it was written to. A
     /// test asks this the way an operator would ask a target: is it there, and
     /// what is it a copy of.
@@ -2149,6 +2249,15 @@ impl FakePool {
             .unwrap()
             .faults
             .remove(&format!("{what}:{target}"));
+    }
+
+    /// Say that this volume's space is being cleared, or that it no longer is.
+    pub fn prepare(&self, volume: &str, percent: Option<u8>) {
+        let mut inner = self.inner.lock().unwrap();
+        match percent {
+            Some(percent) => inner.preparing.insert(volume.to_string(), percent),
+            None => inner.preparing.remove(volume),
+        };
     }
 
     pub fn has(&self, volume: &str) -> bool {
@@ -2202,7 +2311,7 @@ impl FakePool {
 
 #[async_trait::async_trait]
 impl Storage for FakePool {
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(format!("/fake/{}", crate::hostfs::slug(volume)))
     }
 
@@ -2214,6 +2323,7 @@ impl Storage for FakePool {
             capacity_gib: inner.capacity_gib,
             backend: "fake".to_string(),
             snapshots: inner.snapshots.clone(),
+            preparing: inner.preparing.clone(),
         })
     }
 
@@ -2240,27 +2350,36 @@ impl Storage for FakePool {
         // volume. This is the fake's stand-in for the copy existing on the
         // target — nothing was written there, so what it knows is what it was
         // asked to write.
-        if let Origin::File(path) = source
-            && !inner.copied_out.contains_key(path)
+        if let Origin::File(copy) = source
+            && !inner
+                .copied_out
+                .contains_key(&copy.path.display().to_string())
         {
+            let path = copy.path.display();
             return Err(HostError::failed(format!(
                 "{path} is not on this machine, so nothing can be restored from it"
             )));
         }
         inner.volumes.insert(volume.to_string(), gib);
         match source {
-            Origin::Image { name, .. } => {
+            Origin::Image { name, source, .. } => {
                 inner
                     .from_image
                     .insert(volume.to_string(), name.to_string());
+                let roots = source.map(|source| source.local_roots.to_vec());
+                inner
+                    .image_roots
+                    .insert(volume.to_string(), roots.unwrap_or_default());
             }
             Origin::Snapshot(snapshot) => {
                 inner
                     .from_snapshot
                     .insert(volume.to_string(), snapshot.to_string());
             }
-            Origin::File(path) => {
-                inner.from_file.insert(volume.to_string(), path.to_string());
+            Origin::File(copy) => {
+                inner
+                    .from_file
+                    .insert(volume.to_string(), copy.path.display().to_string());
             }
             Origin::Blank => {}
         }
@@ -2281,6 +2400,12 @@ impl Storage for FakePool {
                 *size = to_gib;
             }
         }
+        Ok(())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        self.fault("clear_unfinished", volume)?;
+        self.inner.lock().unwrap().preparing.remove(volume);
         Ok(())
     }
 
@@ -2408,18 +2533,22 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("source.img");
-        std::fs::write(&source, b"abc").unwrap();
         let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let stored = digest.replace(':', "-");
+        let source = root.join(&stored);
+        std::fs::write(&source, b"abc").unwrap();
         let cache = root.join("cache");
         let url = format!("file://{}", source.display());
+        let from = ImageSource {
+            url: &url,
+            local_roots: std::slice::from_ref(&root),
+        };
         let result = image_on_disk(
             &cache,
             "images/test",
             Some(&stored),
             Some(digest),
-            Some(&url),
+            Some(from),
         )
         .await
         .unwrap();
@@ -2431,7 +2560,7 @@ mod tests {
                 "images/test",
                 Some(&stored),
                 Some(digest),
-                Some(&url)
+                Some(from)
             )
             .await
             .unwrap(),
@@ -3076,6 +3205,58 @@ mod tests {
             .expect("it says whether it has let go");
         assert_eq!(still.status, ConditionStatus::False);
         assert_eq!(still.reason, "Destroying");
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_left_something_behind_is_not_reported_as_released() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.fail("provision", VOLUME, "the array is busy");
+        agent.resync().await;
+        agent.resync().await;
+        let mut going = cell.reload().await;
+        going.meta.deleted_at = Some(Timestamp::now());
+        cell.volumes
+            .update(&going, &Writer::controller("test"))
+            .await
+            .unwrap();
+
+        let say = async |kind: &str| {
+            let volume = cell.reload().await;
+            let said = volume.status.conditions.iter().find(|c| c.kind == kind);
+            said.cloned().expect("it says so")
+        };
+        let why = "nobody can say whose it is";
+        cell.fake.fail("clear_unfinished", VOLUME, why);
+        agent.resync().await;
+        assert_eq!(say("Released").await.status, ConditionStatus::False);
+        assert!(say("Ready").await.message.contains(why));
+
+        cell.fake.heal("clear_unfinished", VOLUME);
+        agent.resync().await;
+        assert_eq!(say("Released").await.status, ConditionStatus::True);
+    }
+
+    #[tokio::test]
+    async fn a_volume_whose_space_is_being_cleared_says_so_and_is_left_alone() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.prepare(VOLUME, Some(40));
+        agent.resync().await;
+        agent.resync().await;
+        assert!(!cell.fake.has(VOLUME), "it was made twice");
+        let volume = cell.reload().await;
+        assert!(!volume.status.provisioned && volume.status.at.is_none());
+        let ready = volume.status.conditions.iter().find(|c| c.kind == "Ready");
+        let ready = ready.unwrap();
+        assert_eq!(ready.reason, "Preparing");
+        assert!(ready.message.contains("40 %"), "{}", ready.message);
+
+        cell.fake.prepare(VOLUME, None);
+        agent.resync().await;
+        assert!(cell.reload().await.status.provisioned);
     }
 
     #[tokio::test]
@@ -3842,6 +4023,164 @@ mod tests {
         assert!(!cell.fake.has_snapshot(&moment));
     }
 
+    fn made_from(source: VolumeSource) -> VolumeAction {
+        VolumeAction::Provision {
+            volume: VOLUME.into(),
+            gib: 1,
+            source,
+            encryption_key: None,
+        }
+    }
+
+    /// A backend is told where a file may come from, and that is the targets.
+    #[tokio::test]
+    async fn an_image_may_only_come_from_a_file_on_a_target() {
+        let (cell, agent) = cell("nvme");
+        cell.target("archive", true, true).await;
+        let image: velstra_cloud_model::resources::Image = Resource::new(
+            Meta::new(
+                ResourceName::parse("images/golden").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        let mut copies = agent.copies(&mut Pass::default()).await;
+        copies.images.push(image);
+        agent
+            .perform(
+                &made_from(VolumeSource::Image("images/golden".into())),
+                &copies,
+            )
+            .await
+            .unwrap();
+        let roots = cell.fake.inner.lock().unwrap().image_roots[VOLUME].clone();
+        assert_eq!(
+            roots,
+            [std::path::PathBuf::from(cell.target_dir("archive", true))]
+        );
+    }
+
+    /// What was verified is what is used, not what the record says since.
+    #[tokio::test]
+    async fn an_image_changed_after_its_check_makes_no_volume() {
+        let (cell, agent) = cell("nvme");
+        let mut image: velstra_cloud_model::resources::Image = Resource::new(
+            Meta::new(
+                ResourceName::parse("images/golden").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        image.spec.digest = "sha256:abc".into();
+        image.spec.source_url = "https://example.invalid/verified".into();
+        image.status.verified_digest = image.spec.digest.clone();
+        image.status.verified_source_url = image.spec.source_url.clone();
+        let mut changed = image.clone();
+        changed.spec.source_url = "https://example.invalid/other".into();
+        for (image, works) in [(changed, false), (image, true)] {
+            let mut copies = agent.copies(&mut Pass::default()).await;
+            copies.images.push(image);
+            let made = agent
+                .perform(
+                    &made_from(VolumeSource::Image("images/golden".into())),
+                    &copies,
+                )
+                .await;
+            assert_eq!(made.is_ok(), works, "{made:?}");
+            let has_it = cell
+                .fake
+                .observe()
+                .await
+                .unwrap()
+                .volumes
+                .contains_key(VOLUME);
+            assert_eq!(has_it, works);
+        }
+    }
+
+    /// "There is no such backup" would send somebody to look for one that is
+    /// where it always was.
+    #[tokio::test]
+    async fn a_list_that_could_not_be_read_is_not_an_empty_one() {
+        let (_cell, agent) = cell("nvme");
+        let unread = Copies::unread(&HostError::failed("the store is away"));
+        for source in [
+            VolumeSource::Backup("projects/p1/backups/b1".into()),
+            VolumeSource::Image("images/golden".into()),
+        ] {
+            let why = agent
+                .perform(&made_from(source), &unread)
+                .await
+                .unwrap_err();
+            assert!(why.to_string().contains("the store is away"), "{why}");
+        }
+        agent
+            .perform(&made_from(VolumeSource::Blank), &unread)
+            .await
+            .expect("an empty volume needs no list");
+    }
+
+    /// A copy from before the format was recorded is what its pool writes.
+    #[tokio::test]
+    async fn a_backup_is_what_its_record_says_or_what_its_pool_writes() {
+        let (cell, agent) = cell("nvme");
+        cell.register_pool("nvme").await;
+        cell.backup("b1", "nvme", "archive").await;
+        cell.backup("b2", "gone", "archive").await;
+        let name = |id: &str| format!("projects/p1/backups/{id}");
+
+        let copies = agent.copies(&mut Pass::default()).await;
+        let ours = agent.format_of(&name("b1"), &copies).await.unwrap();
+        assert_eq!(ours, ImageFormat::Qcow2);
+        let why = agent.format_of(&name("b2"), &copies).await.unwrap_err();
+        assert!(
+            why.to_string().contains("does not say what format"),
+            "{why}"
+        );
+        assert!(agent.format_of(&name("b3"), &copies).await.is_err());
+
+        // Another pool that is still there says it, and an operator says it for
+        // one that is not. Neither has a word in what is known.
+        cell.register_pool("other").await;
+        let mut other = cell.reload_pool("other").await;
+        other.status.backend = "ceph".into();
+        cell.pools
+            .update(&other, &Writer::agent("other"))
+            .await
+            .unwrap();
+        cell.backup("b4", "other", "archive").await;
+        let told = PoolAgent {
+            config: PoolConfig {
+                unrecorded_backups: Some(ImageFormat::Qcow2),
+                ..agent.config.clone()
+            },
+            ..agent.clone()
+        };
+        let copies = told.copies(&mut Pass::default()).await;
+        for (agent, id, format) in [
+            (&agent, "b4", ImageFormat::Raw),
+            (&told, "b4", ImageFormat::Raw),
+            (&told, "b2", ImageFormat::Qcow2),
+        ] {
+            let said = agent.format_of(&name(id), &copies).await.unwrap();
+            assert_eq!(said, format, "{id}");
+        }
+
+        let mut recorded = copies;
+        for backup in &mut recorded.backups {
+            backup.status.format = Some(ImageFormat::Raw);
+        }
+        let raw = agent.format_of(&name("b2"), &recorded).await.unwrap();
+        assert_eq!(raw, ImageFormat::Raw);
+
+        assert_eq!(format_written_by("ceph"), Some(ImageFormat::Raw));
+        assert_eq!(format_written_by("lvm"), Some(ImageFormat::Qcow2));
+        assert_eq!(format_written_by("directory"), Some(ImageFormat::Qcow2));
+        assert_eq!(format_written_by("fake"), None);
+    }
+
     #[tokio::test]
     async fn a_backup_is_claimed_copied_out_and_reported() {
         let (cell, agent) = cell("nvme");
@@ -3867,6 +4206,11 @@ mod tests {
             "the smallest volume this can be restored into is not recorded"
         );
         assert!(taken.status.stored_bytes > 0, "the copy occupies nothing");
+        assert_eq!(
+            taken.status.format,
+            Some(ImageFormat::Qcow2),
+            "a restore cannot know what the copy is"
+        );
         assert!(taken.status.taken_at.is_some());
 
         // And the bytes really left the pool, under a name a person can read

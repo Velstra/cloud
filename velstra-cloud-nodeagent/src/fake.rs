@@ -25,9 +25,12 @@ use velstra_cloud_model::{
     security::ResolvedRule,
 };
 
-use crate::host::{
-    Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
-    VmRequest, Vmm,
+use crate::{
+    host::{
+        Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
+        VmRequest, Vmm,
+    },
+    hostfs::ImageSource,
 };
 
 /// How much a single `send` copies before it either lands or fails.
@@ -116,6 +119,7 @@ struct Machine {
     /// Where each pulled image was told to come from, so a test can assert the
     /// node was handed the *right* source and not merely that it pulled.
     pulled_from: BTreeMap<String, String>,
+    pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
     /// What each open volume was throttled to, as the VMM was told.
     throttled: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
@@ -192,6 +196,8 @@ pub struct FakeVmm {
     /// them — a fake that handed out a path to nothing could not be used to
     /// prove that a capture copies anything.
     disks_on_disk: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
+    /// Why this fake starts nothing, for a test about a refused hypervisor.
+    refusing: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for FakeVmm {
@@ -235,7 +241,13 @@ impl FakeVmm {
                 ..Default::default()
             })),
             disks_on_disk: Arc::new(Mutex::new(BTreeMap::new())),
+            refusing: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Start nothing from here on, or start guests again with `None`.
+    pub fn refuse_to_start(&self, why: Option<&str>) {
+        *self.refusing.lock().expect("never poisoned") = why.map(str::to_string);
     }
 
     /// Put a running guest on the machine with no request behind it — the
@@ -420,6 +432,16 @@ impl FakeVmm {
         self.machine.lock().unwrap().pulled_from.get(image).cloned()
     }
 
+    /// The directories a `file://` source of `image` was allowed to be in.
+    pub fn local_roots_for(&self, image: &str) -> Vec<std::path::PathBuf> {
+        let machine = self.machine.lock().unwrap();
+        machine
+            .pulled_with_roots
+            .get(image)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     // ---- migration, from a test's side -----------------------------------
 
     /// Whether something is listening here for that guest right now.
@@ -599,12 +621,15 @@ impl Vmm for FakeVmm {
         })
     }
 
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
         // Recorded, so a test can assert the node was told *where* to fetch
         // from and not merely that it tried: passing the wrong source is the
         // failure this whole path exists to make impossible.
         let mut m = self.machine.lock().unwrap();
-        m.pulled_from.insert(image.to_string(), source.to_string());
+        m.pulled_from
+            .insert(image.to_string(), source.url.to_string());
+        m.pulled_with_roots
+            .insert(image.to_string(), source.local_roots.to_vec());
         check(&mut m, Fault::Pull, image)?;
         // Filed the way a real backend files it — under the digest — so a test
         // cell answers the same question the same way as a machine does.
@@ -654,23 +679,20 @@ impl Vmm for FakeVmm {
         Ok(())
     }
 
+    async fn refuses_to_start(&self) -> Option<String> {
+        self.refusing.lock().expect("never poisoned").clone()
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()> {
+        if let Some(why) = self.refuses_to_start().await {
+            return Err(HostError::failed(why));
+        }
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Start, &request.instance)?;
         // A real VMM refuses these too, and it matters that this one does: an
         // agent that got the order wrong must fail loudly here rather than
         // produce a guest with no disk and no network for somebody to find
-        // later.
-        // By the name the bytes are filed under, which is what `request.image`
-        // now carries: an image object may be called anything.
-        let want =
-            crate::hostfs::stored_as(&request.image).unwrap_or_else(|| request.image.clone());
-        if !m.images.contains(&want) {
-            return Err(HostError::failed(format!(
-                "no verified copy of {} on this node",
-                request.image
-            )));
-        }
+        // later. The image is not among them: it was for making the disk.
         if !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
@@ -781,19 +803,8 @@ impl Vmm for FakeVmm {
             // already listening rather than a second one.
             return Ok(receiver.url.clone());
         }
-        // A real receiver refuses these too. The guest resumes into its own
-        // disk and its own image, and a destination without them takes delivery
-        // of a guest it cannot run.
-        // By the name the bytes are filed under, which is what `request.image`
-        // now carries: an image object may be called anything.
-        let want =
-            crate::hostfs::stored_as(&request.image).unwrap_or_else(|| request.image.clone());
-        if !m.images.contains(&want) {
-            return Err(HostError::failed(format!(
-                "no verified copy of {} on this node",
-                request.image
-            )));
-        }
+        // A real receiver refuses this too. The guest resumes into its own disk,
+        // and a destination without it takes delivery of a guest it cannot run.
         if !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
@@ -1169,6 +1180,13 @@ pub fn write_script(path: &std::path::Path, script: impl AsRef<[u8]>) {
 mod tests {
     use super::*;
 
+    fn from_url(url: &str) -> ImageSource<'_> {
+        ImageSource {
+            url,
+            local_roots: &[],
+        }
+    }
+
     fn request() -> VmRequest {
         VmRequest {
             devices: Vec::new(),
@@ -1189,9 +1207,13 @@ mod tests {
     async fn a_guest_will_not_start_without_its_image_and_disk() {
         let vmm = FakeVmm::new();
         assert!(vmm.start(&request()).await.is_err());
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         assert!(
             vmm.start(&request()).await.is_err(),
             "started without a disk"
@@ -1213,9 +1235,13 @@ mod tests {
         // The property the restart tests rest on: another handle sees the same
         // guests, because a node has one machine and not one per process.
         let vmm = FakeVmm::new();
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         vmm.create_disk(
             "projects/p1/instances/i1",
             10,
@@ -1234,9 +1260,13 @@ mod tests {
     #[tokio::test]
     async fn a_crashed_guest_is_visible_as_failed_rather_than_absent() {
         let vmm = FakeVmm::new();
-        vmm.pull_image("sha256:abc", "sha256:abc", "http://images.invalid/x")
-            .await
-            .unwrap();
+        vmm.pull_image(
+            "sha256:abc",
+            "sha256:abc",
+            from_url("http://images.invalid/x"),
+        )
+        .await
+        .unwrap();
         vmm.create_disk(
             "projects/p1/instances/i1",
             10,

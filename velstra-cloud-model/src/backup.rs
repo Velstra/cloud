@@ -179,6 +179,12 @@ pub struct BackupStatus {
     /// an operator is actually watching.
     #[serde(default)]
     pub stored_bytes: u64,
+    /// What the copy is, as the pool that wrote it knows. A restore opens it as
+    /// this and never looks at the copy to find out.
+    ///
+    /// `None` on copies made before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<crate::resources::ImageFormat>,
     /// When the copy was made. Reported by the agent that made it, so it is the
     /// moment the bytes were read rather than the moment somebody asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

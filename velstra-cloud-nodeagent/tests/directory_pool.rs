@@ -8,8 +8,10 @@
 //! Skips loudly without `qemu-img` rather than failing. A red test on a machine
 //! that simply lacks a tool is a test people learn to scroll past.
 
+use velstra_cloud_model::resources::ImageFormat;
 use velstra_cloud_nodeagent::{
     directory_pool::DirectoryPool,
+    disk_image::Disk,
     pool::{Origin, Storage},
 };
 
@@ -145,6 +147,45 @@ async fn a_volume_grows_and_never_shrinks() {
     );
 }
 
+/// Also when what it is made from ends in the middle of a GiB, which reads as
+/// the whole GiB in the pool's own numbers.
+#[tokio::test]
+async fn a_volume_is_as_large_as_asked_for_whatever_it_is_made_from() {
+    needs_qemu_img!();
+    let dir = Dir::new("part-of-a-gib");
+    let pool = dir.pool();
+    let stored = format!("sha256-{}", "b".repeat(64));
+    let raw = dir.images().join(&stored);
+    let file = std::fs::File::create(&raw).unwrap();
+    file.set_len(3 << 29).unwrap();
+
+    let image = Origin::Image {
+        name: "projects/p1/images/one-and-a-half",
+        stored: Some(&stored),
+        digest: None,
+        source: None,
+        format: ImageFormat::Raw,
+    };
+    let backup = Origin::File(Disk::raw(&raw));
+    for (volume, origin) in [("image", image), ("backup", backup)] {
+        let name = format!("projects/p1/volumes/{volume}");
+        pool.provision(&name, 2, origin, None).await.unwrap();
+        let path = dir.0.join("pool").join(name.replace('/', "~") + ".qcow2");
+        assert_eq!(virtual_size(&path), 2 << 30, "made from the {volume}");
+    }
+}
+
+/// What a guest would see of a volume.
+fn virtual_size(path: &std::path::Path) -> u64 {
+    let out = std::process::Command::new("qemu-img")
+        .args(["info", "-f", "qcow2", "--output=json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    info["virtual-size"].as_u64().unwrap()
+}
+
 #[tokio::test]
 async fn a_volume_from_an_image_has_the_image_in_it_before_it_exists() {
     needs_qemu_img!();
@@ -171,6 +212,7 @@ async fn a_volume_from_an_image_has_the_image_in_it_before_it_exists() {
             stored: Some(&stored),
             digest: None,
             source: None,
+            format: ImageFormat::Raw,
         },
         None,
     )
@@ -215,6 +257,7 @@ async fn an_image_that_is_not_here_is_refused_rather_than_left_blank() {
                 stored: Some("sha256-nope"),
                 digest: None,
                 source: None,
+                format: ImageFormat::Raw,
             },
             None,
         )
@@ -438,6 +481,7 @@ async fn an_image_with_no_digest_is_refused_by_name() {
                 stored: None,
                 digest: None,
                 source: None,
+                format: ImageFormat::Raw,
             },
             None,
         )
@@ -445,4 +489,41 @@ async fn an_image_with_no_digest_is_refused_by_name() {
         .expect_err("a volume was made from an image with no digest");
     assert!(err.to_string().contains("carries no digest"), "{err}");
     assert!(err.to_string().contains("handmade"), "{err}");
+}
+
+/// An image that names a second file is refused, and leaves nothing behind.
+#[tokio::test]
+async fn an_image_that_is_not_self_contained_makes_no_volume() {
+    needs_qemu_img!();
+    let dir = Dir::new("overlay");
+    let pool = dir.pool();
+    let stored = format!("sha256-{}", "b".repeat(64));
+    let base = dir.0.join("base.raw");
+    std::fs::write(&base, vec![0u8; 1024 * 1024]).unwrap();
+    let made = std::process::Command::new("qemu-img")
+        .args(["create", "-f", "qcow2", "-F", "raw", "-b"])
+        .arg(&base)
+        .arg(dir.images().join(&stored))
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+
+    let why = pool
+        .provision(
+            VOLUME,
+            1,
+            Origin::Image {
+                name: "projects/p1/images/overlay",
+                stored: Some(&stored),
+                digest: None,
+                source: None,
+                format: ImageFormat::Qcow2,
+            },
+            None,
+        )
+        .await
+        .expect_err("a volume was made from it")
+        .to_string();
+    assert!(why.contains("self-contained"), "{why}");
+    assert!(pool.observe().await.unwrap().volumes.is_empty());
 }

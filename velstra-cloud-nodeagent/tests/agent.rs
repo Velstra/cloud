@@ -3,7 +3,7 @@
 //! Every test here runs the real store, the real access rules and the real
 //! reconcile functions against an in-process machine. Nothing is stubbed out
 //! except the hypervisor, and that one behaves like a hypervisor: guests
-//! outlive the agent, a start refuses without an image, a crash is visible.
+//! outlive the agent, a start refuses without a disk, a crash is visible.
 
 mod common;
 
@@ -84,6 +84,49 @@ async fn an_unsigned_image_is_refused_even_when_the_bytes_are_already_here() {
     let pass = relaxed.resync().await;
     assert_eq!(pass.failures, 0, "{pass:?}");
     assert!(vmm.is_running(I1));
+}
+
+/// A refused hypervisor stops new guests and nothing else, and the node says so.
+#[tokio::test]
+async fn a_refused_hypervisor_keeps_its_guests_and_starts_no_new_one() {
+    const I2: &str = "projects/p1/instances/i2";
+    const WHY: &str = "Cloud Hypervisor v53.1 is too old";
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
+    let before = read_node(&store, "node-a").await;
+    assert_eq!(
+        condition(&before.status.conditions, "GuestsCanStart").status,
+        ConditionStatus::True
+    );
+
+    vmm.refuse_to_start(Some(WHY));
+    create_instance(&store, I2, Some("node-a"), Some("node-a"), &[]).await;
+    agent.resync().await;
+
+    assert!(vmm.is_running(I1), "a running guest was touched");
+    assert!(!vmm.is_running(I2), "a guest was started anyway");
+    let second = read_instance(&store, I2).await;
+    assert!(
+        condition(&second.status.conditions, "HostActions")
+            .message
+            .contains(WHY),
+        "the instance does not say why it is not running"
+    );
+    let node = read_node(&store, "node-a").await;
+    let can_start = condition(&node.status.conditions, "GuestsCanStart");
+    assert_eq!(can_start.status, ConditionStatus::False);
+    assert_eq!(can_start.message, WHY);
+    // Recovery reads this one, and a node with running guests is not lost.
+    assert_eq!(
+        condition(&node.status.conditions, "Ready").status,
+        ConditionStatus::True
+    );
+
+    vmm.refuse_to_start(None);
+    agent.resync().await;
+    assert!(vmm.is_running(I2), "the replaced hypervisor was not used");
 }
 
 #[tokio::test]
@@ -869,6 +912,96 @@ async fn a_node_is_told_where_to_fetch_an_image_from() {
         Some("file:///var/lib/velstra/images/abc.raw"),
         "the node was not handed the registered image's source"
     );
+    assert!(
+        vmm.local_roots_for(IMAGE).is_empty(),
+        "there is no target, so there is nowhere a file may come from"
+    );
+}
+
+/// And with it the only directories a file:// source may be in: the cell's
+/// backup targets, which is where captures are written.
+#[tokio::test]
+async fn a_node_is_told_where_a_local_image_may_be() {
+    use velstra_cloud_model::{
+        access::Writer,
+        backup::{BackupTargetSpec, BackupTargetStatus, TargetKind},
+    };
+    use velstra_cloud_store::TypedStore;
+
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    let target = velstra_cloud_model::resources::BackupTarget::new(
+        meta("backup-targets/shared"),
+        BackupTargetSpec {
+            kind: TargetKind::Directory,
+            path: "/srv/archive".into(),
+            accepting: true,
+            agent: String::new(),
+            verify_every_hours: 0,
+        },
+        BackupTargetStatus::default(),
+    );
+    TypedStore::<BackupTargetSpec, BackupTargetStatus>::new(store, CELL, "backup-targets")
+        .create(&target, &Writer::controller("test"))
+        .await
+        .unwrap();
+    agent.resync().await;
+    assert_eq!(
+        vmm.local_roots_for(IMAGE),
+        [std::path::PathBuf::from("/srv/archive")]
+    );
+}
+
+/// What was verified is what is fetched, not what the record says since.
+#[tokio::test]
+async fn an_image_changed_after_its_check_is_not_fetched() {
+    use velstra_cloud_model::{
+        access::Writer,
+        resources::{ImageSpec, ImageStatus},
+    };
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    let images = velstra_cloud_store::TypedStore::<ImageSpec, ImageStatus>::new(
+        store.clone(),
+        CELL,
+        "images",
+    );
+    let verify = |source: &'static str| {
+        let images = &images;
+        async move {
+            let mut image = images.get(IMAGE).await.unwrap().unwrap();
+            image.status.verified_digest = image.spec.digest.clone();
+            image.status.verified_source_url = source.into();
+            image.status.verified_size_bytes = image.spec.size_bytes;
+            images
+                .update(&image, &Writer::controller("image-verifier"))
+                .await
+                .unwrap();
+        }
+    };
+    verify("https://example.invalid/verified").await;
+    agent.resync().await;
+    assert!(vmm.pulled_from(IMAGE).is_none());
+    let said = read_instance(&store, I1).await;
+    let why = &condition(&said.status.conditions, "HostActions").message;
+    assert!(why.contains("changed after it was verified"), "{why}");
+
+    verify("file:///var/lib/velstra/images/abc.raw").await;
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
+}
+
+/// The cached copy of its image is gone and so is the image. The guest has what
+/// was made of it.
+#[tokio::test]
+async fn a_guest_with_its_root_disk_starts_when_its_image_is_gone() {
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    agent.resync().await;
+    edit_instance(&store, I1, |spec| {
+        spec.image = "projects/p1/images/gone".into()
+    })
+    .await;
+    vmm.vanish(I1);
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
 }
 
 /// An instance naming an image nothing registered says so on its own object,

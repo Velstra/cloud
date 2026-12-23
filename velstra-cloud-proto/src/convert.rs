@@ -1074,6 +1074,9 @@ impl From<&resources::ImageStatus> for v1::ImageStatus {
             verified_digest: s.verified_digest.clone(),
             verified_source_url: s.verified_source_url.clone(),
             verified_size_bytes: s.verified_size_bytes,
+            verified_format: s
+                .verified_format
+                .map_or(0, |format| v1::ImageFormat::from(format).into()),
         }
     }
 }
@@ -1086,6 +1089,10 @@ impl From<&v1::ImageStatus> for resources::ImageStatus {
             verified_digest: s.verified_digest.clone(),
             verified_source_url: s.verified_source_url.clone(),
             verified_size_bytes: s.verified_size_bytes,
+            verified_format: match s.verified_format() {
+                v1::ImageFormat::Unspecified => None,
+                format => Some(format.into()),
+            },
         }
     }
 }
@@ -1926,6 +1933,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         Refusal::NotRunning { .. } => "NotRunning",
         Refusal::NotFromThere { .. } => "NotFromThere",
         Refusal::DestinationDraining { .. } => "DestinationDraining",
+        Refusal::DestinationStartsNoGuests { .. } => "DestinationStartsNoGuests",
         Refusal::DestinationTooSmall { .. } => "DestinationTooSmall",
         Refusal::VersionsTooFarApart { .. } => "VersionsTooFarApart",
         Refusal::DestinationLacksImage { .. } => "DestinationLacksImage",
@@ -2021,6 +2029,10 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
             Rejected::NotReady => (
                 "NotReady",
                 "the node has not reported itself ready".to_string(),
+            ),
+            Rejected::StartsNoGuests => (
+                "StartsNoGuests",
+                "the node starts no guests with the hypervisor it has".to_string(),
             ),
             Rejected::Silent { quiet_ms } => (
                 "Silent",

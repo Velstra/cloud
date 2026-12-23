@@ -3588,6 +3588,7 @@ impl Api {
             self.settle_network(&mut spec).await?;
         }
         if kind == "images" {
+            refuse_a_local_source_from_a_tenant(body.get("spec"), None, self.is_operator(who))?;
             self.settle_published_image(who, body.get("spec"), &mut spec)
                 .await?;
         }
@@ -5369,6 +5370,9 @@ impl Api {
         if name.collection() == "enrollments" {
             patch.status = self.approver_stamp(name, &patch, who).await?;
         }
+        if name.collection() == "images" {
+            patch.status = self.verified_again(name, &patch, who).await?;
+        }
         let mut document = collection
             .patch_admitted(&name.to_string(), &patch, expect, admission)
             .await?;
@@ -5396,6 +5400,47 @@ impl Api {
             resource: document,
             operation,
         })
+    }
+
+    /// What an image's status says from the moment its bytes are others.
+    ///
+    /// In the same write as the change. The condition was about what the image
+    /// said before, and is read by whoever makes something from it.
+    async fn verified_again(
+        &self,
+        name: &ResourceName,
+        patch: &Patch,
+        who: &Identity,
+    ) -> ApiResult<Option<Value>> {
+        let Some(changed) = &patch.spec else {
+            return Ok(None);
+        };
+        let stored: velstra_cloud_model::resources::Image = self.typed(name).await?;
+        let before = &stored.spec.source_url;
+        refuse_a_local_source_from_a_tenant(Some(changed), Some(before), self.is_operator(who))?;
+        let mut merged = serde_json::to_value(&stored.spec)
+            .map_err(|e| ApiError::invalid(e.to_string()).at("spec"))?;
+        merge(&mut merged, changed);
+        // One that does not parse is refused by the write itself, with the field.
+        let Ok(spec) = serde_json::from_value::<ImageSpec>(merged) else {
+            return Ok(None);
+        };
+        let is_checked = stored.status.verified_format.is_some() && stored.status.covers(&spec);
+        if is_checked || stored.spec.names_the_same_bytes_as(&spec) {
+            return Ok(None);
+        }
+        let mut conditions = stored.status.conditions.clone();
+        set_condition(
+            &mut conditions,
+            Condition::new(
+                "Ready",
+                ConditionStatus::Unknown,
+                "Verifying",
+                "the image was changed, and its bytes are verified again",
+                stored.meta.generation + 1,
+            ),
+        );
+        Ok(Some(json!({ "conditions": conditions })))
     }
 
     /// Who is approving, as the stamp the write carries — or nothing, when
@@ -11141,6 +11186,36 @@ fn answer_instance(document: &mut Value) {
         return;
     }
     document["status"]["pending_changes"] = json!(pending);
+}
+
+/// A `file://` source names a file on the platform's own machines.
+///
+/// A capture writes such an image itself, and publishing one copies what is
+/// already there. Beyond that it is an operator's to say. `before` is what the
+/// image has now, so that sending the whole object back changes nothing.
+fn refuse_a_local_source_from_a_tenant(
+    sent: Option<&Value>,
+    before: Option<&str>,
+    is_operator: bool,
+) -> ApiResult<()> {
+    let Some(source) = sent
+        .and_then(|spec| spec.get("source_url"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    let is_local = source
+        .trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    if !is_local || is_operator || before == Some(source) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "only a cell operator may name a file on the platform's machines as an image's source. \
+         Give an http:// or https:// source, or make an image of a guest with a capture.",
+    )
+    .at("spec.source_url"))
 }
 
 fn refuse_an_external_network_from_a_tenant(

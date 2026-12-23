@@ -142,6 +142,11 @@ pub struct SeenInPool {
     /// that knows about a snapshot somebody took with a shell. A number rather
     /// than a flag so the volume can say how many are in the way.
     pub snapshots: u32,
+    /// How much of the space it is about to get has been cleared, in percent.
+    ///
+    /// `Some` while that is going on, which can take hours on a large disk. The
+    /// pool is at it already, so there is nothing to ask of it until it ends.
+    pub preparing: Option<u8>,
 }
 
 /// The whole decision, from the ask and what the pool can see.
@@ -161,6 +166,9 @@ pub fn reconcile_volume(volume: &Volume, seen: SeenInPool) -> Vec<VolumeAction> 
         return Vec::new();
     }
 
+    if seen.preparing.is_some() {
+        return Vec::new();
+    }
     if !seen.exists {
         return vec![VolumeAction::Provision {
             volume: name,
@@ -196,6 +204,15 @@ pub fn volume_condition(volume: &Volume, seen: SeenInPool) -> Condition {
             at,
         );
     }
+    if let (false, Some(percent)) = (seen.exists, seen.preparing) {
+        return Condition::new(
+            "Ready",
+            ConditionStatus::Unknown,
+            "Preparing",
+            &format!("the space for it is being cleared before anything uses it: {percent} %"),
+            at,
+        );
+    }
     if !seen.exists {
         return Condition::new(
             "Ready",
@@ -220,13 +237,12 @@ pub fn volume_condition(volume: &Volume, seen: SeenInPool) -> Condition {
         );
     }
     if seen.gib < volume.spec.size_gib {
-        return Condition::new(
-            "Ready",
-            ConditionStatus::Unknown,
-            "Growing",
-            &format!("{} GiB of {} GiB", seen.gib, volume.spec.size_gib),
-            at,
-        );
+        let sizes = format!("{} GiB of {} GiB", seen.gib, volume.spec.size_gib);
+        let message = match seen.preparing {
+            Some(percent) => format!("{sizes}; the space to add is being cleared: {percent} %"),
+            None => sizes,
+        };
+        return Condition::new("Ready", ConditionStatus::Unknown, "Growing", &message, at);
     }
     Condition::new(
         "Ready",
@@ -569,6 +585,7 @@ mod tests {
         exists: false,
         gib: 0,
         snapshots: 0,
+        preparing: None,
     };
 
     fn there(gib: u64) -> SeenInPool {
@@ -576,6 +593,7 @@ mod tests {
             exists: true,
             gib,
             snapshots: 0,
+            preparing: None,
         }
     }
 
@@ -679,6 +697,39 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_whose_space_is_being_cleared_is_waited_for() {
+        let v = volume(100);
+        let new = SeenInPool {
+            preparing: Some(40),
+            ..NOTHING
+        };
+        assert!(reconcile_volume(&v, new).is_empty(), "it was begun twice");
+        let c = volume_condition(&v, new);
+        assert_eq!(
+            (c.status, &*c.reason),
+            (ConditionStatus::Unknown, "Preparing")
+        );
+        assert!(c.message.contains("40 %"), "{}", c.message);
+
+        // One that grows is there all along, with the size it has.
+        let grows = SeenInPool {
+            preparing: Some(7),
+            ..there(50)
+        };
+        assert!(reconcile_volume(&v, grows).is_empty());
+        let c = volume_condition(&v, grows);
+        assert_eq!(c.reason, "Growing");
+        assert!(c.message.contains("50 GiB of 100 GiB") && c.message.contains("7 %"));
+        // And a deleted one goes without waiting for the rest.
+        let mut going = volume(100);
+        going.meta.deleted_at = Some(crate::meta::Timestamp::now());
+        assert!(matches!(
+            reconcile_volume(&going, grows).as_slice(),
+            [VolumeAction::Destroy { .. }]
+        ));
+    }
+
+    #[test]
     fn a_volume_made_from_a_snapshot_is_cloned_from_it_at_creation() {
         // The same rule as an image and for the same reason: the clone is part
         // of creating the volume, so there is no pass in which a volume made
@@ -711,6 +762,7 @@ mod tests {
             exists: true,
             gib: 100,
             snapshots: 2,
+            preparing: None,
         };
         assert!(
             reconcile_volume(&v, held).is_empty(),

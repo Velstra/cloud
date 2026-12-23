@@ -573,8 +573,9 @@ survives_the_wire!(
         verified_digest: "sha256:abc".into(),
         verified_source_url: "https://example.invalid/image".into(),
         verified_size_bytes: 42,
+        verified_format: Some(resources::ImageFormat::Qcow2),
     },
-    { observed_generation, conditions, verified_digest, verified_source_url, verified_size_bytes }
+    { observed_generation, conditions, verified_digest, verified_source_url, verified_size_bytes, verified_format }
 );
 
 // ---- instance -------------------------------------------------------------
@@ -1099,6 +1100,7 @@ whole_object_survives!(
         verified_digest: "sha256:abc".into(),
         verified_source_url: "https://example.invalid/image".into(),
         verified_size_bytes: 42,
+        verified_format: Some(resources::ImageFormat::Qcow2),
     }
 );
 

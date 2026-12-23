@@ -474,21 +474,7 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
      external traffic.
     CONTROL
 
-    # A unit of an operator's own, under the name this package began to use. dpkg
-    # would write over it without a word, because no package owns it. It goes to
-    # /etc, where it is found before the packaged one and stays what runs.
-    cat > "$root/DEBIAN/preinst" <<'PREINST'
-    #!/bin/sh
-    set -e
-    unit=velstra-fabric-controller.service
-    theirs=/lib/systemd/system/$unit
-    if [ -f "$theirs" ] && [ ! -e "/etc/systemd/system/$unit" ] \
-       && ! dpkg-query -S "$theirs" "/usr$theirs" >/dev/null 2>&1; then
-      cp -p "$theirs" "/etc/systemd/system/$unit"
-      echo "velstra-cloud: kept your $unit as /etc/systemd/system/$unit"
-    fi
-    PREINST
-    chmod 0755 "$root/DEBIAN/preinst"
+    install -m 0755 ${./debian-preinst.sh} "$root/DEBIAN/preinst"
 
     cat > "$root/DEBIAN/postinst" <<'POSTINST'
     #!/bin/sh

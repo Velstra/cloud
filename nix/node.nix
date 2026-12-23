@@ -62,11 +62,16 @@ in
 
     cloudHypervisor = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.cloud-hypervisor;
+      default = pkgs.callPackage ./cloud-hypervisor.nix { };
+      defaultText = lib.literalMD "the release in `nix/cloud-hypervisor.nix`";
       description = ''
         Cloud Hypervisor used for `VELSTRA_VMM=cloud-hypervisor`. Also puts
         `ch-remote` on the system PATH — the agent's transient guest units
         resolve it by name.
+
+        The node agent starts no guest with a release older than the one that
+        is the default here, so `pkgs.cloud-hypervisor` from an older nixpkgs
+        is a node that runs nothing new.
       '';
     };
 

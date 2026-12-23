@@ -920,18 +920,19 @@ impl Agent {
             .image(&instance.spec.image)
             .ok()
             .and_then(|i| crate::hostfs::stored_as(&i.digest));
+        // Only for a disk that has to be made here. One that is there, on storage
+        // both machines mount, is all the guest needs.
         if instance.spec.boot_volume.is_empty()
+            && !host.disks.contains(name)
             && !want.is_some_and(|name| host.images.contains(&name))
         {
             // The destination fetches from the registered source, the same way
-            // an ordinary pass does. A guest cannot arrive onto a node that
-            // cannot obtain its image, and finding that out here — before a
+            // an ordinary pass does. Finding out here that it cannot — before a
             // receiver is opened — is what keeps a half-prepared destination
             // from waiting for a transfer that will never be usable.
             let image = cell.image(&instance.spec.image)?;
             let (source, digest) = (image.source_url.clone(), image.digest.clone());
-            self.vmm
-                .pull_image(&instance.spec.image, &digest, &source)
+            self.fetch(&instance.spec.image, &digest, &source)
                 .await
                 .map_err(|e| e.to_string())?;
         }

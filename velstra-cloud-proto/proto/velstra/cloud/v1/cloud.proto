@@ -738,6 +738,9 @@ message ImageStatus {
   string verified_digest = 3;
   string verified_source_url = 4;
   uint64 verified_size_bytes = 5;
+  // What spec.format said when the bytes were verified. Unspecified on an
+  // image verified before this was recorded.
+  ImageFormat verified_format = 6;
   // Which nodes hold a copy is computed from each node's own report, never
   // stored here: an aggregate is not a fact anybody owns. See NodeStatus.images.
 }

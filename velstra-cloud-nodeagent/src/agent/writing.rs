@@ -215,6 +215,28 @@ impl Agent {
 
         self.say_what_cannot_be_read(&mut next);
 
+        // Beside `Ready` and not instead of it: this agent is answering and the
+        // guests it has keep running, and `Ready` is what recovery reads before
+        // it moves them somewhere else.
+        let (status, reason, message) = match self.vmm.refuses_to_start().await {
+            None => (
+                ConditionStatus::True,
+                "Supported",
+                "this node's hypervisor may start guests".to_string(),
+            ),
+            Some(why) => (ConditionStatus::False, "HypervisorRefused", why),
+        };
+        set_condition(
+            &mut next.status.conditions,
+            Condition::new(
+                velstra_cloud_model::resources::GUESTS_CAN_START,
+                status,
+                reason,
+                &message,
+                stored.meta.generation,
+            ),
+        );
+
         // Nothing changed, nothing written — through either door. The direct
         // store path had this via `reporting::report`; the sink path posted
         // every pass regardless, and an unconditional write per pass is half

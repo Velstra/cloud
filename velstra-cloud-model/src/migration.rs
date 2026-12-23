@@ -160,6 +160,8 @@ pub enum Refusal {
     NotFromThere { claimed: String, actual: String },
     #[error("{node} is not accepting work")]
     DestinationDraining { node: String },
+    #[error("{node} takes over no guest: its hypervisor is not one it starts guests with")]
+    DestinationStartsNoGuests { node: String },
     #[error("{node} has {free} free, it needs {want}")]
     DestinationTooSmall {
         node: String,
@@ -290,6 +292,11 @@ pub fn may_migrate(
     }
     if !to.spec.runs_guests() || !to.spec.schedulable {
         return Err(Refusal::DestinationDraining {
+            node: to_id.to_string(),
+        });
+    }
+    if to.status.starts_no_guests() {
+        return Err(Refusal::DestinationStartsNoGuests {
             node: to_id.to_string(),
         });
     }
@@ -994,6 +1001,37 @@ mod tests {
         );
         m.meta.generation = 1;
         m
+    }
+
+    /// In either mode, because the guest has to be started there in both. The
+    /// node a guest leaves may be one of them: that is how it is emptied.
+    #[test]
+    fn a_node_that_starts_no_guests_takes_none_over() {
+        let i = instance(InstanceState::Running, Some("node-a"));
+        let refusing = |id: &str| {
+            let mut n = node(id, 16384, "0.1.0");
+            n.status.conditions.push(crate::Condition::new(
+                crate::resources::GUESTS_CAN_START,
+                crate::ConditionStatus::False,
+                "HypervisorRefused",
+                "too old",
+                1,
+            ));
+            n
+        };
+        let cached = vec!["node-a".to_string(), "node-b".to_string()];
+        let ask = |from: &Node, to: &Node, mode| {
+            may_migrate(&i, from, to, &cached, mode, &Default::default())
+        };
+        for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+            assert_eq!(
+                ask(&node("node-a", 16384, "0.1.0"), &refusing("node-b"), mode),
+                Err(Refusal::DestinationStartsNoGuests {
+                    node: "node-b".into()
+                })
+            );
+            ask(&refusing("node-a"), &node("node-b", 16384, "0.1.0"), mode).unwrap();
+        }
     }
 
     #[test]

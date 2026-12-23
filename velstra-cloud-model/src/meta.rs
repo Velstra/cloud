@@ -94,7 +94,7 @@ pub enum NameError {
     NotPairs(String),
     #[error("empty segment in {0:?}")]
     EmptySegment(String),
-    #[error("segment {0:?} may hold only a-z, 0-9 and '-'")]
+    #[error("segment {0:?} may hold only a-z, 0-9, '-' and '.', and may not be '.' or '..'")]
     BadCharacter(String),
 }
 
@@ -111,9 +111,12 @@ impl ResourceName {
             if seg.is_empty() {
                 return Err(NameError::EmptySegment(s.to_string()));
             }
-            if !seg
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            // Either is a direction in a path, and names become file names.
+            let is_direction = matches!(seg.as_str(), "." | "..");
+            if is_direction
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
             {
                 return Err(NameError::BadCharacter(seg.clone()));
             }
@@ -329,6 +332,25 @@ pub fn condition<'a>(conditions: &'a [Condition], kind: &str) -> Option<&'a Cond
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_is_a_name_and_never_a_direction() {
+        for refused in [
+            "projects/..",
+            "projects/p1/volumes/.",
+            "projects/a,b",
+            "projects/a=b",
+        ] {
+            assert!(
+                matches!(
+                    ResourceName::parse(refused),
+                    Err(NameError::BadCharacter(_))
+                ),
+                "{refused}"
+            );
+        }
+        assert!(ResourceName::parse("projects/p1/images/debian-13.1").is_ok());
+    }
 
     #[test]
     fn a_name_is_collection_and_id_pairs() {

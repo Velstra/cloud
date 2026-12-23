@@ -33,10 +33,11 @@ use std::sync::Arc;
 use common::{CELL, REGION, meta, store};
 use velstra_cloud_model::{
     access::Writer,
-    resources::{Resource, Volume, VolumeSpec, VolumeStatus},
+    resources::{ImageFormat, Resource, Volume, VolumeSpec, VolumeStatus},
 };
 use velstra_cloud_nodeagent::{
     ceph_pool::{CephConfig, CephPool},
+    disk_image::Disk,
     pool::{Origin, PoolAgent, PoolConfig, Storage},
 };
 use velstra_cloud_store::{Store, TypedStore};
@@ -522,10 +523,30 @@ async fn qcow2_import_publishes_guest_sectors_and_removes_temporary_image() {
     assert!(
         cluster
             .storage()
-            .import_image("images/test", &format!("sha256:{digest}"), &qcow)
+            .import_image(
+                "images/test",
+                &format!("sha256:{digest}"),
+                &qcow,
+                ImageFormat::Qcow2,
+            )
             .await
             .unwrap()
     );
+    assert_eq!(
+        std::fs::read(cluster.dir.join("imported.raw")).unwrap(),
+        bytes
+    );
+    // A backup another pool wrote as qcow2 is restored as the disk inside it.
+    std::fs::remove_file(cluster.dir.join("imported.raw")).unwrap();
+    let _ = cluster
+        .storage()
+        .provision(
+            "projects/p1/volumes/restored",
+            1,
+            Origin::File(Disk::qcow2(&qcow)),
+            None,
+        )
+        .await;
     assert_eq!(
         std::fs::read(cluster.dir.join("imported.raw")).unwrap(),
         bytes

@@ -302,10 +302,14 @@ jobs:
       - name: Install Cloud Hypervisor
         run: |
           set -euo pipefail
-          version=v53.0
-          sudo curl -fsSL -o /usr/local/bin/cloud-hypervisor \
+          # The same file and digest as nix/cloud-hypervisor.nix; a test in
+          # velstra-cloud-node keeps the two together.
+          version=v54.2
+          sha256=44bf32c0806710d3581b3c10f8f9818018f54b3012c4a1a4409550eadcd73839
+          curl -fsSL -o "$RUNNER_TEMP/cloud-hypervisor" \
             "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${version}/cloud-hypervisor-static"
-          sudo chmod +x /usr/local/bin/cloud-hypervisor
+          echo "$sha256  $RUNNER_TEMP/cloud-hypervisor" | sha256sum --check --strict -
+          sudo install -m 0755 "$RUNNER_TEMP/cloud-hypervisor" /usr/local/bin/cloud-hypervisor
           cloud-hypervisor --version
 
       # Two different guests, because the two backends do not accept the same
@@ -454,7 +458,7 @@ jobs:
       - name: Sandbox checks
         run: |
           set -euo pipefail
-          for check in deb setup console dev-smoke; do
+          for check in deb setup console dev-smoke hypervisor; do
             echo "::group::$check"
             nix build ".#checks.x86_64-linux.$check" --no-link -L
             echo "::endgroup::"
@@ -665,6 +669,7 @@ jobs:
           - register
           - guest
           - storage
+          - disks
           - maintenance
           - fabric-agent
           - wizard

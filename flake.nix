@@ -2155,6 +2155,38 @@
                 assert left == "404", f"a refused restore left a volume behind: {left}"
           '';
         };
+        # Images, volumes and guests on the hypervisors a node is given.
+        #   nix build .#checks.x86_64-linux.disks -L
+        disks = import ./nix/disks-check.nix {
+          inherit pkgs velstra-cloud;
+          inherit (pkgs) lib;
+          nodeModule = self.nixosModules.node;
+        };
+        # The packaged Cloud Hypervisor knows the option every disk is given.
+        #
+        # `disks` starts guests with it and needs KVM. This needs nothing, so it
+        # runs on every pull request.
+        #   nix build .#checks.x86_64-linux.hypervisor -L
+        hypervisor =
+          let
+            node = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.node
+                { velstra.cloud.node.package = velstra-cloud; }
+              ];
+            };
+          in
+          pkgs.runCommand "velstra-packaged-hypervisor"
+            { nativeBuildInputs = [ node.config.velstra.cloud.node.cloudHypervisor ]; }
+            ''
+              cloud-hypervisor --version
+              cloud-hypervisor --help | grep image_type || {
+                echo "the packaged Cloud Hypervisor does not take the agent's disks" >&2
+                exit 1
+              }
+              touch $out
+            '';
         # What is actually in the .deb, asked of the .deb.
         #
         # A package is a claim about a machine somebody else will run, and the
@@ -2466,6 +2498,15 @@
                 exit 1
               fi
               dpkg-deb --control "$deb" ctl
+              # A machine whose Cloud Hypervisor the new agent would refuse
+              # keeps its old package. What the script decides is tested in
+              # velstra-cloud-node; that the package carries it, and can run
+              # it, is only visible here.
+              [ -x ctl/preinst ] && head -n 1 ctl/preinst | grep -qx '#!/bin/sh' || {
+                echo "the package has no preinst Debian can run:" >&2
+                ls -l ctl >&2
+                exit 1
+              }
               grep -q "migrate-seed" ctl/postinst || {
                 echo "postinst does not move an older machine's seed to /etc:" >&2
                 cat ctl/postinst >&2
@@ -2593,14 +2634,15 @@
             # keeping positional rather than driving it with expect: this is the
             # cheapest check in the tree and it is the one that catches a
             # question nobody meant to add.
-            ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false <<'ANSWERS' > out 2>&1
+            answers() {
+              cat <<ANSWERS
             1 2 3
             https://cell-7.example:8443
             ${lib.concatStrings (lib.replicate 32 "ab")}
             eu-north
             cell-7
             node-a
-            2
+            $1
             nvme
             1
             10.0.0.1:2379
@@ -2613,6 +2655,21 @@
             y
             y
             ANSWERS
+            }
+
+            # Cloud Hypervisor first, which this sandbox does not have: the
+            # wizard says so and writes nothing.
+            if answers 2 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1; then
+              cat out
+              echo "a node was set up without the hypervisor it is to use" >&2
+              exit 1
+            fi
+            grep -q "Nothing was written" out || { cat out; exit 1; }
+            test -z "$(ls -A seed)"
+
+            # The same answers with QEMU.
+            answers 1 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1 \
+              || { cat out; exit 1; }
 
             seed=$(cat seed/node.env)
             echo "$seed"
@@ -2622,7 +2679,7 @@
             grep -qx "VELSTRA_CELL=cell-7" seed/node.env
             grep -qx "VELSTRA_ROLES=control-plane,hypervisor,pool" seed/node.env
             grep -qx "VELSTRA_NODE=node-a" seed/node.env
-            grep -qx "VELSTRA_VMM=cloud-hypervisor" seed/node.env
+            grep -qx "VELSTRA_VMM=qemu" seed/node.env
             grep -qx "VELSTRA_POOL=nvme" seed/node.env
             grep -qx "VELSTRA_POOL_BACKEND=directory" seed/node.env
             grep -qx "VELSTRA_STORE=10.0.0.1:2379" seed/node.env

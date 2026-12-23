@@ -197,9 +197,11 @@ pub fn reconcile_instance(
         return actions;
     }
 
-    // A boot volume already contains the guest's boot bytes. It neither needs
-    // an image download nor necessarily has an image resource at all.
-    let image_ready = !instance.spec.boot_volume.is_empty() || image_cached;
+    // An image is what a root disk is made of, and nothing after that. A guest
+    // whose disk is there starts without it: the cached copy may be gone, and
+    // the place it came from may be too. A boot volume already contains the
+    // guest's boot bytes, and need not have an image resource at all.
+    let image_ready = disk_present || !instance.spec.boot_volume.is_empty() || image_cached;
     if !image_ready {
         actions.push(Action::PullImage {
             digest: instance.spec.image.clone(),
@@ -227,10 +229,9 @@ pub fn reconcile_instance(
     }
 
     // Everything above must be in place before the guest runs. Asking for a VM
-    // whose image is still downloading is how a start ends up "failed" for a
+    // whose disk is still being made is how a start ends up "failed" for a
     // reason that was only ever a race.
-    let ready_to_run = image_ready
-        && disk_present
+    let ready_to_run = disk_present
         && instance
             .spec
             .ports
@@ -433,6 +434,10 @@ pub const NODE_SILENT_AFTER_MS: u64 = crate::ceph::NODE_STALE_AFTER_MS;
 pub enum Rejected {
     Unschedulable,
     NotReady,
+    /// Its hypervisor is one the node starts no guest with. Which one, and what
+    /// to do, is on the node: this sentence lands on an instance, and its tenant
+    /// does not run the machine.
+    StartsNoGuests,
     /// The machine has not reported for longer than the window a healthy one
     /// cannot miss. Told apart from `NotReady` on purpose: a node that says it
     /// is not ready has answered, and a node that has gone quiet has not —
@@ -724,6 +729,13 @@ pub fn place(
             });
             continue;
         }
+        if node.status.starts_no_guests() {
+            rejected.push(Explanation {
+                node: id,
+                why: Rejected::StartsNoGuests,
+            });
+            continue;
+        }
         if let Some(missing) = instance
             .spec
             .placement_policy
@@ -998,6 +1010,7 @@ pub fn headroom(
         if !node.spec.runs_guests()
             || !ready
             || !node.spec.schedulable
+            || node.status.starts_no_guests()
             || node.spec.evacuate
             || out_of_service
         {
@@ -1154,6 +1167,7 @@ fn describe(why: &Rejected) -> String {
     match why {
         Rejected::Unschedulable => "draining".to_string(),
         Rejected::NotReady => "not ready".to_string(),
+        Rejected::StartsNoGuests => "its hypervisor starts no guests".to_string(),
         Rejected::Silent { quiet_ms } => format!("silent for {}s", quiet_ms / 1000),
         Rejected::InsufficientVcpus { free, want } => format!("{free} vcpus free, {want} wanted"),
         Rejected::InsufficientMemory { free_mib, want_mib } => {
@@ -2062,6 +2076,47 @@ mod tests {
         assert_eq!(why.first().map(|e| &e.why), Some(&Rejected::NotReady));
     }
 
+    /// It is `Ready`, because the guests it has are running. It gets no more.
+    #[test]
+    fn a_node_that_starts_no_guests_is_given_none() {
+        let says = |status| {
+            let mut n = node("a", 8, 16384);
+            set_condition(
+                &mut n.status.conditions,
+                Condition::new(
+                    crate::resources::GUESTS_CAN_START,
+                    status,
+                    "HypervisorRefused",
+                    "too old",
+                    1,
+                ),
+            );
+            n
+        };
+        let place = |node: Node| {
+            place(
+                &inst("projects/p1/instances/i1"),
+                &[node],
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                now(),
+                &Default::default(),
+            )
+        };
+        assert_eq!(place(says(ConditionStatus::True)).unwrap(), "a");
+        // One with an earlier agent does not say either.
+        assert_eq!(place(node("a", 8, 16384)).unwrap(), "a");
+        let why = place(says(ConditionStatus::False)).unwrap_err();
+        assert_eq!(why[0].why, Rejected::StartsNoGuests);
+        let said = unschedulable_condition(&why, 1).message;
+        assert!(said.contains("hypervisor"), "{said}");
+        assert!(!said.contains("too old"), "a tenant reads this: {said}");
+        let room = headroom(&[says(ConditionStatus::False)], &[], now());
+        assert_eq!((room.usable_nodes, room.unusable_nodes), (0, 1));
+    }
+
     /// The same machine is not counted as room a tenant can be promised.
     #[test]
     fn a_quiet_machine_is_not_headroom() {
@@ -2095,6 +2150,19 @@ mod tests {
             !actions.iter().any(|a| matches!(a, Action::StartVm { .. })),
             "a VM was asked for before its image and port existed"
         );
+    }
+
+    #[test]
+    fn a_guest_that_has_its_disk_starts_without_its_image() {
+        let i = inst("projects/p1/instances/i1");
+        let next = |disk| reconcile_instance(&i, false, &[true], disk, None, StartGate::Go, now());
+        assert_eq!(
+            next(true),
+            vec![Action::StartVm {
+                instance: "projects/p1/instances/i1".into()
+            }]
+        );
+        assert!(matches!(next(false)[0], Action::PullImage { .. }));
     }
 
     #[test]

@@ -68,13 +68,16 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
     migration::MigrationMode,
-    resources::{Capacity, InstanceState},
+    resources::{Capacity, ImageFormat, InstanceState},
 };
 
 pub use crate::hostfs::Layout;
 use crate::{
+    disk_image,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
-    hostfs::{self, Boot, slug, unslug},
+    hostfs::{self, Boot, ImageSource, slug, unslug},
+    options::{Options, checked_path},
+    release_gate::ReleaseGate,
 };
 
 /// How long to wait for a VMM's API socket to appear before giving up on it.
@@ -87,11 +90,13 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct CloudHypervisorVmm {
     layout: Layout,
+    release: ReleaseGate,
 }
 
 impl CloudHypervisorVmm {
     pub fn new(layout: Layout) -> Self {
-        Self { layout }
+        let release = ReleaseGate::new(&layout.binary);
+        Self { layout, release }
     }
 
     pub fn layout(&self) -> &Layout {
@@ -478,7 +483,7 @@ impl Vmm for CloudHypervisorVmm {
     /// Verify bytes that arrived in `incoming` and publish them under their
     /// digest. Fetching them is somebody else's job — this node's job is to
     /// refuse to boot anything it has not hashed itself.
-    async fn pull_image(&self, image: &str, digest: &str, source: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
         hostfs::fetch_image(&self.layout, image, digest, source).await
     }
 
@@ -526,7 +531,14 @@ impl Vmm for CloudHypervisorVmm {
         path.exists().then_some(path)
     }
 
+    async fn refuses_to_start(&self) -> Option<String> {
+        self.release.refusal().await
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()> {
+        if let Some(why) = self.release.refusal().await {
+            return Err(HostError::failed(why));
+        }
         // Cloud Hypervisor's `--disk` takes a path and nothing else: it has no
         // RBD client, so a guest whose root disk is a Ceph image cannot be
         // booted here. Said plainly, at the one moment somebody is waiting for
@@ -555,7 +567,7 @@ impl Vmm for CloudHypervisorVmm {
             &self.layout.slice,
             &dir,
             &self.layout.binary,
-            &vmm_args(&self.layout, request, &socket),
+            &vmm_args(&self.layout, request, &socket)?,
         )
         .await?;
         // Boot is asynchronous, and this method does not wait for it. Whether
@@ -637,20 +649,7 @@ impl Vmm for CloudHypervisorVmm {
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
         let _ = (instance, volume);
-        let mut disk = serde_json::json!({
-            "path": at,
-            "readonly": read_only,
-        });
-        // The ceiling, if there is one. Cloud Hypervisor takes it on the disk
-        // itself rather than as a later call, so it is set here and at no
-        // other moment — which is why a changed ceiling reaches a guest at its
-        // next attach and not before. The attachment's own doc says so.
-        if !limits.is_unlimited()
-            && let Some(rate) = rate_limiter(limits)
-        {
-            disk["rate_limiter_config"] = rate;
-        }
-        let body = disk.to_string();
+        let body = add_disk_body(at, read_only, limits)?.to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
             .await?;
@@ -697,6 +696,10 @@ impl Vmm for CloudHypervisorVmm {
                 "{} has no root disk on this node",
                 request.instance
             )));
+        }
+        // An arriving guest gets a new VMM here, which makes it a start.
+        if let Some(why) = self.release.refusal().await {
+            return Err(HostError::failed(why));
         }
 
         let url = match &self.layout.migration_address {
@@ -804,13 +807,60 @@ impl Vmm for CloudHypervisorVmm {
     }
 }
 
+/// What `vm.add-disk` is sent for a volume at `at`.
+///
+/// The format is always stated. Cloud Hypervisor refuses a disk without one
+/// since v54, and before that it read the disk to find out.
+fn add_disk_body(
+    at: &str,
+    read_only: bool,
+    limits: velstra_cloud_model::throttle::Limits,
+) -> Result<serde_json::Value> {
+    let mut disk = serde_json::json!({
+        "path": checked_path(Path::new(at))?,
+        "readonly": read_only,
+        // The API spells the same two formats with a capital, and answers 400
+        // to the command line's spelling.
+        "image_type": match disk_image::volume_format(at) {
+            ImageFormat::Raw => "Raw",
+            ImageFormat::Qcow2 => "Qcow2",
+        },
+    });
+    // The ceiling, if there is one. Cloud Hypervisor takes it on the disk
+    // itself rather than as a later call, so it is set here and at no other
+    // moment — which is why a changed ceiling reaches a guest at its next
+    // attach and not before. The attachment's own doc says so.
+    if !limits.is_unlimited()
+        && let Some(rate) = rate_limiter(limits)
+    {
+        disk["rate_limiter_config"] = rate;
+    }
+    Ok(disk)
+}
+
 /// The command line for a guest's VMM.
 ///
 /// Pure, so the argument list can be argued about without a hypervisor.
-fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> Vec<OsString> {
+fn vmm_args(
+    layout: &Layout,
+    request: &VmRequest,
+    socket: &std::path::Path,
+) -> Result<Vec<OsString>> {
+    // The disk this agent makes for a guest is raw. A volume is whatever its
+    // pool keeps.
+    let (root_disk, format) = match &request.boot_disk {
+        Some(place) => (PathBuf::from(place), disk_image::volume_format(place)),
+        None => (layout.disk(&request.instance), ImageFormat::Raw),
+    };
+    let mut disk = Options::cloud_hypervisor()
+        .path("path", &root_disk)
+        .set("image_type", disk_image::name(format));
+    if let Some(volume) = &request.boot_volume {
+        disk = disk.set("id", hostfs::slug(volume));
+    }
     let mut args: Vec<OsString> = vec![
         "--api-socket".into(),
-        socket.into(),
+        checked_path(socket)?.into(),
         "--cpus".into(),
         format!("boot={}", request.vcpus).into(),
         "--memory".into(),
@@ -821,23 +871,13 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // Hypervisor takes a path and nothing else here; an `rbd:` image is
         // turned away in `start`, with the reason, rather than handed over as
         // a filename that was never one.
-        format!(
-            "path={}{}",
-            request
-                .boot_disk
-                .clone()
-                .unwrap_or_else(|| layout.disk(&request.instance).display().to_string()),
-            request
-                .boot_volume
-                .as_deref()
-                .map(|v| format!(",id={}", hostfs::slug(v)))
-                .unwrap_or_default()
-        )
-        .into(),
+        disk.done()?,
         // To a file, always: a guest that will not boot is the one with the most
         // to say and the least chance of being heard.
         "--serial".into(),
-        format!("file={}", layout.console(&request.instance).display()).into(),
+        Options::cloud_hypervisor()
+            .path("file", &layout.console(&request.instance))
+            .done()?,
     ];
     match &layout.boot {
         // Cloud Hypervisor takes either a Linux kernel or a firmware blob here,
@@ -874,13 +914,13 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // The MAC is stated so that the guest's NIC is the one the platform
         // recorded: DHCP, the metadata service and the fabric all key off it,
         // and a VMM-invented address is an identity nothing else has heard of.
-        let mut net = format!("tap={}", nic.tap);
+        let mut net = Options::cloud_hypervisor().set("tap", &nic.tap);
         if let Some(mac) = &nic.mac {
-            net.push_str(&format!(",mac={mac}"));
+            net = net.set("mac", mac);
         }
-        args.push(net.into());
+        args.push(net.done()?);
     }
-    args
+    Ok(args)
 }
 
 /// `ch-remote … receive-migration receiver_url=<URL>[,tls_dir=<DIR>]`, as
@@ -891,18 +931,15 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
 /// fails — and accepts a guest from anybody who does not. Over a unix socket
 /// both ends refuse it, and there is no network between them.
 fn receive_args(layout: &Layout, socket: &std::path::Path, url: &str) -> Result<Vec<OsString>> {
-    let mut settings = format!("receiver_url={url}");
+    let mut settings = Options::cloud_hypervisor().transfer_url("receiver_url", url);
     if !url.starts_with("unix:") {
-        settings.push_str(&format!(
-            ",tls_dir={}",
-            hostfs::migration_tls_dir(layout)?.display()
-        ));
+        settings = settings.path("tls_dir", hostfs::migration_tls_dir(layout)?);
     }
     Ok(vec![
         "--api-socket".into(),
         socket.into(),
         "receive-migration".into(),
-        settings.into(),
+        settings.done()?,
     ])
 }
 
@@ -938,34 +975,30 @@ fn send_args(
     // after it with "unexpected argument", which is how the transfer failed
     // silently as far as the platform could see: the source reported its action
     // done, the destination sat listening, and the migration stayed at 0 MiB.
-    let mut settings = vec![
-        format!("destination_url={}", transfer.url),
-        format!("downtime_ms={}", transfer.downtime_ms),
-        format!("timeout_s={}", transfer.timeout_s),
+    let mut settings = Options::cloud_hypervisor()
+        .transfer_url("destination_url", &transfer.url)
+        .set("downtime_ms", transfer.downtime_ms)
+        .set("timeout_s", transfer.timeout_s)
         // Give the guest back rather than leaving it paused with half its
         // memory somewhere else. `ignore` is the setting that loses guests.
-        "timeout_strategy=cancel".to_string(),
-        format!("connections={}", transfer.connections),
-        format!("memory_mode={memory_mode}"),
-    ];
+        .set("timeout_strategy", "cancel")
+        .set("connections", transfer.connections)
+        .set("memory_mode", memory_mode);
     if local {
         // The flag the tool wants for a unix-socket transfer, and it has to be
         // said: without it the URL is taken as a network destination.
-        settings.push("local=on".to_string());
+        settings = settings.set("local", "on");
     }
     // TLS is only available over TCP, and over TCP it is not optional: what is
     // being sent is a guest's whole memory.
     if !local {
-        settings.push(format!(
-            "tls_dir={}",
-            hostfs::migration_tls_dir(layout)?.display()
-        ));
+        settings = settings.path("tls_dir", hostfs::migration_tls_dir(layout)?);
     }
     Ok(vec![
         "--api-socket".into(),
         socket.into(),
         "send-migration".into(),
-        settings.join(",").into(),
+        settings.done()?,
     ])
 }
 
@@ -1163,6 +1196,12 @@ fn open_volumes(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    fn from_url(url: &str) -> ImageSource<'_> {
+        ImageSource {
+            url,
+            local_roots: &[],
+        }
+    }
 
     /// A response is framed by its own length, not by the socket closing.
     ///
@@ -1279,6 +1318,52 @@ mod tests {
         }
     }
 
+    fn vmm_args(l: &Layout, r: &VmRequest, socket: &Path) -> Vec<OsString> {
+        super::vmm_args(l, r, socket).unwrap()
+    }
+
+    #[test]
+    fn no_value_of_a_guest_adds_an_option() {
+        let mut usual = request_booting(Some("/dev/vg/usual"));
+        usual.boot_volume = Some("projects/p1/volumes/usual".into());
+        usual.nics = vec![crate::host::Nic {
+            tap: "tap0".into(),
+            mac: Some("02:00:00:00:00:01".into()),
+        }];
+        usual.devices = vec![String::new()];
+        let names = |args: Vec<OsString>| -> Vec<Vec<String>> {
+            let name = |part: &str| part.split('=').next().unwrap().to_string();
+            words(&args)
+                .iter()
+                .map(|word| word.split(',').map(name).collect())
+                .collect()
+        };
+        let layout = Layout::default();
+        let socket = Path::new("/run/api.sock");
+        let expected = names(vmm_args(&layout, &usual, socket));
+        let mut said = 0;
+        for (what, request) in crate::options::unusual_requests(&usual) {
+            if let Ok(args) = super::vmm_args(&layout, &request, socket) {
+                assert_eq!(names(args), expected, "{what}");
+                said += 1;
+            }
+        }
+        assert!(said > 0, "nothing was let through, so nothing was compared");
+        for at in ["relative", "/a/../b", "/a\nb", "rbd:pool/image"] {
+            assert!(
+                add_disk_body(at, false, Default::default()).is_err(),
+                "{at:?}"
+            );
+        }
+        for url in ["tcp:h:1,tls_dir=/a", "exec:true", "unix:/a,b"] {
+            assert!(
+                send_args(&encrypted(), &transfer(url), socket).is_err(),
+                "{url}"
+            );
+            assert!(receive_args(&encrypted(), socket, url).is_err(), "{url}");
+        }
+    }
+
     fn words(args: &[OsString]) -> Vec<String> {
         args.iter()
             .map(|a| a.to_string_lossy().to_string())
@@ -1370,7 +1455,7 @@ mod tests {
         // The source names a file that does not exist: the copy already in
         // `incoming` must be what is verified and published, and if the fetch
         // were attempted anyway this would fail rather than pass quietly.
-        vmm.pull_image(image, &value, "file:///nonexistent")
+        vmm.pull_image(image, &value, from_url("file:///nonexistent"))
             .await
             .unwrap();
         assert!(vmm.observe().await.unwrap().images.contains(&stored));
@@ -1392,10 +1477,17 @@ mod tests {
         std::fs::write(&arrived, b"something else entirely").unwrap();
 
         let err = vmm
-            .pull_image(image, &value, "file:///nonexistent")
+            .pull_image(image, &value, from_url("file:///nonexistent"))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("hashed to"), "{err}");
+        let said = err.to_string();
+        assert!(said.contains("what arrived"), "{said}");
+        // The answer is about the record.
+        let wrong: String = sha2::Sha256::digest(b"something else entirely")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(!said.contains(&wrong), "{said}");
         assert!(
             vmm.observe().await.unwrap().images.is_empty(),
             "a node cached bytes it had not verified"
@@ -1447,7 +1539,11 @@ mod tests {
         std::fs::create_dir_all(arrived.with_extension("rejected")).unwrap();
 
         let err = vmm
-            .pull_image("projects/p1/images/x", &value, "file:///nonexistent")
+            .pull_image(
+                "projects/p1/images/x",
+                &value,
+                from_url("file:///nonexistent"),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1492,7 +1588,7 @@ mod tests {
                 // refusal is for — a node that downloads bytes it cannot check
                 // is a node whose tenant isolation rests on the network alone.
                 "",
-                "http://images.invalid/x",
+                from_url("http://images.invalid/x"),
             )
             .await
             .unwrap_err();
@@ -1532,6 +1628,31 @@ mod tests {
             migration_tls_dir: Some(PathBuf::from("/etc/velstra/migration")),
             ..Default::default()
         }
+    }
+
+    /// `echo` stands in for a binary that is no Cloud Hypervisor release.
+    #[tokio::test]
+    async fn an_unknown_hypervisor_starts_nothing_and_receives_nothing() {
+        let scratch = Scratch::new("refused");
+        let vmm = CloudHypervisorVmm::new(Layout {
+            binary: "echo".into(),
+            ..vmm(&scratch).layout().clone()
+        });
+        let request = request_booting(None);
+        let start = vmm.start(&request).await.unwrap_err();
+        assert!(start.to_string().contains("v54.2 or later"), "{start}");
+        assert!(
+            !vmm.dir(&request.instance).exists(),
+            "something was prepared for a guest that may not start"
+        );
+
+        std::fs::create_dir_all(vmm.dir(&request.instance)).unwrap();
+        std::fs::write(vmm.disk(&request.instance), b"").unwrap();
+        let receive = vmm
+            .prepare_receiver(&request, MigrationMode::Live)
+            .await
+            .unwrap_err();
+        assert!(receive.to_string().contains("v54.2 or later"), "{receive}");
     }
 
     #[test]
@@ -1724,6 +1845,53 @@ mod tests {
         assert_eq!(nets, vec!["tap=vt-a,mac=52:54:00:00:00:0a", "tap=vt-b"]);
         assert!(args.contains(&"boot=4".to_string()));
         assert!(args.contains(&"size=8192M".to_string()));
+    }
+
+    fn request_booting(boot_disk: Option<&str>) -> VmRequest {
+        VmRequest {
+            devices: Vec::new(),
+            instance: "projects/p1/instances/i1".into(),
+            vcpus: 1,
+            memory_mib: 512,
+            image: "projects/p1/images/sha256-abc".into(),
+            root_disk_gib: 1,
+            boot_disk: boot_disk.map(str::to_string),
+            boot_volume: boot_disk.map(|_| "projects/p1/volumes/root".to_string()),
+            nics: Vec::new(),
+            cpu_baseline: None,
+            cloud_init: None,
+        }
+    }
+
+    fn root_disk_argument(boot_disk: Option<&str>) -> String {
+        let args = words(&vmm_args(
+            &Layout::default(),
+            &request_booting(boot_disk),
+            std::path::Path::new("/s"),
+        ));
+        let at = args.iter().position(|a| a == "--disk").expect("a disk");
+        args[at + 1].clone()
+    }
+
+    #[test]
+    fn the_root_disk_always_says_what_format_it_is() {
+        let local = root_disk_argument(None);
+        assert!(local.contains(",image_type=raw"), "{local}");
+        let pool_file = root_disk_argument(Some("/srv/pool/root.qcow2"));
+        assert!(pool_file.contains(",image_type=qcow2"), "{pool_file}");
+        let device = root_disk_argument(Some("/dev/vg0/velstra-projects-p1-volumes-root"));
+        assert!(device.contains(",image_type=raw"), "{device}");
+    }
+
+    #[test]
+    fn a_plugged_disk_always_says_what_format_it_is() {
+        let limits = velstra_cloud_model::throttle::Limits::default();
+        let device = add_disk_body("/dev/vg0/velstra-data", false, limits).unwrap();
+        assert_eq!(device["image_type"], "Raw");
+        assert_eq!(device["readonly"], false);
+        let file = add_disk_body("/srv/pool/data.qcow2", true, limits).unwrap();
+        assert_eq!(file["image_type"], "Qcow2");
+        assert_eq!(file["path"], "/srv/pool/data.qcow2");
     }
 
     #[test]

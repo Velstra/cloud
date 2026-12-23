@@ -397,3 +397,83 @@ async fn publishing_carries_the_format_the_bytes_actually_are() {
     );
     assert_eq!(copy.spec.digest, format!("sha256:{}", "a".repeat(64)));
 }
+
+/// The condition is about the bytes the image named when they were read. From
+/// the write on that names others, nothing is made of it until they are read too.
+#[tokio::test]
+async fn an_image_is_not_ready_from_the_moment_its_bytes_are_others() {
+    let changes = [
+        json!({"source_url": "http://images.invalid/other.qcow2"}),
+        json!({"format": "Raw"}),
+        json!({"size_bytes": 4096}),
+    ];
+    for change in changes {
+        let api = cell().await;
+        let name = ResourceName::parse("images/old").unwrap();
+        make_guest(&api, "before", "images/old").await.unwrap();
+        let written = api
+            .patch(&name, &json!({ "spec": change }), None, &who())
+            .await
+            .unwrap()
+            .resource;
+        let ready = written["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "Unknown", "{change}");
+        let why = make_guest(&api, "after", "images/old").await.unwrap_err();
+        assert!(why.contains("still verifying"), "{change}: {why}");
+    }
+
+    // What it is called and whether it is current are not about its bytes.
+    let api = cell().await;
+    set_state(&api, "old", "Deprecated", "images/new").await;
+    make_guest(&api, "after", "images/old").await.unwrap();
+}
+
+/// A file on the platform's machines is for an operator to name, when an image is
+/// made and after it was verified.
+#[tokio::test]
+async fn only_an_operator_names_a_file_as_a_source() {
+    const TENANT: &str = "ada";
+    let api = cell().await;
+    let project = ResourceName::parse("projects/p1").unwrap();
+    let hers = json!({"spec": {"bindings": [{"role": "admin", "members": [TENANT]}]}});
+    api.patch(&project, &hers, None, &who()).await.unwrap();
+    let ada = Identity::new(TENANT);
+    let image = |id: &str, source: &str| {
+        json!({"id": id, "spec": {
+            "digest": format!("sha256:{}", "c".repeat(64)),
+            "format": "Raw",
+            "source_url": source,
+        }})
+    };
+    let local = "file:///srv/archive/sha256-c";
+    for source in [local, "FILE:///srv/archive/x", " file:/srv/archive/x"] {
+        let refused = api
+            .create("projects/p1", "images", &image("mine", source), &ada)
+            .await
+            .err()
+            .expect(source);
+        assert_eq!(refused.code, velstra_cloud_api::Code::PermissionDenied);
+    }
+    api.create("projects/p1", "images", &image("theirs", local), &who())
+        .await
+        .unwrap();
+
+    let http = "https://images.invalid/x";
+    api.create("projects/p1", "images", &image("mine", http), &ada)
+        .await
+        .unwrap();
+    let mine = ResourceName::parse("projects/p1/images/mine").unwrap();
+    let change = json!({"spec": {"source_url": local}});
+    let refused = api.patch(&mine, &change, None, &ada).await.err().unwrap();
+    assert_eq!(refused.code, velstra_cloud_api::Code::PermissionDenied);
+
+    // Sent back unchanged with the rest of the form, it is not named anew.
+    let theirs = ResourceName::parse("projects/p1/images/theirs").unwrap();
+    let form = json!({"spec": {"source_url": local, "version": "2"}});
+    api.patch(&theirs, &form, None, &ada).await.unwrap();
+}

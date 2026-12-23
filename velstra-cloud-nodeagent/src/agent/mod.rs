@@ -1863,11 +1863,7 @@ impl Agent {
                 // that forced every image to be called `sha256-<64 hex>` in
                 // every list an operator reads.
                 Ok(image) => match self.image_may_be_used(digest, image) {
-                    Ok(()) => self
-                        .vmm
-                        .pull_image(digest, &image.digest, &image.source_url)
-                        .await
-                        .map(|_| ()),
+                    Ok(()) => self.fetch(digest, &image.digest, &image.source_url).await,
                     Err(why) => Err(crate::host::HostError::failed(why)),
                 },
                 Err(why) => Err(crate::host::HostError::failed(why)),
@@ -3035,6 +3031,35 @@ fn is_release(action: &Action) -> bool {
 pub const RELEASE_FINALIZER: &str = NODE_RELEASE_FINALIZER;
 
 impl Agent {
+    /// Bring an image onto this machine, from where its record says it is.
+    async fn fetch(&self, image: &str, digest: &str, url: &str) -> crate::host::Result<()> {
+        // The record as it is now, because this pass may have read it a while ago.
+        let images = self.cell.images().await?;
+        let record = images.iter().find(|i| i.meta.name.to_string() == image);
+        if record.is_some_and(|i| i.status.is_outdated_for(&i.spec) || i.spec.source_url != url) {
+            return Err(crate::host::HostError::failed(format!(
+                "{image} was changed after it was verified, and is fetched once it is again"
+            )));
+        }
+        // Asked for only when it matters, so an image from the network does not
+        // wait for a list it has no use for.
+        let local_roots: Vec<std::path::PathBuf> = if url.starts_with("file://") {
+            self.cell
+                .backup_targets()
+                .await?
+                .into_iter()
+                .map(|target| target.spec.path.into())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let source = crate::hostfs::ImageSource {
+            url,
+            local_roots: &local_roots,
+        };
+        self.vmm.pull_image(image, digest, source).await
+    }
+
     /// Whether this node may **use** `image` at all: its signature, if it has
     /// one, verifies under this node's keys; and if the node was told to insist
     /// on signatures, it has one. The sentence names what stopped it, because

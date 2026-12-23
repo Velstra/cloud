@@ -2,14 +2,18 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use sha2::{Digest as _, Sha256, Sha512};
 use velstra_cloud_model::{
     ConditionStatus,
+    backup::{BackupTargetSpec, BackupTargetStatus},
+    capture::{self, CaptureSpec, CaptureStatus},
+    disk_image::{HEAD_BYTES, check_image},
     images::{Algorithm, Digest},
     meta::{Condition, set_condition},
-    resources::{ImageSpec, ImageStatus, Resource},
+    resources::{BackupTarget, Capture, Image, ImageFormat, ImageSpec, ImageStatus, Resource},
 };
+use velstra_cloud_store::TypedStore;
 
 use crate::{Result, runner::Reconciler, status::StatusWriter};
 
@@ -21,17 +25,46 @@ pub trait Verify: Send + Sync + 'static {
         url: &str,
         digest: &Digest,
         size_bytes: u64,
+        format: ImageFormat,
     ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send;
 }
 
 pub struct ImageController<V: Verify> {
     status: StatusWriter<ImageSpec, ImageStatus>,
     verifier: Arc<V>,
+    captures: Captures,
+    targets: Targets,
 }
 
 impl<V: Verify> ImageController<V> {
-    pub fn new(status: StatusWriter<ImageSpec, ImageStatus>, verifier: Arc<V>) -> Self {
-        Self { status, verifier }
+    pub fn new(
+        status: StatusWriter<ImageSpec, ImageStatus>,
+        verifier: Arc<V>,
+        captures: Captures,
+        targets: Targets,
+    ) -> Self {
+        Self {
+            status,
+            verifier,
+            captures,
+            targets,
+        }
+    }
+
+    /// Whether a `file://` image is what a capture wrote.
+    ///
+    /// Not read here: the file is on a target, which this process may not
+    /// reach. The node that wrote it hashed it, and every node that fetches it
+    /// does so again.
+    async fn captured(&self, image: &Image) -> Result<std::result::Result<u64, String>> {
+        let captures = self.captures.list().await?;
+        let targets = self.targets.list().await?;
+        Ok(captured_size(image, &captures, &targets).ok_or_else(|| {
+            "a file:// source is what a capture wrote, and there is no capture in this \
+                 image's project that wrote this one: capture the guest again, or give an \
+                 http(s) source"
+                .to_string()
+        }))
     }
 }
 
@@ -49,12 +82,10 @@ impl<V: Verify> Reconciler for ImageController<V> {
         object: Option<&Resource<ImageSpec, ImageStatus>>,
     ) -> Result<()> {
         let Some(image) = object else { return Ok(()) };
-        let already_verified = image.status.verified_digest == image.spec.digest
-            && image.status.verified_source_url == image.spec.source_url
-            && (image.spec.size_bytes == 0
-                || image.status.verified_size_bytes == image.spec.size_bytes);
+        let already_verified = image.status.covers(&image.spec);
         if image.status.observed_generation == image.meta.generation
             && already_verified
+            && image.status.verified_format.is_some()
             && image.status.conditions.iter().any(|c| c.kind == READY)
         {
             return Ok(());
@@ -63,6 +94,10 @@ impl<V: Verify> Reconciler for ImageController<V> {
         let mut next = image.clone();
         next.status.observed_generation = image.meta.generation;
         let (status, reason, message) = if already_verified {
+            // For one verified before the format was written down. Its bytes are
+            // not read again: the place they came from may be long gone, and a
+            // node holds its own copy against the format before it uses it.
+            next.status.verified_format = Some(image.spec.format);
             (
                 ConditionStatus::True,
                 "Verified",
@@ -75,6 +110,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
             next.status.verified_digest = image.spec.digest.clone();
             next.status.verified_source_url = image.spec.source_url.clone();
             next.status.verified_size_bytes = image.spec.size_bytes;
+            next.status.verified_format = Some(image.spec.format);
             (
                 ConditionStatus::True,
                 "Captured",
@@ -86,16 +122,37 @@ impl<V: Verify> Reconciler for ImageController<V> {
                 "NoSource",
                 "the image has no source URL whose bytes can be checked".to_string(),
             )
+        } else if image.spec.source_url.starts_with("file://") {
+            match self.captured(image).await? {
+                Ok(bytes) => {
+                    next.status.verified_digest = image.spec.digest.clone();
+                    next.status.verified_source_url = image.spec.source_url.clone();
+                    next.status.verified_size_bytes = bytes;
+                    next.status.verified_format = Some(image.spec.format);
+                    (
+                        ConditionStatus::True,
+                        "Captured",
+                        format!("{bytes} bytes that a capture wrote and hashed"),
+                    )
+                }
+                Err(why) => (ConditionStatus::False, "NotCaptured", why),
+            }
         } else if let Some(digest) = Digest::parse(&image.spec.digest) {
             match self
                 .verifier
-                .verify(&image.spec.source_url, &digest, image.spec.size_bytes)
+                .verify(
+                    &image.spec.source_url,
+                    &digest,
+                    image.spec.size_bytes,
+                    image.spec.format,
+                )
                 .await
             {
                 Ok(bytes) => {
                     next.status.verified_digest = image.spec.digest.clone();
                     next.status.verified_source_url = image.spec.source_url.clone();
                     next.status.verified_size_bytes = bytes;
+                    next.status.verified_format = Some(image.spec.format);
                     (
                         ConditionStatus::True,
                         "Verified",
@@ -119,6 +176,33 @@ impl<V: Verify> Reconciler for ImageController<V> {
     }
 }
 
+type Captures = TypedStore<CaptureSpec, CaptureStatus>;
+type Targets = TypedStore<BackupTargetSpec, BackupTargetStatus>;
+
+/// How many bytes the capture wrote that `image` was made of, if there is one.
+///
+/// Everything has to agree: the guest, the digest, where a capture puts such
+/// bytes, and the project. An image can say anything about itself.
+fn captured_size(image: &Image, captures: &[Capture], targets: &[BackupTarget]) -> Option<u64> {
+    let guest = image.spec.source_instance.as_deref()?;
+    let project = image.meta.name.parent();
+    let capture = captures.iter().find(|capture| {
+        capture.status.digest.as_deref() == Some(image.spec.digest.as_str())
+            && capture.spec.instance == guest
+            // An image of the cell itself was put there by its operator.
+            && (project.is_none() || capture.meta.name.parent() == project)
+            && targets.iter().any(|target| {
+                target.meta.name.to_string() == capture.spec.target
+                    && capture::image_url(&target.spec.path, &image.spec.digest)
+                        == image.spec.source_url
+            })
+    })?;
+    let bytes = capture.status.size_bytes;
+    let is_as_recorded = image.spec.format == ImageFormat::Raw
+        && (image.spec.size_bytes == 0 || image.spec.size_bytes == bytes);
+    is_as_recorded.then_some(bytes)
+}
+
 pub struct HttpVerifier;
 
 impl HttpVerifier {
@@ -140,6 +224,7 @@ impl Verify for HttpVerifier {
         url: &str,
         digest: &Digest,
         size_bytes: u64,
+        format: ImageFormat,
     ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send {
         let url = url.to_string();
         let expected = digest.clone();
@@ -199,38 +284,54 @@ impl Verify for HttpVerifier {
             if !response.status().is_success() {
                 return Err(format!("{current} answered {}", response.status()));
             }
-            let mut stream = response.bytes_stream();
-            let mut bytes = 0u64;
-            let mut sha256 = Sha256::new();
-            let mut sha512 = Sha512::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| format!("could not read {current}: {e}"))?;
-                bytes = bytes.saturating_add(chunk.len() as u64);
-                match expected.algorithm {
-                    Algorithm::Sha256 => sha256.update(&chunk),
-                    Algorithm::Sha512 => sha512.update(&chunk),
-                }
-            }
-            if size_bytes != 0 && bytes != size_bytes {
-                return Err(format!(
-                    "{url} contains {bytes} bytes, but the image declares {size_bytes}"
-                ));
-            }
-            let actual = match expected.algorithm {
-                Algorithm::Sha256 => lower_hex(&sha256.finalize()),
-                Algorithm::Sha512 => lower_hex(&sha512.finalize()),
-            };
-            if actual != expected.hex {
-                return Err(format!(
-                    "{url} does not match {}: computed {}:{}",
-                    expected.value(),
-                    expected.algorithm.as_str(),
-                    actual
-                ));
-            }
-            Ok(bytes)
+            judge(response.bytes_stream(), &url, &expected, size_bytes, format).await
         }
     }
+}
+
+/// Read an image once and hold it against everything its record says: its size,
+/// its digest, its format, and that it is self-contained.
+///
+/// `what` is what the image is called in the answer.
+async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
+    stream: impl Stream<Item = std::result::Result<B, E>>,
+    what: &str,
+    expected: &Digest,
+    size_bytes: u64,
+    format: ImageFormat,
+) -> std::result::Result<u64, String> {
+    let mut stream = std::pin::pin!(stream);
+    let mut bytes = 0u64;
+    let mut sha256 = Sha256::new();
+    let mut sha512 = Sha512::new();
+    let mut head = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("could not read {what}: {e}"))?;
+        let chunk = chunk.as_ref();
+        bytes = bytes.saturating_add(chunk.len() as u64);
+        let missing = HEAD_BYTES - head.len();
+        head.extend_from_slice(&chunk[..chunk.len().min(missing)]);
+        match expected.algorithm {
+            Algorithm::Sha256 => sha256.update(chunk),
+            Algorithm::Sha512 => sha512.update(chunk),
+        }
+    }
+    if size_bytes != 0 && bytes != size_bytes {
+        return Err(format!(
+            "{what} contains {bytes} bytes, but the image declares {size_bytes}"
+        ));
+    }
+    let actual = match expected.algorithm {
+        Algorithm::Sha256 => lower_hex(&sha256.finalize()),
+        Algorithm::Sha512 => lower_hex(&sha512.finalize()),
+    };
+    if actual != expected.hex {
+        // The answer is about the record, and names the digest that is in it.
+        return Err(format!("{what} does not match {}", expected.value()));
+    }
+    // After the digest, so this is about the image that was meant.
+    check_image(&head, bytes, format)?;
+    Ok(bytes)
 }
 
 /// A digest as lowercase hex, the form an image's declared checksum takes.
@@ -268,11 +369,77 @@ fn public(address: std::net::IpAddr) -> bool {
 mod tests {
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName},
-        resources::{ImageFormat, ImageState},
+        resources::ImageState,
     };
-    use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+    use velstra_cloud_store::{MemoryStore, Store};
 
     use super::*;
+
+    /// The smallest qcow2 that holds an empty disk of 1 MiB, and optionally
+    /// says that some of it is in another file.
+    fn qcow2(needs_another_file: bool) -> Vec<u8> {
+        let mut head = vec![0u8; 512];
+        head[..4].copy_from_slice(b"QFI\xfb");
+        head[4..8].copy_from_slice(&3u32.to_be_bytes());
+        if needs_another_file {
+            head[8..16].copy_from_slice(&256u64.to_be_bytes());
+            head[16..20].copy_from_slice(&4u32.to_be_bytes());
+            head[256..260].copy_from_slice(b"base");
+        }
+        head[20..24].copy_from_slice(&9u32.to_be_bytes());
+        head[24..32].copy_from_slice(&(1u64 << 20).to_be_bytes());
+        head[100..104].copy_from_slice(&104u32.to_be_bytes());
+        head
+    }
+
+    /// `bytes` in pieces, as they come off a network, under their own digest.
+    async fn judged(
+        bytes: &[u8],
+        size_bytes: u64,
+        format: ImageFormat,
+    ) -> std::result::Result<u64, String> {
+        let digest = Digest::parse(&format!("sha256:{}", lower_hex(&Sha256::digest(bytes))));
+        let pieces = bytes.chunks(7).map(Ok::<_, String>);
+        judge(
+            futures::stream::iter(pieces),
+            "the image",
+            &digest.unwrap(),
+            size_bytes,
+            format,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_bytes_are_held_against_the_whole_record() {
+        let image = qcow2(false);
+        assert_eq!(judged(&image, 0, ImageFormat::Qcow2).await, Ok(512));
+        assert_eq!(judged(&image, 512, ImageFormat::Qcow2).await, Ok(512));
+        assert_eq!(judged(b"a disk", 0, ImageFormat::Raw).await, Ok(6));
+
+        for (bytes, size, format, why) in [
+            (&image[..], 511, ImageFormat::Qcow2, "declares 511"),
+            (&image[..], 0, ImageFormat::Raw, "recorded as raw"),
+            (b"a disk", 0, ImageFormat::Qcow2, "recorded as qcow2"),
+            (&qcow2(true)[..], 0, ImageFormat::Qcow2, "self-contained"),
+        ] {
+            let said = judged(bytes, size, format).await.unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+
+        let other = Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+        let bytes = futures::stream::iter([Ok::<_, String>(image)]);
+        let said = judge(bytes, "the image", &other, 0, ImageFormat::Qcow2)
+            .await
+            .unwrap_err();
+        assert!(said.contains("does not match"), "{said}");
+
+        let broken = futures::stream::iter([Err::<Vec<u8>, _>("reset")]);
+        let said = judge(broken, "the image", &other, 0, ImageFormat::Qcow2)
+            .await
+            .unwrap_err();
+        assert!(said.contains("reset"), "{said}");
+    }
 
     struct Answer(std::result::Result<u64, String>);
 
@@ -282,15 +449,16 @@ mod tests {
             _url: &str,
             _digest: &Digest,
             _size_bytes: u64,
+            _format: ImageFormat,
         ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send {
             std::future::ready(self.0.clone())
         }
     }
 
-    async fn checked(answer: std::result::Result<u64, String>) -> Resource<ImageSpec, ImageStatus> {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let images = TypedStore::new(store.clone(), "cell-1", "images");
-        let image = Resource::new(
+    type Images = TypedStore<ImageSpec, ImageStatus>;
+
+    fn image() -> Resource<ImageSpec, ImageStatus> {
+        Resource::new(
             Meta::new(
                 ResourceName::parse(&format!("images/sha256-{}", "a".repeat(64))).unwrap(),
                 Placement::new("eu", "cell-1"),
@@ -305,28 +473,195 @@ mod tests {
                 ..ImageSpec::default()
             },
             ImageStatus::default(),
-        );
-        images
-            .create(&image, &velstra_cloud_model::Writer::controller("test"))
-            .await
-            .unwrap();
-        let image = images
-            .get(&image.meta.name.to_string())
-            .await
-            .unwrap()
-            .unwrap();
-        ImageController::new(
-            StatusWriter::new(store, "cell-1", "images", "image-verifier"),
-            Arc::new(Answer(answer)),
         )
-        .reconcile("image", Some(&image))
+    }
+
+    /// One pass over what is stored, by a verifier that answers `answer`.
+    async fn pass(
+        store: &Arc<dyn Store>,
+        answer: std::result::Result<u64, String>,
+    ) -> Resource<ImageSpec, ImageStatus> {
+        pass_with(store, Answer(answer)).await
+    }
+
+    async fn pass_with(
+        store: &Arc<dyn Store>,
+        verifier: impl Verify,
+    ) -> Resource<ImageSpec, ImageStatus> {
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let stored = images.list().await.unwrap().remove(0);
+        ImageController::new(
+            StatusWriter::new(store.clone(), "cell-1", "images", "image-verifier"),
+            Arc::new(verifier),
+            TypedStore::new(store.clone(), "cell-1", "captures"),
+            TypedStore::new(store.clone(), "cell-1", "backup-targets"),
+        )
+        .reconcile("image", Some(&stored))
         .await
         .unwrap();
-        images
-            .get(&image.meta.name.to_string())
+        images.list().await.unwrap().remove(0)
+    }
+
+    async fn stored(image: &Resource<ImageSpec, ImageStatus>) -> Arc<dyn Store> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        Images::new(store.clone(), "cell-1", "images")
+            .create(image, &velstra_cloud_model::Writer::controller("test"))
             .await
-            .unwrap()
-            .unwrap()
+            .unwrap();
+        store
+    }
+
+    async fn checked(answer: std::result::Result<u64, String>) -> Resource<ImageSpec, ImageStatus> {
+        pass(&stored(&image()).await, answer).await
+    }
+
+    fn is_ready(image: &Resource<ImageSpec, ImageStatus>) -> bool {
+        let mut conditions = image.status.conditions.iter();
+        conditions.any(|c| c.kind == READY && c.status == ConditionStatus::True)
+    }
+
+    /// The nodes hold their copy against the format too, so an image that is
+    /// ready under another one would fail on every one of them.
+    #[tokio::test]
+    async fn an_image_whose_format_is_corrected_is_verified_again() {
+        let store = stored(&image()).await;
+        assert!(is_ready(&pass(&store, Ok(12)).await));
+        // Nothing changed, so nothing is read again.
+        let image = pass(&store, Err("it was read again".into())).await;
+        assert!(is_ready(&image));
+
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let mut other = image.clone();
+        other.spec.format = ImageFormat::Raw;
+        other.meta.generation += 1;
+        images
+            .update(&other, &velstra_cloud_model::Writer::controller("test"))
+            .await
+            .unwrap();
+        let image = pass(&store, Err("it is a qcow2".into())).await;
+        assert!(!is_ready(&image), "{:?}", image.status);
+    }
+
+    /// Verified by a release that did not write the format down, and maybe from
+    /// a mirror that has moved on since.
+    #[tokio::test]
+    async fn an_image_verified_before_stays_ready_and_gets_its_format() {
+        let mut old = image();
+        old.status.verified_digest = old.spec.digest.clone();
+        old.status.verified_source_url = old.spec.source_url.clone();
+        old.status.verified_size_bytes = 12;
+        let image = pass(&stored(&old).await, Err("it was read again".into())).await;
+        assert!(is_ready(&image));
+        assert_eq!(image.status.verified_format, Some(ImageFormat::Qcow2));
+    }
+
+    /// A finished capture on a target, and the image the platform makes of it.
+    async fn a_captured_image() -> Arc<dyn Store> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let who = velstra_cloud_model::Writer::controller("test");
+        let named = |name: &str| {
+            Meta::new(
+                ResourceName::parse(name).unwrap(),
+                Placement::new("eu", "cell-1"),
+            )
+        };
+        let targets: Targets = TypedStore::new(store.clone(), "cell-1", "backup-targets");
+        let target = BackupTargetSpec {
+            kind: velstra_cloud_model::backup::TargetKind::Directory,
+            path: "/srv/images".into(),
+            accepting: true,
+            agent: String::new(),
+            verify_every_hours: 0,
+        };
+        let target = Resource::new(
+            named("backup-targets/shared"),
+            target,
+            BackupTargetStatus::default(),
+        );
+        targets.create(&target, &who).await.unwrap();
+
+        let capture = Resource::new(
+            named("projects/p1/captures/golden"),
+            CaptureSpec {
+                instance: "projects/p1/instances/golden".into(),
+                target: "backup-targets/shared".into(),
+                node: "node-a".into(),
+                label: "golden".into(),
+            },
+            CaptureStatus {
+                digest: Some(format!("sha256:{}", "c".repeat(64))),
+                size_bytes: 1 << 20,
+                ..CaptureStatus::default()
+            },
+        );
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        captures.create(&capture, &who).await.unwrap();
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        crate::capture::CaptureController::new(images, targets)
+            .reconcile("golden", Some(&capture))
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Its bytes are on a target, where this process may not be able to read,
+    /// and the node that wrote them has already said what they are.
+    #[tokio::test]
+    async fn an_image_made_by_a_capture_becomes_ready() {
+        let store = a_captured_image().await;
+        let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+        assert!(is_ready(&image), "{:?}", image.status);
+        assert_eq!(image.status.verified_digest, image.spec.digest);
+        assert_eq!(image.status.verified_source_url, image.spec.source_url);
+        assert_eq!(image.status.verified_size_bytes, 1 << 20);
+
+        // And stays so when the capture is tidied away.
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        let who = velstra_cloud_model::Writer::controller("test");
+        let golden = "projects/p1/captures/golden";
+        let revision = captures.get(golden).await.unwrap().unwrap().meta.revision;
+        captures.delete(golden, revision, &who).await.unwrap();
+        assert!(is_ready(
+            &pass_with(&store, HttpVerifier::new().unwrap()).await
+        ));
+    }
+
+    /// Only that image, though: a file is not vouched for by an image saying
+    /// it was captured.
+    #[tokio::test]
+    async fn a_file_that_no_capture_wrote_is_not_ready() {
+        type Change = fn(&mut Resource<ImageSpec, ImageStatus>);
+        let changes: [Change; 7] = [
+            |i| i.spec.digest = format!("sha256:{}", "d".repeat(64)),
+            |i| i.spec.source_url = "file:///srv/images/something-else".into(),
+            |i| i.spec.source_url = format!("file:///srv/other/sha256-{}", "c".repeat(64)),
+            |i| i.spec.source_instance = None,
+            |i| i.spec.source_instance = Some("projects/p1/instances/other".into()),
+            |i| i.spec.format = ImageFormat::Qcow2,
+            |i| i.spec.size_bytes = 5,
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let store = a_captured_image().await;
+            let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+            let mut image = images.list().await.unwrap().remove(0);
+            change(&mut image);
+            image.meta.generation += 1;
+            let who = velstra_cloud_model::Writer::controller("test");
+            images.update(&image, &who).await.unwrap();
+            let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+            assert!(!is_ready(&image), "change {n}: {:?}", image.spec);
+        }
+
+        // Another project's capture says nothing about an image of this one.
+        let store = a_captured_image().await;
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let mut image = images.list().await.unwrap().remove(0);
+        image.meta.name = ResourceName::parse("projects/p2/images/copy").unwrap();
+        let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
+        let targets: Targets = TypedStore::new(store.clone(), "cell-1", "backup-targets");
+        let captures = captures.list().await.unwrap();
+        let targets = targets.list().await.unwrap();
+        assert_eq!(captured_size(&image, &captures, &targets), None);
     }
 
     #[tokio::test]

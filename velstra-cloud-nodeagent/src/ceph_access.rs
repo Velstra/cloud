@@ -47,7 +47,10 @@
 
 use serde_json::{Value, json};
 
-use crate::host::{HostError, Result};
+use crate::{
+    host::{HostError, Result},
+    options::Options,
+};
 
 /// The prefix a pool puts on a place it keeps in Ceph.
 pub const PREFIX: &str = "rbd:";
@@ -111,19 +114,17 @@ impl CephAccess {
     /// Written as `file.driver=rbd,file.pool=…` rather than the legacy
     /// `file=rbd:…` string so that the four facts travel as the four fields
     /// QEMU's schema names — the same ones [`Self::blockdev`] sends.
-    pub fn drive_options(&self, rbd: &Rbd) -> String {
-        let mut out = format!(
-            "file.driver=rbd,file.pool={},file.image={}",
-            escape_comma(rbd.pool),
-            escape_comma(rbd.image)
-        );
+    pub fn drive_options(&self, rbd: &Rbd) -> Result<String> {
+        let mut out = Options::qemu("file.driver=rbd")
+            .set("file.pool", rbd.pool)
+            .set("file.image", rbd.image);
         if let Some(conf) = &self.conf {
-            out.push_str(&format!(",file.conf={}", escape_comma(conf)));
+            out = out.set("file.conf", conf);
         }
         if let Some(user) = &self.user {
-            out.push_str(&format!(",file.user={}", escape_comma(user)));
+            out = out.set("file.user", user);
         }
-        out
+        out.text()
     }
 
     /// The `file` member of a `blockdev-add`, for a disk being plugged in.
@@ -162,7 +163,7 @@ impl CephAccess {
             .arg("info")
             .arg("--image-opts")
             .arg("-U")
-            .arg(format!("driver=raw,{}", self.drive_options(rbd)));
+            .arg(format!("driver=raw,{}", self.drive_options(rbd)?));
         // A package upgrade can briefly leave the sibling qemu-img executable
         // open for writing. Retrying ETXTBSY is safe: exec did not start, so no
         // image access or side effect occurred.
@@ -241,16 +242,6 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
-/// A literal comma in a QEMU option string is written twice.
-///
-/// Pool and image names cannot contain one, but a configuration path set by an
-/// operator can, and the failure it would otherwise cause is the worst kind:
-/// QEMU reads the tail as a further option, rejects an argument nobody wrote,
-/// and names a key that appears nowhere in this cell's configuration.
-fn escape_comma(value: &str) -> String {
-    value.replace(',', ",,")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,7 +288,7 @@ mod tests {
         let rbd = split("rbd:velstra-volumes/root-1").expect("a place");
         let access = CephAccess::default();
         assert_eq!(
-            access.drive_options(&rbd),
+            access.drive_options(&rbd).unwrap(),
             "file.driver=rbd,file.pool=velstra-volumes,file.image=root-1"
         );
         assert_eq!(
@@ -316,7 +307,7 @@ mod tests {
             user: Some("velstra".into()),
         };
         assert_eq!(
-            access.drive_options(&rbd),
+            access.drive_options(&rbd).unwrap(),
             "file.driver=rbd,file.pool=velstra-volumes,file.image=root-1,\
              file.conf=/var/lib/velstra/ceph/ceph.conf,file.user=velstra"
         );
@@ -393,9 +384,10 @@ mod tests {
         assert!(
             access
                 .drive_options(&rbd)
+                .unwrap()
                 .ends_with("file.conf=/etc/ceph/odd,,name.conf"),
             "{}",
-            access.drive_options(&rbd)
+            access.drive_options(&rbd).unwrap()
         );
         // The JSON form needs no escaping at all, and must not acquire any.
         assert_eq!(

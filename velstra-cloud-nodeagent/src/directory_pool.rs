@@ -39,11 +39,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
+    disk_image::{Disk, convert, convert_image, stop_conversion_to},
+    file_calls::{ANSWERS_WITHIN, on_file},
     host::{HostError, Result},
     hostfs::{slug, unslug},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
@@ -62,6 +65,8 @@ pub struct DirectoryPool {
     /// Only ever `qemu-img`, except in the tests that ask what happens when it
     /// cannot be run.
     qemu_img: String,
+    /// For the calls that read or write a header. A copy has limits of its own.
+    patience: Duration,
 }
 
 impl DirectoryPool {
@@ -70,6 +75,7 @@ impl DirectoryPool {
             dir: dir.into(),
             images: images.into(),
             qemu_img: "qemu-img".to_string(),
+            patience: ANSWERS_WITHIN,
         }
     }
 
@@ -109,17 +115,7 @@ impl DirectoryPool {
         // is what a restore reads, months later, from a machine that has
         // forgotten everything about today. A half-written one that carried the
         // final name would be a backup somebody trusts and cannot use.
-        self.atomically(
-            to,
-            vec![
-                "convert".into(),
-                "-O".into(),
-                "qcow2".into(),
-                from.to_string_lossy().to_string(),
-                to.with_extension("partial").to_string_lossy().to_string(),
-            ],
-        )
-        .await?;
+        self.copy_as_qcow2(Disk::qcow2(from), to).await?;
         let written = std::fs::metadata(to).map(|m| m.len()).map_err(|e| {
             HostError::failed(format!(
                 "{} was written and cannot be read: {e}",
@@ -130,10 +126,19 @@ impl DirectoryPool {
     }
 
     async fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let output = tokio::process::Command::new(&self.qemu_img)
+        let running = tokio::process::Command::new(&self.qemu_img)
             .args(args)
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(self.patience, running)
             .await
+            .map_err(|_| {
+                HostError::failed(format!(
+                    "`qemu-img {}` did not finish within {} s; the storage may be hanging",
+                    args.join(" "),
+                    self.patience.as_secs()
+                ))
+            })?
             .map_err(|e| {
                 HostError::failed(format!("running `qemu-img {}`: {e}", args.join(" ")))
             })?;
@@ -174,20 +179,31 @@ impl DirectoryPool {
     ///
     /// Reading is all this does, so sharing is not a compromise — it is what the
     /// operation actually is.
-    async fn virtual_gib(&self, file: &Path) -> Result<u64> {
+    async fn virtual_bytes(&self, file: &Path) -> Result<u64> {
         let out = self
-            .run(&["info", "-U", "--output=json", &file.to_string_lossy()])
+            .run(&[
+                "info",
+                "-U",
+                "-f",
+                "qcow2",
+                "--output=json",
+                &file.to_string_lossy(),
+            ])
             .await?;
         let info: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
             HostError::failed(format!("{}: unreadable qemu-img info: {e}", file.display()))
         })?;
-        let bytes = info
-            .get("virtual-size")
+        info.get("virtual-size")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| {
                 HostError::failed(format!("{}: qemu-img info said no size", file.display()))
-            })?;
-        Ok(bytes.div_ceil(GIB))
+            })
+    }
+
+    /// The same as the pool reports it, rounded up: for what it takes, and never
+    /// for whether it is large enough.
+    async fn virtual_gib(&self, file: &Path) -> Result<u64> {
+        Ok(self.virtual_bytes(file).await?.div_ceil(GIB))
     }
 
     /// The qcow2 files in one directory, as resource name to path.
@@ -263,14 +279,17 @@ impl DirectoryPool {
     }
 
     /// Build a file under a `.partial` name and move it into place only once
-    /// `qemu-img` has finished with it. See the module doc.
-    async fn atomically(&self, final_path: &Path, args: Vec<String>) -> Result<()> {
+    /// `build` has finished with it. See the module doc.
+    async fn atomically<F>(&self, final_path: &Path, build: impl FnOnce(PathBuf) -> F) -> Result<()>
+    where
+        F: Future<Output = Result<()>>,
+    {
         let partial = final_path.with_extension("partial");
         // A partial from a previous life of this agent. Removing it is safe
         // precisely because it was never a complete anything.
+        stop_conversion_to(&partial).await?;
         let _ = std::fs::remove_file(&partial);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        if let Err(e) = self.run(&refs).await {
+        if let Err(e) = build(partial.clone()).await {
             let _ = std::fs::remove_file(&partial);
             return Err(e);
         }
@@ -284,6 +303,14 @@ impl DirectoryPool {
             ))
         })
     }
+
+    /// Copy a disk to `to`, as the qcow2 everything in this pool is.
+    async fn copy_as_qcow2(&self, from: Disk<'_>, to: &Path) -> Result<()> {
+        self.atomically(to, |partial| async move {
+            convert(&self.qemu_img, from, Disk::qcow2(&partial)).await
+        })
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -292,7 +319,7 @@ impl Storage for DirectoryPool {
         Some(std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone()))
     }
 
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(self.volume_path(volume).to_string_lossy().into_owned())
     }
 
@@ -352,6 +379,7 @@ impl Storage for DirectoryPool {
             capacity_gib: self.available_gib().await? + mine_gib,
             backend: "directory".to_string(),
             snapshots,
+            preparing: BTreeMap::new(),
         })
     }
 
@@ -370,15 +398,15 @@ impl Storage for DirectoryPool {
             )));
         }
         let path = self.volume_path(volume);
-        let partial = path.with_extension("partial").to_string_lossy().to_string();
-        let size = format!("{gib}G");
 
         match source {
             Origin::Blank => {
-                self.atomically(
-                    &path,
-                    vec!["create".into(), "-f".into(), "qcow2".into(), partial, size],
-                )
+                self.atomically(&path, |partial| async move {
+                    let (partial, size) = (partial.to_string_lossy(), format!("{gib}G"));
+                    self.run(&["create", "-f", "qcow2", &partial, &size])
+                        .await
+                        .map(|_| ())
+                })
                 .await
             }
             // Cloning **is** creating it, never a step afterwards: a volume that
@@ -391,6 +419,7 @@ impl Storage for DirectoryPool {
                 stored,
                 digest,
                 source,
+                format,
             } => {
                 // By what the node calls it on disk — its digest — and not by
                 // the resource name with its slashes flattened, which is what
@@ -399,16 +428,13 @@ impl Storage for DirectoryPool {
                 // path nothing would ever create.
                 let from =
                     crate::pool::image_on_disk(&self.images, name, stored, digest, source).await?;
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string_lossy().to_string(),
-                        partial,
-                    ],
-                )
+                let image = Disk {
+                    path: &from,
+                    format,
+                };
+                self.atomically(&path, |partial| async move {
+                    convert_image(&self.qemu_img, image, Disk::qcow2(&partial)).await
+                })
                 .await?;
                 self.grow(volume, gib).await
             }
@@ -424,17 +450,7 @@ impl Storage for DirectoryPool {
                 // snapshot it hangs off is deleted — which the platform allows,
                 // because a snapshot's own guard is about volumes it was taken
                 // *from*, not volumes made from it.
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string_lossy().to_string(),
-                        partial,
-                    ],
-                )
-                .await?;
+                self.copy_as_qcow2(Disk::qcow2(&from), &path).await?;
                 self.grow(volume, gib).await
             }
             // A restore. The same convert as a snapshot, from a file that is
@@ -442,23 +458,14 @@ impl Storage for DirectoryPool {
             // and the reason the path is resolved by the agent rather than
             // guessed here.
             Origin::File(from) => {
-                if !std::path::Path::new(from).exists() {
+                if !on_file(from.path, |path| Ok(path.exists())).await? {
                     return Err(HostError::failed(format!(
-                        "{from} is not on this machine, so nothing can be restored from it. Is \
-                         the target mounted here?"
+                        "{} is not on this machine, so nothing can be restored from it. Is \
+                         the target mounted here?",
+                        from.path.display()
                     )));
                 }
-                self.atomically(
-                    &path,
-                    vec![
-                        "convert".into(),
-                        "-O".into(),
-                        "qcow2".into(),
-                        from.to_string(),
-                        partial,
-                    ],
-                )
-                .await?;
+                self.copy_as_qcow2(from, &path).await?;
                 self.grow(volume, gib).await
             }
         }
@@ -470,13 +477,28 @@ impl Storage for DirectoryPool {
         // resize` will happily shrink a qcow2 with `--shrink`, and without it it
         // refuses — but a backend that relied on the caller for that would be
         // one `--shrink` away from destroying a filesystem.
-        let now = self.virtual_gib(&path).await?;
-        if to_gib <= now {
+        let now = self.virtual_bytes(&path).await?;
+        if to_gib.saturating_mul(GIB) <= now {
             return Ok(());
         }
-        self.run(&["resize", &path.to_string_lossy(), &format!("{to_gib}G")])
-            .await
-            .map(|_| ())
+        self.run(&[
+            "resize",
+            "-f",
+            "qcow2",
+            &path.to_string_lossy(),
+            &format!("{to_gib}G"),
+        ])
+        .await
+        .map(|_| ())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        let partial = self.volume_path(volume).with_extension("partial");
+        if partial.exists() {
+            stop_conversion_to(&partial).await?;
+            std::fs::remove_file(&partial)?;
+        }
+        Ok(())
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {
@@ -519,22 +541,11 @@ impl Storage for DirectoryPool {
             ))
         })?;
         let path = self.snapshot_path(snapshot);
-        let partial = path.with_extension("partial").to_string_lossy().to_string();
         // A full copy, and the rename is what makes it exist. Anything that
         // reported a half-written copy would be reporting it for ever: the model
         // never takes a snapshot a second time, because a copy made later is a
         // copy of a different moment under a name somebody trusts.
-        self.atomically(
-            &path,
-            vec![
-                "convert".into(),
-                "-O".into(),
-                "qcow2".into(),
-                from.to_string_lossy().to_string(),
-                partial,
-            ],
-        )
-        .await
+        self.copy_as_qcow2(Disk::qcow2(&from), &path).await
     }
 
     async fn destroy_snapshot(&self, snapshot: &str) -> Result<()> {
@@ -547,5 +558,37 @@ impl Storage for DirectoryPool {
                 path.display()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Storage that hangs costs a pass its patience, and not the pool.
+    #[tokio::test]
+    async fn a_call_that_does_not_come_back_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let hangs = dir.path().join("qemu-img");
+        // Written by a shell: a file this process has open for writing cannot be
+        // executed while another test forks.
+        let made = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\nexec sleep 60\\n' > \"$0\" && chmod 755 \"$0\"")
+            .arg(&hangs)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut pool = DirectoryPool::new(dir.path().join("pool"), dir.path());
+        std::fs::create_dir_all(dir.path().join("pool")).unwrap();
+        pool.qemu_img = hangs.display().to_string();
+        pool.patience = Duration::from_millis(200);
+        let why = pool
+            .provision("projects/p1/volumes/v1", 1, Origin::Blank, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("did not finish"), "{why}");
+        assert!(pool.observe().await.unwrap().volumes.is_empty());
     }
 }
