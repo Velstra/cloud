@@ -386,8 +386,9 @@ struct Args {
     /// Networks guests may be forwarded to although this machine is on them,
     /// separated by commas.
     ///
-    /// The closest description of a destination decides, and of two that are the
-    /// same the denied one.
+    /// What is named here and in the denied ones comes before what this machine finds
+    /// out by itself. Of the named ones the closest description of a destination
+    /// decides, and of two that are the same the denied one.
     #[arg(long, env = "VELSTRA_GUEST_ALLOW_NETWORKS", value_delimiter = ',')]
     guest_allow_network: Vec<String>,
 

@@ -225,9 +225,10 @@ impl HostGuard {
 
     /// Where guests may be forwarded and where not, in the order it is asked.
     ///
-    /// The machines of the cell first, then whatever names the destination most
-    /// closely, and of two that name it alike what somebody wrote before what this
-    /// node found out, and a no before a yes.
+    /// The machines of the cell first, then what somebody wrote, then what this node
+    /// found out. Among those written the closest description of a destination
+    /// decides, and a no before a yes; among those found the same, and the way out
+    /// before the rest.
     fn destinations(&self, around: &Around) -> Vec<(Cidr, bool)> {
         let cell = around
             .resolved
@@ -236,25 +237,27 @@ impl HostGuard {
             .map(SocketAddr::ip)
             .filter(|a| !a.is_loopback() && !a.is_unspecified())
             .map(|a| (Cidr::host(a), false));
-        let mut ranges: Vec<(Cidr, bool)> = Vec::new();
-        for (of, passes) in [
-            (&self.denied, false),
-            (&self.allowed, true),
-            (&around.way_out, true),
-            (&around.connected, false),
-        ] {
-            ranges.extend(of.iter().map(|c| (*c, passes)));
-        }
-        // Stable, so what stands first above stays first among equals.
-        ranges.sort_by_key(|(range, _)| std::cmp::Reverse(range.prefix_len));
+        let written = closest_first(&[(&self.denied, false), (&self.allowed, true)]);
+        let found = closest_first(&[(&around.way_out, true), (&around.connected, false)]);
         let mut out: Vec<(Cidr, bool)> = Vec::new();
-        for (range, passes) in cell.chain(ranges) {
+        for (range, passes) in cell.chain(written).chain(found) {
             if !out.iter().any(|(r, _)| r.range() == range.range()) {
                 out.push((range, passes));
             }
         }
         out
     }
+}
+
+/// These ranges with their verdicts, the longest prefix first. Of two that are the
+/// same, the one that stands first here.
+fn closest_first(of: &[(&Vec<Cidr>, bool)]) -> Vec<(Cidr, bool)> {
+    let mut ranges: Vec<(Cidr, bool)> = of
+        .iter()
+        .flat_map(|(ranges, passes)| ranges.iter().map(|c| (*c, *passes)))
+        .collect();
+    ranges.sort_by_key(|(range, _)| std::cmp::Reverse(range.prefix_len));
+    ranges
 }
 
 /// A network this machine is on.
@@ -465,7 +468,7 @@ mod tests {
             ]
         );
         let told = HostGuard {
-            denied: cidrs(&["10.9.0.0/16", "172.16.0.0/12"]),
+            denied: cidrs(&["10.0.0.0/8", "172.16.0.0/12"]),
             allowed: cidrs(&["192.168.1.0/24", "10.9.0.7/32", "172.16.5.0/24"]),
             ..guard()
         };
@@ -475,9 +478,10 @@ mod tests {
                 "-10.9.0.7/32",
                 "+192.168.1.0/24",
                 "+172.16.5.0/24",
+                "-172.16.0.0/12",
+                "-10.0.0.0/8",
                 "-10.9.4.0/24",
-                "-10.9.0.0/16",
-                "-172.16.0.0/12"
+                "+10.9.0.0/16"
             ]
         );
     }
