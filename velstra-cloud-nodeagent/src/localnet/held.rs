@@ -8,7 +8,10 @@
 //! What there is to go on with is read from the machine, so an agent that has just
 //! started knows it as well.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use velstra_cloud_model::network::Cidr;
 
@@ -22,6 +25,17 @@ pub(super) struct Wiring {
     pub closed: BTreeMap<String, String>,
     /// The segments that go on as they were, and why.
     pub held: BTreeMap<String, String>,
+    /// The gateways of those that are to have another one.
+    pub gateways: BTreeMap<String, IpAddr>,
+}
+
+/// What was in force when a pass began.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Before {
+    /// The taps whose ports had their rules.
+    pub open: BTreeSet<String>,
+    /// See [`Wiring::gateways`].
+    pub gateways: BTreeMap<String, IpAddr>,
 }
 
 impl Wiring {
@@ -193,6 +207,35 @@ mod tests {
         net
     }
 
+    /// An `nft` that lists one tap as open and one as closed, and notes what it loads.
+    fn firewall(net: &mut LocalNet, dir: &std::path::Path, open: &str, closed: &str) {
+        let rule = |tap: &str, verdict: &str| {
+            format!(
+                r#"{{"rule":{{"chain":"claims","expr":[{{"match":{{"right":"{tap}"}}}},{{"{verdict}":null}}]}}}}"#
+            )
+        };
+        let listing = [rule(open, "jump"), rule(closed, "drop")].join(",");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *list*antispoof*) echo '{{\"nftables\":[{listing}]}}';; \
+             '-f -') cat >> {};; esac\n",
+            dir.join("loaded").display()
+        );
+        let nft = dir.join("nft");
+        std::fs::write(&nft, script).unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&nft, executable).unwrap();
+        net.nft = nft.display().to_string();
+    }
+
+    fn guarded() -> Vec<Guarded> {
+        let port = |tap: &str| Guarded {
+            port: format!("projects/p/ports/{tap}"),
+            tap: tap.into(),
+            ..Default::default()
+        };
+        vec![port("vta"), port("vtb")]
+    }
+
     fn asked(dir: &std::path::Path) -> Vec<String> {
         let lines = std::fs::read_to_string(dir.join("asked")).unwrap();
         lines.lines().map(str::to_string).collect()
@@ -240,14 +283,28 @@ mod tests {
         assert!(there.unwrap() < asked.iter().position(gone).unwrap());
     }
 
-    /// Nobody is cut off because `ip` did not say who is there.
+    /// Nobody is cut off because `ip` did not say who is there, and nobody starts
+    /// whose tap could not be put on its bridge.
     #[tokio::test]
-    async fn nothing_is_decided_while_nobody_can_say_what_works() {
+    async fn while_nobody_can_say_what_works_what_had_its_rules_goes_on() {
         let dir = tempfile::tempdir().unwrap();
-        let net = machine(dir.path(), NEW, None);
-        assert!(advertised(&net).await.is_empty());
-        assert!(matches!(net.trouble(), Some(Trouble::NotInForce(_))));
-        assert_eq!(*net.wiring(), Wiring::default());
+        let mut net = machine(dir.path(), NEW, None);
+        firewall(&mut net, dir.path(), "vta", "vtc");
+        let both = Segment {
+            taps: vec!["vta".into(), "vtb".into()],
+            ..segment6()
+        };
+        let guarded = guarded();
+        for _ in 0..2 {
+            let _ = net
+                .apply(std::slice::from_ref(&both), &guarded, &Unsure::None)
+                .await;
+            assert!(matches!(net.trouble(), Some(Trouble::NotInForce(_))));
+            let closed: Vec<_> = net.wiring().closed.keys().cloned().collect();
+            assert_eq!(closed, ["vtb"]);
+            assert_eq!(net.enforces(&guarded[0]), Ok(()));
+            assert!(net.enforces(&guarded[1]).is_err());
+        }
         // With an address no machine can hold there is nothing to ask for.
         let odd = Segment {
             vips: vec!["ff05::9".parse().unwrap()],
@@ -255,5 +312,20 @@ mod tests {
         };
         let _ = net.apply(&[odd], &[], &Unsure::None).await;
         assert!(net.wiring().closed.contains_key("vta"));
+    }
+
+    /// An agent that starts finds a tap closed, and leaves it so until it is on its
+    /// bridge.
+    #[tokio::test]
+    async fn a_new_agent_opens_a_closed_tap_once_it_is_on_its_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut net = machine(dir.path(), "nothing", Some(OLD));
+        firewall(&mut net, dir.path(), "vtb", "vta");
+        net.apply(&[segment6()], &guarded(), &Unsure::None)
+            .await
+            .unwrap();
+        let loaded = std::fs::read_to_string(dir.path().join("loaded")).unwrap();
+        let first = |text: &str| loaded.find(text).unwrap();
+        assert!(first("iifname \"vta\" counter drop") < first("iifname \"vta\" jump"));
     }
 }

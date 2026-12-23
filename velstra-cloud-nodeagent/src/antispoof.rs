@@ -67,7 +67,7 @@
 
 mod carried;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use carried::carried_over;
 
@@ -347,6 +347,24 @@ fn chosen(tap: &str, when: &str, field: &str, range: &str) -> String {
         noted("update"),
         noted("add")
     )
+}
+
+/// The taps a listing of this table lets through, once they are who they say, and
+/// the ones it closes.
+pub fn taps_in(listing: &serde_json::Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let entries = listing["nftables"].as_array().into_iter().flatten();
+    let rules = entries.filter_map(|entry| entry.get("rule"));
+    let taps = rules
+        .filter(|rule| rule["chain"] == "claims")
+        .filter_map(|rule| {
+            let expressions = rule["expr"].as_array()?;
+            let tap = expressions.first()?["match"]["right"].as_str()?;
+            let closed = expressions.iter().any(|e| e.get("drop").is_some());
+            Some((tap.to_string(), closed))
+        });
+    let (closed, open): (Vec<_>, Vec<_>) = taps.partition(|(_, closed)| *closed);
+    let names = |taps: Vec<(String, bool)>| taps.into_iter().map(|(tap, _)| tap).collect();
+    (names(open), names(closed))
 }
 
 /// What each port was caught claiming, read from `nft -j list table`.

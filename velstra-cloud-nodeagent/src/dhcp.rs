@@ -788,6 +788,7 @@ mod tests {
                 mac: Some(mac),
                 cidr: Some(Cidr::parse(address).unwrap()),
                 gateway: Some("10.20.0.1".parse().unwrap()),
+                gateway_until_then: None,
                 dns: vec!["10.20.0.1".parse().unwrap(), "fd00::1".parse().unwrap()],
                 mtu: Some(1450),
                 tap: Some(tap.to_string()),
@@ -1142,6 +1143,20 @@ mod tests {
             ),
             Err(Ignored::NoAddress { .. })
         ));
+    }
+
+    /// The lease is renewed there, and the next one says where the gateway is then.
+    #[test]
+    fn a_gateway_that_waits_is_not_handed_out_yet() {
+        let guests = GuestRegistry::new();
+        let mut view = view("projects/p1/instances/i1", "10.20.0.10/24", TAP, MAC);
+        view.interfaces[0].gateway_until_then = Some("10.20.0.254".parse().unwrap());
+        guests.replace(vec![view]);
+        let discover = request(MessageType::Discover, MAC, &[]);
+        let offer = answer(TAP, &discover, &guests, &Server::default()).unwrap();
+        let (_, _, options) = parsed(&offer);
+        assert_eq!(options[&option::ROUTER], [10, 20, 0, 254]);
+        assert_eq!(options[&option::SERVER_ID], [10, 20, 0, 254]);
     }
 
     #[test]

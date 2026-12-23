@@ -56,7 +56,7 @@ use crate::{
 
 mod held;
 
-use held::{Wiring, as_it_works};
+use held::{Before, Wiring, as_it_works};
 
 /// The kernel's limit on an interface name, minus the terminator.
 const IFNAMSIZ: usize = 15;
@@ -328,6 +328,15 @@ impl Written {
             true => Ok(()),
             false => Err(HostError::failed(format!("shut: {}", ports.join("; ")))),
         }
+    }
+
+    /// The taps of the ports that got what was asked for.
+    fn open(&self) -> BTreeSet<String> {
+        let ports = self.guarded.iter();
+        ports
+            .filter(|g| !g.closed && self.shut(&g.port).is_none())
+            .map(|g| g.tap.clone())
+            .collect()
     }
 
     /// Why this port is shut, if it is.
@@ -636,12 +645,11 @@ impl LocalNet {
 
     /// Set up one segment. What comes back are the taps that `ip` did not put on it,
     /// or why there is no segment to put them on: a step it refuses ends it before
-    /// that. The outer error is that `ip` could not be asked, which no segment can
-    /// help.
+    /// that.
     async fn build(
         &self,
         segment: &Segment,
-    ) -> Result<std::result::Result<BTreeMap<String, String>, String>> {
+    ) -> std::result::Result<BTreeMap<String, String>, String> {
         let mut steps = self.plan(std::slice::from_ref(segment));
         // The last ones, one for each tap.
         let taps = steps.split_off(steps.len() - segment.taps.len());
@@ -650,39 +658,47 @@ impl LocalNet {
             // after the first, and it is the one failure that means the machine
             // is already how we want it.
             let may_exist = step.starts_with(&["link".into(), "add".into()]);
-            match self.asked(&step).await? {
-                Err(why) if !(may_exist && why.contains("exists")) => return Ok(Err(why)),
+            match self.asked(&step).await {
+                Err(why) if !(may_exist && why.contains("exists")) => return Err(why),
                 _ => {}
             }
         }
         let mut left = BTreeMap::new();
         for (tap, step) in segment.taps.iter().zip(taps) {
-            if let Err(why) = self.asked(&step).await? {
+            if let Err(why) = self.asked(&step).await {
                 left.insert(tap.clone(), why);
             }
         }
-        Ok(Ok(left))
+        Ok(left)
     }
 
     /// Set up one segment, or go on with it as it works. What comes back is the
     /// segment as it is in force, if it leads anywhere.
     ///
-    /// `works` is `None` when it does not, and an error when nobody could say: then
-    /// nothing is decided, because that would be to cut off guests on a guess.
+    /// `works` is `None` when it does not, and an error when nobody could say. Then a
+    /// port that had its rules `before` keeps them, because to close it would be to cut
+    /// off a guest on a guess, and one that had none is closed.
     async fn set_up(
         &self,
         segment: &Segment,
         works: Result<Option<&Segment>>,
+        before: &Before,
         wiring: &mut Wiring,
     ) -> Result<Option<Segment>> {
         let (built, works) = match no_hosts_addresses(segment) {
-            Some(why) => (Err(why), None),
-            None => match self.build(segment).await? {
-                Ok(left) if left.is_empty() => (Ok(left), works.unwrap_or_default()),
-                built => (built, works?),
-            },
+            Some(why) => (Err(why), Ok(None)),
+            None => (self.build(segment).await, works),
         };
-        let on_it = |tap: &String| works.is_some_and(|w| w.taps.contains(tap));
+        let complete = built.as_ref().is_ok_and(BTreeMap::is_empty);
+        let (works, unknown) = match works {
+            Ok(works) => (works, None),
+            Err(_) if complete => (None, None),
+            Err(why) => (None, Some(why)),
+        };
+        let on_it = |tap: &String| match unknown {
+            None => works.is_some_and(|w| w.taps.contains(tap)),
+            Some(_) => before.open.contains(tap),
+        };
         let (in_force, left) = match built {
             Ok(left) => {
                 if let Some(before) = works
@@ -699,12 +715,21 @@ impl LocalNet {
         };
         let subnet = &segment.subnet;
         for (tap, why) in left {
-            if on_it(&tap) {
-                wiring.held.insert(subnet.clone(), why);
-            } else {
+            if !on_it(&tap) {
                 let why = format!("{subnet} cannot be set up here: {why}");
                 wiring.closed.insert(tap, why);
+            } else if unknown.is_none() {
+                wiring.held.insert(subnet.clone(), why);
             }
+        }
+        if let Some(why) = unknown {
+            if let Some(gateway) = before.gateways.get(subnet) {
+                wiring.gateways.insert(subnet.clone(), *gateway);
+            }
+            return Err(why);
+        }
+        if let Some(held) = in_force.filter(|s| s.gateway != segment.gateway) {
+            wiring.gateways.insert(subnet.clone(), held.gateway);
         }
         let leads_somewhere = |s: &&Segment| {
             s.taps.is_empty() || s.taps.iter().any(|t| !wiring.closed.contains_key(t))
@@ -1041,10 +1066,11 @@ impl LocalNet {
         unsure: &Unsure,
     ) -> Result<()> {
         self.note(segments, guarded);
-        let before = self.wiring().closed.clone();
+        let before = self.before().await;
+        let closed = self.wiring().closed.clone();
         let mut filtered = self.filter(segments, guarded).await;
-        let wired = self.wire(segments, unsure).await;
-        if self.wiring().closed != before {
+        let wired = self.wire(segments, unsure, &before).await;
+        if self.wiring().closed != closed {
             filtered = self.filter(segments, guarded).await;
         }
         // Written all the same, so what is missing are only the ports it names.
@@ -1064,13 +1090,37 @@ impl LocalNet {
         }
     }
 
+    /// What is in force at the moment. When this agent did not write it, or cannot say
+    /// whether it did, the table is asked. A tap that is closed there stays closed
+    /// until its segment is set up.
+    async fn before(&self) -> Before {
+        let gateways = self.gateways_in_force();
+        let written = self.written().as_ref().map(Written::open);
+        if let Some(open) = written {
+            return Before { open, gateways };
+        }
+        let table = self.listed("bridge", crate::antispoof::TABLE).await;
+        let (open, closed) = crate::antispoof::taps_in(&table.unwrap_or_default());
+        let mut wiring = self.wiring();
+        for tap in closed {
+            let why = || "it is closed until its segment is set up".to_string();
+            wiring.closed.entry(tap).or_insert_with(why);
+        }
+        Before { open, gateways }
+    }
+
+    /// The gateways of the subnets that are to have another one and do not yet.
+    pub fn gateways_in_force(&self) -> BTreeMap<String, IpAddr> {
+        self.wiring().gateways.clone()
+    }
+
     /// Why the last [`LocalNet::apply`] did not work, if it did not.
     pub fn trouble(&self) -> Option<Trouble> {
         self.trouble.lock().expect("never poisoned").clone()
     }
 
     /// The bridges, the translation and the forwarding.
-    async fn wire(&self, segments: &[Segment], unsure: &Unsure) -> Result<()> {
+    async fn wire(&self, segments: &[Segment], unsure: &Unsure, before: &Before) -> Result<()> {
         // Advertisers before removals: a withdrawal has to go out on a device that
         // still exists.
         let bridges: BTreeSet<String> = segments
@@ -1110,15 +1160,15 @@ impl LocalNet {
                 Ok(_) => Ok(works.get(segment.subnet.as_str())),
                 Err(e) => Err(HostError::failed(e)),
             };
-            match self.set_up(segment, works, &mut wiring).await {
+            match self.set_up(segment, works, before, &mut wiring).await {
                 Ok(in_force) => set_up.extend(in_force),
                 Err(e) => undecided = Some(e),
             }
         }
+        *self.wiring() = wiring;
         if let Some(e) = undecided {
             return Err(e);
         }
-        *self.wiring() = wiring;
         // Nobody is on a segment that could not be set up: nothing is translated for
         // it, and nothing claims to be its router. The last guest leaving a node takes
         // its NAT rule along as well.
@@ -1256,22 +1306,21 @@ impl LocalNet {
 
     async fn ip(&self, args: &[&str]) -> Result<()> {
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        self.asked(&args).await?.map_err(HostError::failed)
+        self.asked(&args).await.map_err(HostError::failed)
     }
 
-    /// Have `ip` do one thing. The outer error is that it could not be asked at all,
-    /// the inner one that it said no.
-    async fn asked(&self, args: &[String]) -> Result<std::result::Result<(), String>> {
+    /// Have `ip` do one thing, or say why it did not.
+    async fn asked(&self, args: &[String]) -> std::result::Result<(), String> {
         let output = tokio::process::Command::new(&self.ip)
             .args(args)
             .output()
             .await
-            .map_err(|e| HostError::failed(format!("running `ip {}`: {e}", args.join(" "))))?;
+            .map_err(|e| format!("running `ip {}`: {e}", args.join(" ")))?;
         if output.status.success() {
-            return Ok(Ok(()));
+            return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Ok(Err(format!("`ip {}` failed: {stderr}", args.join(" "))))
+        Err(format!("`ip {}` failed: {stderr}", args.join(" ")))
     }
 
     /// Every table that judges a guest's frames, as it is to be: what a guest may

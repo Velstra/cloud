@@ -66,6 +66,9 @@ pub struct Interface {
     /// one of its own is trusted only when the subnet cannot be read.
     pub cidr: Option<Cidr>,
     pub gateway: Option<IpAddr>,
+    /// The gateway its segment has until it can have that one. What is told only once,
+    /// at the first boot, is the one that stays.
+    pub gateway_until_then: Option<IpAddr>,
     pub dns: Vec<IpAddr>,
     /// From the network, because an overlay's MTU is a property of the
     /// encapsulation and not of any one guest. A guest that does not learn it
@@ -105,7 +108,7 @@ impl Interface {
             return None;
         };
         let mask = cidr.netmask()?;
-        let gateway = match self.gateway {
+        let gateway = match self.gateway_until_then.or(self.gateway) {
             Some(IpAddr::V4(g)) => Some(g),
             _ => None,
         };
@@ -334,6 +337,7 @@ fn interface(
         mac: port.spec.mac.as_deref().and_then(parse_mac),
         cidr,
         gateway: subnet.and_then(|s| s.spec.gateway.parse().ok()),
+        gateway_until_then: None,
         dns: subnet
             .map(|s| s.spec.dns.iter().filter_map(|d| d.parse().ok()).collect())
             .unwrap_or_default(),

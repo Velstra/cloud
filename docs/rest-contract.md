@@ -211,7 +211,9 @@ rules of one port, that port is shut and every other port gets its own. If a seg
 cannot be set up on the node, its ports are shut and every other segment works. A
 segment that works already goes on as it is when it cannot be set up again: its guests
 keep their gateway and are judged by their current rules, and only what is new on it
-waits, such as another port or another gateway.
+waits, such as another port or another gateway. Until then DHCP hands out the gateway
+that is there. If the node cannot even see whether the segment works, the ports that
+had their rules go on as well, and the others are shut.
 
 Rules need `nft` and the kernel module `nf_conntrack_bridge`; without the module
 an answer from a neighbour cannot be told from a question. On a node that lacks

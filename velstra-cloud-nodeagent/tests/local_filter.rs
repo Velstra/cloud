@@ -318,6 +318,43 @@ async fn a_segment_that_worked_stays_open_while_ip_refuses_it() {
     assert!(site.vmm.is_running(new_guest));
 }
 
+/// When `ip` does not even say who is on the segment, those who had their rules go on,
+/// and nobody starts on a wire that leads nowhere.
+#[tokio::test]
+async fn a_newcomer_waits_while_nobody_can_say_who_is_on_the_segment() {
+    if !in_a_namespace("a_newcomer_waits_while_nobody_can_say_who_is_on_the_segment") {
+        return;
+    }
+    let site = Site::new().await;
+    let guest = site.guest_on(THEIRS4, T_GUEST, T, "10.1.0.5", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    let works = || site.lets_in(FRIEND, "10.1.0.5") && guest.reaches(FRIEND, 80);
+    assert!(works());
+    let (new_guest, new) = ("projects/p2/instances/new", "projects/p2/ports/new");
+    let newcomer = {
+        let both = "addr replace 10.1.0.1/24'*|*'addr show type bridge";
+        let _ip = Refusing::new("ip", both);
+        let newcomer = site
+            .guest_on(THEIRS4, new_guest, new, "10.1.0.6", &[])
+            .await;
+        for agent in [&agent, &first_hop(&site.store, &site.vmm)] {
+            for _ in 0..2 {
+                agent.resync().await;
+                assert!(works());
+                assert!(!site.vmm.is_running(new_guest));
+                let table = says("nft list table bridge velstra-antispoof");
+                let closed = format!("iifname \"{}\" counter", tap_of(new));
+                assert!(table.contains(&closed), "{table}");
+            }
+        }
+        newcomer
+    };
+    agent.resync().await;
+    assert!(works() && newcomer.reaches(FRIEND, 80));
+    assert!(site.vmm.is_running(new_guest));
+}
+
 /// It stays open only with its rules: what `nft` refuses is shut there as anywhere.
 #[tokio::test]
 async fn a_segment_that_goes_on_is_judged_by_the_rules_of_now() {
