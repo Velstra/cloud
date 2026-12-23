@@ -298,7 +298,10 @@ impl<F: Fetch> ImageSourceController<F> {
         if mine.len() <= keep {
             return Ok((Vec::new(), 0));
         }
-        mine.sort_by_key(|i| std::cmp::Reverse(i.meta.created_at.0));
+        // Of two made in one millisecond the newer is the one still in use: the
+        // other was deprecated when it came.
+        let current = |i: &Resource<ImageSpec, _>| i.spec.state == ImageState::Active;
+        mine.sort_by_key(|i| std::cmp::Reverse((i.meta.created_at.0, current(i))));
 
         let instances = self.instances.list_accounted().await?;
         let volumes = self.volumes.list_accounted().await?;
