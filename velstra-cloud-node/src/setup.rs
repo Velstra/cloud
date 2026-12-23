@@ -44,6 +44,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    carried::{Answers, LOCAL_STORE},
     roles::{Role, render_list},
     wizard::{
         ask_valid, ask_valid_or, ask_yes, prompt, prompt_secret, validate_interface, validate_ip,
@@ -103,6 +104,11 @@ pub struct Machine {
     /// as `VELSTRA_ADVERTISE`. Empty on a machine that is not a control
     /// plane, and on one nobody can reach.
     pub advertise: String,
+    /// The names and addresses `advertise` is made of, when an operator chose
+    /// them: `VELSTRA_ADVERTISE_ADDRESSES`. Theirs and never written here,
+    /// where `advertise` is worked out again whenever an address moves. See
+    /// [`crate::reach`].
+    pub advertise_addresses: Vec<String>,
     /// Disks the first machine hands to Ceph at first boot, as kernel names.
     /// `bootstrap-cell` resolves them to the stable paths the node agent
     /// reports and creates the cluster. Empty on every other machine.
@@ -214,6 +220,9 @@ pub struct Machine {
     /// That administrator's initial password. Never written into the seed: the
     /// seed is 0644 because nothing in it is secret, and this is.
     pub admin_password: String,
+    /// The seed's other keys, which belong to whoever wrote them and go back
+    /// into the file unread. See [`crate::carried`].
+    pub carried: Vec<(String, String)>,
 }
 
 /// Where the data plane is, from this machine's point of view.
@@ -317,6 +326,12 @@ pub fn render(m: &Machine) -> String {
         if !m.advertise.is_empty() {
             out.push_str(&format!("VELSTRA_ADVERTISE={}\n", m.advertise));
         }
+        if !m.advertise_addresses.is_empty() {
+            out.push_str(&format!(
+                "VELSTRA_ADVERTISE_ADDRESSES={}\n",
+                m.advertise_addresses.join(",")
+            ));
+        }
         if !m.bootstrap_ceph_osds.is_empty() {
             out.push_str(&format!(
                 "VELSTRA_BOOTSTRAP_CEPH_OSDS={}\n",
@@ -364,7 +379,8 @@ pub fn render(m: &Machine) -> String {
             }
         }
     }
-    out
+    let carried = crate::carried::lines(&out, &m.carried);
+    out + &carried
 }
 
 /// The answers from a join token, which is every one of them.
@@ -514,9 +530,11 @@ pub fn parse(text: &str) -> Result<Machine> {
         pool: String::new(),
         pool_token: or("VELSTRA_POOL_TOKEN", ""),
         pool_backend: or("VELSTRA_POOL_BACKEND", "directory"),
-        store: or("VELSTRA_STORE", "127.0.0.1:2379"),
+        store: or("VELSTRA_STORE", LOCAL_STORE),
         listen: or("VELSTRA_LISTEN", ""),
         advertise: or("VELSTRA_ADVERTISE", ""),
+        advertise_addresses: crate::reach::parse_advertised(&or("VELSTRA_ADVERTISE_ADDRESSES", ""))
+            .context("VELSTRA_ADVERTISE_ADDRESSES")?,
         ssh_key: or("VELSTRA_SSH_KEY", ""),
         passthrough: or("VELSTRA_PASSTHROUGH", ""),
         // Read back as a marker only: the password itself lives in its own
@@ -546,6 +564,7 @@ pub fn parse(text: &str) -> Result<Machine> {
         fabric: None,
         admin: or("VELSTRA_BOOTSTRAP_ADMIN", ""),
         admin_password: std::env::var("VELSTRA_BOOTSTRAP_PASSWORD").unwrap_or_default(),
+        carried: Vec::new(),
     };
     // Only what the named roles actually need. A file for a pool that had to
     // carry a node id would be a file with a value nobody reads, and the first
@@ -613,6 +632,8 @@ pub fn parse(text: &str) -> Result<Machine> {
             }
         }
     }
+    // Last, because it is whatever everything above did not take.
+    m.carried = crate::carried::unrendered(text, &m);
     Ok(m)
 }
 
@@ -663,6 +684,16 @@ pub fn run_with(
             // is a secret, and a file with a secret in it is a file somebody
             // copies. It may be there — automation that already holds one has
             // to put it somewhere — and it may also be handed separately.
+            let exposed = crate::carried::secrets(&text);
+            if !exposed.is_empty() {
+                bail!(
+                    "{} looks like a secret, and every account on the machine can read the \
+                     seed. Take it out of {}, and give it to the service that needs it in a \
+                     file of its own",
+                    exposed.join(", "),
+                    path.display()
+                );
+            }
             let mut m = parse(&text)?;
             if m.token.is_empty() {
                 if let Ok(token) = std::env::var("VELSTRA_TOKEN") {
@@ -671,13 +702,18 @@ pub fn run_with(
             }
             Some(m)
         }
-        (None, None) => collect()?,
+        (None, None) => collect(&dir)?,
     };
     let Some(machine) = machine else {
         println!("Nothing was written.");
         return Ok(());
     };
-    write_seed(&dir, &machine)?;
+    let from = if config.is_some() && join.is_none() {
+        Answers::File
+    } else {
+        Answers::Asked
+    };
+    write_answers(&dir, &machine, from)?;
 
     if nixos {
         println!("\nThis is NixOS, so nothing was enabled.");
@@ -783,7 +819,18 @@ pub fn nix_snippet(m: &Machine) -> String {
     out
 }
 
+/// The mode to write a seed with: readable by everybody, or whatever less the
+/// one in its place allows.
+pub(crate) fn seed_mode(seed: &Path) -> u32 {
+    fs::metadata(seed).map_or(0o644, |now| now.permissions().mode() & 0o644 | 0o600)
+}
+
+#[cfg(test)]
 pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
+    write_answers(dir, m, Answers::Asked)
+}
+
+pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // The certificate first, so the seed that names its path never exists
     // without it. World-readable: it is a certificate, not a secret, and the
@@ -791,7 +838,28 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
     if !m.api_ca_pem.trim().is_empty() {
         write_with_mode(&dir.join("api-ca.pem"), &m.api_ca_pem, 0o644)?;
     }
-    write_with_mode(&dir.join("node.env"), &render(m), 0o644)?;
+    // Over whatever is there: a second run answers its own questions again and
+    // has no opinion on the rest of the file.
+    let seed = dir.join("node.env");
+    let previous = match fs::read_to_string(&seed) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", seed.display())),
+    };
+    let new = previous
+        .is_empty()
+        .then(|| crate::carried::on_a_new_machine(m));
+    let m = new.as_ref().unwrap_or(m);
+    let kept = crate::carried::unanswered(&previous, m, from);
+    let store = crate::carried::kept_store(&previous, m);
+    let merged = Machine {
+        store: store.clone().unwrap_or_else(|| m.store.clone()),
+        carried: m.carried.iter().chain(&kept).cloned().collect(),
+        ..m.clone()
+    };
+    let text = render(&merged);
+    let mode = seed_mode(&seed);
+    write_with_mode(&seed, &text, mode)?;
     if m.roles.contains(&Role::Hypervisor) && !m.token.is_empty() {
         // The one secret here, and it gets its own file with its own mode. The
         // seed is world-readable because nothing in it is secret and the units
@@ -833,7 +901,43 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
             0o600,
         )?;
     }
+    let password = dir.join("root-password");
+    if from == Answers::File && m.root_password.is_empty() && password.exists() {
+        fs::remove_file(&password).with_context(|| format!("removing {}", password.display()))?;
+        println!(
+            "Removed {}: these answers open no console login",
+            password.display()
+        );
+    }
     println!("\nWrote {}/node.env", dir.display());
+    if new.is_some()
+        && m.roles.contains(&Role::Hypervisor)
+        && !m.roles.contains(&Role::ControlPlane)
+    {
+        println!(
+            "Guest consoles can be opened from other machines once VELSTRA_CONSOLE_LISTEN names \
+             an address of this one and VELSTRA_CONSOLE_TLS_CERT and _KEY its certificate."
+        );
+    }
+    if let Some(store) = store {
+        println!("Kept the store it had: {store}");
+        println!("To use the one on this machine again, change VELSTRA_STORE there by hand.");
+    }
+    if !kept.is_empty() {
+        let names: Vec<&str> = kept.iter().map(|(key, _)| key.as_str()).collect();
+        println!("Kept from before: {}", names.join(", "));
+    }
+    let exposed = crate::carried::secrets(&text);
+    if !exposed.is_empty() && mode & 0o004 != 0 {
+        println!(
+            "Every account on this machine can read it, and these look like secrets: {}",
+            exposed.join(", ")
+        );
+    }
+    let gone = crate::carried::gone(&previous, &text);
+    if !gone.is_empty() {
+        println!("No longer in it, by these answers: {}", gone.join(", "));
+    }
     Ok(())
 }
 
@@ -1020,7 +1124,7 @@ fn tidy_token(raw: &str) -> String {
 
 /// Ask everything. `None` when the operator declines the final confirmation —
 /// nothing has been written at that point.
-fn collect() -> Result<Option<Machine>> {
+fn collect(dir: &Path) -> Result<Option<Machine>> {
     println!("Velstra Cloud — set up this machine\n");
     println!("This writes {IDENTITY_DIR}/node.env and nothing else: no disks, no bootloader,");
     println!("no packages. The machine is already installed; what is missing is the answer");
@@ -1163,6 +1267,7 @@ fn collect() -> Result<Option<Machine>> {
         hostname: String::new(),
         api_ca_pem: String::new(),
         advertise: String::new(),
+        advertise_addresses: Vec::new(),
         bootstrap_ceph_osds: Vec::new(),
         ssh_key: String::new(),
         root_password: String::new(),
@@ -1188,12 +1293,13 @@ fn collect() -> Result<Option<Machine>> {
         vmm: "qemu".into(),
         pool: String::new(),
         pool_backend: "directory".into(),
-        store: "127.0.0.1:2379".into(),
+        store: LOCAL_STORE.into(),
         listen: String::new(),
         cells: Vec::new(),
         fabric: None,
         admin: String::new(),
         admin_password: String::new(),
+        carried: Vec::new(),
     };
 
     // Asked above, before anything the cell could settle.
@@ -1316,13 +1422,14 @@ fn collect() -> Result<Option<Machine>> {
     }
 
     if roles.contains(&Role::ControlPlane) {
-        m.store = prompt("\nStore endpoints [127.0.0.1:2379]: ").map(|s| {
-            if s.trim().is_empty() {
-                "127.0.0.1:2379".into()
-            } else {
-                s.trim().to_string()
-            }
-        })?;
+        // What it has now, on a machine that is one already.
+        let now = fs::read_to_string(dir.join("node.env")).unwrap_or_default();
+        let store = crate::carried::kept_store(&now, &m).unwrap_or(m.store);
+        let answer = prompt(&format!("\nStore endpoints [{store}]: "))?;
+        m.store = match answer.trim() {
+            "" => store,
+            named => named.to_string(),
+        };
         println!("\nOther cells this address should answer for, as `cell=url` pairs,");
         println!("space-separated. Leave empty for a single-cell installation.");
         let raw = prompt("Other cells: ")?;
@@ -1347,13 +1454,15 @@ fn collect() -> Result<Option<Machine>> {
         println!("\nWho should be able to reach the console and the API?");
         println!("  [1] only this machine (127.0.0.1) — right for a laptop, and the default");
         println!("  [2] anything that can reach this machine (0.0.0.0)");
+        println!("  [3] only on the addresses I name, and this machine");
         println!("\nThere is no TLS here: put a reverse proxy in front before this leaves");
         println!("a network you trust.");
         m.listen = loop {
             match prompt("Reachable from [1]: ")?.trim() {
                 "" | "1" => break "127.0.0.1:8443".to_string(),
                 "2" => break "0.0.0.0:8443".to_string(),
-                other => println!("  {other:?} is not a choice — 1 or 2."),
+                "3" => break ask_listen()?,
+                other => println!("  {other:?} is not a choice — 1, 2 or 3."),
             }
         };
 
@@ -1463,6 +1572,19 @@ fn collect() -> Result<Option<Machine>> {
     Ok(Some(m))
 }
 
+/// The addresses of a machine that is on more networks than should reach it.
+pub(crate) fn ask_listen() -> Result<String> {
+    println!("\nEach address with its port, separated by commas. A cell with a network for");
+    println!("its operators and one for its own machines names this machine's address on");
+    println!("both. Loopback is always added.");
+    ask_valid(
+        "Listen on: ",
+        crate::reach::validate_listen,
+        "addresses like 203.0.113.11:443,10.0.10.11:8443",
+    )
+    .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>().join(","))
+}
+
 fn resolve_roles(raw: &str) -> Result<Vec<Role>, String> {
     let mut out = Vec::new();
     for token in raw.split_whitespace() {
@@ -1526,6 +1648,7 @@ mod round_trip {
             roles: vec![Role::ControlPlane, Role::Hypervisor, Role::Pool],
             hostname: "horst".into(),
             advertise: "https://horst:8443,https://10.0.0.8:8443".into(),
+            advertise_addresses: vec!["horst".into(), "10.0.0.8:443".into()],
             bootstrap_ceph_osds: vec!["/dev/disk/by-id/a".into(), "/dev/disk/by-id/b".into()],
             ssh_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA nobody@example".into(),
             passthrough: "10de:2204,10de:1aef".into(),
@@ -1564,6 +1687,7 @@ mod round_trip {
             admin_password: "correcthorsebattery".into(),
             root_password: "hunter2hunter2".into(),
             api_ca_pem: "-----BEGIN CERTIFICATE-----\n".into(),
+            carried: vec![("VELSTRA_STORE_CA".into(), "/etc/velstra/etcd/ca.pem".into())],
         };
 
         let rendered = render(&m);
@@ -1575,6 +1699,10 @@ mod round_trip {
         assert_eq!(back.roles, m.roles, "{rendered}");
         assert_eq!(back.hostname, m.hostname, "{rendered}");
         assert_eq!(back.advertise, m.advertise, "{rendered}");
+        assert_eq!(
+            back.advertise_addresses, m.advertise_addresses,
+            "{rendered}"
+        );
         assert_eq!(
             back.bootstrap_ceph_osds, m.bootstrap_ceph_osds,
             "{rendered}"
@@ -1597,6 +1725,7 @@ mod round_trip {
         assert_eq!(back.ceph_image_pool, m.ceph_image_pool, "{rendered}");
         assert_eq!(back.ceph_pool_id, m.ceph_pool_id, "{rendered}");
         assert_eq!(back.store, m.store, "{rendered}");
+        assert_eq!(back.carried, m.carried, "{rendered}");
         assert_eq!(back.cells, m.cells, "{rendered}");
         assert_eq!(back.local_network, m.local_network, "{rendered}");
         assert_eq!(back.listen, m.listen, "{rendered}");
@@ -1693,6 +1822,7 @@ mod tests {
             hostname: String::new(),
             api_ca_pem: String::new(),
             advertise: String::new(),
+            advertise_addresses: Vec::new(),
             bootstrap_ceph_osds: Vec::new(),
             ssh_key: String::new(),
             root_password: String::new(),
@@ -1724,6 +1854,7 @@ mod tests {
             fabric: None,
             admin: String::new(),
             admin_password: String::new(),
+            carried: Vec::new(),
         }
     }
 
@@ -2144,7 +2275,7 @@ fn settle_identity(state: &std::path::Path, identity: &std::path::Path) -> Resul
         std::fs::read_to_string(&from).with_context(|| format!("reading {}", from.display()))?;
     std::fs::create_dir_all(identity)
         .with_context(|| format!("creating {}", identity.display()))?;
-    std::fs::write(&to, &text).with_context(|| format!("writing {}", to.display()))?;
+    write_with_mode(&to, &text, seed_mode(&from))?;
     // Only after the new one is on disk. A rename that failed halfway would be
     // a machine with no seed at all, which is a machine that stops.
     std::fs::remove_file(&from).with_context(|| format!("removing {}", from.display()))?;

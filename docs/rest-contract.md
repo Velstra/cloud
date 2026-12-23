@@ -599,9 +599,12 @@ POST /api/v1/projects/p1/instances/i1:console
 Then open a websocket to the API, which relays to the node holding the guest:
 
 ```
-GET /api/v1/projects/p1/instances/i1:consoleStream?ticket=…
+GET /api/v1/projects/p1/instances/i1:consoleStream?session=projects/p1/console-sessions/console-3f9a2c81&ticket=…
 Upgrade: websocket
 ```
+
+Both parameters are required, as `:console` answered them; without either the
+answer is `INVALID_ARGUMENT`.
 
 Binary frames are the guest's bytes in both directions. A caller with `Read`
 but not `Write` on the project is given `readOnly`, and what it types is
@@ -1848,6 +1851,11 @@ works. Nothing on a machine can tell a local filesystem from one mount of a
 shared one, so the agent is **told**, with `--shared-state`, and reports it as
 `node.status.sharedState`.
 
+What is shared is the disks, never the sockets. A guest's monitor, its console
+lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which
+is each machine's own and readable by root alone. `--sockets-dir` names another
+place; it must not be on shared storage.
+
 Both ends have to say it. A migration between machines that do not is refused
 before anything is started:
 
@@ -1988,6 +1996,22 @@ cell that has moved on; so does a filtered watch started then.
 (quota), `PERMISSION_DENIED`, `UNAUTHENTICATED`, `INTERNAL`, `UNAVAILABLE`
 (try again shortly). `message` is a sentence for a person; `field` points at the
 offending path when there is one.
+
+`ABORTED` with a `revision` means that the object itself has changed: read it
+again before you decide. Without one, and with a `Retry-After`, it means that so
+many other changes to the cell were made at the same moment that this one could
+not be checked in time. Nothing was changed; send it again. The API repeats the
+check itself for about 15 seconds first, so creating many objects in parallel
+needs no retry of its own in the ordinary case.
+
+`UNAVAILABLE` is also what a request gets when the state store cannot be reached
+or stops answering. The API tries the other members of the store itself, and
+repeats a write only when it is certain that nobody received it. The message
+says which of two cases is left: nothing was changed, and the request can be sent
+again; or the answer was lost and the change may have been made, so read the
+object first. Sending the same change again with the revision you had
+(`If-Match`), or the same create with its `id`, is safe in both: if the first one
+was made, the second is refused.
 
 ## Explain
 

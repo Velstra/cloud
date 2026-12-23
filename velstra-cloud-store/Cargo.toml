@@ -11,6 +11,11 @@ repository.workspace = true
 velstra-cloud-model = { workspace = true }
 async-trait = { workspace = true }
 etcd-client = { workspace = true }
+# The two below are etcd-client's own transport, at its versions and not the
+# workspace's: its errors carry theirs as the cause, and whether a write may be
+# repeated is read from there. A tonic that does not match does not compile.
+hyper = { workspace = true }
+tonic = { version = "0.14", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -18,4 +23,4 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

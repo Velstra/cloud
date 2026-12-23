@@ -501,6 +501,15 @@ struct JoinFacts {
     cert_pem: String,
 }
 
+/// What an attempt at a create has made before it is known whether the object is
+/// admitted. The next attempt goes on with it: a guest made at the second try
+/// has the name and the ports of the first, and no second set of either.
+#[derive(Clone, Default)]
+struct Begun {
+    name: Option<ResourceName>,
+    ports: Option<Value>,
+}
+
 struct Inner {
     /// Where the release controller keeps what it fetched, and where the
     /// files a node or an install medium is served from come from.
@@ -574,6 +583,8 @@ struct Inner {
     /// every test wants: a limiter is about one tenant taking the write path
     /// from another, and a cell with one tenant has no such problem.
     write_rate: Option<velstra_cloud_model::limit::Rate>,
+    /// Whose turn it is to have a change judged. See [`crate::turns`].
+    turns: crate::turns::Turns,
 }
 
 #[derive(Clone)]
@@ -943,6 +954,7 @@ impl Api {
                 // tenant taking the write path from another, and a cell with
                 // one tenant has no such problem.
                 write_rate: None,
+                turns: Default::default(),
             }),
         }
     }
@@ -999,16 +1011,16 @@ impl Api {
     /// healthy": readiness is about this instance's ability to answer, and an
     /// API that reported the cell's health would take every replica out of
     /// rotation for one bad node.
+    ///
+    /// Within a second and a half. A read goes on looking for a member that
+    /// answers for longer than a probe waits, and a probe that gave up reports
+    /// a timeout where it should have reported a "no".
     pub async fn store_answers(&self) -> bool {
-        self.inner
-            .store
-            .get(&velstra_cloud_store::key_for(
-                &self.inner.placement.cell,
-                "readiness",
-                "probe",
-            ))
+        const PROBE_ANSWER: std::time::Duration = std::time::Duration::from_millis(1500);
+        let key = velstra_cloud_store::key_for(&self.inner.placement.cell, "readiness", "probe");
+        tokio::time::timeout(PROBE_ANSWER, self.inner.store.get(&key))
             .await
-            .is_ok()
+            .is_ok_and(|answer| answer.is_ok())
     }
 
     /// Whether `who` may administer the cell — either from the started-with
@@ -3216,6 +3228,22 @@ impl Api {
         // going too fast first — which is true, and which they discover the
         // moment they slow down.
         self.may_write_now(who)?;
+        let begun = std::sync::Mutex::new(Begun::default());
+        self.inner
+            .turns
+            .judged(|| self.create_once(parent, kind, body, who, &begun))
+            .await
+    }
+
+    /// One attempt at a create, judged against the cell as it is now.
+    async fn create_once(
+        &self,
+        parent: &str,
+        kind: &str,
+        body: &Value,
+        who: &Identity,
+        begun: &std::sync::Mutex<Begun>,
+    ) -> ApiResult<Created> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,
@@ -3248,7 +3276,12 @@ impl Api {
         let collection = self.collection(kind)?;
         refuse_unwritable(body)?;
 
-        let name = self.name_for(parent, kind, body)?;
+        let earlier = begun.lock().expect("never poisoned").clone();
+        let name = match earlier.name {
+            Some(name) => name,
+            None => self.name_for(parent, kind, body)?,
+        };
+        begun.lock().expect("never poisoned").name = Some(name.clone());
         let mut spec = collection.empty_spec();
         if let Some(patch) = body.get("spec") {
             merge(&mut spec, patch);
@@ -3437,8 +3470,14 @@ impl Api {
         self.refuse_a_role_nobody_defined(&spec).await?;
         self.refuse_a_member_nobody_knows(None, &spec).await?;
         if kind == "instances" {
-            self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
-                .await?;
+            if let Some(ports) = earlier.ports {
+                spec["ports"] = ports;
+                spec["networks"] = json!([]);
+            } else {
+                self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
+                    .await?;
+                begun.lock().expect("never poisoned").ports = spec.get("ports").cloned();
+            }
         }
         if kind == "volumes" {
             self.settle_volume_source(&name, &mut spec).await?;
@@ -4817,6 +4856,20 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Changed> {
         self.may_write_now(who)?;
+        self.inner
+            .turns
+            .judged(|| self.patch_once(name, body, expect, who))
+            .await
+    }
+
+    /// One attempt at a change, judged against the cell as it is now.
+    async fn patch_once(
+        &self,
+        name: &ResourceName,
+        body: &Value,
+        expect: Option<Revision>,
+        who: &Identity,
+    ) -> ApiResult<Changed> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
             &self.inner.placement.cell,
@@ -7397,7 +7450,9 @@ impl Api {
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
-                    "{} runs this guest and serves no console. A node serves one when its agent                      could bind the console port; check the agent's journal on that machine.",
+                    "{} runs this guest and serves no console to other machines. It does once \
+                     VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and VELSTRA_CONSOLE_TLS_KEY \
+                     are set there; if they are, its agent's journal says why it could not.",
                     session.spec.node
                 ),
             )

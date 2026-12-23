@@ -14,8 +14,12 @@ use tracing::{error, info};
 use velstra_cloud_controller::{
     LoopConfig, Metrics,
     election::{ElectionConfig, elect},
+    signals::asked_to_stop,
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
+
+/// Loopback: what these numbers say about a cell is not for whoever asks.
+const METRICS_ADDR: &str = "127.0.0.1:9310";
 
 #[derive(Parser, Debug)]
 #[command(name = "velstra-cloud-controller", about = "Velstra Cloud controllers")]
@@ -66,7 +70,10 @@ struct Args {
     rate_limit_ms: u64,
 
     /// Where to serve Prometheus metrics, or `off`.
-    #[arg(long, default_value = "127.0.0.1:9310")]
+    ///
+    /// Plain HTTP that asks nothing of its reader, so an address other machines
+    /// reach belongs on a network only the monitoring is on.
+    #[arg(long, env = "VELSTRA_CONTROLLER_METRICS", default_value = METRICS_ADDR)]
     metrics_addr: String,
 
     /// What this process calls itself in the leader lease.
@@ -188,6 +195,9 @@ async fn main() {
     let cell = args.cell.as_str();
 
     let (stop, shutdown) = watch::channel(false);
+    // Before the campaign starts: a process told to stop the moment it wins has
+    // a lease to give back.
+    let asked = asked_to_stop();
 
     // Exactly one process acts; the others stand ready. Every controller below
     // is gated on this, so a follower holds no watch and no queue — see
@@ -264,9 +274,14 @@ async fn main() {
         tasks.spawn(task);
     }
 
-    if args.metrics_addr != "off" {
+    // A seed that names the setting and leaves it blank has not answered it.
+    let metrics_addr = match args.metrics_addr.trim() {
+        "" => METRICS_ADDR,
+        stated => stated,
+    };
+    if metrics_addr != "off" {
         tasks.spawn(serve_metrics(
-            args.metrics_addr.clone(),
+            metrics_addr.to_string(),
             metrics.clone(),
             shutdown.clone(),
         ));
@@ -280,8 +295,8 @@ async fn main() {
     );
 
     let failed = tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("stopping");
+        signal = asked => {
+            info!(signal, "stopping");
             false
         },
         result = tasks.join_next() => {

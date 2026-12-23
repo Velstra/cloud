@@ -142,7 +142,7 @@ pub fn seed(targets: &[&Disk], raid: Raid, answers: &Answers, crypto: &Crypto) -
 /// [`crate::wizard::validate_safe_value`]), so a value here is safe for
 /// systemd's `EnvironmentFile` and for a shell sourcing the file by hand.
 pub(crate) fn render_node_env(a: &Answers) -> String {
-    crate::setup::render(&machine_from(a))
+    crate::setup::render(&crate::carried::on_a_new_machine(&machine_from(a)))
 }
 
 /// The installer's answers as the thing the rest of this platform calls a

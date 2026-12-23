@@ -69,11 +69,18 @@ in
     };
 
     listen = lib.mkOption {
-      type = lib.types.str;
+      type = with lib.types; either str (nonEmptyListOf str);
       default = "127.0.0.1:8443";
+      example = [
+        "203.0.113.11:443"
+        "10.0.10.11:8443"
+      ];
       description = ''
-        API listen address (REST + gRPC + console on one port). Set tlsCert
-        and tlsKey together, or terminate TLS at a trusted reverse proxy.
+        API listen address (REST + gRPC + console on one port), or a list of
+        them: a host on several networks names its address on each one the API
+        belongs on. Loopback is always added, for what runs on this host. Set
+        tlsCert and tlsKey together, or terminate TLS at a trusted reverse
+        proxy.
       '';
     };
 
@@ -194,7 +201,7 @@ in
     fabric = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "http://fabric.cell-1.example:50051";
+      example = "http://fabric.cell-1.example:50052";
       description = ''
         Where this cell's fabric orchestrator answers.
 
@@ -403,7 +410,7 @@ in
             ''}
             exec ${cfg.package}/bin/velstra-cloud-api \
           --store ${cfg.store.endpoints} \
-          --listen ${cfg.listen} \
+          --listen ${lib.concatStringsSep "," (lib.toList cfg.listen)} \
           ${lib.optionalString (cfg.tlsCert != null) "--tls-cert ${lib.escapeShellArg (toString cfg.tlsCert)}"} \
           ${lib.optionalString (cfg.tlsKey != null) "--tls-key ${lib.escapeShellArg (toString cfg.tlsKey)}"} \
           --cell ${cfg.cell} \

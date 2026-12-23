@@ -12,11 +12,13 @@ use velstra_cloud_nodeagent::{
     Agent, AgentConfig, Boot, Datapath, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
     api_cell::ApiCell,
     cloud_hypervisor::CloudHypervisorVmm,
+    console_address,
     datapath::TapDatapath,
     dhcp,
     fabric::{FabricDatapath, Underlay},
     metadata,
     qemu::QemuVmm,
+    signals::{GRACE, stop_within},
 };
 use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
 
@@ -68,8 +70,12 @@ struct Args {
     ///
     /// Not fatal to bind: a node whose console port is taken still runs guests,
     /// and it reports no console endpoint rather than one that answers nothing.
-    #[arg(long, default_value = "0.0.0.0:8447")]
-    console_listen: SocketAddr,
+    ///
+    /// Left out, it is every address on port 8447, or loopback alone when the
+    /// API is on this machine and no `--console-advertise` sends anybody else
+    /// here.
+    #[arg(long, env = "VELSTRA_CONSOLE_LISTEN", default_value = "")]
+    console_listen: String,
 
     /// A certificate and key for the console listener, so the stream between
     /// the API and this node is private.
@@ -97,7 +103,7 @@ struct Args {
     /// address this node would use to reach the API is by definition one the API
     /// can reach it back on. A node behind an address translation, or one that
     /// should be reached on a different interface, says so here.
-    #[arg(long, default_value = "")]
+    #[arg(long, env = "VELSTRA_CONSOLE_ADVERTISE", default_value = "")]
     console_advertise: String,
 
     /// Where the metadata service listens. The guests' side of it is always
@@ -191,6 +197,13 @@ struct Args {
     /// Where guests and images live, for the cloud-hypervisor backend.
     #[arg(long, default_value = "/var/lib/velstra")]
     state_dir: PathBuf,
+
+    /// Where the sockets of the guests on this machine are made. It must be this
+    /// machine's own, whatever it shares: a socket answers only where its
+    /// process runs. Not given, it is /run/velstra-guests, or with `--scope user`
+    /// the guest's own directory.
+    #[arg(long)]
+    sockets_dir: Option<PathBuf>,
 
     /// What this node offers for guest disks, in GiB. Reported to the
     /// scheduler; not derivable from `std`, so it is stated rather than
@@ -455,6 +468,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let layout = Layout {
         run_dir: args.state_dir.join("instances"),
+        sockets_dir: args.sockets_dir.clone().or(match args.scope {
+            ScopeKind::System => Some(velstra_cloud_nodeagent::guest_sockets::DIRECTORY.into()),
+            ScopeKind::User => None,
+        }),
         image_dir: args.state_dir.join("images"),
         incoming_dir: args.state_dir.join("images/incoming"),
         disk_gib: args.disk_gib,
@@ -658,20 +675,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .clone()
                 .zip(args.console_tls_key.clone())
                 .map(|(cert, key)| velstra_cloud_nodeagent::console::ConsoleTls { cert, key });
-            agent.set_console_tls(console_tls.is_some());
-            match velstra_cloud_nodeagent::console::serve(
-                args.console_listen,
-                consoles,
-                console_tls,
-            )
-            .await
-            {
+            let private = console_tls.is_some();
+            agent.set_console_tls(private);
+            let api = args.api.as_deref();
+            let listen =
+                console_address::listen(&args.console_listen, &args.console_advertise, api)?;
+            match velstra_cloud_nodeagent::console::serve(listen, consoles, console_tls).await {
                 Ok((bound, task)) => {
-                    let advertised = if args.console_advertise.is_empty() {
-                        advertise_from(bound, args.api.as_deref())
-                    } else {
-                        args.console_advertise.clone()
-                    };
+                    let advertised =
+                        console_address::advertised(&args.console_advertise, bound, api);
+                    if !private && !bound.ip().is_loopback() {
+                        // Served all the same: refusing would take the console
+                        // away from every cell that has it today. But a password
+                        // typed into one crosses this network, and the machine
+                        // that decides that is this one.
+                        tracing::warn!(
+                            %bound,
+                            "guest consoles are served in PLAINTEXT on an address other machines \
+                             reach: what is typed there can be read on that network. Set \
+                             VELSTRA_CONSOLE_TLS_CERT and VELSTRA_CONSOLE_TLS_KEY, and \
+                             VELSTRA_CONSOLE_LISTEN to choose the network"
+                        );
+                    }
                     tracing::info!(%bound, %advertised, "serving guest consoles");
                     agent.set_console_endpoint(&advertised);
                     // Detached on purpose: it outlives this scope and stops when
@@ -683,7 +708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // runs guests, and it says it has no console rather than
                     // advertising one that answers nothing.
                     tracing::error!(
-                        listen = %args.console_listen,
+                        %listen,
                         error = %e,
                         "no console service on this node; guests here cannot be attached to"
                     );
@@ -759,6 +784,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
+    let asked = stop_within(GRACE);
     tracing::info!(
         node = %args.node, cell = %args.cell, region = %args.region,
         metadata = %bound, dhcp = args.dhcp, dns = args.dns,
@@ -767,8 +793,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     agent
         .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("stopping; the guests keep running");
+            let signal = asked.await;
+            tracing::info!(signal, "stopping; the guests keep running");
         })
         .await;
     Ok(())
@@ -813,48 +839,6 @@ fn truthy(raw: &str) -> std::result::Result<bool, String> {
         other => Err(format!(
             "expected a yes or a no (1, true, yes, on — or 0, false, no, off), not {other:?}"
         )),
-    }
-}
-
-/// The address to tell the cell this node's console is at.
-///
-/// A bound address is often `0.0.0.0:8447`, which is a promise nobody can keep:
-/// it is where this node listens, not where anybody reaches it. What the API can
-/// reach is, by definition, the local address this node uses to reach the API —
-/// so that is what gets asked for, with a connected UDP socket, which picks a
-/// route and a source address without sending a packet.
-///
-/// A node whose bind was already specific keeps it. A node with no API to
-/// measure against reports nothing rather than guessing: an endpoint that is
-/// wrong is worse than one that is absent, because the absent one makes the
-/// console button say why it is not there.
-fn advertise_from(bound: SocketAddr, api: Option<&str>) -> String {
-    if !bound.ip().is_unspecified() {
-        return bound.to_string();
-    }
-    let Some(api) = api else {
-        return String::new();
-    };
-    let Some(host) = api
-        .rsplit("://")
-        .next()
-        .and_then(|rest| rest.split('/').next())
-    else {
-        return String::new();
-    };
-    // The port is irrelevant to the answer — only the route matters — but a
-    // socket has to be connected to something, so the API's own is used.
-    let target = if host.contains(':') {
-        host.to_string()
-    } else {
-        format!("{host}:443")
-    };
-    let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-        return String::new();
-    };
-    match probe.connect(&target).and_then(|()| probe.local_addr()) {
-        Ok(local) => format!("{}:{}", local.ip(), bound.port()),
-        Err(_) => String::new(),
     }
 }
 

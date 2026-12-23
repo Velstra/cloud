@@ -33,6 +33,28 @@ Use [Join a node](joining.md) for registration. A remote compute agent uses its 
 
 The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host. [Storage operations](operations.md#ceph-pools-for-the-cell)
 
+## Change a machine's settings later
+
+The seed is `/etc/velstra/node.env` on Debian and `/var/lib/velstra/node.env` on the appliance. Edit it and restart the services that read it, or run `velstra-cloud-node setup` again. A second run replaces the keys it asks about and keeps every other line, such as migration, console, store and fabric certificates. It prints the name of each key its answers removed. Comments are not kept.
+
+## Keep management, cluster and storage traffic apart
+
+A control plane on several networks should answer only where it is needed. Each setting below names this machine's own address on the network that carries the traffic. The addresses are examples: `203.0.113.0/24` for operators, `10.0.10.0/24` for the cell's machines, `10.0.20.0/24` for storage and migration.
+
+| Setting | Example | What it decides |
+| --- | --- | --- |
+| `VELSTRA_LISTEN` | `203.0.113.11:443,10.0.10.11:8443` | Where the API and the console page answer. Loopback is always added, on the first address's port. |
+| `VELSTRA_ADVERTISE_ADDRESSES` | `cell-1.example.net:443,10.0.10.11` | The names and addresses in the certificate and in join tokens. Without it, the listening addresses. |
+| `VELSTRA_CONSOLE_LISTEN` | `10.0.10.21:8447` | Where a hypervisor serves guest consoles to the API. Set `VELSTRA_CONSOLE_TLS_CERT` and `VELSTRA_CONSOLE_TLS_KEY` as well. |
+| `VELSTRA_CONTROLLER_METRICS` | `10.0.10.11:9310` | Where the controller's metrics are served. |
+| `VELSTRA_MIGRATION_ADDRESS` | `10.0.20.11` | Where a hypervisor receives guests. Requires `VELSTRA_MIGRATION_TLS_DIR`. |
+
+After a restart, check with `ss -tlnp` that nothing listens on the networks you left out. An address the machine does not hold yet, such as the shared address of a standby, is accepted with a warning in the API's log. A mistyped address looks the same, so read that log once.
+
+A guest console carries whatever is typed into it, often a password. On a new hypervisor whose API is on another machine, setup keeps it on loopback, and the API reports that the node serves no console, until you give it an address and a certificate. A machine that was set up earlier without a certificate still serves its consoles in plaintext and logs a warning at every start. That is deprecated: give it a certificate, or set `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. The API verifies the certificate against `VELSTRA_CONSOLE_CA`, so issue it for the address the node advertises. `VELSTRA_CONSOLE_ADVERTISE` states that address when it is not the listening one. The appliance's firewall opens ports 8443 and 8447; another port needs a rule of its own.
+
+Set `VELSTRA_ADVERTISE_ADDRESSES` before the first certificate is made, or pass `--advertise` to `quickstart`. An entry is `host`, `host:port` or `[ipv6]:port`. Without a port it gets the one the API listens on. A certificate that already exists is kept, and `ensure-tls` and `quickstart` name any advertised address it does not cover. To change it, issue a new pair, put it in the `tls` directory, and give every joined machine the new certificate as its `VELSTRA_API_CA`.
+
 ## Connect tenant networking
 
 For a small single-host evaluation, the local gateway option connects its guests to the host. For tenant networks spanning hosts, configure Fabric.
@@ -70,6 +92,37 @@ VELSTRA_FABRIC_AGENT_KEY=/etc/velstra/fabric/node.key
 The Cloud orchestrator identity needs authorization for the resources it programs, including security groups. Give the dataplane agent its own node-scoped identity matching `VELSTRA_NODE`. Its underlay attachment handles traffic arriving from remote hosts. A controller cluster accepts comma-separated endpoints of the same scheme in each service list. For SRv6, each host needs its own routable locator (`VELSTRA_FABRIC_SRV6_LOCATOR`).
 
 On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, or install it at `/usr/local/libexec/velstra-fabric-agent`. Cloud installs its own CLI as `/usr/bin/velstra`. A host running only local gateway networking needs a route from the LAN to the guest subnet for direct inbound reachability.
+
+### Run the Fabric controller on a Debian control plane
+
+The package brings `velstra-fabric-controller.service`; the controller itself comes from Fabric. Install it at `/usr/local/libexec/velstra-fabric-controller`, or name another absolute path in `VELSTRA_FABRIC_CONTROLLER_BINARY`. Then write its settings, starting from the packaged example:
+
+```sh
+sudo install -m 0755 velstra-controller /usr/local/libexec/velstra-fabric-controller
+sudo cp /usr/share/velstra-cloud/fabric-controller.env.example /etc/velstra/fabric-controller.env
+sudoedit /etc/velstra/fabric-controller.env
+sudo systemctl enable --now velstra-fabric-controller
+```
+
+| Setting | Who connects | Default |
+| --- | --- | --- |
+| `VELSTRA_FABRIC_CONTROLLER_LISTEN` | Fabric agents on the hypervisors | `127.0.0.1:50051` |
+| `VELSTRA_FABRIC_CONTROLLER_ADMIN_LISTEN` | Velstra Cloud's API, controller and node agents | `127.0.0.1:50052` |
+| `VELSTRA_FABRIC_CONTROLLER_RAFT_LISTEN` | The other Fabric controllers | `127.0.0.1:50053` |
+
+Each takes one IP address and port, so each can be on its own network. An address other than loopback needs the server certificate, its key and a client CA; without them the unit fails with the reason in its journal and is not restarted. `VELSTRA_FABRIC_CONTROLLER_ADMIN_CNS` lists the common names that may change the whole fabric. Put the certificate from `VELSTRA_FABRIC_CERT` there, and no hypervisor's.
+
+For a cluster, give each controller its own `VELSTRA_FABRIC_CONTROLLER_ID` and the same `VELSTRA_FABRIC_CONTROLLER_PEERS` and `VELSTRA_FABRIC_CONTROLLER_RAFT_CNS`. Set `VELSTRA_FABRIC_CONTROLLER_BOOTSTRAP=1` on one of them for the first start and remove it afterwards. Only the leader takes changes, so list every controller in `VELSTRA_FABRIC` and `VELSTRA_FABRIC_CONTROL`.
+
+After every start, check that it holds all of its addresses. A controller that could not take one, because another process has it or the machine does not hold it yet, can still be shown as active:
+
+```sh
+sudo ss -ltnp | grep velstra
+```
+
+The three addresses must be in the list. If one is missing, the reason is in `journalctl -u velstra-fabric-controller`.
+
+The state is in `/var/lib/velstra-fabric-controller`. Back it up, and do not put it on storage that the machines share.
 
 ## Route requests across cells
 

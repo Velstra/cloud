@@ -99,6 +99,10 @@ pub struct ApiError {
     /// that retries immediately turns a refusal into a loop, and one that backs
     /// off arbitrarily waits far longer than it needed to.
     pub retry_after_ms: Option<u64>,
+    /// Whether what moved on is not the object but what the change was judged
+    /// against: other changes to the cell came first. Judged again, this one may
+    /// well be admitted.
+    pub(crate) outpaced: bool,
 }
 
 impl ApiError {
@@ -109,6 +113,7 @@ impl ApiError {
             field: None,
             revision: None,
             retry_after_ms: None,
+            outpaced: false,
         }
     }
 
@@ -152,6 +157,7 @@ impl ApiError {
             field: Some("meta.revision".into()),
             revision: Some(current),
             retry_after_ms: None,
+            outpaced: false,
         }
     }
 }
@@ -258,6 +264,15 @@ impl From<StoreError> for ApiError {
                 format!("{} already exists", named(&key)),
             )
             .at("id"),
+            StoreError::Conflict { key, .. } if velstra_cloud_store::is_watermark(&key) => Self {
+                outpaced: true,
+                ..ApiError::new(
+                    Code::Aborted,
+                    "Too many changes were made to this cell at once, and this one was never \
+                     judged in time. Nothing was changed; retry shortly.",
+                )
+                .retry_after(1000)
+            },
             StoreError::Conflict { actual, .. } => ApiError::conflict(actual),
             StoreError::Missing { key } => ApiError::not_found(named(&key)),
             // The watcher fell behind: the events it missed are gone and the
@@ -276,6 +291,21 @@ impl From<StoreError> for ApiError {
                 "The cloud state service is full and cannot accept updates. \
                  A cloud administrator must reclaim its storage before you retry.",
             ),
+            // Said apart from every other failure, because the two ask for
+            // different things: this one passes, and a client may try again.
+            StoreError::Unavailable { may_be_done, why } => {
+                tracing::error!(error = %why, may_be_done, "the cloud state store is not available");
+                ApiError::new(
+                    Code::Unavailable,
+                    if may_be_done {
+                        "The cloud state service stopped answering during this request. A change \
+                         you asked for may have been made: read the object before you retry."
+                    } else {
+                        "The cloud state service is not available. Nothing was changed; retry \
+                         shortly."
+                    },
+                )
+            }
             StoreError::Backend(m) => {
                 tracing::error!(error = %m, "cloud state backend request failed");
                 ApiError::internal(

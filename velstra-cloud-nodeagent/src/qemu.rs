@@ -44,9 +44,13 @@ use velstra_cloud_model::{
 
 use crate::{
     cephadm::CephAdmin,
+    guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, Layout, unslug},
 };
+
+/// A guest's unit, and the unit of one that arrived by migration.
+const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
 
 pub struct QemuVmm {
     layout: Layout,
@@ -85,12 +89,27 @@ impl QemuVmm {
         &self.layout
     }
 
-    fn monitor(&self, instance: &str) -> PathBuf {
-        self.layout.dir(instance).join("qmp.sock")
+    async fn monitor(&self, instance: &str) -> PathBuf {
+        self.monitor_of(instance, MONITOR, &self.unit(instance))
+            .await
+    }
+
+    /// The monitor `unit` answers on, which is where one started now would,
+    /// unless the unit is one that an earlier agent started.
+    async fn monitor_of(&self, instance: &str, name: &str, unit: &str) -> PathBuf {
+        let here = self.layout.socket(instance, name);
+        if let Some(earlier) = self.layout.earlier_socket(instance, name)
+            && !here.exists()
+            && earlier.exists()
+            && hostfs::unit_names(self.layout.scope, unit, &earlier).await != Some(false)
+        {
+            return earlier;
+        }
+        here
     }
 
     fn migrate_socket(&self, instance: &str) -> PathBuf {
-        self.layout.dir(instance).join("migrate.sock")
+        self.layout.socket(instance, MIGRATE)
     }
 
     fn unit(&self, instance: &str) -> String {
@@ -112,8 +131,9 @@ impl QemuVmm {
         format!("velstra-in-{}", hostfs::unit_slug(instance))
     }
 
-    fn incoming_monitor(&self, instance: &str) -> PathBuf {
-        self.layout.dir(instance).join("incoming-qmp.sock")
+    async fn incoming_monitor(&self, instance: &str) -> PathBuf {
+        self.monitor_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
+            .await
     }
 
     async fn write_cloud_init_seed(&self, request: &VmRequest) -> Result<()> {
@@ -149,15 +169,15 @@ impl QemuVmm {
     /// Which of the two VMMs is this guest's, right now. The ordinary pair wins
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
-    fn live(&self, instance: &str) -> (String, PathBuf) {
-        if !self.monitor(instance).exists() && self.incoming_monitor(instance).exists() {
-            (
-                self.incoming_unit(instance),
-                self.incoming_monitor(instance),
-            )
-        } else {
-            (self.unit(instance), self.monitor(instance))
+    async fn live(&self, instance: &str) -> (String, PathBuf) {
+        let monitor = self.monitor(instance).await;
+        if !monitor.exists() {
+            let incoming = self.incoming_monitor(instance).await;
+            if incoming.exists() {
+                return (self.incoming_unit(instance), incoming);
+            }
         }
+        (self.unit(instance), monitor)
     }
 
     /// One QMP command.
@@ -170,7 +190,7 @@ impl QemuVmm {
     /// across a VMM restart, and the whole design of this crate is that it keeps
     /// none.
     async fn qmp(&self, instance: &str, command: &str, arguments: Value) -> Result<Value> {
-        let (_, socket) = self.live(instance);
+        let (_, socket) = self.live(instance).await;
         self.qmp_at(&socket, command, arguments).await
     }
 
@@ -265,7 +285,7 @@ impl QemuVmm {
 
     /// **Untested:** needs a live QEMU.
     async fn run_state(&self, instance: &str) -> Option<String> {
-        let (_, socket) = self.live(instance);
+        let (_, socket) = self.live(instance).await;
         self.run_state_at(&socket).await
     }
 
@@ -285,7 +305,7 @@ impl QemuVmm {
         // outgoing one is still answering on its own monitor, and it is not the
         // one in `inmigrate`.
         if self
-            .run_state_at(&self.incoming_monitor(instance))
+            .run_state_at(&self.incoming_monitor(instance).await)
             .await
             .as_deref()
             != Some("inmigrate")
@@ -380,17 +400,30 @@ impl QemuVmm {
 
     /// What `-incoming` says, turned into what a source can send to.
     ///
-    /// `-incoming tcp:0:4900` means "every address of this machine", which is
-    /// not a thing another node can be told to connect to. The address this
-    /// node's peers reach it at is configuration, because nothing on the machine
-    /// knows which of its addresses that is.
+    /// Rebuilt from the configured address rather than passed on: a receiver an
+    /// earlier version of this agent started says `tcp:0:4900`, "every address
+    /// of this machine", which is not a thing another node can be told to
+    /// connect to.
     fn published_url(&self, incoming: &str) -> Option<String> {
         if incoming.starts_with("unix:") {
             return Some(incoming.to_string());
         }
         let port = hostfs::port_of(incoming)?;
         let address = self.layout.migration_address.as_ref()?;
-        Some(format!("tcp:{address}:{port}"))
+        Some(hostfs::migration_url(address, port))
+    }
+
+    /// Whether a guest's directory is all this machine has of it: no VMM ever
+    /// listened here, and systemd knows no unit of it. With shared storage that
+    /// is every guest of every other machine, and they are not worth asking
+    /// about one by one.
+    fn is_elsewhere(&self, instance: &str, units: Option<&BTreeSet<String>>) -> bool {
+        let unknown = |unit: String| units.is_some_and(|units| !units.contains(&unit));
+        [MONITOR, INCOMING_MONITOR]
+            .iter()
+            .all(|name| !self.layout.socket(instance, name).exists())
+            && unknown(self.unit(instance))
+            && unknown(self.incoming_unit(instance))
     }
 
     /// The migration ports this machine is already using, read off the units
@@ -478,6 +511,7 @@ impl Vmm for QemuVmm {
             host.ceph = Some(ceph);
         }
 
+        let units = hostfs::known_units(self.layout.scope, &UNIT_PREFIXES).await;
         for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
             let instance = unslug(&entry);
             let dir = self.layout.run_dir.join(&entry);
@@ -487,7 +521,12 @@ impl Vmm for QemuVmm {
                 host.disk_gib
                     .insert(instance.clone(), hostfs::disk_gib(&disk));
             }
-            if !self.monitor(&instance).exists() && !self.incoming_monitor(&instance).exists() {
+            if self.is_elsewhere(&instance, units.as_ref()) {
+                continue;
+            }
+            let started_at = hostfs::started_at(&self.layout.sockets(&instance))
+                .or_else(|| hostfs::started_at(&dir));
+            if !self.live(&instance).await.1.exists() {
                 // No monitor. Usually that means no VMM was ever asked for here
                 // — a directory left from a guest that has gone — and skipping
                 // is right.
@@ -523,7 +562,7 @@ impl Vmm for QemuVmm {
                             console_bytes: 0,
                             state: InstanceState::Failed,
                             pid: None,
-                            started_at: hostfs::started_at(&dir),
+                            started_at,
                             devices: Vec::new(),
                         },
                     );
@@ -559,7 +598,7 @@ impl Vmm for QemuVmm {
                         console_bytes,
                         state: InstanceState::Failed,
                         pid: None,
-                        started_at: hostfs::started_at(&dir),
+                        started_at,
                         // A dead VMM holds nothing: whatever it had is back
                         // with the host, and reporting otherwise would keep a
                         // device out of everyone's reach until somebody
@@ -616,7 +655,7 @@ impl Vmm for QemuVmm {
                     console_bytes,
                     state: state_of(&state),
                     pid: hostfs::main_pid(self.layout.scope, &self.unit(&instance)).await,
-                    started_at: hostfs::started_at(&dir),
+                    started_at,
                     // Read back off the running VMM's own command line, the
                     // same way a receiver's URL is. The agent therefore
                     // remembers nothing: a restarted agent recovers which
@@ -638,7 +677,7 @@ impl Vmm for QemuVmm {
         // nothing while a two-day-old QEMU held a tap on it. Both unit
         // prefixes: a guest that arrived by migration lives in `velstra-in-`
         // for the rest of its life here.
-        for prefix in ["velstra-vm-", "velstra-in-"] {
+        for prefix in UNIT_PREFIXES {
             for unit in hostfs::vm_units(self.layout.scope, prefix).await {
                 let Some(slugged) = unit.strip_prefix(prefix) else {
                     continue;
@@ -710,7 +749,6 @@ impl Vmm for QemuVmm {
         let dir = self.layout.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
         self.write_cloud_init_seed(request).await?;
-        let monitor = self.monitor(&request.instance);
 
         // Reconciliation may ask for a start from a status observation that
         // raced with QEMU or with another pass. Never unlink the control socket
@@ -722,11 +760,16 @@ impl Vmm for QemuVmm {
         let ordinary_active = hostfs::unit_is_active(self.layout.scope, &ordinary_unit).await;
         let incoming_active = hostfs::unit_is_active(self.layout.scope, &incoming_unit).await;
 
-        if ordinary_active && self.run_state_at(&monitor).await.is_some() {
+        if ordinary_active
+            && self
+                .run_state_at(&self.monitor(&request.instance).await)
+                .await
+                .is_some()
+        {
             return Ok(());
         }
         if incoming_active {
-            let incoming_monitor = self.incoming_monitor(&request.instance);
+            let incoming_monitor = self.incoming_monitor(&request.instance).await;
             if self
                 .run_state_at(&incoming_monitor)
                 .await
@@ -755,8 +798,11 @@ impl Vmm for QemuVmm {
                 )));
             }
         }
-        // A socket left by a dead VMM would stop the new one binding.
-        let _ = std::fs::remove_file(&monitor);
+        // A socket left by a dead VMM would stop the new one binding, and one
+        // left by an arrival would be asked in its place.
+        self.layout.forget_sockets(&request.instance);
+        self.layout.make_sockets_dir(&request.instance)?;
+        let monitor = self.layout.socket(&request.instance, MONITOR);
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
@@ -808,19 +854,16 @@ impl Vmm for QemuVmm {
         // here is data: a monitor socket is recreated when a VMM starts, so
         // removing it costs a stopped guest nothing and is what makes stopping
         // one mean something.
-        for socket in [self.monitor(instance), self.incoming_monitor(instance)] {
-            if socket.exists() {
-                let _ = std::fs::remove_file(&socket);
-            }
-        }
+        self.layout.forget_sockets(instance);
         Ok(())
     }
 
     async fn delete(&self, instance: &str) -> Result<()> {
-        if self.monitor(instance).exists() || self.incoming_monitor(instance).exists() {
+        if self.live(instance).await.1.exists() {
             let _ = self.qmp(instance, "quit", json!({})).await;
         }
         hostfs::stop_unit(self.layout.scope, &self.unit(instance)).await;
+        self.layout.forget_sockets(instance);
         let dir = self.layout.dir(instance);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
@@ -905,10 +948,8 @@ impl Vmm for QemuVmm {
     /// started with `-incoming` and sitting in `inmigrate` until the transfer
     /// lands.
     async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
-        if self.layout.migration_address.is_some() && self.layout.migration_tls_dir.is_none() {
-            return Err(HostError::failed(
-                "network migration requires a configured X.509 certificate directory",
-            ));
+        if self.layout.migration_address.is_some() {
+            hostfs::migration_tls_dir(&self.layout)?;
         }
         if let Some(receiver) = self.observe_receiver(&request.instance).await {
             return Ok(receiver.url);
@@ -921,6 +962,7 @@ impl Vmm for QemuVmm {
         }
         let dir = self.layout.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
+        self.layout.make_sockets_dir(&request.instance)?;
         self.write_cloud_init_seed(request).await?;
         // A guest booting from a volume keeps its root disk in a pool, not on
         // this filesystem, and the receiver opens it by the same place the
@@ -937,10 +979,16 @@ impl Vmm for QemuVmm {
         }
 
         let incoming = match &self.layout.migration_address {
-            Some(_) => format!(
-                "tcp:0:{}",
-                hostfs::free_port(&self.layout, &self.ports_in_use().await?)?
-            ),
+            // The address peers are told, and no other. A receiver accepts a
+            // whole guest, so it belongs on the network chosen for that and
+            // not on every one this machine is attached to.
+            Some(address) => {
+                hostfs::receiver_url(
+                    address,
+                    hostfs::free_port(&self.layout, &self.ports_in_use().await?)?,
+                )
+                .await?
+            }
             None => {
                 let socket = self.migrate_socket(&request.instance);
                 let _ = std::fs::remove_file(&socket);
@@ -949,7 +997,7 @@ impl Vmm for QemuVmm {
         };
         // Its own name and monitor — see `incoming_unit` for why it cannot be the
         // guest's.
-        let monitor = self.incoming_monitor(&request.instance);
+        let monitor = self.layout.socket(&request.instance, INCOMING_MONITOR);
         let _ = std::fs::remove_file(&monitor);
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
@@ -974,14 +1022,10 @@ impl Vmm for QemuVmm {
         // migration killing what it just moved.
         // Asked of the incoming VMM by name: on one machine the outgoing one is
         // still answering, and it is not the one that may be stopped.
-        if self
-            .run_state_at(&self.incoming_monitor(instance))
-            .await
-            .as_deref()
-            == Some("inmigrate")
-        {
+        let monitor = self.incoming_monitor(instance).await;
+        if self.run_state_at(&monitor).await.as_deref() == Some("inmigrate") {
             hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
-            let _ = std::fs::remove_file(self.incoming_monitor(instance));
+            let _ = std::fs::remove_file(&monitor);
         }
         let _ = std::fs::remove_file(self.migrate_socket(instance));
         Ok(())
@@ -1535,11 +1579,7 @@ fn qemu_args(
 
 fn outgoing_tls_credentials(layout: &Layout, url: &str) -> Result<&'static str> {
     if url.starts_with("tcp:") {
-        if layout.migration_tls_dir.is_none() {
-            return Err(HostError::failed(
-                "network migration requires a configured X.509 certificate directory",
-            ));
-        }
+        hostfs::migration_tls_dir(layout)?;
         Ok("migration-client")
     } else {
         // Same-host Unix transfers must not inherit an earlier TCP transfer's
@@ -2082,10 +2122,13 @@ mod tests {
             &layout(),
             &request(),
             Path::new("/run/qmp.sock"),
-            Some("tcp:0:4900"),
+            Some("tcp:10.0.0.2:4900"),
         ));
         assert_eq!(receiving[..booting.len()], booting[..]);
-        assert_eq!(&receiving[booting.len()..], &["-incoming", "tcp:0:4900"]);
+        assert_eq!(
+            &receiving[booting.len()..],
+            &["-incoming", "tcp:10.0.0.2:4900"]
+        );
 
         // Two taps, in the order the instance declares its ports.
         let nets: Vec<&String> = booting.iter().filter(|a| a.starts_with("tap,")).collect();
@@ -2103,7 +2146,7 @@ mod tests {
             &secure,
             &request(),
             Path::new("/run/qmp.sock"),
-            Some("tcp:0:4900"),
+            Some("tcp:10.0.0.2:4900"),
         ));
         assert!(
             args.iter()
@@ -2323,7 +2366,7 @@ mod tests {
         let vmm = QemuVmm::new(config);
         std::fs::create_dir_all(vmm.layout.dir("projects/p1/instances/i1")).unwrap();
         let listener =
-            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1")).unwrap();
+            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1").await).unwrap();
         let server = tokio::spawn(async move {
             let mut added = false;
             for _ in 0..3 {
@@ -2417,6 +2460,34 @@ mod tests {
         );
     }
 
+    /// On storage that machines share, the directories of all their guests are
+    /// here. The ones this machine has nothing else of are the others'.
+    #[test]
+    fn a_directory_without_a_socket_or_a_unit_is_another_machines_guest() {
+        let root = std::env::temp_dir().join(format!("velstra-whose-{}", std::process::id()));
+        let vmm = QemuVmm::new(Layout {
+            run_dir: root.join("shared"),
+            sockets_dir: Some(root.join("guests")),
+            ..Default::default()
+        });
+        let guest = "projects/p1/instances/i1";
+        std::fs::create_dir_all(vmm.layout.dir(guest)).unwrap();
+        // Its own machine's agent is an earlier one, and this is its socket.
+        std::fs::write(vmm.layout.dir(guest).join(MONITOR), b"").unwrap();
+
+        let none = BTreeSet::new();
+        assert!(vmm.is_elsewhere(guest, Some(&none)));
+        // Not being able to ask systemd is not an answer.
+        assert!(!vmm.is_elsewhere(guest, None));
+        for unit in [vmm.unit(guest), vmm.incoming_unit(guest)] {
+            assert!(!vmm.is_elsewhere(guest, Some(&BTreeSet::from([unit]))));
+        }
+        vmm.layout.make_sockets_dir(guest).unwrap();
+        std::fs::write(vmm.layout.socket(guest, INCOMING_MONITOR), b"").unwrap();
+        assert!(!vmm.is_elsewhere(guest, Some(&none)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A kill leaves nothing for the next observation to find.
     ///
     /// `observe` reads the presence of `qmp.sock` as "a VMM was asked for
@@ -2446,15 +2517,17 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a guest directory");
         // A plain file: `observe` asks whether the path exists, which is
         // exactly the mistake a dead VMM's leftovers make.
-        std::fs::write(vmm.monitor(instance), b"").expect("a stale monitor");
-        std::fs::write(vmm.incoming_monitor(instance), b"").expect("a stale incoming monitor");
+        let sockets = [MONITOR, INCOMING_MONITOR].map(|name| vmm.layout.socket(instance, name));
+        for socket in &sockets {
+            std::fs::write(socket, b"").expect("a stale monitor");
+        }
         std::fs::write(dir.join("root.raw"), b"disk").expect("a root disk");
         std::fs::write(dir.join("console.log"), b"last words").expect("a console log");
 
         vmm.kill(instance).await.expect("killing an orphan");
 
         assert!(
-            !vmm.monitor(instance).exists() && !vmm.incoming_monitor(instance).exists(),
+            sockets.iter().all(|socket| !socket.exists()),
             "the sockets outlived the kill, so the next pass observes the guest again"
         );
         assert!(

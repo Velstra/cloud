@@ -74,6 +74,10 @@ let
       Type=simple
       Restart=on-failure
       RestartSec=5
+      # A stop is told to the daemon and not to what it started. An export whose
+      # `qemu-img` was told as well failed first, and the agent then recorded on
+      # the backup that it could not be made.
+      KillMode=mixed
       # The machine's own, and only the machine's own. The state directory
       # holds this machine's guests, and a cell whose machines share one
       # filesystem — which is what makes moving a guest possible at all — has
@@ -194,7 +198,10 @@ let
       # it against. `modprobe` is best-effort and only runs when the seed names
       # a card: a kernel with vfio-pci built in needs none, and one that has it
       # nowhere is a machine the line after says so about, by name, rather than
-      # a unit that refuses to start.
+      # a unit that refuses to start. `vhost_vsock` is the same: a kernel that has
+      # it built in, or a container whose host loaded it, has no module to load,
+      # and a guest that needs the device fails by name when it is started. The
+      # agent also runs on control planes, which start no guests at all.
       #
       # Through `sh`, not as /usr/sbin/modprobe. A Debian container built from
       # debian:13 without `kmod` has modprobe at no path at all, and systemd
@@ -206,7 +213,7 @@ let
         ExecStartPre=-/usr/sbin/ip link add vmeta0 type dummy
         ExecStartPre=-/usr/sbin/ip addr add 169.254.169.254/32 dev vmeta0
         ExecStartPre=-/usr/sbin/ip link set vmeta0 up
-        ExecStartPre=/bin/sh -c 'modprobe vhost_vsock'
+        ExecStartPre=-/bin/sh -c 'modprobe vhost_vsock'
         ExecStartPre=-/bin/sh -c '[ -n "''${VELSTRA_PASSTHROUGH:-}" ] && modprobe vfio-pci || true'
         ExecStartPre=${bin "velstra-cloud-passthrough"}
       '';
@@ -298,6 +305,7 @@ let
           --store "$VELSTRA_STORE" --backend ceph' '';
     };
     "velstra-fabric-agent.service" = fabricUnit;
+    "velstra-fabric-controller.service" = fabricControllerUnit;
   };
 
   # The fabric data plane, which is not one of the four.
@@ -341,6 +349,46 @@ let
     WantedBy=multi-user.target
   '';
 
+  # The controller those agents follow, for a cell that runs its own.
+  #
+  # Its binary comes from Fabric, at an operator-owned path, for the reason
+  # above. The settings are in a file of their own and not in the seed: whether
+  # the file exists is what says that this control plane runs a controller.
+  #
+  # A wrong setting is a failed unit and not a skipped one, and exit code 78 is
+  # not retried. State is outside /var/lib/velstra, which a cell may share between
+  # its machines, and two controllers must never write one Raft directory.
+  fabricControllerUnit = ''
+    [Unit]
+    Description=Velstra Fabric controller
+    Wants=network-online.target
+    After=network-online.target
+    Before=velstra-cloud-controller.service velstra-fabric-agent.service
+    ConditionPathExists=/etc/velstra/fabric-controller.env
+
+    [Service]
+    Type=simple
+    Restart=on-failure
+    RestartSec=5
+    RestartPreventExitStatus=78
+    StateDirectory=velstra-fabric-controller
+    StateDirectoryMode=0700
+    EnvironmentFile=/etc/velstra/fabric-controller.env
+    ${roleGuard "control-plane"}ExecStart=/usr/lib/velstra-cloud/fabric-controller-start
+    CapabilityBoundingSet=
+    NoNewPrivileges=true
+    ProtectSystem=strict
+    ProtectHome=true
+    PrivateTmp=true
+    PrivateDevices=true
+    RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+    RestrictSUIDSGID=true
+    LockPersonality=true
+
+    [Install]
+    WantedBy=multi-user.target
+  '';
+
   # Debian's own name for this machine's architecture. Only amd64 is built here;
   # anything else is a cross-compile question and not a packaging one.
   debArch = "amd64";
@@ -364,6 +412,8 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
     # token in it is a credential.
     install -d -m 0700 "$root/etc/velstra"
     install -m 0755 ${./fabric-agent-start.sh} "$root/usr/lib/velstra-cloud/fabric-agent-start"
+    install -m 0755 ${./fabric-controller-start.sh} "$root/usr/lib/velstra-cloud/fabric-controller-start"
+    install -m 0644 ${./fabric-controller.env.example} "$root/usr/share/velstra-cloud/fabric-controller.env.example"
 
     # The binaries, copied rather than symlinked into the store — and then
     # pointed at Debian's own dynamic linker, which is the half that was
@@ -424,6 +474,22 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
      external traffic.
     CONTROL
 
+    # A unit of an operator's own, under the name this package began to use. dpkg
+    # would write over it without a word, because no package owns it. It goes to
+    # /etc, where it is found before the packaged one and stays what runs.
+    cat > "$root/DEBIAN/preinst" <<'PREINST'
+    #!/bin/sh
+    set -e
+    unit=velstra-fabric-controller.service
+    theirs=/lib/systemd/system/$unit
+    if [ -f "$theirs" ] && [ ! -e "/etc/systemd/system/$unit" ] \
+       && ! dpkg-query -S "$theirs" "/usr$theirs" >/dev/null 2>&1; then
+      cp -p "$theirs" "/etc/systemd/system/$unit"
+      echo "velstra-cloud: kept your $unit as /etc/systemd/system/$unit"
+    fi
+    PREINST
+    chmod 0755 "$root/DEBIAN/preinst"
+
     cat > "$root/DEBIAN/postinst" <<'POSTINST'
     #!/bin/sh
     set -e
@@ -470,7 +536,11 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
       if [ -n "$2" ]; then
         for unit in velstra-cloud-api velstra-cloud-controller \
                     velstra-cloud-nodeagent velstra-cloud-poolagent \
-                    velstra-cloud-poolagent-ceph velstra-fabric-agent; do
+                    velstra-cloud-poolagent-ceph velstra-fabric-agent \
+                    velstra-fabric-controller; do
+          # One under /etc is the operator's own, and so is when it restarts.
+          [ "$unit" = velstra-fabric-controller ] \
+            && [ -e "/etc/systemd/system/$unit.service" ] && continue
           systemctl try-restart --no-block "$unit.service" >/dev/null 2>&1 || true
         done
       fi
@@ -501,7 +571,11 @@ pkgs.runCommand "velstra-cloud_${version}_${debArch}.deb"
     if [ "$1" = "remove" ]; then
       for u in velstra-cloud-api velstra-cloud-controller \
                velstra-cloud-nodeagent velstra-cloud-poolagent \
-               velstra-cloud-poolagent-ceph velstra-fabric-agent; do
+               velstra-cloud-poolagent-ceph velstra-fabric-agent \
+               velstra-fabric-controller; do
+        # One under /etc is the operator's own and does not go with the package.
+        [ "$u" = velstra-fabric-controller ] \
+          && [ -e "/etc/systemd/system/$u.service" ] && continue
         systemctl stop "$u" >/dev/null 2>&1 || true
       done
     fi

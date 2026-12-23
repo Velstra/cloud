@@ -16,12 +16,14 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod announce;
+mod carried;
 mod cell;
 mod disks;
 mod install;
 mod joinfile;
 mod product;
 mod quickstart;
+mod reach;
 mod roles;
 mod seed;
 mod setup;
@@ -113,9 +115,18 @@ enum Cmd {
         /// Where the seed goes.
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// What the API binds, e.g. `0.0.0.0:8443`. Asked when left out.
+        /// What the API binds, e.g. `0.0.0.0:8443`, or several addresses
+        /// separated by commas. Asked when left out.
         #[arg(long)]
         listen: Option<String>,
+        /// Where other machines reach this one: names or addresses, separated
+        /// by commas, best first, each with `:port` where it is not the one
+        /// the API listens on. The certificate and every join token carry
+        /// exactly these. Left out, they carry what an earlier run was
+        /// given, else the listening addresses and this machine's name; an
+        /// empty list (`--advertise ""`) goes back to those.
+        #[arg(long)]
+        advertise: Option<String>,
         /// A name for this machine. Asked when left out.
         #[arg(long)]
         node: Option<String>,
@@ -189,7 +200,12 @@ fn main() -> Result<()> {
             join,
             join_file,
         } => setup::run_with(dir, nixos, config, join, join_file),
-        Cmd::Quickstart { dir, listen, node } => quickstart::run(dir, listen, node),
+        Cmd::Quickstart {
+            dir,
+            listen,
+            advertise,
+            node,
+        } => quickstart::run(dir, listen, advertise, node),
         Cmd::HasRole { role } => roles::has_role_or_exit(&role),
         Cmd::EnsureTls { dir } => cell::ensure_tls(&dir),
         Cmd::BootstrapCell { dir } => cell::bootstrap(&dir),

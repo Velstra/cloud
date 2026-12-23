@@ -1,0 +1,489 @@
+//! One member of three goes away while the cell is writing.
+//!
+//! The cluster keeps its quorum throughout, so whatever fails here fails on
+//! this side of the connection. Each member is taken in turn: which one the
+//! store is using and which one leads are not the same question, and a test that
+//! took a member at random would mostly ask neither.
+//!
+//! Every write goes to a key of its own, and afterwards the store's history is
+//! read back. That is what shows a write made twice, which reading the keys
+//! alone never would.
+
+use std::{
+    collections::BTreeMap,
+    net::TcpListener,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use velstra_cloud_store::{Event, Expect, Store, StoreError, etcd::EtcdStore};
+
+/// One cluster at a time: these measure delays.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const WRITERS: usize = 8;
+
+struct Member {
+    child: Child,
+    args: Vec<String>,
+    endpoint: String,
+}
+
+impl Member {
+    /// Whether it comes up and knows a leader.
+    async fn answers(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let asked = async {
+                let mut client = etcd_client::Client::connect([&self.endpoint], None)
+                    .await
+                    .ok()?;
+                let status = client.status().await.ok()?;
+                (status.leader() != 0).then_some(())
+            };
+            let answer = tokio::time::timeout(Duration::from_secs(2), asked).await;
+            if matches!(answer, Ok(Some(()))) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+}
+
+struct Cluster {
+    members: Vec<Member>,
+    dir: PathBuf,
+}
+
+fn run(args: &[String]) -> std::io::Result<Child> {
+    Command::new("etcd")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+impl Cluster {
+    /// `None` only without an etcd, and only when that was said to be fine.
+    async fn start() -> Option<Self> {
+        for attempt in 0..10 {
+            let dir = std::env::temp_dir().join(format!(
+                "velstra-outage-{}-{attempt}-{:?}",
+                std::process::id(),
+                Instant::now()
+            ));
+            // Held together, so that no two of them are the same port.
+            let held: Vec<TcpListener> = (0..6)
+                .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let port = |i: usize| held[i].local_addr().unwrap().port();
+            let peers = [port(3), port(4), port(5)];
+            let clients = [port(0), port(1), port(2)];
+            drop(held);
+            let cluster: Vec<String> = peers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("m{i}=http://127.0.0.1:{p}"))
+                .collect();
+            let mut members = Vec::new();
+            for i in 0..3 {
+                let endpoint = format!("http://127.0.0.1:{}", clients[i]);
+                let peer = format!("http://127.0.0.1:{}", peers[i]);
+                let args = vec![
+                    format!("--name=m{i}"),
+                    format!("--data-dir={}", dir.join(format!("m{i}")).display()),
+                    format!("--listen-client-urls={endpoint}"),
+                    format!("--advertise-client-urls={endpoint}"),
+                    format!("--listen-peer-urls={peer}"),
+                    format!("--initial-advertise-peer-urls={peer}"),
+                    format!("--initial-cluster={}", cluster.join(",")),
+                    format!("--initial-cluster-token={}", dir.display()),
+                    "--log-level=error".into(),
+                    "--unsafe-no-fsync".into(),
+                ];
+                match run(&args) {
+                    Ok(child) => members.push(Member {
+                        child,
+                        args,
+                        endpoint,
+                    }),
+                    Err(e) if std::env::var_os("VELSTRA_ETCD_OPTIONAL").is_some() => {
+                        eprintln!("skipped: no etcd to run: {e}");
+                        return None;
+                    }
+                    Err(e) => panic!(
+                        "these need etcd on PATH ({e}); VELSTRA_ETCD_OPTIONAL=1 accepts the gap"
+                    ),
+                }
+            }
+            let cluster = Self { members, dir };
+            if cluster.all_answer().await {
+                return Some(cluster);
+            }
+        }
+        panic!("no three-member etcd came up in ten attempts");
+    }
+
+    async fn all_answer(&self) -> bool {
+        for member in &self.members {
+            if !member.answers().await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn leads(&self, member: usize) -> bool {
+        let endpoint = &self.members[member].endpoint;
+        let mut client = etcd_client::Client::connect([endpoint], None)
+            .await
+            .unwrap();
+        let status = client.status().await.unwrap();
+        status.header().unwrap().member_id() == status.leader()
+    }
+
+    async fn store(&self) -> EtcdStore {
+        let endpoints: Vec<&str> = self.members.iter().map(|m| m.endpoint.as_str()).collect();
+        EtcdStore::connect(endpoints)
+            .await
+            .expect("all three answer")
+    }
+
+    fn signal(&self, member: usize, signal: &str) {
+        let pid = self.members[member].child.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success(), "kill {signal} {pid}");
+    }
+
+    /// Undo what `signal` did.
+    async fn bring_back(&mut self, member: usize, signal: &str) {
+        if signal == "-STOP" {
+            self.signal(member, "-CONT");
+        } else {
+            let member = &mut self.members[member];
+            member.child.wait().unwrap();
+            member.child = run(&member.args).unwrap();
+        }
+        assert!(
+            self.members[member].answers().await,
+            "the member did not come back"
+        );
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for member in &mut self.members {
+            let _ = member.child.kill();
+            let _ = member.child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Default, Debug)]
+struct Written {
+    made: Vec<String>,
+    unsure: Vec<String>,
+    refused: Vec<String>,
+    longest: Duration,
+    /// When the last write that failed was begun.
+    last_failed: Option<Instant>,
+}
+
+/// Write until told to stop, half of it with a compare and half without.
+async fn write(store: EtcdStore, prefix: String, stop: Arc<AtomicBool>) -> Written {
+    let mut written = Written::default();
+    for n in 0.. {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let key = format!("{prefix}{n}");
+        let expect = if n % 2 == 0 {
+            Expect::Absent
+        } else {
+            Expect::Any
+        };
+        let started = Instant::now();
+        let result = store.put(&key, b"x".to_vec(), expect).await;
+        written.longest = written.longest.max(started.elapsed());
+        if result.is_err() {
+            written.last_failed = Some(started);
+        }
+        match result {
+            Ok(_) => written.made.push(key),
+            Err(StoreError::Unavailable {
+                may_be_done: true,
+                why,
+            }) => {
+                println!("{key} may be done: {why}");
+                written.unsure.push(key);
+            }
+            Err(StoreError::Unavailable {
+                may_be_done: false, ..
+            }) => written.refused.push(key),
+            Err(other) => panic!("{key}: {other}"),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    written
+}
+
+/// Write through one member going away, then hold what was said against what
+/// the store has.
+async fn through(
+    cluster: &mut Cluster,
+    round: &str,
+    member: usize,
+    signal: &str,
+    long: u64,
+) -> Written {
+    let store = cluster.store().await;
+    let prefix = format!("/{round}/{member}/");
+    let from = store.revision().await.unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| tokio::spawn(write(store.clone(), format!("{prefix}{w}-"), stop.clone())))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    cluster.signal(member, signal);
+    // Told to stop, a leader first looks for a successor, for up to seven
+    // seconds, and serves until it has one. It is gone when its process is.
+    if signal != "-STOP" {
+        let child = &mut cluster.members[member].child;
+        while child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let gone = Instant::now();
+    tokio::time::sleep(Duration::from_secs(long)).await;
+    stop.store(true, Ordering::Relaxed);
+    let mut all = Written::default();
+    for writer in writers {
+        let one = writer.await.unwrap();
+        all.made.extend(one.made);
+        all.unsure.extend(one.unsure);
+        all.refused.extend(one.refused);
+        all.longest = all.longest.max(one.longest);
+        all.last_failed = all.last_failed.max(one.last_failed);
+    }
+    println!(
+        "{round} m{member}: {} made, {} unsure, {} refused, longest {:?}",
+        all.made.len(),
+        all.unsure.len(),
+        all.refused.len(),
+        all.longest
+    );
+
+    // What matters most: the outage of one member ends for its clients while the
+    // member is still away.
+    if let Some(at) = all.last_failed {
+        let after = at.saturating_duration_since(gone);
+        assert!(
+            after < SETTLED,
+            "a write begun {after:?} later still failed"
+        );
+    }
+    let times = history(&store, &prefix, from).await;
+    for key in &all.made {
+        assert_eq!(times.get(key), Some(&1), "{key} was reported as written");
+    }
+    for key in &all.unsure {
+        assert!(
+            times.get(key).is_none_or(|n| *n == 1),
+            "{key} was written twice"
+        );
+    }
+    for key in &all.refused {
+        assert_eq!(times.get(key), None, "{key} was reported as not written");
+    }
+    all
+}
+
+/// How often each key under `prefix` was written since `from`.
+async fn history(
+    store: &EtcdStore,
+    prefix: &str,
+    from: velstra_cloud_model::meta::Revision,
+) -> BTreeMap<String, usize> {
+    let end = format!("{prefix}~end");
+    store.put(&end, vec![], Expect::Any).await.unwrap();
+    let mut times = BTreeMap::new();
+    let mut at = from;
+    'watching: loop {
+        // A long history overruns a watcher, which then starts where it was.
+        let mut events = store.watch(prefix, Some(at));
+        while let Some(event) = events.recv().await {
+            at = event.revision();
+            let Event::Put(entry) = event else {
+                panic!("nothing here is deleted")
+            };
+            if entry.key == end {
+                break 'watching;
+            }
+            *times.entry(entry.key).or_insert(0) += 1;
+        }
+    }
+    times
+}
+
+/// What one member's end may leave open, for each writer: the write that was on
+/// the connection, and when that member led, the next one, which another member
+/// passed on to a leader it did not yet know was gone. Nobody can tell what
+/// became of those. They are reported as such, and nothing after them.
+const LEFT_OPEN: usize = 2 * WRITERS;
+
+/// When nothing may fail any more: past etcd's election, which takes one to two
+/// seconds, and past giving up on a silent member, which takes three.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// A member that stops first finishes what it has, so nothing is lost with it.
+/// Except when it led: etcd drops what reaches it during the hand-over, and says
+/// so as "request timed out".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_write_fails_while_one_member_is_stopped() {
+    let _alone = ALONE.lock().await;
+    let Some(mut cluster) = Cluster::start().await else {
+        return;
+    };
+    for member in 0..3 {
+        let led = cluster.leads(member).await;
+        let written = through(&mut cluster, "stopped", member, "-TERM", 8).await;
+        assert!(written.made.len() > 100);
+        assert_eq!(written.refused.len(), 0);
+        let may_be_open = if led { WRITERS } else { 0 };
+        assert!(written.unsure.len() <= may_be_open, "{:?}", written.unsure);
+        cluster.bring_back(member, "-TERM").await;
+    }
+}
+
+/// Killed, it takes with it what it had not answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_is_killed_costs_no_more_than_the_writes_it_had() {
+    let _alone = ALONE.lock().await;
+    let Some(mut cluster) = Cluster::start().await else {
+        return;
+    };
+    for member in 0..3 {
+        let written = through(&mut cluster, "killed", member, "-KILL", 10).await;
+        assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
+        assert_eq!(written.refused.len(), 0);
+        assert!(
+            written.longest < Duration::from_secs(9),
+            "{:?}",
+            written.longest
+        );
+        cluster.bring_back(member, "-KILL").await;
+    }
+}
+
+/// Paused, it is a member behind a pulled cable: connected and silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_goes_silent_delays_a_write_and_does_not_hold_it() {
+    let _alone = ALONE.lock().await;
+    let Some(mut cluster) = Cluster::start().await else {
+        return;
+    };
+    for member in 0..3 {
+        let written = through(&mut cluster, "paused", member, "-STOP", 12).await;
+        assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
+        assert_eq!(written.refused.len(), 0);
+        assert!(
+            written.longest < Duration::from_secs(9),
+            "{:?}",
+            written.longest
+        );
+        cluster.bring_back(member, "-STOP").await;
+    }
+}
+
+/// Without a majority nobody can write, and that is said and not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_majority_a_write_is_refused_and_nothing_is_written() {
+    let _alone = ALONE.lock().await;
+    let Some(mut cluster) = Cluster::start().await else {
+        return;
+    };
+    let store = cluster.store().await;
+    cluster.signal(0, "-TERM");
+    cluster.signal(1, "-TERM");
+    // A member finishes what it has before it goes, and until then there is a
+    // majority. Then long enough for the last one to notice that it is alone.
+    for member in &mut cluster.members[..2] {
+        member.child.wait().unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let started = Instant::now();
+    let error = store
+        .put("/alone", b"x".to_vec(), Expect::Absent)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::Unavailable {
+                may_be_done: false,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    cluster.bring_back(0, "-TERM").await;
+    assert_eq!(store.get("/alone").await.unwrap(), None);
+    store
+        .put("/alone", b"x".to_vec(), Expect::Absent)
+        .await
+        .unwrap();
+}
+
+/// A watch on a member that goes silent ends, so that its reader lists again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_does_not_outlive_its_member() {
+    let _alone = ALONE.lock().await;
+    let Some(mut cluster) = Cluster::start().await else {
+        return;
+    };
+    for signal in ["-TERM", "-STOP"] {
+        for member in 0..3 {
+            let store = cluster.store().await;
+            let writer = cluster.store().await;
+            let from = store.revision().await.unwrap();
+            let mut events = store.watch("/watched/", Some(from));
+            cluster.signal(member, signal);
+            let started = Instant::now();
+            let mut n = 0;
+            // Either it was another member's and goes on, or it ends.
+            let ended = loop {
+                n += 1;
+                let key = format!("/watched/{signal}/{member}/{n}");
+                let _ = writer.put(&key, vec![], Expect::Any).await;
+                match tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+                    Ok(None) => break true,
+                    Ok(Some(_)) if started.elapsed() > Duration::from_secs(4) => break false,
+                    _ => {}
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "a watch neither delivers nor ends"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            println!(
+                "watch, m{member} {signal}: ended={ended} after {:?}",
+                started.elapsed()
+            );
+            cluster.bring_back(member, signal).await;
+        }
+    }
+}

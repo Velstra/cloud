@@ -97,6 +97,10 @@ pub enum Boot {
 pub struct Layout {
     /// One directory per guest: `{run_dir}/{slug}/`.
     pub run_dir: PathBuf,
+    /// Where the sockets of this machine's guests are made, when `run_dir` is
+    /// more than this machine's. `None` keeps them beside the disk. See
+    /// [`crate::guest_sockets`].
+    pub sockets_dir: Option<PathBuf>,
     /// Verified images, named by their digest. Nothing else is ever in here.
     pub image_dir: PathBuf,
     /// Where an image arrives before it has been verified.
@@ -144,6 +148,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             run_dir: PathBuf::from("/var/lib/velstra/instances"),
+            sockets_dir: None,
             image_dir: PathBuf::from("/var/lib/velstra/images"),
             incoming_dir: PathBuf::from("/var/lib/velstra/images/incoming"),
             slice: "velstra-vm.slice".to_string(),
@@ -188,7 +193,7 @@ impl Layout {
     /// this is what somebody who wants to *type* needs, and there is nothing to
     /// type at in a file.
     pub fn console_socket(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("console.sock")
+        self.socket(instance, crate::guest_sockets::CONSOLE)
     }
 
     /// Where the guest's display listens, as VNC's own protocol on a unix
@@ -196,7 +201,7 @@ impl Layout {
     /// service: the two are different lines into one guest, not different
     /// machinery.
     pub fn vnc_socket(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("vnc.sock")
+        self.socket(instance, crate::guest_sockets::VNC)
     }
 }
 
@@ -1102,6 +1107,58 @@ pub async fn unit_command(scope: Scope, unit: &str) -> Option<String> {
     unit_property(scope, unit, "ExecStart").await
 }
 
+/// Whether this machine has `unit` with a socket at `path`. A path alone can be
+/// another machine's, on a directory they share. `None` when systemd could not
+/// be asked: that is not a no, and a running guest must not be taken for a dead
+/// one because of it.
+///
+/// **Untested here:** needs systemd. [`names_socket`] is tested.
+pub async fn unit_names(scope: Scope, unit: &str, path: &Path) -> Option<bool> {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    let output = command
+        .args(["show", "--property=ExecStart", "--value"])
+        .arg(format!("{unit}.service"))
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| names_socket(&String::from_utf8_lossy(&output.stdout), path))
+}
+
+fn names_socket(command: &str, path: &Path) -> bool {
+    command.contains(&format!("unix:{},", path.display()))
+}
+
+/// Every guest unit this machine's systemd knows, in whatever state. `None`
+/// when it could not be asked, which is not the same as none.
+///
+/// **Untested:** needs systemd.
+pub async fn known_units(scope: Scope, prefixes: &[&str]) -> Option<BTreeSet<String>> {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    let output = command
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .args(prefixes.iter().map(|prefix| format!("{prefix}*.service")))
+        .output()
+        .await
+        .ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|unit| unit.strip_suffix(".service"))
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// Why a guest's unit is not running, when systemd knows and nothing else does.
 ///
 /// **The case this exists for is a VMM that died before it opened its monitor.**
@@ -1256,7 +1313,10 @@ pub fn url_in(command: &str) -> Option<String> {
         if let Some(value) = value
             && (value.starts_with("tcp:") || value.starts_with("unix:"))
         {
-            return Some(value.trim_end_matches([',', '}']).to_string());
+            // Cloud Hypervisor takes its settings joined by commas, so what
+            // follows the first one is the next setting and not the port.
+            let value = value.split(',').next().unwrap_or(value);
+            return Some(value.trim_end_matches('}').to_string());
         }
     }
     None
@@ -1278,6 +1338,58 @@ pub fn free_port(layout: &Layout, taken: &BTreeSet<u16>) -> Result<u16> {
                 layout.migration_ports.start, layout.migration_ports.end
             ))
         })
+}
+
+/// Where a receiver on this node listens, and what its peers are told.
+///
+/// One function for both, because the two being different is how a receiver
+/// ended up bound to every network while only one address was published. An
+/// IPv6 address is bracketed: both VMMs split host from port at the last colon.
+pub fn migration_url(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("tcp:[{address}]:{port}")
+    } else {
+        format!("tcp:{address}:{port}")
+    }
+}
+
+/// [`migration_url`] for a receiver about to start, or why it must not.
+///
+/// Debian gives a machine's own name the address 127.0.1.1 in `/etc/hosts`. A
+/// receiver told to listen on that name does so on loopback, without a word, and
+/// its peers are told a name that is right for them: the transfer is refused by
+/// a machine that says it is waiting for it. Refused for any address the name
+/// has, because the VMM takes the first one it can bind.
+pub async fn receiver_url(address: &str, port: u16) -> Result<String> {
+    let bare = address.trim_matches(['[', ']']);
+    // An address is what it says, loopback included.
+    if bare.parse::<std::net::IpAddr>().is_err() {
+        let mut resolved = tokio::net::lookup_host((bare, port)).await.map_err(|e| {
+            HostError::failed(format!(
+                "the migration address {address} does not resolve: {e}"
+            ))
+        })?;
+        if let Some(own) = resolved.find(|found| found.ip().is_loopback()) {
+            return Err(HostError::failed(format!(
+                "the migration address {address} is {} on this node, where no other node \
+                 reaches it: set VELSTRA_MIGRATION_ADDRESS to an IP address, or correct the \
+                 name in /etc/hosts",
+                own.ip()
+            )));
+        }
+    }
+    Ok(migration_url(address, port))
+}
+
+/// The certificates a transfer over the network needs, or the reason there is
+/// no such transfer.
+///
+/// Asked by both backends and on both ends. What crosses the wire is a guest's
+/// whole memory, and an unauthenticated receiver starts whatever it is sent.
+pub fn migration_tls_dir(layout: &Layout) -> Result<&Path> {
+    layout.migration_tls_dir.as_deref().ok_or_else(|| {
+        HostError::failed("network migration requires a configured X.509 certificate directory")
+    })
 }
 
 /// The port out of a `tcp:host:port` URL, for counting what is in use.
@@ -1376,6 +1488,41 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 
 #[cfg(test)]
 mod tests {
+
+    /// The address peers are told is the one that is bound, in a spelling both
+    /// VMMs split correctly — and the port comes back out of either.
+    /// `localhost` stands in for the machine's own name, which `/etc/hosts`
+    /// points at loopback on Debian.
+    #[tokio::test]
+    async fn a_receiver_is_not_started_on_a_name_that_is_loopback_here() {
+        let refused = receiver_url("localhost", 49152).await.unwrap_err();
+        assert!(refused.to_string().contains("127.0.0.1") || refused.to_string().contains("::1"));
+        assert!(
+            refused.to_string().contains("VELSTRA_MIGRATION_ADDRESS"),
+            "{refused}"
+        );
+        // Said outright, it is a choice: two agents on one machine.
+        for (address, url) in [
+            ("127.0.0.1", "tcp:127.0.0.1:49152"),
+            ("10.0.20.11", "tcp:10.0.20.11:49152"),
+            ("fd00::1", "tcp:[fd00::1]:49152"),
+        ] {
+            assert_eq!(receiver_url(address, 49152).await.unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn a_receiver_listens_where_its_peers_are_sent() {
+        for (address, url) in [
+            ("10.0.0.2", "tcp:10.0.0.2:4900"),
+            ("hv1.storage", "tcp:hv1.storage:4900"),
+            ("fd00::2", "tcp:[fd00::2]:4900"),
+            ("[fd00::2]", "tcp:[fd00::2]:4900"),
+        ] {
+            assert_eq!(super::migration_url(address, 4900), url);
+            assert_eq!(super::port_of(url), Some(4900));
+        }
+    }
 
     /// An image that commits to a sha512 is verified as a sha512.
     ///
@@ -1607,6 +1754,10 @@ mod tests {
         // QEMU says where it is listening in the same place, in its own words.
         let qemu = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=-m 2048 -incoming tcp:0:4900 }";
         assert_eq!(url_in(qemu).as_deref(), Some("tcp:0:4900"));
+        // A setting after the URL is not part of its port.
+        let encrypted = "argv[]=ch-remote receive-migration \
+                         receiver_url=tcp:10.0.0.2:4901,tls_dir=/etc/velstra/migration ;";
+        assert_eq!(url_in(encrypted).as_deref(), Some("tcp:10.0.0.2:4901"));
         assert_eq!(port_of("tcp:0:4900"), Some(4900));
         let actual = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=qemu -qmp unix:/run/incoming-qmp.sock,server=on,wait=off -vnc unix:/run/vnc.sock -incoming tcp:0:4903 ; }";
         assert_eq!(url_in(actual).as_deref(), Some("tcp:0:4903"));
@@ -1614,6 +1765,16 @@ mod tests {
             url_in("qemu -qmp unix:/run/qmp.sock,server=on,wait=off"),
             None
         );
+
+        // Whose socket a path is, read off the same line.
+        let guest = "{ argv[]=qemu -qmp unix:/shared/p~i1/qmp.sock,server=on,wait=off -m 512 ; }";
+        assert!(names_socket(guest, Path::new("/shared/p~i1/qmp.sock")));
+        assert!(!names_socket(guest, Path::new("/shared/p~i10/qmp.sock")));
+        assert!(!names_socket(
+            guest,
+            Path::new("/shared/p~i1/incoming-qmp.sock")
+        ));
+        assert!(!names_socket("", Path::new("/shared/p~i1/qmp.sock")));
 
         // A unit that is not a receiver says nothing, rather than something
         // that would be sent to.

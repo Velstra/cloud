@@ -15,12 +15,65 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **A new hypervisor does not serve guest consoles in plaintext.** When its API
+  is on another machine, `setup` and the installer now write
+  `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
+  `VELSTRA_CONSOLE_LISTEN` names an address other machines reach and
+  `VELSTRA_CONSOLE_TLS_CERT` and `VELSTRA_CONSOLE_TLS_KEY` are set. *Upgrading:*
+  machines that already have a seed keep the console they have. Serving it
+  without a certificate is deprecated.
+- `reconcile.sh` checks API readiness on the port `VELSTRA_LISTEN` gives, and no
+  longer only on 8443. It also refuses an etcd certificate that does not name the
+  member's `address`, restarts pool agents that run on a control plane, and
+  writes a member's private key straight to its place instead of by way of
+  `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
+  copy the whole `deploy/control-plane` directory.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
   a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
   sign-offs on pull requests.
 
 ### Added
 
+- **A script for the first etcd member with mutual TLS.**
+  `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
+  the Debian package installs into the member `reconcile.sh` grows a cluster
+  from, and keeps its data. It takes a snapshot first and puts the old
+  configuration back when etcd does not start with the new one. Until now this
+  step was described nowhere.
+- **A unit for the Fabric controller on Debian.**
+  `velstra-fabric-controller.service` runs a controller that is installed at
+  `/usr/local/libexec/velstra-fabric-controller` on a control plane that has
+  `/etc/velstra/fabric-controller.env`. The agents, the admin API and Raft each
+  get their own address. All of them are on loopback until set, and an address
+  off loopback is refused without mutual TLS. *Upgrading:* nothing starts by
+  itself. A unit of your own with this name stays the one in use: the package
+  neither restarts nor stops one in `/etc/systemd/system`, and copies one from
+  `/lib/systemd/system` there before it installs its own.
+- **Choose what a control plane advertises.** `VELSTRA_ADVERTISE_ADDRESSES`
+  in the seed, or `quickstart --advertise`, lists the names and addresses that
+  go into the certificate and the join tokens, best first. Nothing is added to
+  the list. Without it, a machine that listens on named addresses advertises
+  those, and one that listens everywhere advertises all of them as before.
+  Setup warns when an existing certificate does not carry an advertised name.
+  It never replaces the certificate, because joined machines trust that one.
+  *Upgrading:* nothing changes until the setting is used. The appliance still
+  rewrites `VELSTRA_ADVERTISE` on every boot, so put a choice of your own in the
+  new key.
+- The setup and quickstart questions about who may reach the console have a
+  third answer: only the addresses you name.
+- **The API listens on several addresses.** `VELSTRA_LISTEN` takes a list
+  separated by commas, `--listen` can be repeated, and `listen` in the NixOS
+  module takes a list. A control plane can name its management and its cluster
+  address and leave every other network alone. Loopback is always added, on the
+  first address's port, because the agents and health checks on the machine use
+  it. An address the machine does not hold yet, such as a shared one on a
+  standby, is waited for with a warning. *Upgrading:* one address works as
+  before. A cell that named a single address other than loopback now also
+  answers on `127.0.0.1`. If another process has that port, the API warns and
+  carries on.
+- `VELSTRA_CONTROLLER_METRICS` in the seed sets the address the controller
+  serves its metrics on, or `off`. Only a flag could before, and neither
+  installation passes one. The default stays `127.0.0.1:9310`.
 - **A node says how it was installed.** `status.installed` on every node:
   the sealed image with A/B slots, the Debian package, or the NixOS module —
   with the operating system, the build it runs, and the slot in use. Read by
@@ -69,6 +122,118 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
   was given to QEMU as both the drive's id and its node name, which it refuses
   when they are the same: every volume name of up to 31 characters.
+- **QEMU guests can be moved between machines that share their state
+  directory.** The sockets of a guest were made beside its disk, so on shared
+  storage every machine saw the sockets of all the others. Each reported their
+  guests as failed ones of its own, and the destination of a migration asked the
+  source's monitor for its receiver: the migration stayed at `PreparingReceiver`.
+  The five sockets are now in `/run/velstra-guests`, readable by root alone, or
+  where `--sockets-dir` says. *Upgrading:* guests keep running. Those started
+  before the upgrade keep their sockets where they are, and stay manageable,
+  until they are next started. After going back to an earlier version, that
+  version does not find the sockets of guests started since, and restarts these
+  guests.
+- **Creates and changes sent in parallel are no longer refused for each other's
+  sake.** Every create and every change is checked against what the cell holds,
+  and of several checked at the same moment all but one got 409 `ABORTED`, "the
+  object has moved on", although nobody had touched the object. The API now
+  repeats the whole check, quota included, and answers with its result. A 409 is
+  still the answer when the object itself has changed or the name is taken.
+  *Upgrading:* nothing to do; clients that retry on this 409 keep working.
+- **Stopping an agent no longer waits for a backup or an image.** On SIGTERM a
+  node or pool agent finishes what takes seconds and ends within ten, where a
+  long copy held it until systemd killed it after 90. A copy that was broken off
+  is made again after the start. The units now signal only the agent, not the
+  export it runs, so a planned stop is no longer recorded on the backup as
+  `CopyFailed`. *Upgrading:* the stop during this one upgrade still behaves the
+  old way.
+- `quickstart` and `setup` offer the machine's own addresses on the port the API
+  answers on, when `VELSTRA_LISTEN` names one address and also listens on all.
+  `quickstart --advertise ""` takes an earlier list back.
+- The API no longer writes a console's one-time ticket to its log when the node's
+  console cannot be reached. The contract now shows both parameters a console
+  stream needs, `session` and `ticket`.
+- **A migration address that is loopback on its own node is refused.** Debian
+  resolves a machine's own name to `127.0.1.1`, so a receiver told to listen on
+  that name waited where no other node could reach it. *Upgrading:* where
+  `VELSTRA_MIGRATION_ADDRESS` is a name, check that it resolves to the node's
+  real address on the node itself.
+- A name in `VELSTRA_LISTEN` with several addresses is served on the first one
+  the machine holds. `[::]` also takes IPv4 whatever `net.ipv6.bindv6only` says.
+- **A second `setup` takes nothing away that it was not asked about, and gives
+  nobody access back.** On a control plane of a grown cell it replaced the store
+  list with `127.0.0.1:2379`, and the API did not start. It keeps the list now
+  and says so. With `setup --config`, removing `VELSTRA_SSH_KEY`,
+  `VELSTRA_CONSOLE_LOGIN` or `VELSTRA_PASSTHROUGH` from the file revokes it, and
+  the names of all other keys kept from the old seed are printed. An unknown key
+  that looks like a secret is refused by name, since every account can read the
+  seed. A seed whose mode was made stricter keeps that mode. *Upgrading:* an
+  answers file that relied on the old seed for one of the three access keys has
+  to state it.
+- **One etcd member down no longer fails writes.** The API spread its requests
+  over all members of the store and went on giving a stopped one its share, so
+  with one of three down and a healthy quorum about half of all writes answered
+  `500`. Every process now uses one member and moves to the next when that one
+  stops answering. A write is sent again only when it is certain that nobody
+  received it. One whose answer was lost is reported, because it may have been
+  made: that is what remains for the requests in flight when a member dies or
+  the leader stops. A member that goes silent, as behind a pulled cable, is left
+  after 1.5 seconds and given up after three, instead of after 25. The state
+  store being unreachable is now `503 UNAVAILABLE` and no longer
+  `500 INTERNAL`, and the message says whether the change may have been made.
+  `/readyz` answers within two seconds when the store does not. *Upgrading:*
+  nothing to do; a client that treated this `500` specially should look for the
+  `503`.
+- **etcd can read the certificates the control-plane reconciler installs.**
+  They are in `/etc/velstra/etcd`, and the Debian package ships `/etc/velstra`
+  closed to everyone but root, so etcd failed with `permission denied`. The
+  reconciler now lets the `etcd` group pass through the directory (0710).
+  *Upgrading:* run the reconciler again, or
+  `chgrp etcd /etc/velstra && chmod 0710 /etc/velstra`.
+- The Debian node agent starts on a machine where `modprobe vhost_vsock`
+  fails: a kernel with it built in, a container, or a control plane that runs
+  no guests. A guest that needs the device still fails by name.
+- **The guest console's address can be set on every platform.**
+  `VELSTRA_CONSOLE_LISTEN` and `VELSTRA_CONSOLE_ADVERTISE` were read by the
+  Debian unit only; the node agent now reads both itself, so they work on the
+  appliance too. When the API is on the same machine and neither is set, the
+  console listens on loopback instead of every address. Serving it without TLS
+  on an address other machines reach logs a warning that names the address and
+  the settings to change. *Upgrading:* a node whose API is on another machine
+  still listens on every address, and one without a console certificate still
+  serves plaintext, now with the warning. A control plane that a second control
+  plane reaches for its guests' consoles has to set `VELSTRA_CONSOLE_LISTEN`,
+  since loopback was never an address the other one could use.
+- **Setup keeps the settings it does not ask about.** `ensure-tls`, which runs
+  on every boot of the appliance, and a second `setup` or `quickstart` wrote
+  back only the keys they had a field for. The migration address, the
+  certificates of the console, the store and the fabric, and any other line
+  an operator had added were gone afterwards. Every such key now stays. New
+  answers still replace the keys they answer, and setup names each key that is
+  no longer in the seed. A second `quickstart` also keeps the store, fabric and
+  pool a cell has been given since. *Upgrading:* a key lost to an earlier run
+  has to be added once more. To drop a key setup does not ask about, delete its
+  line.
+- **`systemctl stop` is a hand-over, not a crash.** The controller, the node
+  agent and the pool agent acted only on Ctrl-C, so SIGTERM killed them where
+  they stood. A leading controller kept its lease, and the cell had no
+  controller until the lease ran out. It now gives the lease back first.
+- **Cloud Hypervisor transfers over the network are encrypted on both ends,
+  or refused.** The receiver was never given its certificates, so with
+  `VELSTRA_MIGRATION_TLS_DIR` set every transfer failed, and without it a
+  guest's memory crossed the network in the clear. Both ends now use TLS over
+  TCP and refuse a transfer without certificates, as QEMU already did.
+  *Upgrading:* a node on Cloud Hypervisor with `VELSTRA_MIGRATION_ADDRESS` and
+  no `VELSTRA_MIGRATION_TLS_DIR` no longer receives guests until it has
+  certificates; upgrade both nodes before moving a guest between them. The
+  statically linked v53.0 release binary is stopped by its own seccomp filter
+  when it sends over TLS; a build linked against glibc is not.
+- **A QEMU receiver listens on the migration address only.** It was started
+  with `tcp:0:<port>`, every address of the machine, while its peers were told
+  `VELSTRA_MIGRATION_ADDRESS`. It now binds that address. *Upgrading:* the
+  address has to be one this machine holds, or a name that resolves to one. A
+  node that names an address translated to it from elsewhere must name its own
+  instead, or arriving guests are refused with QEMU's bind error.
 - **One address, one holder, under concurrency.** Two writers that counted a
   subnet's free addresses before either wrote could both hand out the same
   one: two address-controller replicas on two ports, a port and a floating IP,

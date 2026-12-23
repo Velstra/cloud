@@ -17,7 +17,8 @@ deploy/control-plane/reconcile.sh /secure/velstra-cell.json
 
 The inventory is the complete desired etcd voting set. It must contain an odd
 number of at least three control planes. The first entry is an existing healthy
-member used to coordinate admission. `address` is the private IPv4 address or
+member used to coordinate admission; [the first member](#the-first-member) says
+how to make one. `address` is the private IPv4 address or
 DNS name used by etcd and Cloud; `sshAddress` is the IPv4 address or DNS name
 the deployment runner uses.
 Keep the real inventory outside the repository because it names infrastructure
@@ -27,9 +28,59 @@ and references a private key. `VELSTRA_DEPLOY_SSH_KEY` and
 etcd uses mutual TLS by default. The inventory supplies one CA and a distinct
 certificate/key pair for each member; the certificates need both server and
 client usage and IP/DNS SANs matching `address`. The reconciler verifies each
-chain and key pair before touching membership. An isolated development lab can
+chain and key pair before touching membership. The files go to
+`/etc/velstra/etcd`, owned by `etcd`. So that the `etcd` user can reach them, the
+reconciler gives `/etc/velstra` the group `etcd` and mode 0710; package upgrades
+keep that. An isolated development lab can
 set `"etcd": {"scheme":"http","allowPlaintext":true}` explicitly. There is
 no implicit plaintext fallback.
+
+## The first member
+
+The Debian package leaves one etcd on `http://127.0.0.1:2379`, without TLS and
+with a peer address of `localhost`. No other machine can join that.
+[first-member.sh](../deploy/control-plane/first-member.sh) turns it into the
+member the reconciler starts from. Set up the first control plane as usual, for
+example with `velstra-cloud-node quickstart`, write the inventory with that
+machine first, and run it once:
+
+```sh
+deploy/control-plane/first-member.sh /secure/velstra-cell.json
+deploy/control-plane/reconcile.sh /secure/velstra-cell.json
+```
+
+It works on the first entry only and keeps the data of the cell:
+
+1. checks the machine and its etcd certificate as the reconciler does;
+2. saves a snapshot to `/var/lib/velstra/store-backups`;
+3. records the peer address `https://<address>:2380` in the store, writes
+   `/etc/default/etcd` with mutual TLS, and restarts etcd;
+4. sets `VELSTRA_STORE` and the store's certificate paths in the seed, and
+   restarts the API, then the controller, then pool agents that run there;
+5. checks that etcd answers with the certificate and refuses a client without
+   one.
+
+The API is away for some seconds. If etcd does not start with the new settings,
+the script puts the old ones back and stops. It leaves a
+cluster of several members alone, and a second run on a single one only repeats
+steps 4 and 5. The previous `/etc/default/etcd` stays beside it as
+`etcd.before-tls`.
+
+`velstra-cloud-node setup` and `quickstart` keep these settings when they run
+again.
+
+## When a member is down
+
+Every API replica, controller and pool agent uses one member of `VELSTRA_STORE`
+and moves to the next when that one stops answering. With one of three members
+stopped, reads and writes go on. What was in flight at that moment may answer
+`503` with the note that the change may have been made, at most seven seconds
+later: etcd itself does not know while it elects a leader. A member that goes
+silent without closing its connections is left after 1.5 seconds.
+
+Without a majority every request answers `503`, and so does `/readyz`.
+
+## What the reconciler does
 
 Every run:
 
@@ -70,7 +121,9 @@ must complete before admission. This also means a failed certificate delivery
 cannot leave a new voting member whose API will never start.
 API readiness uses certificate verification against `api.caPath` from the
 inventory (default `/etc/velstra/api-ca.pem` on each target). Deliver that CA
-before admission; the API certificate must cover the target's `address`.
+before admission; the API certificate must cover the target's `address` and
+`localhost`. The check runs on the target, over loopback, on the port that
+`VELSTRA_LISTEN` in its seed gives.
 
 The provisioner must leave a joining member's `/var/lib/etcd/default` empty.
 Debian may start a standalone etcd during package installation; stop it and
