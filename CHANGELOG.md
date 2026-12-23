@@ -383,7 +383,7 @@ is. A tag makes that revision a real one instead of `dirty`.
   format of every disk is stated wherever one is opened or converted, and a
   conversion runs with its two files and limits on memory and output, ends when
   it makes no progress for half an hour, and ends with the agent that asked for
-  it. A volume it did not finish is made again. An image may hold a disk of up
+  it. The short `qemu-img` calls beside it are given up on after a minute. A volume it did not finish is made again. An image may hold a disk of up
   to 4 TiB.
 - **A `file://` image is what a capture wrote**: a file below a backup target
   that is named after its digest. Anything
@@ -396,8 +396,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   records, names those that would be refused, and changes nothing. The likeliest
   finding is a qcow2 that is recorded as raw, the default: correct
   `spec.format`, and the image is verified again. An image already in a Ceph
-  pool is imported once more when it is next used; the old copy is set aside
-  while volumes still need it. A backup from before `status.format` whose pool
+  pool is imported once more when it is next used, so the pool agent's machine
+  needs its bytes again: a cached copy, or a source that still answers. The old
+  copy is set aside while volumes still need it. A backup from before `status.format` whose pool
   is gone needs `--unrecorded-backups` to say what it is.
   `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
   are always opened as raw, whatever they are called.

@@ -153,20 +153,27 @@ async fn half_a_ceph_restore_is_not_a_volume() {
     config.images = Some(dir.path().to_path_buf());
     let pool = CephPool::new(config);
     let volume = format!("projects/p1/volumes/cut{}", std::process::id());
-    let half = format!("{volumes}/{}.importing", volume.replace('/', "~"));
+    let half = format!("{volumes}/{}_importing", volume.replace('/', "~"));
     done("rbd", &["create", "--size", "1G", &half]);
 
     let seen = pool.observe().await.unwrap().volumes;
     let known: Vec<_> = seen.keys().filter(|name| name.contains("cut")).collect();
     assert!(known.is_empty(), "{known:?}");
+    // Somebody else's, whatever it is called.
+    let other = format!("{volume}.importing");
+    pool.provision(&other, 1, Origin::Blank, None)
+        .await
+        .unwrap();
     pool.provision(&volume, 1, Origin::File(Disk::raw(&copy)), None)
         .await
         .unwrap();
-    assert_eq!(pool.observe().await.unwrap().volumes.get(&volume), Some(&1));
+    let seen = pool.observe().await.unwrap().volumes;
+    assert_eq!((seen.get(&volume), seen.get(&other)), (Some(&1), Some(&1)));
+    pool.destroy(&other).await.unwrap();
 
     done("rbd", &["create", "--size", "1G", &half]);
     pool.clear_unfinished(&volume).await.unwrap();
     let left = done("rbd", &["ls", volumes]);
-    assert!(!left.contains(".importing"), "{left}");
+    assert!(!left.contains("_importing"), "{left}");
     pool.destroy(&volume).await.unwrap();
 }

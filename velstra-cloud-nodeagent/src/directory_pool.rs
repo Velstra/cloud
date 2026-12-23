@@ -39,13 +39,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use velstra_cloud_model::meta::ResourceName;
 
 use crate::{
     disk_image::{Disk, convert, convert_image, stop_conversion_to},
-    file_calls::on_file,
+    file_calls::{ANSWERS_WITHIN, on_file},
     host::{HostError, Result},
     hostfs::{slug, unslug},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
@@ -64,6 +65,8 @@ pub struct DirectoryPool {
     /// Only ever `qemu-img`, except in the tests that ask what happens when it
     /// cannot be run.
     qemu_img: String,
+    /// For the calls that read or write a header. A copy has limits of its own.
+    patience: Duration,
 }
 
 impl DirectoryPool {
@@ -72,6 +75,7 @@ impl DirectoryPool {
             dir: dir.into(),
             images: images.into(),
             qemu_img: "qemu-img".to_string(),
+            patience: ANSWERS_WITHIN,
         }
     }
 
@@ -122,10 +126,19 @@ impl DirectoryPool {
     }
 
     async fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let output = tokio::process::Command::new(&self.qemu_img)
+        let running = tokio::process::Command::new(&self.qemu_img)
             .args(args)
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(self.patience, running)
             .await
+            .map_err(|_| {
+                HostError::failed(format!(
+                    "`qemu-img {}` did not finish within {} s; the storage may be hanging",
+                    args.join(" "),
+                    self.patience.as_secs()
+                ))
+            })?
             .map_err(|e| {
                 HostError::failed(format!("running `qemu-img {}`: {e}", args.join(" ")))
             })?;
@@ -540,5 +553,37 @@ impl Storage for DirectoryPool {
                 path.display()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Storage that hangs costs a pass its patience, and not the pool.
+    #[tokio::test]
+    async fn a_call_that_does_not_come_back_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let hangs = dir.path().join("qemu-img");
+        // Written by a shell: a file this process has open for writing cannot be
+        // executed while another test forks.
+        let made = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\nexec sleep 60\\n' > \"$0\" && chmod 755 \"$0\"")
+            .arg(&hangs)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut pool = DirectoryPool::new(dir.path().join("pool"), dir.path());
+        std::fs::create_dir_all(dir.path().join("pool")).unwrap();
+        pool.qemu_img = hangs.display().to_string();
+        pool.patience = Duration::from_millis(200);
+        let why = pool
+            .provision("projects/p1/volumes/v1", 1, Origin::Blank, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("did not finish"), "{why}");
+        assert!(pool.observe().await.unwrap().volumes.is_empty());
     }
 }

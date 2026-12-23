@@ -16,7 +16,7 @@ use std::{
 use crate::host::{HostError, Result};
 
 /// How long opening a file, reading its start or asking for its size may take.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
 /// The calls that were given up on and have not come back.
 ///

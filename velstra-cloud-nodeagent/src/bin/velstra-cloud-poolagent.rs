@@ -272,7 +272,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 user = %args.ceph_user,
                 "ceph pool"
             );
-            Arc::new(CephPool::new(ceph_config(&args)))
+            let ceph = CephPool::new(ceph_config(&args));
+            ceph.remove_leftovers().await;
+            Arc::new(ceph)
         }
         Backend::Lvm => {
             let Some(group) = args.lvm_group.clone() else {

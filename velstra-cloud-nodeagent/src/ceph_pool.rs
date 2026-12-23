@@ -51,6 +51,7 @@ use velstra_cloud_model::{meta::ResourceName, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert},
+    file_calls::on_file,
     host::{HostError, Result},
     pool::{Origin, PoolState, SnapshotInPool, Storage},
 };
@@ -69,7 +70,13 @@ const CHECKED: &str = "velstra.checked";
 
 /// After the name of what is still being imported. `rbd import` makes the image
 /// first and fills it then, so one that was cut short is there and not whole.
-const IMPORTING: &str = ".importing";
+///
+/// With a character that is in no resource name, so it is never the name of
+/// something else, and no listing takes it for a volume.
+const IMPORTING: &str = "_importing";
+
+/// The same for an image that another one took the place of.
+const REPLACED: &str = "_replaced";
 
 /// How this agent reaches its cluster.
 #[derive(Clone, Debug)]
@@ -252,7 +259,7 @@ pub fn parse_volumes(json: &str) -> Result<BTreeMap<String, u64>> {
         .map_err(|e| HostError::failed(format!("`rbd ls` did not answer with json: {e}")))?;
     Ok(rows
         .into_iter()
-        .filter(|row| row.snapshot.is_none() && !row.image.ends_with(IMPORTING))
+        .filter(|row| row.snapshot.is_none())
         .filter_map(|row| {
             let name = from_rbd_name(&row.image);
             ResourceName::parse(&name)
@@ -397,28 +404,69 @@ impl CephPool {
 }
 
 /// A file that exists only while something is being imported.
-struct Scratch(PathBuf);
+///
+/// Locked for as long, so that one an agent left behind when it was killed can
+/// be told from one that another agent is filling.
+struct Scratch {
+    path: PathBuf,
+    _locked: std::fs::File,
+}
+
+/// In the name of every [`Scratch`].
+const SCRATCH: &str = ".ceph-import-";
+
+/// Remove what agents that were killed left in `dir`.
+fn remove_leftovers(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains(SCRATCH) || !name.ends_with(".raw") {
+            continue;
+        }
+        let path = entry.path();
+        let is_abandoned = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .is_ok_and(|file| locked(&file));
+        if is_abandoned && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    Ok(removed)
+}
+
+fn locked(file: &std::fs::File) -> bool {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+}
 
 impl Scratch {
     fn create(beside: &Path) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = beside.with_extension(format!(
-            "ceph-import-{}-{}.raw",
+        let mut name = beside.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(
+            "{SCRATCH}{}-{}.raw",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        let path = beside.with_file_name(name);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::File::create_new(&path)
+        let file = std::fs::File::create_new(&path)
             .map_err(|e| HostError::failed(format!("creating a temporary image: {e}")))?;
-        Ok(Self(path))
+        if !locked(&file) {
+            tracing::warn!(path = %path.display(), "a temporary image could not be locked");
+        }
+        Ok(Self {
+            path,
+            _locked: file,
+        })
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -571,10 +619,7 @@ impl Storage for CephPool {
                 // Beside this machine's own images, because the target may be
                 // full or read-only and the raw disk is the larger of the two.
                 let beside = self
-                    .config
-                    .images
-                    .clone()
-                    .unwrap_or_else(std::env::temp_dir)
+                    .scratch_dir()
                     .join(format!("restore-{}", rbd_name(volume)));
                 self.clear_unfinished(volume).await?;
                 let unfinished = format!("{target}{IMPORTING}");
@@ -720,6 +765,27 @@ impl Storage for CephPool {
 /// Publishing the name last means the name never exists unfinished, which is the
 /// same discipline `directory_pool` gets from writing `.partial` and renaming.
 impl CephPool {
+    /// Where a disk is unpacked before it is imported.
+    fn scratch_dir(&self) -> PathBuf {
+        self.config
+            .images
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Remove the disks an agent was unpacking when it was killed. For when one
+    /// starts; those another agent of this machine is filling stay.
+    pub async fn remove_leftovers(&self) {
+        match on_file(&self.scratch_dir(), remove_leftovers).await {
+            Ok(removed) => {
+                for path in removed {
+                    tracing::info!(path = %path.display(), "removed what an earlier import left");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not look for what earlier imports left"),
+        }
+    }
+
     /// The image pool this publishes into.
     pub fn image_pool(&self) -> &str {
         &self.config.image_pool
@@ -771,7 +837,7 @@ impl CephPool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        let aside = format!("{name}.replaced-{now}");
+        let aside = format!("{name}{REPLACED}-{now}");
         let pool = &self.config.image_pool;
         self.rbd(&["mv", &spec(pool, name), &spec(pool, &aside)])
             .await?;
@@ -974,9 +1040,9 @@ impl CephPool {
             ImageFormat::Qcow2 => Some(Scratch::create(beside)?),
         };
         if let Some(raw) = &scratch {
-            convert("qemu-img", from, Disk::raw(&raw.0)).await?;
+            convert("qemu-img", from, Disk::raw(&raw.path)).await?;
         }
-        let input = scratch.as_ref().map_or(from.path, |raw| raw.0.as_path());
+        let input = scratch.as_ref().map_or(from.path, |raw| raw.path.as_path());
         self.rbd(&["import", &input.to_string_lossy(), target])
             .await
             .map(|_| ())
@@ -1020,6 +1086,38 @@ mod tests {
         let mut config = CephConfig::new("velstra-volumes", "velstra-images");
         config.user = "client.velstra".into();
         CephPool::new(config)
+    }
+
+    /// Every resource name is somebody's to choose, also one that looks like
+    /// what this pool calls an unfinished one.
+    #[test]
+    fn what_is_unfinished_has_a_name_no_volume_can_have() {
+        let named = |image: &str| {
+            let json = format!(r#"[{{"image":"{image}","size":1073741824}}]"#);
+            parse_volumes(&json).unwrap().into_keys().next()
+        };
+        for id in ["x", "x.importing", "x.replaced-1"] {
+            let volume = format!("projects/p1/volumes/{id}");
+            assert_eq!(named(&rbd_name(&volume)), Some(volume.clone()));
+            for suffix in [IMPORTING, REPLACED] {
+                assert_eq!(named(&format!("{}{suffix}", rbd_name(&volume))), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_scratch_file_nobody_fills_is_a_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sha256-abc");
+        std::fs::write(&image, b"an image").unwrap();
+        let held = Scratch::create(&image).unwrap();
+        let left = dir.path().join("restore-v.x.ceph-import-1-0.raw");
+        std::fs::write(&left, b"half a disk").unwrap();
+        assert_eq!(remove_leftovers(dir.path()).unwrap(), [left]);
+        assert!(held.path.exists() && image.exists());
+        let path = held.path.clone();
+        drop(held);
+        assert!(!path.exists());
     }
 
     /// A volume from an image the cluster has never been given used to fail
