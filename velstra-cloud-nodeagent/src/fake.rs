@@ -692,17 +692,7 @@ impl Vmm for FakeVmm {
         // A real VMM refuses these too, and it matters that this one does: an
         // agent that got the order wrong must fail loudly here rather than
         // produce a guest with no disk and no network for somebody to find
-        // later.
-        // By the name the bytes are filed under, which is what `request.image`
-        // now carries: an image object may be called anything.
-        let want =
-            crate::hostfs::stored_as(&request.image).unwrap_or_else(|| request.image.clone());
-        if !m.images.contains(&want) {
-            return Err(HostError::failed(format!(
-                "no verified copy of {} on this node",
-                request.image
-            )));
-        }
+        // later. The image is not among them: it was for making the disk.
         if !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
@@ -813,19 +803,8 @@ impl Vmm for FakeVmm {
             // already listening rather than a second one.
             return Ok(receiver.url.clone());
         }
-        // A real receiver refuses these too. The guest resumes into its own
-        // disk and its own image, and a destination without them takes delivery
-        // of a guest it cannot run.
-        // By the name the bytes are filed under, which is what `request.image`
-        // now carries: an image object may be called anything.
-        let want =
-            crate::hostfs::stored_as(&request.image).unwrap_or_else(|| request.image.clone());
-        if !m.images.contains(&want) {
-            return Err(HostError::failed(format!(
-                "no verified copy of {} on this node",
-                request.image
-            )));
-        }
+        // A real receiver refuses this too. The guest resumes into its own disk,
+        // and a destination without it takes delivery of a guest it cannot run.
         if !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }

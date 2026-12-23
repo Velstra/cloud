@@ -197,9 +197,11 @@ pub fn reconcile_instance(
         return actions;
     }
 
-    // A boot volume already contains the guest's boot bytes. It neither needs
-    // an image download nor necessarily has an image resource at all.
-    let image_ready = !instance.spec.boot_volume.is_empty() || image_cached;
+    // An image is what a root disk is made of, and nothing after that. A guest
+    // whose disk is there starts without it: the cached copy may be gone, and
+    // the place it came from may be too. A boot volume already contains the
+    // guest's boot bytes, and need not have an image resource at all.
+    let image_ready = disk_present || !instance.spec.boot_volume.is_empty() || image_cached;
     if !image_ready {
         actions.push(Action::PullImage {
             digest: instance.spec.image.clone(),
@@ -227,10 +229,9 @@ pub fn reconcile_instance(
     }
 
     // Everything above must be in place before the guest runs. Asking for a VM
-    // whose image is still downloading is how a start ends up "failed" for a
+    // whose disk is still being made is how a start ends up "failed" for a
     // reason that was only ever a race.
-    let ready_to_run = image_ready
-        && disk_present
+    let ready_to_run = disk_present
         && instance
             .spec
             .ports
@@ -2149,6 +2150,19 @@ mod tests {
             !actions.iter().any(|a| matches!(a, Action::StartVm { .. })),
             "a VM was asked for before its image and port existed"
         );
+    }
+
+    #[test]
+    fn a_guest_that_has_its_disk_starts_without_its_image() {
+        let i = inst("projects/p1/instances/i1");
+        let next = |disk| reconcile_instance(&i, false, &[true], disk, None, StartGate::Go, now());
+        assert_eq!(
+            next(true),
+            vec![Action::StartVm {
+                instance: "projects/p1/instances/i1".into()
+            }]
+        );
+        assert!(matches!(next(false)[0], Action::PullImage { .. }));
     }
 
     #[test]

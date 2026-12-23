@@ -3,7 +3,7 @@
 //! Every test here runs the real store, the real access rules and the real
 //! reconcile functions against an in-process machine. Nothing is stubbed out
 //! except the hypervisor, and that one behaves like a hypervisor: guests
-//! outlive the agent, a start refuses without an image, a crash is visible.
+//! outlive the agent, a start refuses without a disk, a crash is visible.
 
 mod common;
 
@@ -949,6 +949,21 @@ async fn a_node_is_told_where_a_local_image_may_be() {
         vmm.local_roots_for(IMAGE),
         [std::path::PathBuf::from("/srv/archive")]
     );
+}
+
+/// The cached copy of its image is gone and so is the image. The guest has what
+/// was made of it.
+#[tokio::test]
+async fn a_guest_with_its_root_disk_starts_when_its_image_is_gone() {
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    agent.resync().await;
+    edit_instance(&store, I1, |spec| {
+        spec.image = "projects/p1/images/gone".into()
+    })
+    .await;
+    vmm.vanish(I1);
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
 }
 
 /// An instance naming an image nothing registered says so on its own object,

@@ -126,6 +126,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A guest that has its root disk starts without its image.** The node fetched
+  the image again when its cached copy was gone, and the guest stayed down until
+  that worked. An image is only needed to make a root disk. A guest that has
+  none yet still waits for it, and says so in `HostActions`.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
