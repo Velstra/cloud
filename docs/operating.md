@@ -99,6 +99,7 @@ velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "Guest
 | `False`, `NotGuarded` | The table that says what guests get from this node is not in force. No guest starts, and none is placed here. Usually `nft` is missing or refuses the table; the message has its answer. |
 | `False`, `NotWritten` | The rules or the translation could not be written, forwarding could not be turned on, or `ip` or `nft` is missing. Guests whose rules are not in force do not start, and none is placed here. |
 | `False`, `PortsShut` | `nft` refused the rules of single ports, or their segment cannot be set up, for example because its gateway is an address no machine can hold. The message names the ports and the reason; they are shut, and their guests do not start. The node takes guests like any other. |
+| `False`, `SegmentsHeld` | `ip` refused to set up a segment again that works already. Its guests keep what they have, under their current rules; a new port on it is shut, and another gateway or balancer address waits. The message names the segment and what `ip` said. It is tried again with every pass, and the node takes guests like any other. |
 | `False`, `ModuleMissing` | The kernel has no `nf_conntrack_bridge`. Guests with security-group rules do not start, and none of them is placed here. The module is part of the distribution's kernel package; a container or a cut-down kernel may lack it. |
 
 Guests that run are not stopped. Everything starts by itself once the cause is gone.

@@ -127,6 +127,19 @@ impl Site {
             .unwrap();
     }
 
+    /// Give a subnet that is there another gateway.
+    pub async fn move_gateway(&self, subnet: Subnet, gateway: &str) {
+        let subnets: TypedStore<SubnetSpec, SubnetStatus> =
+            TypedStore::new(self.store.clone(), CELL, "subnets");
+        let mut stored = subnets.get(subnet.name).await.unwrap().unwrap();
+        stored.spec.gateway = gateway.into();
+        stored.meta.generation += 1;
+        subnets
+            .update(&stored, &Writer::controller("test"))
+            .await
+            .unwrap();
+    }
+
     /// A port on another node that has one of the addresses outside.
     pub async fn elsewhere(&self, id: &str, address: &str, groups: &[&str]) {
         let name = format!("projects/p1/ports/{id}");

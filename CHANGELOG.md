@@ -152,9 +152,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A guest that starts or stops does not cut its neighbours off from their
   gateway.** On a node that is its guests' first hop a bridge now has a MAC of its
   own. It used to have the lowest one of its guests' wires, and when that changed
-  the others lost their gateway for up to half a minute. *Upgrading:* nothing to
-  do. A bridge that exists keeps its behaviour until it is made anew, after a
-  restart of the machine or once no guest is on it.
+  the others lost their gateway for up to half a minute. *Upgrading:* a bridge that
+  exists keeps its behaviour until it is made anew, after a restart of the machine or
+  once no guest is on it. To change that at once, give it the MAC it has as its own:
+  `ip link set dev BRIDGE address $(cat /sys/class/net/BRIDGE/address)`. Its guests
+  notice nothing of that. Do not give it another one: they would lose their gateway
+  for the same half a minute.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
@@ -474,7 +477,8 @@ send and receive:
   says so in its condition `GuestsFiltered` and with the alert `node-cannot-filter`. No
   guest is placed on or moved to a node that would not start it. Each port has its own
   rules: one whose rules `nft` refuses is shut, and the others get theirs. In the same
-  way a segment that cannot be set up is closed, and the others work.
+  way a segment that cannot be set up is closed, and the others work. One that works
+  already goes on as it is while `ip` refuses to set it up again, and the node says so.
 - **Both ends are asked.** Between two guests, on one segment as well, and between a
   guest and a balancer, the egress rules of the one and the ingress rules of the other
   have to allow a connection.

@@ -15,8 +15,8 @@ use velstra_cloud_model::{
 use velstra_cloud_nodeagent::hostguard::HostGuard;
 use velstra_cloud_store::TypedStore;
 use wires::{
-    Host, bare_tap, bridged_frames_are_routed_ones, echo_here, first_hop, guard, in_a_namespace,
-    record_here, run, says, serve_here, site::*, tap_of,
+    Host, Refusing, bare_tap, bridged_frames_are_routed_ones, echo_here, first_hop, guard,
+    in_a_namespace, record_here, run, says, serve_here, site::*, tap_of,
 };
 
 /// What stands for everything a machine listens on for itself.
@@ -356,6 +356,29 @@ async fn a_chosen_address_stays_its_owners_when_the_table_is_written_again() {
     assert!(web.reaches_from(chosen, FRIEND6, 80));
     // And it does not begin anew with every table.
     assert!(!table().contains("expires 1h"), "{}", table());
+}
+
+/// Nor can it be had while the node cannot set up the segment again.
+#[tokio::test]
+async fn a_chosen_address_stays_its_owners_while_ip_refuses_the_segment() {
+    if !in_a_namespace("a_chosen_address_stays_its_owners_while_ip_refuses_the_segment") {
+        return;
+    }
+    let site = Site::new().await;
+    let chosen = "fd00:10::a:b:c:1";
+    let web = site.guest(WEB_GUEST, WEB, "fd00:10::5", &[]).await;
+    let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    site.pass().await;
+    for guest in [&web, &db] {
+        guest.run(&format!("ip addr add {chosen}/64 dev eth0 nodad"));
+    }
+    assert!(web.reaches_from(chosen, FRIEND6, 80));
+    let _ip = Refusing::new("ip", "addr replace fd00:10::1/64");
+    for _ in 0..2 {
+        site.pass().await;
+        assert!(!db.reaches_from(chosen, FRIEND6, 80));
+        assert!(web.reaches_from(chosen, FRIEND6, 80));
+    }
 }
 
 /// The node remembers every neighbour it hears of, and has room for so many.

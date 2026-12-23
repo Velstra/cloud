@@ -15,12 +15,14 @@ use crate::{
 pub const GUESTS_FILTERED: &str = "GuestsFiltered";
 
 /// Reasons for `GuestsFiltered=False`. After the first two no guest may be started,
-/// after the third none with rules. After the last only the ports the message names
-/// are shut, and the node takes guests like any other.
+/// after the third none with rules. After `PortsShut` only the ports the message names
+/// are shut, and after `SegmentsHeld` none is: the segments it names could not be set
+/// up again and work as before. With both the node takes guests like any other.
 pub const NOT_GUARDED: &str = "NotGuarded";
 pub const NOT_WRITTEN: &str = "NotWritten";
 pub const MODULE_MISSING: &str = "ModuleMissing";
 pub const PORTS_SHUT: &str = "PortsShut";
+pub const SEGMENTS_HELD: &str = "SegmentsHeld";
 
 /// Why a node takes no guest, or none with rules. Says nothing of what the node
 /// itself wrote: this is read by tenants, and that may name somebody else's port.

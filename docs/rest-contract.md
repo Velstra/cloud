@@ -208,7 +208,10 @@ What a rule means there:
 A guest is started only once the rules of its ports are in force; until then
 `HostActions` on the instance says which port it waits for. If `nft` refuses the
 rules of one port, that port is shut and every other port gets its own. If a segment
-cannot be set up on the node, its ports are shut and every other segment works.
+cannot be set up on the node, its ports are shut and every other segment works. A
+segment that works already goes on as it is when it cannot be set up again: its guests
+keep their gateway and are judged by their current rules, and only what is new on it
+waits, such as another port or another gateway.
 
 Rules need `nft` and the kernel module `nf_conntrack_bridge`; without the module
 an answer from a neighbour cannot be told from a question. On a node that lacks
@@ -217,8 +220,8 @@ nothing with their neighbours, and the node has the condition
 `GuestsFiltered=False` with the reason `ModuleMissing`, `NotWritten` or
 `NotGuarded`. No guest it would not start is placed on it or moved to it; the
 refusal is `CannotFilter`, or `DestinationCannotFilter` for a move. With the reason
-`PortsShut` only the ports in the message are shut, and the node takes guests as
-before.
+`PortsShut` only the ports in the message are shut, with `SegmentsHeld` none is and the
+segments in the message work as before. With both the node takes guests as before.
 
 **Who is in a group takes effect with a delay.** A node learns of a member that
 joined or left with its next full pass, every 30 seconds by default, so allow up

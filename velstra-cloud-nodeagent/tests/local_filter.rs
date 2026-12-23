@@ -256,31 +256,135 @@ async fn a_segment_that_cannot_be_set_up_costs_no_other_its_guests() {
     assert!(!says("nft list ruleset").contains("127.7.0.0/24"));
 }
 
-/// The same for a segment that worked, and that `ip` refuses from then on: what is
-/// on it is closed until it does not.
+const T_GUEST: &str = "projects/p2/instances/t";
+const T: &str = "projects/p2/ports/t";
+
+/// What the node says of its filter, which keeps no guest away from it.
+async fn said_and_takes_guests(site: &Site) -> (String, String) {
+    let node = read_node(&site.store, NODE).await;
+    for has_rules in [false, true] {
+        let cannot = velstra_cloud_model::filtering::cannot_take(&node, has_rules);
+        assert_eq!(cannot, None);
+    }
+    let said = condition(&node.status.conditions, "GuestsFiltered");
+    (said.reason.clone(), said.message.clone())
+}
+
+/// A segment that worked goes on when `ip` refuses to set it up again: a busy node
+/// must not cut off who is running there. What is new on it waits.
 #[tokio::test]
-async fn a_segment_ip_refuses_is_closed_until_it_does_not() {
-    if !in_a_namespace("a_segment_ip_refuses_is_closed_until_it_does_not") {
+async fn a_segment_that_worked_stays_open_while_ip_refuses_it() {
+    if !in_a_namespace("a_segment_that_worked_stays_open_while_ip_refuses_it") {
         return;
     }
     let site = Site::new().await;
     let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
-    let (theirs, port) = ("projects/p2/instances/t", "projects/p2/ports/t");
-    let guest = site.guest_on(THEIRS4, theirs, port, "10.1.0.5", &[]).await;
+    let guest = site.guest_on(THEIRS4, T_GUEST, T, "10.1.0.5", &[]).await;
     let agent = first_hop(&site.store, &site.vmm);
     agent.resync().await;
-    let open = |to: &str| site.lets_in(FRIEND, to);
-    let translated = || says("nft list ruleset").contains("ip saddr 10.1.0.0/24");
-    assert!(open("10.0.0.5") && open("10.1.0.5") && translated());
-    assert!(guest.reaches(FRIEND, 80));
-    {
+    let works = || {
+        site.lets_in(FRIEND, "10.0.0.5")
+            && site.lets_in(FRIEND, "10.1.0.5")
+            && guest.reaches(FRIEND, 80)
+            && says("nft list ruleset").contains("ip saddr 10.1.0.0/24")
+    };
+    assert!(works());
+    let (new_guest, new) = ("projects/p2/instances/new", "projects/p2/ports/new");
+    let newcomer = {
         let _ip = Refusing::new("ip", "addr replace 10.1.0.1/24");
+        // The next agent knows it as well as the one that set it up.
+        for agent in [&agent, &first_hop(&site.store, &site.vmm)] {
+            agent.resync().await;
+            assert!(works());
+            let (reason, message) = said_and_takes_guests(&site).await;
+            assert_eq!(reason, "SegmentsHeld");
+            assert!(message.contains(THEIRS4.name) && !message.contains("shut"));
+        }
+        let newcomer = site
+            .guest_on(THEIRS4, new_guest, new, "10.1.0.6", &[])
+            .await;
         agent.resync().await;
-        assert!(open("10.0.0.5") && !open("10.1.0.5") && !translated());
-        assert!(!guest.reaches(FRIEND, 80));
-    }
+        assert!(works());
+        assert!(!site.vmm.is_running(new_guest));
+        assert!(!newcomer.reaches(FRIEND, 80) && !guest.reaches("10.1.0.6", 80));
+        let (reason, message) = said_and_takes_guests(&site).await;
+        assert_eq!(reason, "PortsShut");
+        assert!(message.contains(new) && !message.contains(&format!("{T}:")));
+        assert!(message.contains("go on as they were"), "{message}");
+        newcomer
+    };
     agent.resync().await;
-    assert!(open("10.0.0.5") && open("10.1.0.5") && translated());
+    assert!(works() && newcomer.reaches(FRIEND, 80) && guest.reaches("10.1.0.6", 80));
+    assert!(site.vmm.is_running(new_guest));
+}
+
+/// It stays open only with its rules: what `nft` refuses is shut there as anywhere.
+#[tokio::test]
+async fn a_segment_that_goes_on_is_judged_by_the_rules_of_now() {
+    if !in_a_namespace("a_segment_that_goes_on_is_judged_by_the_rules_of_now") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let odd = "projects/p1/security-groups/odd";
+    create_security_group(&site.store, odd, vec![from_range("203.0.112.0/20")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    assert!(site.lets_in(STRANGER, "10.0.0.5"));
+    let _ip = Refusing::new("ip", "addr replace 10.0.0.1/24");
+    let in_group = |group: &str| {
+        let groups = vec![group.to_string()];
+        site.change_port(WEB, |spec| spec.security_groups = groups)
+    };
+    in_group(RULES).await;
+    agent.resync().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5") && !site.lets_in(STRANGER, "10.0.0.5"));
+    let _nft = Refusing::new("nft", "203.0.112.0/20");
+    in_group(odd).await;
+    agent.resync().await;
+    assert!(!site.lets_in(FRIEND, "10.0.0.5"));
+    let (reason, message) = said_and_takes_guests(&site).await;
+    assert_eq!(reason, "PortsShut");
+    assert!(message.contains(WEB), "{message}");
+}
+
+/// The gateway its guests know stays until the new one is there, and nobody else can
+/// take its address.
+#[tokio::test]
+async fn a_gateway_that_cannot_be_moved_stays_where_it_is() {
+    if !in_a_namespace("a_gateway_that_cannot_be_moved_stays_where_it_is") {
+        return;
+    }
+    let site = Site::new().await;
+    let guest = site.guest_on(THEIRS4, T_GUEST, T, "10.1.0.5", &[]).await;
+    let (six, port6) = ("projects/p2/instances/t6", "projects/p2/ports/t6");
+    let guest6 = site.guest_on(THEIRS6, six, port6, "fd00:11::5", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    let works = || guest.reaches(FRIEND, 80) && guest6.reaches(FRIEND6, 80);
+    assert!(works());
+    let held = |address: &str| says("ip addr").contains(&format!("{address}/"));
+    let no_guests = |address: &str| {
+        let table = says("nft list table bridge velstra-antispoof");
+        table.contains(&format!("{address},")) || table.contains(&format!("{address} "))
+    };
+    for (subnet, old, new) in [
+        (THEIRS4, "10.1.0.1", "10.1.0.254"),
+        (THEIRS6, "fd00:11::1", "fd00:11::fe"),
+    ] {
+        site.move_gateway(subnet, new).await;
+        {
+            let _ip = Refusing::new("ip", &format!("addr replace {new}/"));
+            for _ in 0..2 {
+                agent.resync().await;
+                assert!(works() && held(old) && !held(new));
+                assert!(subnet.prefix_len == 24 || no_guests(old));
+            }
+        }
+        agent.resync().await;
+        assert!(!held(old) && held(new));
+    }
 }
 
 /// A bridge without an address of its own takes the lowest of its wires, and a guest

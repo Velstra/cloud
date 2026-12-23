@@ -2183,6 +2183,7 @@ mod tests {
             (NOT_WRITTEN, "b", "b"),
             (MODULE_MISSING, "a", "b"),
             (PORTS_SHUT, "a", "a"),
+            (SEGMENTS_HELD, "a", "a"),
         ] {
             assert_eq!(placed(reason, false), without_rules, "{reason}");
             assert_eq!(placed(reason, true), with_rules, "{reason}");

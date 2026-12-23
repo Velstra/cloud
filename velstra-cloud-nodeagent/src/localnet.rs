@@ -54,6 +54,10 @@ use crate::{
     nftfilter::{Choosing, Guarded},
 };
 
+mod held;
+
+use held::{Wiring, as_it_works};
+
 /// The kernel's limit on an interface name, minus the terminator.
 const IFNAMSIZ: usize = 15;
 
@@ -193,9 +197,8 @@ pub struct LocalNet {
     /// exchanges nothing with its neighbours, because without that module an
     /// answer on the bridge cannot be told from a question. The port says so.
     same_segment: std::sync::atomic::AtomicBool,
-    /// The taps that could not be put on their segment the last time, and why. They
-    /// are closed until they can.
-    unwired: std::sync::Mutex<BTreeMap<String, String>>,
+    /// What the last attempt to set up the segments left undone.
+    wiring: std::sync::Mutex<Wiring>,
     /// Why the last attempt to make this node the first hop failed, if it did.
     trouble: std::sync::Mutex<Option<Trouble>>,
     modprobe: String,
@@ -267,11 +270,22 @@ impl Recorded {
 
 /// Why this node is not the first hop its guests need.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Trouble {
-    pub why: String,
+pub enum Trouble {
+    NotInForce(String),
     /// Everything is in force, except that some ports are shut: `nft` refused their
-    /// rules, or their segment cannot be set up.
-    pub only_ports: bool,
+    /// rules, or they could not be put on their segment.
+    PortsShut(String),
+    /// Everything is in force, and some segments could not be set up again. They
+    /// work as they did before.
+    SegmentsHeld(String),
+}
+
+impl Trouble {
+    pub fn why(&self) -> &str {
+        match self {
+            Self::NotInForce(why) | Self::PortsShut(why) | Self::SegmentsHeld(why) => why,
+        }
+    }
 }
 
 /// One running router advertiser, and how to stop it.
@@ -301,7 +315,7 @@ struct Written {
     /// what it said.
     refused: BTreeMap<String, String>,
     /// The ports that are closed because their wire leads nowhere. See
-    /// [`LocalNet::unwired`].
+    /// [`Wiring::closed`].
     unwired: BTreeMap<String, String>,
 }
 
@@ -420,7 +434,7 @@ impl LocalNet {
             bridge_filter_in_force: std::sync::Mutex::new(None),
             antispoof_in_force: std::sync::Mutex::new(None),
             written: std::sync::Mutex::new(None),
-            unwired: std::sync::Mutex::new(BTreeMap::new()),
+            wiring: std::sync::Mutex::new(Wiring::default()),
             same_segment: std::sync::atomic::AtomicBool::new(false),
             record: None,
             recorded: std::sync::Mutex::new(None),
@@ -579,7 +593,7 @@ impl LocalNet {
             steps.push(step([
                 "addr",
                 "replace",
-                &format!("{}/{}", segment.gateway, segment.prefix_len),
+                &gateway_of(segment),
                 "dev",
                 &bridge,
             ]));
@@ -620,18 +634,14 @@ impl LocalNet {
         steps
     }
 
-    /// Set up one segment. What comes back are the taps that are not on it and why.
-    /// A step `ip` refuses ends it before any tap is put there, so that is all of
-    /// them. An error is that `ip` could not be asked, which no segment can help.
-    async fn build(&self, segment: &Segment) -> Result<BTreeMap<String, String>> {
-        let all = |why: String| -> BTreeMap<String, String> {
-            let why = format!("{} cannot be set up here: {why}", segment.subnet);
-            let taps = segment.taps.iter();
-            taps.map(|tap| (tap.clone(), why.clone())).collect()
-        };
-        if let Some(why) = no_hosts_addresses(segment) {
-            return Ok(all(why));
-        }
+    /// Set up one segment. What comes back are the taps that `ip` did not put on it,
+    /// or why there is no segment to put them on: a step it refuses ends it before
+    /// that. The outer error is that `ip` could not be asked, which no segment can
+    /// help.
+    async fn build(
+        &self,
+        segment: &Segment,
+    ) -> Result<std::result::Result<BTreeMap<String, String>, String>> {
         let mut steps = self.plan(std::slice::from_ref(segment));
         // The last ones, one for each tap.
         let taps = steps.split_off(steps.len() - segment.taps.len());
@@ -641,7 +651,7 @@ impl LocalNet {
             // is already how we want it.
             let may_exist = step.starts_with(&["link".into(), "add".into()]);
             match self.asked(&step).await? {
-                Err(why) if !(may_exist && why.contains("exists")) => return Ok(all(why)),
+                Err(why) if !(may_exist && why.contains("exists")) => return Ok(Err(why)),
                 _ => {}
             }
         }
@@ -651,17 +661,79 @@ impl LocalNet {
                 left.insert(tap.clone(), why);
             }
         }
-        Ok(left)
+        Ok(Ok(left))
     }
 
-    /// The segments that lead somewhere: without those none of whose taps could be
-    /// put on its bridge.
-    fn set_up(&self, segments: &[Segment]) -> Vec<Segment> {
-        let unwired = self.unwired();
-        let leads_nowhere =
-            |s: &Segment| !s.taps.is_empty() && s.taps.iter().all(|t| unwired.contains_key(t));
-        let set_up = segments.iter().filter(|s| !leads_nowhere(s));
-        set_up.cloned().collect()
+    /// Set up one segment, or go on with it as it works. What comes back is the
+    /// segment as it is in force, if it leads anywhere.
+    ///
+    /// `works` is `None` when it does not, and an error when nobody could say: then
+    /// nothing is decided, because that would be to cut off guests on a guess.
+    async fn set_up(
+        &self,
+        segment: &Segment,
+        works: Result<Option<&Segment>>,
+        wiring: &mut Wiring,
+    ) -> Result<Option<Segment>> {
+        let (built, works) = match no_hosts_addresses(segment) {
+            Some(why) => (Err(why), None),
+            None => match self.build(segment).await? {
+                Ok(left) if left.is_empty() => (Ok(left), works.unwrap_or_default()),
+                built => (built, works?),
+            },
+        };
+        let on_it = |tap: &String| works.is_some_and(|w| w.taps.contains(tap));
+        let (in_force, left) = match built {
+            Ok(left) => {
+                if let Some(before) = works
+                    && before.gateway != segment.gateway
+                {
+                    self.leave_gateway(before, segment).await;
+                }
+                (Some(segment), left)
+            }
+            Err(why) => {
+                let taps = segment.taps.iter();
+                (works, taps.map(|tap| (tap.clone(), why.clone())).collect())
+            }
+        };
+        let subnet = &segment.subnet;
+        for (tap, why) in left {
+            if on_it(&tap) {
+                wiring.held.insert(subnet.clone(), why);
+            } else {
+                let why = format!("{subnet} cannot be set up here: {why}");
+                wiring.closed.insert(tap, why);
+            }
+        }
+        let leads_somewhere = |s: &&Segment| {
+            s.taps.is_empty() || s.taps.iter().any(|t| !wiring.closed.contains_key(t))
+        };
+        Ok(in_force.filter(leads_somewhere).cloned())
+    }
+
+    /// Take the gateway a segment had until now off its bridge, which has the new one.
+    ///
+    /// With the first address of a range the kernel takes the others of that range
+    /// away as well, unless it is told not to. So it is told, and the new one is put
+    /// there again in case it did not listen.
+    async fn leave_gateway(&self, before: &Segment, now: &Segment) {
+        let bridge = self.bridge_for(&now.subnet);
+        let keep_others = self
+            .settings
+            .join(format!("ipv4/conf/{bridge}/promote_secondaries"));
+        if let Err(error) = tokio::fs::write(&keep_others, b"1\n").await {
+            tracing::debug!(%error, file = %keep_others.display(), "could not be written");
+        }
+        let (old, new) = (gateway_of(before), gateway_of(now));
+        for step in [
+            ["addr", "del", &old, "dev", &bridge],
+            ["addr", "replace", &new, "dev", &bridge],
+        ] {
+            if let Err(error) = self.ip(&step).await {
+                tracing::warn!(%error, subnet = %now.subnet, "could not move a gateway");
+            }
+        }
     }
 
     /// The whole NAT table, rewritten.
@@ -756,36 +828,35 @@ impl LocalNet {
     /// interfaces it did not make would be a plan that takes a machine's own
     /// networking away.
     pub async fn observed(&self) -> Vec<Bridge> {
-        let Ok(out) = self
+        self.look().await.unwrap_or_default()
+    }
+
+    /// The same, or that `ip` did not say.
+    async fn look(&self) -> Result<Vec<Bridge>> {
+        let unread = |e: serde_json::Error| HostError::failed(format!("reading `ip -j`: {e}"));
+        let out = self
             .ip_output(&["-j", "addr", "show", "type", "bridge"])
-            .await
-        else {
-            return Vec::new();
-        };
+            .await?;
+        let links = self.ip_output(&["-j", "link", "show"]).await?;
         // Who is enslaved to what, in one call. An `ip link show` entry carries
         // `master` when it has one, so the members of every bridge fall out of a
         // single read rather than one per bridge.
         let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Ok(links) = self.ip_output(&["-j", "link", "show"]).await
-            && let Ok(links) = serde_json::from_slice::<serde_json::Value>(&links)
-        {
-            for link in links.as_array().map(Vec::as_slice).unwrap_or_default() {
-                let (Some(name), Some(master)) = (
-                    link.get("ifname").and_then(|v| v.as_str()),
-                    link.get("master").and_then(|v| v.as_str()),
-                ) else {
-                    continue;
-                };
-                members
-                    .entry(master.to_string())
-                    .or_default()
-                    .push(name.to_string());
-            }
+        let links: serde_json::Value = serde_json::from_slice(&links).map_err(unread)?;
+        for link in links.as_array().map(Vec::as_slice).unwrap_or_default() {
+            let (Some(name), Some(master)) = (
+                link.get("ifname").and_then(|v| v.as_str()),
+                link.get("master").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            members
+                .entry(master.to_string())
+                .or_default()
+                .push(name.to_string());
         }
-        let Ok(links) = serde_json::from_slice::<serde_json::Value>(&out) else {
-            return Vec::new();
-        };
-        links
+        let links: serde_json::Value = serde_json::from_slice(&out).map_err(unread)?;
+        let bridges = links
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -803,13 +874,15 @@ impl LocalNet {
                     members,
                 })
             })
-            .collect()
+            .collect();
+        Ok(bridges)
     }
 
-    /// The link-local addresses the kernel gave this node's bridges. Its guests'
-    /// default route is one of them.
-    async fn link_locals(&self) -> Vec<String> {
-        let args = ["-6", "-j", "addr", "show", "scope", "link"];
+    /// The IPv6 addresses this node's bridges have. The default route of its guests
+    /// is one the kernel gave them, and a gateway that is about to be another one is
+    /// still theirs.
+    async fn own_addresses(&self) -> Vec<String> {
+        let args = ["-6", "-j", "addr", "show"];
         let Ok(out) = self.ip_output(&args).await else {
             return Vec::new();
         };
@@ -885,7 +958,7 @@ impl LocalNet {
                     // The gateway, and every balancer address this node is
                     // answering for. Anything else on one of our bridges is
                     // something a previous shape left behind.
-                    let mut keep = vec![format!("{}/{}", segment.gateway, segment.prefix_len)];
+                    let mut keep = vec![gateway_of(segment)];
                     keep.extend(
                         segment
                             .vips
@@ -956,7 +1029,8 @@ impl LocalNet {
     /// one that is not waits for its rules, see [`LocalNet::enforces`].
     ///
     /// A segment that cannot be set up is closed, and stays the trouble of its own
-    /// ports: the others get theirs.
+    /// ports: the others get theirs. One that works already goes on as it is, see
+    /// [`held`].
     ///
     /// `unsure` names the segments that may be missing an address this node
     /// answers on for a load balancer.
@@ -967,21 +1041,27 @@ impl LocalNet {
         unsure: &Unsure,
     ) -> Result<()> {
         self.note(segments, guarded);
-        let before = self.unwired().clone();
+        let before = self.wiring().closed.clone();
         let mut filtered = self.filter(segments, guarded).await;
         let wired = self.wire(segments, unsure).await;
-        if *self.unwired() != before {
+        if self.wiring().closed != before {
             filtered = self.filter(segments, guarded).await;
         }
         // Written all the same, so what is missing are only the ports it names.
         let only_ports = wired.is_ok() && self.written().is_some();
-        let done = wired.and(filtered);
-        let trouble = done.as_ref().err().map(|e| Trouble {
-            why: e.to_string(),
-            only_ports,
-        });
-        *self.trouble.lock().expect("never poisoned") = trouble;
-        done
+        let held = self.wiring().said_of_held();
+        let trouble = match (wired.and(filtered), held) {
+            (Ok(()), None) => None,
+            (Ok(()), Some(held)) => Some(Trouble::SegmentsHeld(held)),
+            (Err(e), _) if !only_ports => Some(Trouble::NotInForce(e.to_string())),
+            (Err(e), None) => Some(Trouble::PortsShut(e.to_string())),
+            (Err(e), Some(held)) => Some(Trouble::PortsShut(format!("{e}. And {held}"))),
+        };
+        *self.trouble.lock().expect("never poisoned") = trouble.clone();
+        match trouble {
+            None => Ok(()),
+            Some(trouble) => Err(HostError::failed(trouble.why())),
+        }
     }
 
     /// Why the last [`LocalNet::apply`] did not work, if it did not.
@@ -991,28 +1071,29 @@ impl LocalNet {
 
     /// The bridges, the translation and the forwarding.
     async fn wire(&self, segments: &[Segment], unsure: &Unsure) -> Result<()> {
-        // Advertisers before removals, on both paths: a withdrawal has to go
-        // out on a device that still exists, and the one case the old shape
-        // certainly never stopped was the last v6 segment leaving — the empty
-        // path never reached `advertise` at all.
-        self.advertise(&self.set_up(segments));
-        if segments.is_empty() {
-            self.unwired().clear();
-            // Still swept, and still rewritten: the last guest leaving a node
-            // has to take its NAT rule *and* its bridge with it. "Nothing to do"
-            // is how a stale rule outlives the segment it was written for, and
-            // how a bridge holding a gateway outlives the network it was for.
-            for step in self.sweep(segments, &self.observed().await, unsure) {
-                let args: Vec<&str> = step.iter().map(String::as_str).collect();
-                if let Err(e) = self.ip(&args).await {
-                    tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
-                }
-            }
-            return self.nft(&self.ruleset(segments)).await;
-        }
+        // Advertisers before removals: a withdrawal has to go out on a device that
+        // still exists.
+        let bridges: BTreeSet<String> = segments
+            .iter()
+            .map(|s| self.bridge_for(&s.subnet))
+            .collect();
+        self.stop_advertising(|device, _| !bridges.contains(device));
+        let observed = self.look().await;
+        let there = observed.as_deref().unwrap_or_default();
+        let works: BTreeMap<&str, Segment> = segments
+            .iter()
+            .filter_map(|s| {
+                let works = as_it_works(s, &self.bridge_for(&s.subnet), there)?;
+                Some((s.subnet.as_str(), works))
+            })
+            .collect();
         // Removals first: a bridge on its way out may be holding the very
-        // address the bridge on its way in needs.
-        for step in self.sweep(segments, &self.observed().await, unsure) {
+        // address the bridge on its way in needs. Not so the gateway of a segment
+        // that works: it goes once there is another.
+        for step in self.sweep(segments, there, unsure) {
+            if works.values().any(|s| self.takes_gateway(&step, s)) {
+                continue;
+            }
             let args: Vec<&str> = step.iter().map(String::as_str).collect();
             if let Err(e) = self.ip(&args).await {
                 // Not fatal. Something that could not be taken away is a stale
@@ -1021,18 +1102,40 @@ impl LocalNet {
                 tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
             }
         }
-        let mut unwired = BTreeMap::new();
+        let mut wiring = Wiring::default();
+        let mut set_up = Vec::new();
+        let mut undecided = None;
         for segment in segments {
-            unwired.extend(self.build(segment).await?);
+            let works = match &observed {
+                Ok(_) => Ok(works.get(segment.subnet.as_str())),
+                Err(e) => Err(HostError::failed(e)),
+            };
+            match self.set_up(segment, works, &mut wiring).await {
+                Ok(in_force) => set_up.extend(in_force),
+                Err(e) => undecided = Some(e),
+            }
         }
-        *self.unwired() = unwired;
+        if let Some(e) = undecided {
+            return Err(e);
+        }
+        *self.wiring() = wiring;
         // Nobody is on a segment that could not be set up: nothing is translated for
-        // it, and nothing claims to be its router.
-        let set_up = self.set_up(segments);
+        // it, and nothing claims to be its router. The last guest leaving a node takes
+        // its NAT rule along as well.
         self.advertise(&set_up);
         self.nft(&self.ruleset(&set_up)).await?;
-        self.forwarding_on().await?;
-        Ok(())
+        if segments.is_empty() {
+            return Ok(());
+        }
+        self.forwarding_on().await
+    }
+
+    /// Whether this step takes the gateway of this segment off its bridge.
+    fn takes_gateway(&self, step: &Step, segment: &Segment) -> bool {
+        let gateway = (segment.gateway, segment.prefix_len);
+        let words: Vec<&str> = step.iter().map(String::as_str).collect();
+        matches!(words[..], ["addr", "del", address, "dev", bridge]
+            if parse_cidr(address) == Some(gateway) && bridge == self.bridge_for(&segment.subnet))
     }
 
     /// Turn forwarding on, saying which knob refused.
@@ -1082,27 +1185,16 @@ impl LocalNet {
                 std::net::IpAddr::V4(_) => None,
             })
             .collect();
-        let mut running = self.advertising.lock().expect("the map is never poisoned");
         // Stop what nothing wants, or wants differently. A changed gateway or
         // prefix under the same bridge name is the same as gone: the running
         // task holds its frame by value.
-        let stale: Vec<String> = running
-            .iter()
-            .filter(|(device, a)| {
-                wanted
-                    .get(*device)
-                    .is_none_or(|(g, l)| *g != a.gateway || *l != a.prefix_len)
-            })
-            .map(|(device, _)| device.clone())
-            .collect();
-        for device in stale {
-            if let Some(a) = running.remove(&device) {
-                // The receiver may already be gone (the socket failed to bind
-                // and the task returned); nothing to withdraw then.
-                let _ = a.stop.send(true);
-            }
-        }
+        self.stop_advertising(|device, a| {
+            wanted
+                .get(device)
+                .is_none_or(|(g, l)| *g != a.gateway || *l != a.prefix_len)
+        });
         // Start what is missing.
+        let mut running = self.advertising.lock().expect("the map is never poisoned");
         for (device, (gateway, prefix_len)) in wanted {
             if running.contains_key(&device) {
                 continue;
@@ -1118,6 +1210,19 @@ impl LocalNet {
             );
             tokio::spawn(crate::ra::serve(device, gateway, prefix_len, rx));
         }
+    }
+
+    fn stop_advertising(&self, stale: impl Fn(&str, &Advertiser) -> bool) {
+        let mut running = self.advertising.lock().expect("the map is never poisoned");
+        running.retain(|device, advertiser| {
+            let stale = stale(device, advertiser);
+            if stale {
+                // The receiver may already be gone (the socket failed to bind
+                // and the task returned); nothing to withdraw then.
+                let _ = advertiser.stop.send(true);
+            }
+            !stale
+        });
     }
 
     /// Which bridges are being advertised on right now — for a test, since
@@ -1225,7 +1330,7 @@ impl LocalNet {
     /// every pass like the others — and for what "in force" has to mean for that
     /// to be safe.
     async fn filter(&self, segments: &[Segment], guarded: &[Guarded]) -> Result<()> {
-        let routers = self.link_locals().await;
+        let routers = self.own_addresses().await;
         let wanted = whole(&self.tables(segments, guarded, &routers));
         // Taken out, and put back only when this attempt worked.
         let before = self.written().take();
@@ -1237,8 +1342,8 @@ impl LocalNet {
             false => self.refused(segments, guarded, &routers, &wanted).await?,
         };
         let unwired: BTreeMap<String, String> = {
-            let taps = self.unwired();
-            let of = |g: &Guarded| Some((g.port.clone(), taps.get(&g.tap)?.clone()));
+            let wiring = self.wiring();
+            let of = |g: &Guarded| Some((g.port.clone(), wiring.closed.get(&g.tap)?.clone()));
             guarded.iter().filter_map(of).collect()
         };
         let judged: Vec<Guarded> = guarded
@@ -1263,8 +1368,8 @@ impl LocalNet {
         complete
     }
 
-    fn unwired(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
-        self.unwired.lock().expect("never poisoned")
+    fn wiring(&self) -> std::sync::MutexGuard<'_, Wiring> {
+        self.wiring.lock().expect("never poisoned")
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, Option<Written>> {
@@ -1591,6 +1696,11 @@ fn no_hosts_addresses(segment: &Segment) -> Option<String> {
         .into_iter()
         .chain(addresses.map(velstra_cloud_model::network::Cidr::host))
         .find_map(|range| Some(format!("{range} has {}", range.no_hosts_address()?)))
+}
+
+/// The address of the gateway as `ip` takes it.
+fn gateway_of(segment: &Segment) -> String {
+    format!("{}/{}", segment.gateway, segment.prefix_len)
 }
 
 fn step<const N: usize>(args: [&str; N]) -> Step {

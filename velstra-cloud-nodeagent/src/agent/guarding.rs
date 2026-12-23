@@ -8,7 +8,9 @@ use std::{
 };
 
 use velstra_cloud_model::{
-    filtering::{GUESTS_FILTERED, MODULE_MISSING, NOT_GUARDED, NOT_WRITTEN, PORTS_SHUT},
+    filtering::{
+        GUESTS_FILTERED, MODULE_MISSING, NOT_GUARDED, NOT_WRITTEN, PORTS_SHUT, SEGMENTS_HELD,
+    },
     meta::{Condition, ConditionStatus, set_condition},
     resources::Node,
 };
@@ -151,20 +153,24 @@ impl Agent {
             ));
         }
         let localnet = self.localnet.as_ref()?;
-        if let Some(Trouble { why, only_ports }) = localnet.trouble() {
-            if only_ports {
-                return Some((
+        if let Some(trouble) = localnet.trouble() {
+            return Some(match trouble {
+                Trouble::NotInForce(why) => (
+                    NOT_WRITTEN,
+                    format!(
+                        "guests whose rules are not in force do not start here, and what is \
+                         running stays as it is: {why}"
+                    ),
+                ),
+                Trouble::PortsShut(why) => (
                     PORTS_SHUT,
                     format!("every other guest has its rules, but these ports are {why}"),
-                ));
-            }
-            return Some((
-                NOT_WRITTEN,
-                format!(
-                    "guests whose rules are not in force do not start here, and what is \
-                     running stays as it is: {why}"
                 ),
-            ));
+                Trouble::SegmentsHeld(why) => (
+                    SEGMENTS_HELD,
+                    format!("every guest has its rules, but {why}"),
+                ),
+            });
         }
         let asked = self.said_no_tracking.load(Ordering::Relaxed);
         (asked && !localnet.filters_same_segment()).then(|| {
