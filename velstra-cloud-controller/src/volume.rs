@@ -73,12 +73,14 @@ impl VolumeController {
     /// finalizers are released, and it is still read through this volume until
     /// the pool has destroyed it.
     async fn has_copies(&self, volume: &Volume) -> Result<bool> {
-        Ok(self
-            .snapshots
-            .list()
-            .await?
+        let found = self.snapshots.list_accounted().await?;
+        // A copy nobody can read is a copy, and its name says whose.
+        let under = format!("{}/", volume.meta.name);
+        Ok(found
+            .objects
             .iter()
-            .any(|s| s.meta.name.is_under(&volume.meta.name)))
+            .any(|s| s.meta.name.is_under(&volume.meta.name))
+            || found.unreadable.iter().any(|name| name.starts_with(&under)))
     }
 
     /// Put the snapshots' guard on, or take it off. One write, and only when

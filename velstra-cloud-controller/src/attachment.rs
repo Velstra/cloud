@@ -92,9 +92,10 @@ impl AttachmentController {
             .unwrap_or_default();
         // The same move as `at`, and it has to happen here for the same
         // reason: the node is told about neither the volume nor its pool, and
-        // both are needed to know what this disk may take. A volume whose pool
-        // is not readable keeps its own limits — a ceiling nobody can read is
-        // not a reason to throttle somebody to zero.
+        // both are needed to know what this disk may take. While the pools
+        // cannot be read the disk keeps the limits it has: a ceiling nobody can
+        // read is neither a reason to throttle somebody to zero nor one to take
+        // the throttle off.
         let limits = match (&self.pools, volume.as_ref()) {
             (Some(pools), Some(volume)) => {
                 // Either spelling: a volume's `spec.pool` is a bare id when a
@@ -108,9 +109,8 @@ impl AttachmentController {
                     Default::default()
                 } else {
                     pools
-                        .list()
-                        .await
-                        .unwrap_or_default()
+                        .list_strict()
+                        .await?
                         .into_iter()
                         .find(|p| p.meta.name.id() == asked || p.meta.name.to_string() == asked)
                         .map(|p| p.spec.volume_ceiling)

@@ -552,7 +552,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                         let listed = tokio::try_join!(
                             scanned_nodes.list(),
                             pools.list(),
-                            scanned_projects.list(),
+                            scanned_projects.list_accounted(),
                             scanned_ceph.list(),
                             backup_targets.list(),
                         );
@@ -573,7 +573,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                                 let alerts = crate::alerts::evaluate(
                                     &nodes,
                                     &pools,
-                                    &projects,
+                                    &projects.objects,
                                     &ceph,
                                     &targets,
                                     &divergent,

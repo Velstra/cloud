@@ -123,9 +123,10 @@ impl LoadBalancerController {
         // [`crate::address`] for the race this closes.
         let range = self.balancers.ipam_admission(&lb.spec.subnet).await?;
         let subnet = self.subnets.get(&lb.spec.subnet).await?;
-        let ports = self.ports.list().await?;
-        let floating = self.floating.list().await?;
-        let others = self.balancers.list().await?;
+        // Strictly: an address held by an object nobody can read is held.
+        let ports = self.ports.list_strict().await?;
+        let floating = self.floating.list_strict().await?;
+        let others = self.balancers.list_strict().await?;
         match assign_vip(lb, subnet.as_ref(), &ports, &floating, &others) {
             Ok(None) => Ok(false),
             Ok(Some(vip)) => {

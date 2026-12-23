@@ -87,9 +87,14 @@ impl OperationsController {
         let Some(entry) = self.store.get(&key).await? else {
             return Ok(TargetView::Gone);
         };
-        let Ok(peek) = serde_json::from_slice::<Peek>(&entry.value) else {
-            return Ok(TargetView::Gone);
-        };
+        // There, and not readable: the operation waits. "Gone" would have
+        // finished it with an answer about an object that is still in the store.
+        let peek = serde_json::from_slice::<Peek>(&entry.value).map_err(|error| {
+            velstra_cloud_store::typed::TypedError::Corrupt {
+                kind: "object",
+                source: error,
+            }
+        })?;
         let kind = name.collection();
         let computed;
         let ready = if kind == "security-groups" {

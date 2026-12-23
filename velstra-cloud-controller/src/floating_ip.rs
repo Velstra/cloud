@@ -95,9 +95,10 @@ impl FloatingIpController {
         // [`crate::address`] for the race this closes.
         let range = self.floating.ipam_admission(&fip.spec.subnet).await?;
         let subnet = self.subnets.get(&fip.spec.subnet).await?;
-        let ports = self.ports.list().await?;
-        let others = self.floating.list().await?;
-        let balancers = self.balancers.list().await?;
+        // Strictly: an address held by an object nobody can read is held.
+        let ports = self.ports.list_strict().await?;
+        let others = self.floating.list_strict().await?;
+        let balancers = self.balancers.list_strict().await?;
         match assign_floating(fip, subnet.as_ref(), &ports, &others, &balancers) {
             Ok(None) => Ok(false),
             Ok(Some(address)) => {

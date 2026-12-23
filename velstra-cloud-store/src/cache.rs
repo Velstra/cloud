@@ -350,6 +350,14 @@ impl<V: Send + Sync + 'static> Engine<V> {
         (state.objects.values().cloned().collect(), state.revision)
     }
 
+    /// The names of what could not be read, on the terms of
+    /// [`Self::all_waiting`].
+    pub async fn unreadable_waiting(&self) -> Vec<String> {
+        self.wait().await;
+        let state = self.state.read().unwrap();
+        state.unreadable.iter().cloned().collect()
+    }
+
     /// One object, or `None`, on the terms of [`Self::all_waiting`].
     pub async fn get_waiting(&self, name: &str) -> Option<Arc<V>> {
         self.wait().await;
@@ -573,6 +581,13 @@ where
     /// a decision taken on a stale copy anyway.
     pub async fn all(&self) -> (Vec<Arc<Resource<S, St>>>, Revision) {
         self.engine.all_waiting().await
+    }
+
+    /// Names the store holds and this could not read. For a caller about to
+    /// take something away because no object asks for it any more: one of these
+    /// may.
+    pub async fn unreadable(&self) -> Vec<String> {
+        self.engine.unreadable_waiting().await
     }
 
     /// One object, or `None`.

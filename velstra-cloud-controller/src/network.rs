@@ -99,9 +99,11 @@ impl NetworkController {
     /// error naming a subnet the operator never asked about. So a network with
     /// more than one subnet is **not mirrored**, and says so on itself.
     async fn subnet_for(&self, network: &str) -> Result<std::result::Result<Subnet, String>> {
+        // Strictly: "no subnet" takes the network off the fabric, and one that
+        // cannot be read may be this network's.
         let mut found: Vec<Subnet> = self
             .subnets
-            .list()
+            .list_strict()
             .await?
             .into_iter()
             .filter(|s| s.spec.network == network)

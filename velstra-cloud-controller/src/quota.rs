@@ -23,7 +23,7 @@ use velstra_cloud_model::{
     },
     usage::{UsageRecordSpec, UsageRecordStatus},
 };
-use velstra_cloud_store::{Cached, Store, TypedStore, prefix_for};
+use velstra_cloud_store::{Accounted, Cached, Store, TypedStore, prefix_for};
 
 /// Who this controller writes as. Named once: a reading and a status written by
 /// two different-looking parties would be two writers on one project.
@@ -274,14 +274,20 @@ impl QuotaController {
 /// hang off is owned by the runner by then.
 pub async fn sweep_orphaned_usage(
     store: &TypedStore<UsageRecordSpec, UsageRecordStatus>,
-    live: &[Project],
+    live: &Accounted<ProjectSpec, ProjectStatus>,
 ) -> usize {
     {
         let Ok(records) = store.list().await else {
             return 0;
         };
-        let live: std::collections::BTreeSet<String> =
-            live.iter().map(|p| p.meta.name.to_string()).collect();
+        // A project nobody can read is not gone, and its readings are what its
+        // bill is made from.
+        let live: std::collections::BTreeSet<String> = live
+            .objects
+            .iter()
+            .map(|p| p.meta.name.to_string())
+            .chain(live.unreadable.iter().cloned())
+            .collect();
         let mut gone = 0;
         for record in records {
             // The record's own field, not the name it is filed under: they
@@ -874,7 +880,10 @@ mod recording {
         let controller = recorder(&store, hour, 90 * 24 * hour);
         let base = 1_787_824_800_000u64;
 
-        let mut live = Vec::new();
+        let mut live = Accounted {
+            objects: Vec::new(),
+            unreadable: Vec::new(),
+        };
         for id in ["p1", "p2"] {
             let project = Resource::new(
                 Meta::new(
@@ -896,7 +905,8 @@ mod recording {
                     )
                     .await
                     .unwrap();
-                live.push(projects.get("projects/p2").await.unwrap().unwrap());
+                live.objects
+                    .push(projects.get("projects/p2").await.unwrap().unwrap());
             }
         }
         assert_eq!(usage.list().await.unwrap().len(), 2);
@@ -905,6 +915,13 @@ mod recording {
         let left = usage.list().await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].spec.project, "projects/p2");
+
+        // One that is there and cannot be read keeps its readings.
+        let unread = Accounted {
+            objects: Vec::new(),
+            unreadable: vec!["projects/p2".to_string()],
+        };
+        assert_eq!(sweep_orphaned_usage(&usage, &unread).await, 0);
 
         // And it is not a sweep that eats its own tail on the next pass.
         assert_eq!(sweep_orphaned_usage(&usage, &live).await, 0);

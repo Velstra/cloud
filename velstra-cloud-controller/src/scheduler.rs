@@ -116,26 +116,26 @@ impl Scheduler {
         self
     }
 
-    /// The classes, by id. Empty when this cell has none, and empty when they
-    /// cannot be read — a scheduler that placed a device-hungry guest onto an
-    /// arbitrary node because a list did not load would be worse than one that
-    /// refuses and says the class was not found.
+    /// The classes, by id, for a guest that asks for hardware. Empty when this
+    /// cell has none. When they cannot be read the pass fails and is tried
+    /// again: "there is no such class" is an answer about the cell, and would
+    /// stay on the guest until something else woke it.
     async fn device_classes(
         &self,
-    ) -> std::collections::BTreeMap<String, velstra_cloud_model::pci::DeviceClassSpec> {
+        instance: &Instance,
+    ) -> Result<std::collections::BTreeMap<String, velstra_cloud_model::pci::DeviceClassSpec>> {
         let Some(store) = &self.classes else {
-            return Default::default();
+            return Ok(Default::default());
         };
-        match store.list().await {
-            Ok(all) => all
-                .into_iter()
-                .map(|c| (c.meta.name.id().to_string(), c.spec))
-                .collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read this cell's device classes");
-                Default::default()
-            }
+        if instance.spec.devices.is_empty() {
+            return Ok(Default::default());
         }
+        Ok(store
+            .list_strict()
+            .await?
+            .into_iter()
+            .map(|c| (c.meta.name.id().to_string(), c.spec))
+            .collect())
     }
 
     /// Give this scheduler the cell's maintenance windows.
@@ -260,7 +260,7 @@ impl Reconciler for Scheduler {
         let all = self.instances.list().await?;
         let generation = instance.meta.generation;
 
-        let classes = self.device_classes().await;
+        let classes = self.device_classes(instance).await?;
         let closed = self.closed_nodes().await;
         let footprint = self.footprint(instance, &all, &nodes).await?;
         match place(

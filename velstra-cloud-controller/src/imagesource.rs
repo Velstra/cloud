@@ -299,16 +299,18 @@ impl<F: Fetch> ImageSourceController<F> {
         }
         mine.sort_by_key(|i| std::cmp::Reverse(i.meta.created_at.0));
 
+        // Strictly, both of them: what one that cannot be read was built from is
+        // not known, and it may be the image about to go.
         let mut in_use: std::collections::BTreeSet<String> = self
             .instances
-            .list()
+            .list_strict()
             .await?
             .into_iter()
             .map(|i| i.spec.image.clone())
             .collect();
         in_use.extend(
             self.volumes
-                .list()
+                .list_strict()
                 .await?
                 .into_iter()
                 .filter_map(|v| v.spec.source_image.clone()),
@@ -474,7 +476,14 @@ impl<F: Fetch> Reconciler for ImageSourceController<F> {
         // find nothing to do; nothing can fall out of `keep` unless something new
         // came in.
         let (removed, spared) = if is_new {
-            self.prune(&source.meta.name, &source.spec).await?
+            // The new image is out either way. What could not be judged stays,
+            // and is looked at again with the next one.
+            self.prune(&source.meta.name, &source.spec)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(family = source.spec.family, error = %e, "left the older versions where they are");
+                    (Vec::new(), 0)
+                })
         } else {
             (Vec::new(), 0)
         };

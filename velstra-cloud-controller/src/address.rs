@@ -139,12 +139,13 @@ impl Reconciler for AddressController {
         // again, rather than hand out what that one was just given.
         let range = self.ports.ipam_admission(&port.spec.subnet).await?;
         let subnet = self.subnets.get(&port.spec.subnet).await?;
-        let others = self.ports.list().await?;
+        // Strictly: an address held by an object nobody can read is held.
+        let others = self.ports.list_strict().await?;
         // Floating IPs and load balancer VIPs come out of the same range.
         // Reading them here is what keeps one allocator over that range rather
         // than three — see [`velstra_cloud_model::ipam`].
-        let floating = self.floating.list().await?;
-        let balancers = self.balancers.list().await?;
+        let floating = self.floating.list_strict().await?;
+        let balancers = self.balancers.list_strict().await?;
 
         let assignment = match assign(port, subnet.as_ref(), &others, &floating, &balancers) {
             Ok(assignment) => assignment,
