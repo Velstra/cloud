@@ -145,6 +145,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A pool in an LVM thin pool makes volumes.** `lvcreate` refused an option that
   only a new thin pool takes. The node image brings LVM's tools for its pool
   agent.
+- **A volume in a directory pool is as large as asked for.** One made from an
+  image or a backup that is not a whole number of GiB kept the size of that when
+  the request was the next whole GiB. *Upgrading:* a volume that was made so gets
+  its full size when it is next grown.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name

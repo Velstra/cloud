@@ -179,7 +179,7 @@ impl DirectoryPool {
     ///
     /// Reading is all this does, so sharing is not a compromise — it is what the
     /// operation actually is.
-    async fn virtual_gib(&self, file: &Path) -> Result<u64> {
+    async fn virtual_bytes(&self, file: &Path) -> Result<u64> {
         let out = self
             .run(&[
                 "info",
@@ -193,13 +193,17 @@ impl DirectoryPool {
         let info: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
             HostError::failed(format!("{}: unreadable qemu-img info: {e}", file.display()))
         })?;
-        let bytes = info
-            .get("virtual-size")
+        info.get("virtual-size")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| {
                 HostError::failed(format!("{}: qemu-img info said no size", file.display()))
-            })?;
-        Ok(bytes.div_ceil(GIB))
+            })
+    }
+
+    /// The same as the pool reports it, rounded up: for what it takes, and never
+    /// for whether it is large enough.
+    async fn virtual_gib(&self, file: &Path) -> Result<u64> {
+        Ok(self.virtual_bytes(file).await?.div_ceil(GIB))
     }
 
     /// The qcow2 files in one directory, as resource name to path.
@@ -473,8 +477,8 @@ impl Storage for DirectoryPool {
         // resize` will happily shrink a qcow2 with `--shrink`, and without it it
         // refuses — but a backend that relied on the caller for that would be
         // one `--shrink` away from destroying a filesystem.
-        let now = self.virtual_gib(&path).await?;
-        if to_gib <= now {
+        let now = self.virtual_bytes(&path).await?;
+        if to_gib.saturating_mul(GIB) <= now {
             return Ok(());
         }
         self.run(&[

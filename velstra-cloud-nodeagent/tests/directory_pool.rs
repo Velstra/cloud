@@ -11,6 +11,7 @@
 use velstra_cloud_model::resources::ImageFormat;
 use velstra_cloud_nodeagent::{
     directory_pool::DirectoryPool,
+    disk_image::Disk,
     pool::{Origin, Storage},
 };
 
@@ -144,6 +145,45 @@ async fn a_volume_grows_and_never_shrinks() {
         Some(&3),
         "the volume was shrunk"
     );
+}
+
+/// Also when what it is made from ends in the middle of a GiB, which reads as
+/// the whole GiB in the pool's own numbers.
+#[tokio::test]
+async fn a_volume_is_as_large_as_asked_for_whatever_it_is_made_from() {
+    needs_qemu_img!();
+    let dir = Dir::new("part-of-a-gib");
+    let pool = dir.pool();
+    let stored = format!("sha256-{}", "b".repeat(64));
+    let raw = dir.images().join(&stored);
+    let file = std::fs::File::create(&raw).unwrap();
+    file.set_len(3 << 29).unwrap();
+
+    let image = Origin::Image {
+        name: "projects/p1/images/one-and-a-half",
+        stored: Some(&stored),
+        digest: None,
+        source: None,
+        format: ImageFormat::Raw,
+    };
+    let backup = Origin::File(Disk::raw(&raw));
+    for (volume, origin) in [("image", image), ("backup", backup)] {
+        let name = format!("projects/p1/volumes/{volume}");
+        pool.provision(&name, 2, origin, None).await.unwrap();
+        let path = dir.0.join("pool").join(name.replace('/', "~") + ".qcow2");
+        assert_eq!(virtual_size(&path), 2 << 30, "made from the {volume}");
+    }
+}
+
+/// What a guest would see of a volume.
+fn virtual_size(path: &std::path::Path) -> u64 {
+    let out = std::process::Command::new("qemu-img")
+        .args(["info", "-f", "qcow2", "--output=json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    info["virtual-size"].as_u64().unwrap()
 }
 
 #[tokio::test]
