@@ -11,8 +11,9 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -32,27 +33,42 @@ struct Member {
     child: Child,
     args: Vec<String>,
     endpoint: String,
+    /// Where it writes what is wrong.
+    log: PathBuf,
 }
 
 impl Member {
-    /// Whether it comes up and knows a leader.
-    async fn answers(&self) -> bool {
+    /// Whether it comes up and knows a leader, or what it answered instead.
+    async fn answers(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last = String::new();
         while Instant::now() < deadline {
             let asked = async {
-                let mut client = etcd_client::Client::connect([&self.endpoint], None)
-                    .await
-                    .ok()?;
-                let status = client.status().await.ok()?;
-                (status.leader() != 0).then_some(())
+                let mut client = etcd_client::Client::connect([&self.endpoint], None).await?;
+                client.status().await
             };
-            let answer = tokio::time::timeout(Duration::from_secs(2), asked).await;
-            if matches!(answer, Ok(Some(()))) {
-                return true;
-            }
+            last = match tokio::time::timeout(Duration::from_secs(2), asked).await {
+                Ok(Ok(status)) if status.leader() != 0 => return Ok(()),
+                Ok(Ok(status)) => format!("it knows no leader: {status:?}"),
+                Ok(Err(e)) => format!("{e:?}"),
+                Err(_) => "no answer".into(),
+            };
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        false
+        Err(last)
+    }
+
+    /// Whether its process is there, and what it said last.
+    fn why(&mut self) -> String {
+        let state = match self.child.try_wait() {
+            Ok(None) => "it is running".to_string(),
+            Ok(Some(status)) => format!("it ended with {status}"),
+            Err(e) => format!("its process cannot be asked: {e}"),
+        };
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        let last = lines[lines.len().saturating_sub(20)..].join("\n");
+        format!("{state}, and said:\n{last}")
     }
 }
 
@@ -61,12 +77,59 @@ struct Cluster {
     dir: PathBuf,
 }
 
-fn run(args: &[String]) -> std::io::Result<Child> {
+fn run(args: &[String], log: &Path) -> std::io::Result<Child> {
+    let log = File::options().create(true).append(true).open(log)?;
     Command::new("etcd")
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
+}
+
+/// Ports that no connection is given as its own end.
+///
+/// A member that is away leaves its ports free for some seconds. One out of the
+/// range the kernel takes for connections can be in use when it comes back, and
+/// etcd then ends with "address already in use".
+fn ports(wanted: usize) -> Vec<TcpListener> {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let mut ends = range.split_whitespace().map(|n| n.parse::<u16>().unwrap());
+    let (first, last) = (ends.next().unwrap(), ends.next().unwrap());
+    let mut outside: Vec<u16> = (10_000..=u16::MAX)
+        .filter(|port| !(first..=last).contains(port))
+        .collect();
+    assert!(
+        outside.len() >= wanted,
+        "connections may use {first}-{last}"
+    );
+    // Not the same ones as a run beside this one.
+    let start = std::process::id() as usize * 97 % outside.len();
+    outside.rotate_left(start);
+    let free = outside
+        .into_iter()
+        .filter_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
+    let held: Vec<_> = free.take(wanted).collect();
+    assert_eq!(held.len(), wanted, "no free ports outside {first}-{last}");
+    held
+}
+
+/// Write now and then, as a cell always does.
+///
+/// A member that was away for long is sent a snapshot, and etcd 3.6 counts what
+/// came with it as applied only when it applies the next entry. Until then it
+/// refuses its own announcement ("too many requests") and serves no client. In a
+/// cluster in which nobody writes that has no end.
+async fn keep_writing(endpoint: String) {
+    let mut client = etcd_client::Client::connect([endpoint], None)
+        .await
+        .expect("a member that was there all the time");
+    loop {
+        // One may fail, when the member that comes back starts an election.
+        if let Err(e) = client.put("/in-use", "", None).await {
+            println!("a write beside the member that comes back: {e}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 impl Cluster {
@@ -79,9 +142,7 @@ impl Cluster {
                 Instant::now()
             ));
             // Held together, so that no two of them are the same port.
-            let held: Vec<TcpListener> = (0..6)
-                .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-                .collect();
+            let held = ports(6);
             let port = |i: usize| held[i].local_addr().unwrap().port();
             let peers = [port(3), port(4), port(5)];
             let clients = [port(0), port(1), port(2)];
@@ -91,8 +152,10 @@ impl Cluster {
                 .enumerate()
                 .map(|(i, p)| format!("m{i}=http://127.0.0.1:{p}"))
                 .collect();
+            std::fs::create_dir_all(&dir).unwrap();
             let mut members = Vec::new();
             for i in 0..3 {
+                let log = dir.join(format!("m{i}.log"));
                 let endpoint = format!("http://127.0.0.1:{}", clients[i]);
                 let peer = format!("http://127.0.0.1:{}", peers[i]);
                 let args = vec![
@@ -107,11 +170,12 @@ impl Cluster {
                     "--log-level=error".into(),
                     "--unsafe-no-fsync".into(),
                 ];
-                match run(&args) {
+                match run(&args, &log) {
                     Ok(child) => members.push(Member {
                         child,
                         args,
                         endpoint,
+                        log,
                     }),
                     Err(e) if std::env::var_os("VELSTRA_ETCD_OPTIONAL").is_some() => {
                         eprintln!("skipped: no etcd to run: {e}");
@@ -132,7 +196,7 @@ impl Cluster {
 
     async fn all_answer(&self) -> bool {
         for member in &self.members {
-            if !member.answers().await {
+            if member.answers().await.is_err() {
                 return false;
             }
         }
@@ -168,12 +232,19 @@ impl Cluster {
         } else {
             let member = &mut self.members[member];
             member.child.wait().unwrap();
-            member.child = run(&member.args).unwrap();
+            member.child = run(&member.args, &member.log).unwrap();
         }
-        assert!(
-            self.members[member].answers().await,
-            "the member did not come back"
-        );
+        let beside = self.members[(member + 1) % self.members.len()]
+            .endpoint
+            .clone();
+        let back = tokio::select! {
+            back = self.members[member].answers() => back,
+            () = keep_writing(beside) => unreachable!("it writes until it is dropped"),
+        };
+        if let Err(last) = back {
+            let why = self.members[member].why();
+            panic!("m{member} did not come back: {last}; {why}");
+        }
     }
 }
 
