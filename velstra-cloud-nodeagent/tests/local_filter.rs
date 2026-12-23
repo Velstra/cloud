@@ -6,7 +6,8 @@ mod wires;
 use common::*;
 use velstra_cloud_model::security::{Direction, SecurityRule};
 use wires::{
-    NODE, Refusing, bare_tap, first_hop, first_hop_reading, in_a_namespace, says, site::*,
+    NODE, Refusing, bare_tap, first_hop, first_hop_reading, in_a_namespace, run, says, site::*,
+    tap_of,
 };
 
 /// The two ends of the scale, and the proof that this bench can tell an open
@@ -179,6 +180,11 @@ async fn a_port_nft_refuses_is_shut_and_the_others_get_their_rules() {
         assert!(site.lets_in(FRIEND, "10.0.0.5"));
         assert!(!site.lets_in(STRANGER, "10.0.0.5"));
         assert!(!site.lets_in(FRIEND, "10.0.0.6"));
+        // Said on the node, and not as if it could filter nobody.
+        let said = read_node(&site.store, NODE).await.status.conditions;
+        let said = condition(&said, "GuestsFiltered");
+        assert_eq!(said.reason, "PortsShut");
+        assert!(said.message.contains(DB) && !said.message.contains(WEB));
     }
     agent.resync().await;
     assert!(site.vmm.is_running(DB_GUEST));
@@ -256,6 +262,78 @@ async fn a_new_agent_opens_nothing_and_cuts_nothing_that_is_allowed() {
         tried += 1;
     }
     passes.join().unwrap();
+}
+
+/// The tables a node has from version 0.1.0, for one guest with one rule.
+fn tables_of_0_1_0(port: &str, address: &str, from: &str) -> String {
+    let (tap, mac) = (tap_of(port), mac_of(port));
+    format!(
+        "flush ruleset
+         table bridge velstra-antispoof {{
+           chain claims {{
+             type filter hook prerouting priority dstnat; policy accept;
+             iifname \"{tap}\" jump claim-{tap}
+           }}
+           chain claim-{tap} {{
+             ether saddr != {mac} counter drop
+             arp operation request arp saddr ip {address} counter accept
+             arp operation reply arp saddr ip {address} counter accept
+             ip saddr {address} counter accept
+             ip saddr 0.0.0.0 udp dport 67 counter accept
+             counter drop
+           }}
+         }}
+         table inet velstra-filter {{
+           chain forward {{
+             type filter hook forward priority filter; policy accept;
+             ct state established,related counter accept
+             ip daddr {address} jump {tap}-in
+           }}
+           chain {tap}-in {{
+             ip saddr {from} tcp dport 80 counter accept
+             counter drop
+           }}
+         }}"
+    )
+}
+
+/// An upgraded agent finds the tables of the version before it and connections that
+/// go through them.
+#[tokio::test]
+async fn an_upgrade_goes_from_one_firewall_to_the_next_without_a_gap() {
+    if !in_a_namespace("an_upgrade_goes_from_one_firewall_to_the_next_without_a_gap") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    let before = tables_of_0_1_0(WEB, "10.0.0.5", FRIEND);
+    run(&format!("nft -f - <<\"END\"\n{before}\nEND"));
+    assert!(!says("nft list tables").contains("velstra-host"));
+    let mut from_outside = site.outside.talk_to("10.0.0.5", 80);
+    let mut from_the_guest = web.talk_to(FRIEND, 80);
+    assert!(from_outside.goes_on() && from_the_guest.goes_on());
+
+    let vmm = site.vmm.clone();
+    let store = site.store.clone();
+    let passes = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let agent = first_hop(&store, &vmm);
+        for _ in 0..3 {
+            runtime.block_on(agent.resync());
+        }
+    });
+    let mut tried = 0;
+    while !passes.is_finished() || tried < 5 {
+        assert!(!site.lets_in(STRANGER, "10.0.0.5"), "attempt {tried}");
+        assert!(from_outside.goes_on(), "attempt {tried}");
+        assert!(from_the_guest.goes_on(), "attempt {tried}");
+        tried += 1;
+    }
+    passes.join().unwrap();
+    assert!(says("nft list tables").contains("velstra-host"));
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
 }
 
 /// An agent that starts while nobody can tell it the groups knows nothing about
