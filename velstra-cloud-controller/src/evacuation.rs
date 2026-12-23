@@ -36,11 +36,12 @@ use velstra_cloud_model::{
         Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
         PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
     },
+    room::with_promises,
     unread::Told,
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, rollout::may_run_on, runner::Reconciler};
+use crate::{Result, rollout::may_run_on, runner::Reconciler, scheduler::read};
 
 const WHO: &str = "evacuation";
 
@@ -171,6 +172,8 @@ impl Reconciler for EvacuationController {
             return Ok(());
         }
 
+        // In this order: see [`with_promises`].
+        let migrations = self.migrations.list_accounted().await?;
         let all = self.instances.list_accounted().await?;
         // Nothing moves a guest nobody can read: which node could take it is not
         // known, and its own node touches it no more than this does. The node
@@ -196,7 +199,8 @@ impl Reconciler for EvacuationController {
             return Ok(());
         }
 
-        let nodes = self.nodes.list().await?;
+        // What an earlier pass sent there, or somebody else did, is not room.
+        let nodes = with_promises(self.nodes.list().await?, read(&all), read(&migrations));
         let others: Vec<&Node> = nodes
             .iter()
             .filter(|n| n.meta.name.id() != here && !n.meta.is_deleting())
@@ -219,7 +223,6 @@ impl Reconciler for EvacuationController {
                 .unwrap_or_default()
         };
 
-        let migrations = self.migrations.list_accounted().await?;
         let mut moving: Vec<String> = migrations
             .objects
             .iter()
@@ -355,6 +358,9 @@ fn is_taken(e: &velstra_cloud_store::typed::TypedError) -> bool {
 }
 
 #[cfg(test)]
+mod cell_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -376,90 +382,79 @@ mod tests {
         controller: EvacuationController,
     }
 
-    async fn fixture(evacuating: bool, guest_holds_device: bool) -> Fixture {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let instances: TypedStore<InstanceSpec, InstanceStatus> =
-            TypedStore::new(store.clone(), "cell-1", "instances");
-        let nodes: TypedStore<NodeSpec, NodeStatus> =
-            TypedStore::new(store.clone(), "cell-1", "nodes");
-        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
-            TypedStore::new(store.clone(), "cell-1", "migrations");
-
-        for (id, evac) in [("node-a", evacuating), ("node-b", false)] {
-            let mut n: Node = Resource::new(
-                Meta::new(
-                    ResourceName::parse(&format!("nodes/{id}")).unwrap(),
-                    Placement::new("eu", "cell-1"),
-                ),
-                NodeSpec {
-                    roles: vec![],
-                    evacuate: evac,
-                    vcpu_overcommit: 0,
-                    fence_after_s: 0,
-                    schedulable: !evac,
-                    labels: vec![],
-                    cpu_baseline: None,
-                    gateway: false,
-                    wanted: None,
+    /// A machine that takes guests, or one that is being emptied of them.
+    pub(super) fn a_node(id: &str, evacuating: bool, memory_mib: u64) -> Node {
+        let mut n: Node = Resource::new(
+            Meta::new(
+                ResourceName::parse(&format!("nodes/{id}")).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            NodeSpec {
+                roles: vec![],
+                evacuate: evacuating,
+                vcpu_overcommit: 0,
+                fence_after_s: 0,
+                schedulable: !evacuating,
+                labels: vec![],
+                cpu_baseline: None,
+                gateway: false,
+                wanted: None,
+            },
+            NodeStatus {
+                // Both machines on one state directory. Emptying a node is
+                // only possible where a guest can leave its machine at all,
+                // and what happens when it cannot has its own test below.
+                shared_state: true,
+                vmm: "qemu".into(),
+                fetching: Vec::new(),
+                capacity: Capacity {
+                    vcpus: 32,
+                    memory_mib,
+                    disk_gib: 1000,
+                    numa_free_mib: vec![memory_mib],
+                    hugepages_1gi: 0,
                 },
-                NodeStatus {
-                    // Both machines on one state directory. Emptying a node is
-                    // only possible where a guest can leave its machine at all,
-                    // and what happens when it cannot has its own test below.
-                    shared_state: true,
-                    vmm: "qemu".into(),
-                    fetching: Vec::new(),
-                    capacity: Capacity {
-                        vcpus: 32,
-                        memory_mib: 65536,
-                        disk_gib: 1000,
-                        numa_free_mib: vec![65536],
-                        hugepages_1gi: 0,
-                    },
-                    agent_version: "1.0.0".into(),
-                    last_heartbeat: Timestamp::now(),
-                    // Both hold the image, so the move is not refused for a
-                    // reason this check is not about.
-                    images: vec![
-                        "sha256-392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca"
-                            .into(),
-                    ],
-                    cpu: Some(velstra_cloud_model::cpu::NodeCpu {
-                        arch: "x86_64".into(),
-                        flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
-                        presents: "host".into(),
-                        presented_flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
-                        can_mask: true,
-                        ..Default::default()
-                    }),
+                agent_version: "1.0.0".into(),
+                last_heartbeat: Timestamp::now(),
+                // Both hold the image, so the move is not refused for a
+                // reason this check is not about.
+                images: vec![
+                    "sha256-392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca"
+                        .into(),
+                ],
+                cpu: Some(velstra_cloud_model::cpu::NodeCpu {
+                    arch: "x86_64".into(),
+                    flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
+                    presents: "host".into(),
+                    presented_flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
+                    can_mask: true,
                     ..Default::default()
-                },
-            );
-            set_condition(&mut n.status.conditions, Condition::ready(1));
-            nodes.create(&n, &Writer::controller("test")).await.unwrap();
-        }
+                }),
+                ..Default::default()
+            },
+        );
+        set_condition(&mut n.status.conditions, Condition::ready(1));
+        n
+    }
 
+    /// A guest running on `on`.
+    pub(super) fn a_guest(id: &str, on: &str, memory_mib: u64) -> Instance {
         let mut i: Instance = Resource::new(
             Meta::new(
-                ResourceName::parse("projects/p1/instances/i1").unwrap(),
+                ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap(),
                 Placement::new("eu", "cell-1"),
             ),
             InstanceSpec {
-                node: Some("node-a".into()),
+                node: Some(on.into()),
                 vcpus: 2,
-                memory_mib: 4096,
+                memory_mib,
                 image: "projects/p1/images/sha256-abc".into(),
                 root_disk_gib: 20,
                 ..Default::default()
             },
             InstanceStatus {
                 state: InstanceState::Running,
-                node: Some("node-a".into()),
-                devices: if guest_holds_device {
-                    vec!["0000:41:00.0".into()]
-                } else {
-                    Vec::new()
-                },
+                node: Some(on.into()),
                 cpu: Some(velstra_cloud_model::cpu::GuestCpu {
                     model: "host".into(),
                     arch: "x86_64".into(),
@@ -469,16 +464,16 @@ mod tests {
             },
         );
         i.status.observed_generation = i.meta.generation;
-        instances
-            .create(&i, &Writer::controller("test"))
-            .await
-            .unwrap();
+        i
+    }
 
-        let windows: TypedStore<
-            velstra_cloud_model::maintenance::MaintenanceWindowSpec,
-            velstra_cloud_model::maintenance::MaintenanceWindowStatus,
-        > = TypedStore::new(store.clone(), "cell-1", "maintenance-windows");
-
+    /// The image every guest here runs from, which every node here holds.
+    pub(super) async fn the_image(
+        store: &Arc<dyn Store>,
+    ) -> TypedStore<
+        velstra_cloud_model::resources::ImageSpec,
+        velstra_cloud_model::resources::ImageStatus,
+    > {
         // The image object itself, because the aggregate is now taken through it:
         // a node files bytes under their digest, and the name is a name.
         let images: TypedStore<
@@ -502,6 +497,37 @@ mod tests {
             )
             .await
             .unwrap();
+        images
+    }
+
+    async fn fixture(evacuating: bool, guest_holds_device: bool) -> Fixture {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let instances: TypedStore<InstanceSpec, InstanceStatus> =
+            TypedStore::new(store.clone(), "cell-1", "instances");
+        let nodes: TypedStore<NodeSpec, NodeStatus> =
+            TypedStore::new(store.clone(), "cell-1", "nodes");
+        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
+            TypedStore::new(store.clone(), "cell-1", "migrations");
+
+        for (id, evac) in [("node-a", evacuating), ("node-b", false)] {
+            let n = a_node(id, evac, 65536);
+            nodes.create(&n, &Writer::controller("test")).await.unwrap();
+        }
+        let mut i = a_guest("i1", "node-a", 4096);
+        if guest_holds_device {
+            i.status.devices = vec!["0000:41:00.0".into()];
+        }
+        instances
+            .create(&i, &Writer::controller("test"))
+            .await
+            .unwrap();
+
+        let windows: TypedStore<
+            velstra_cloud_model::maintenance::MaintenanceWindowSpec,
+            velstra_cloud_model::maintenance::MaintenanceWindowStatus,
+        > = TypedStore::new(store.clone(), "cell-1", "maintenance-windows");
+
+        let images = the_image(&store).await;
 
         Fixture {
             nodes: nodes.clone(),

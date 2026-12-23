@@ -19,6 +19,7 @@ use velstra_cloud_model::{
     access::Writer,
     holdings::{Read, groups_of_unread},
     meta::{condition, set_condition},
+    migration::{MigrationSpec, MigrationStatus},
     reconcile::{
         Footprint, LOCAL_NETWORK_DATAPATH, needs_placement, place, scheduled_condition,
         unschedulable_condition,
@@ -27,6 +28,7 @@ use velstra_cloud_model::{
         Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, PortSpec, PortStatus,
         Resource, SubnetSpec, SubnetStatus,
     },
+    room::with_promises,
     unread::{Told, Unread},
 };
 use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
@@ -77,6 +79,9 @@ pub struct Scheduler {
     /// its guests' first hop. See [`Footprint`].
     ports: TypedStore<PortSpec, PortStatus>,
     subnets: TypedStore<SubnetSpec, SubnetStatus>,
+    /// The moves that are under way, from the same store: the room a guest is
+    /// being moved into is not there for another one.
+    migrations: TypedStore<MigrationSpec, MigrationStatus>,
     status: StatusWriter<InstanceSpec, InstanceStatus>,
     cell: String,
     /// Instances that could not be placed, so that a node coming back can wake
@@ -116,6 +121,7 @@ impl Scheduler {
             windows: None,
             ports: instances.sibling("ports"),
             subnets: instances.sibling("subnets"),
+            migrations: instances.sibling("migrations"),
             instances,
             nodes,
             status,
@@ -300,6 +306,14 @@ impl Scheduler {
     }
 }
 
+/// What the store answered, as the model's decisions take it.
+pub(crate) fn read<S, T>(found: &Accounted<S, T>) -> Read<'_, Resource<S, T>> {
+    Read {
+        objects: &found.objects,
+        unread: &found.unreadable,
+    }
+}
+
 /// [`Footprint::beside_unread`] over what the store answered. An error only when
 /// it is this guest's own port or subnet that cannot be read.
 pub(crate) fn footprint_of(
@@ -309,12 +323,6 @@ pub(crate) fn footprint_of(
     subnets: &Accounted<SubnetSpec, SubnetStatus>,
     nodes: &[Node],
 ) -> Result<Footprint> {
-    fn read<S, T>(found: &Accounted<S, T>) -> Read<'_, Resource<S, T>> {
-        Read {
-            objects: &found.objects,
-            unread: &found.unreadable,
-        }
-    }
     Footprint::beside_unread(instance, read(guests), read(ports), read(subnets), nodes).map_err(
         |unread| {
             Error::Refused(format!(
@@ -354,8 +362,10 @@ impl Reconciler for Scheduler {
             return Ok(());
         }
 
-        let nodes = self.nodes.list().await?;
+        // In this order: see [`with_promises`].
+        let migrations = self.migrations.list_accounted().await?;
         let all = self.instances.list_accounted().await?;
+        let nodes = with_promises(self.nodes.list().await?, read(&all), read(&migrations));
         let generation = instance.meta.generation;
 
         let classes = self.device_classes(instance).await?;
@@ -587,6 +597,66 @@ mod tests {
             revision,
             "reconciling a placed instance wrote something"
         );
+    }
+
+    /// Room that is spoken for is no room: by a guest placed a moment ago, which its
+    /// node has not counted yet, and by one that is being moved there.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_into_room_that_is_spoken_for() {
+        let f = fixture();
+        f.node("a", 8192, true).await;
+        f.node("b", 4096, true).await;
+        let who = velstra_cloud_model::access::Writer::controller("scheduler");
+
+        // On its way to b.
+        let mut moving = f.instance("moving", 4096).await;
+        moving.spec.node = Some("c".into());
+        moving.meta.generation += 1;
+        f.instances.update(&moving, &who).await.unwrap();
+        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "migrations");
+        let migration = Resource::new(
+            Meta::new(
+                ResourceName::parse("projects/p1/migrations/m1").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            MigrationSpec {
+                instance: moving.meta.name.to_string(),
+                from_node: "c".into(),
+                to_node: "b".into(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        migrations.create(&migration, &who).await.unwrap();
+
+        let mut placed = Vec::new();
+        for id in ["i1", "i2", "i3"] {
+            let i = f.instance(id, 4096).await;
+            f.scheduler()
+                .reconcile(&i.meta.name.to_string(), Some(&i))
+                .await
+                .unwrap();
+            placed.push(f.reload(id).await.spec.node);
+        }
+        assert_eq!(placed, [Some("a".to_string()), Some("a".to_string()), None]);
+
+        // The move is given up, so there is room again.
+        let given_up = migrations.list().await.unwrap().remove(0);
+        migrations
+            .delete(
+                &given_up.meta.name.to_string(),
+                given_up.meta.revision,
+                &who,
+            )
+            .await
+            .unwrap();
+        let i = f.reload("i3").await;
+        f.scheduler()
+            .reconcile(&i.meta.name.to_string(), Some(&i))
+            .await
+            .unwrap();
+        assert_eq!(f.reload("i3").await.spec.node.as_deref(), Some("b"));
     }
 
     /// Two projects that both chose `10.0.0.0/24`, on nodes that are their

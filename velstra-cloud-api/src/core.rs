@@ -6137,7 +6137,7 @@ impl Api {
             return Err(ApiError::invalid("only an instance is placed on a node"));
         }
         let instance: Instance = self.typed(name).await?;
-        let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
+        let nodes = self.nodes_with_promises().await?;
         let instances: Vec<Instance> = self.typed_list("", "instances").await?;
 
         // An anti-affinity group is occupied by whatever is already assigned —
@@ -7500,6 +7500,50 @@ impl Api {
             .map_err(|why| ApiError::new(Code::FailedPrecondition, why.to_string()).at("spec"))
     }
 
+    /// Every node, each with what is promised to it counted as taken. What the
+    /// scheduler goes by, for every answer about room.
+    async fn nodes_with_promises(&self) -> ApiResult<Vec<Node>> {
+        let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
+        self.with_promises(nodes).await
+    }
+
+    /// One object nobody can read keeps no other project's guest where it is: it
+    /// counts as far as it says what it takes.
+    async fn with_promises(&self, nodes: Vec<Node>) -> ApiResult<Vec<Node>> {
+        // In this order: see [`velstra_cloud_model::room::with_promises`].
+        let (migrations, unread_migrations) = self.every_readable("migrations").await?;
+        let (guests, unread_guests) = self.every_readable("instances").await?;
+        Ok(velstra_cloud_model::room::with_promises(
+            nodes,
+            velstra_cloud_model::holdings::Read {
+                objects: &guests,
+                unread: &unread_guests,
+            },
+            velstra_cloud_model::holdings::Read {
+                objects: &migrations,
+                unread: &unread_migrations,
+            },
+        ))
+    }
+
+    /// A whole collection, and what in it cannot be read.
+    async fn every_readable<S, T>(
+        &self,
+        kind: &str,
+    ) -> ApiResult<(Vec<Resource<S, T>>, Vec<Unread>)>
+    where
+        S: serde::de::DeserializeOwned,
+        T: serde::de::DeserializeOwned,
+    {
+        let page = self.collection(kind)?.list_accounted().await?;
+        let objects = page
+            .documents
+            .into_iter()
+            .map(|document| serde_json::from_value(document).map_err(ApiError::from))
+            .collect::<ApiResult<_>>()?;
+        Ok((objects, page.unreadable))
+    }
+
     /// The nodes that are out of service this instant.
     ///
     /// Read wherever placement is computed, so that "no valid host" says which
@@ -8239,7 +8283,7 @@ impl Api {
             velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
         let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
-            let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
+            let nodes = self.nodes_with_promises().await?;
             let mine: Vec<&Instance> = all
                 .iter()
                 .filter(|i| {
@@ -10060,6 +10104,7 @@ impl Api {
             .at("spec.toNode"));
         }
 
+        let destination = self.with_promises(vec![destination]).await?.remove(0);
         let cached = self
             .image_cached_on(&instance.spec.image, &mut Scratch::default())
             .await?;
@@ -10114,7 +10159,7 @@ impl Api {
         // one.
         self.authorize_for(who, Verb::Read, &ResourceName::parse("nodes/any")?, "nodes")
             .await?;
-        let nodes: Vec<velstra_cloud_model::resources::Node> = self.typed_list("", "nodes").await?;
+        let nodes = self.nodes_with_promises().await?;
         let h = velstra_cloud_model::reconcile::headroom(
             &nodes,
             &self.closed_nodes().await?,
@@ -10171,7 +10216,7 @@ impl Api {
             // missed, and it fails closed.
             &project.status.used,
         );
-        let nodes: Vec<velstra_cloud_model::resources::Node> = self.typed_list("", "nodes").await?;
+        let nodes = self.nodes_with_promises().await?;
         let room = velstra_cloud_model::reconcile::headroom(
             &nodes,
             &self.closed_nodes().await?,
@@ -10399,7 +10444,7 @@ impl Api {
             )
             .at("spec.node"));
         };
-        let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
+        let nodes = self.nodes_with_promises().await?;
         let source = nodes
             .iter()
             .find(|n| n.meta.name.id() == from)

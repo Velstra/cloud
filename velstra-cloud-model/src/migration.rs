@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     meta::{Condition, ConditionStatus},
     resources::{Assigned, DesiredState, Instance, InstanceState, Node, Observed, Resource},
+    unread::{Told, Unread},
 };
 
 /// How the guest should be moved.
@@ -511,6 +512,10 @@ pub fn out_of_service(
 /// them all on the same machine — which is how emptying one node fills
 /// another.
 ///
+/// What one guest is given is gone for the next, and the largest is given its place
+/// first: the small ones fit around it. The room the nodes start with is the
+/// caller's to say, with [`crate::room::with_promises`].
+///
 /// A guest that cannot move is *not* an error. Some never can — one holding a
 /// passed-through device is bound to that machine — and a node that refused to
 /// drain the rest because of it would be worse than one that moves what it can
@@ -529,6 +534,9 @@ pub fn evacuate(
 ) -> (Vec<Handover>, Vec<Stranded>) {
     let mut going = Vec::new();
     let mut stuck = Vec::new();
+    let mut others: Vec<Node> = others.iter().map(|node| (*node).clone()).collect();
+    let mut guests = guests.to_vec();
+    guests.sort_by_key(|guest| std::cmp::Reverse(guest.spec.memory_mib));
 
     for guest in guests {
         let name = guest.meta.name.to_string();
@@ -542,8 +550,8 @@ pub fn evacuate(
         let footprint = footprint_of(guest);
 
         let mut refusals = Vec::new();
-        let mut best: Option<(&Node, u64)> = None;
-        for to in others {
+        let mut best: Option<(usize, u64)> = None;
+        for (at, to) in others.iter().enumerate() {
             let verdict = match out(to) {
                 Some(why) => Err(why),
                 None => may_migrate(guest, from, to, &cached, MigrationMode::Live, &footprint),
@@ -553,16 +561,19 @@ pub fn evacuate(
                 Ok(()) => {
                     let free = free_memory_mib(to);
                     if best.is_none_or(|(_, most)| free > most) {
-                        best = Some((to, free));
+                        best = Some((at, free));
                     }
                 }
             }
         }
         match best {
-            Some((to, _)) => going.push(Handover {
-                instance: name,
-                to_node: to.meta.name.id().to_string(),
-            }),
+            Some((at, _)) => {
+                crate::room::promise(&mut others[at], guest);
+                going.push(Handover {
+                    instance: name,
+                    to_node: others[at].meta.name.id().to_string(),
+                });
+            }
             None => stuck.push(Stranded {
                 instance: name,
                 refusals,
@@ -749,6 +760,18 @@ pub fn reconcile_source(migration: &Migration, here: bool) -> Vec<SourceAction> 
         timeout_s: migration.spec.timeout_s,
         connections: migration.spec.connections,
     }]
+}
+
+/// Whether this move is still to be seen through: not finished, and not given up.
+pub fn is_open(migration: &Migration) -> bool {
+    !migration.meta.is_deleting() && migration.status.completed_at.is_none()
+}
+
+/// The same of one nobody can read. Only what it says of an end is an end.
+pub fn may_be_open(migration: &Unread) -> bool {
+    ["meta/deleted_at", "status/completed_at"]
+        .iter()
+        .all(|end| !matches!(migration.number(end), Told::Is(_)))
 }
 
 /// Whether the move has happened — **computed**, like an operation's `done`.
@@ -1504,6 +1527,70 @@ mod tests {
             going.iter().all(|h| h.to_node == "node-c"),
             "guests went to the tighter node: {going:?}"
         );
+    }
+
+    /// What one guest is given is gone for the next: ten guests, and room for eight.
+    #[test]
+    fn an_evacuation_gives_no_room_out_twice() {
+        let from = node("node-a", 65536, "1.0.0");
+        let others = [("node-b", 16384), ("node-c", 12288), ("node-d", 4096)]
+            .map(|(id, memory)| node(id, memory, "1.0.0"));
+        let guests: Vec<Instance> = (0..10)
+            .map(|n| {
+                let mut guest = instance(InstanceState::Running, Some("node-a"));
+                let name = format!("projects/p1/instances/i{n}");
+                guest.meta.name = ResourceName::parse(&name).unwrap();
+                guest
+            })
+            .collect();
+        let cached = |_: &str| ["node-b", "node-c", "node-d"].map(String::from).to_vec();
+        let (going, stuck) = evacuate(
+            &from,
+            &guests.iter().collect::<Vec<_>>(),
+            &others.iter().collect::<Vec<_>>(),
+            &cached,
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
+        let sent = |id: &str| going.iter().filter(|h| h.to_node == id).count();
+        assert_eq!([sent("node-b"), sent("node-c"), sent("node-d")], [4, 3, 1]);
+        assert_eq!(stuck.len(), 2);
+        for guest in stuck {
+            assert_eq!(guest.refusals.len(), 3, "every node says why");
+            for (_, why) in guest.refusals {
+                assert!(matches!(why, Refusal::DestinationTooSmall { .. }), "{why}");
+            }
+        }
+    }
+
+    /// The largest guest is given a place first. The small ones fit around it, and the
+    /// other way round it would stay where it is for good.
+    #[test]
+    fn an_evacuation_finds_the_largest_guest_a_place_first() {
+        let from = node("node-a", 65536, "1.0.0");
+        let others = [
+            node("node-b", 16384, "1.0.0"),
+            node("node-c", 8192, "1.0.0"),
+        ];
+        let guests = [("i1", 4096), ("i2", 4096), ("i3", 16384)].map(|(id, memory)| {
+            let mut guest = instance(InstanceState::Running, Some("node-a"));
+            guest.meta.name = ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap();
+            guest.spec.memory_mib = memory;
+            guest
+        });
+        let (going, stuck) = evacuate(
+            &from,
+            &guests.iter().collect::<Vec<_>>(),
+            &others.iter().collect::<Vec<_>>(),
+            &|_| vec!["node-b".into(), "node-c".into()],
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
+        assert!(stuck.is_empty(), "{stuck:?}");
+        let to: Vec<&str> = going.iter().map(|h| h.to_node.as_str()).collect();
+        assert_eq!(to, ["node-c", "node-c", "node-b"]);
     }
 
     /// This guest on p1's `10.0.0.0/24`, and p2's subnet on the same range

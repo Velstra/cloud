@@ -154,6 +154,14 @@ is. A tag makes that revision a real one instead of `dirty`.
   that is being emptied itself are left out, as in placement. `:explainMaintenance`
   names the reason for each. *Upgrading:* nothing to do. If no other machine is
   left, the guests stay until one is.
+- **A node's memory is given out once.** Every guest of a node that is being
+  emptied is counted where it is sent, so they spread over the machines that have
+  room, the largest first, and what fits nowhere stays until something does. A
+  guest on its way, and one that was placed a moment ago, count for placement, for
+  a migration and for `:explainCapacity` too. A node that is to receive a running
+  guest and has not the memory says so in the migration's `HostActions` condition
+  and waits. *Upgrading:* nothing to do. A migration that never finished holds its
+  room at the destination until it is deleted.
 - **A maintenance window can be declared while another one cannot be read.** The
   API answered 500 to every new window until that one was gone.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
