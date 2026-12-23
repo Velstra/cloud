@@ -92,22 +92,9 @@ impl QemuVmm {
     }
 
     async fn monitor(&self, instance: &str) -> PathBuf {
-        self.monitor_of(instance, MONITOR, &self.unit(instance))
+        self.layout
+            .socket_of(instance, MONITOR, &self.unit(instance))
             .await
-    }
-
-    /// The monitor `unit` answers on, which is where one started now would,
-    /// unless the unit is one that an earlier agent started.
-    async fn monitor_of(&self, instance: &str, name: &str, unit: &str) -> PathBuf {
-        let here = self.layout.socket(instance, name);
-        if let Some(earlier) = self.layout.earlier_socket(instance, name)
-            && !here.exists()
-            && earlier.exists()
-            && hostfs::unit_names(self.layout.scope, unit, &earlier).await != Some(false)
-        {
-            return earlier;
-        }
-        here
     }
 
     fn migrate_socket(&self, instance: &str) -> PathBuf {
@@ -134,7 +121,8 @@ impl QemuVmm {
     }
 
     async fn incoming_monitor(&self, instance: &str) -> PathBuf {
-        self.monitor_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
+        self.layout
+            .socket_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
             .await
     }
 
