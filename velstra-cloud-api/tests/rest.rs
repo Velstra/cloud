@@ -7943,3 +7943,35 @@ async fn backup_restore_inherits_size_before_capacity_and_quota_checks() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Six bytes in hexadecimal, and nothing besides.
+#[tokio::test]
+async fn the_mac_of_a_port_has_to_be_one() {
+    let h = Harness::new();
+    let port = |id: &str, mac: &str| {
+        json!({ "id": id, "spec": {
+            "network": "projects/p1/networks/n1", "subnet": "projects/p1/subnets/s1",
+            "mac": mac
+        } })
+    };
+    let bad = [
+        "52:54:00:12:34:56,x=y",
+        "52:54:00:12:34",
+        "+2:54:00:12:34:56",
+        "",
+    ];
+    for mac in bad {
+        let refused = h.post("projects/p1/ports", port("bad", mac)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{mac:?}");
+        assert_eq!(refused.field(), "spec.mac");
+    }
+    let made = h
+        .post("projects/p1/ports", port("web0", "52-54-00-AB-CD-EF"))
+        .await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
+    for mac in bad {
+        let change = json!({ "spec": { "mac": mac } });
+        let refused = h.patch("projects/p1/ports/web0", change).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{mac:?}");
+    }
+}

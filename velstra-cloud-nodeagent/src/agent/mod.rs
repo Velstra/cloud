@@ -2025,7 +2025,10 @@ impl Agent {
                     // rest of the platform already knows. A port whose object
                     // has not arrived yet still starts the guest — the tap is
                     // what it cannot boot without.
-                    mac: ports.get(port).and_then(|p| p.spec.mac.clone()),
+                    mac: match ports.get(port) {
+                        Some(stored) => firewall::mac_of(port, stored)?,
+                        None => None,
+                    },
                 }),
                 None => return Err(format!("{port} is not programmed on this node")),
             }

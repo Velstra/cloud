@@ -229,7 +229,8 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut parts = s.split([':', '-']);
     for slot in &mut mac {
         let part = parts.next()?;
-        if part.len() != 2 {
+        // Digits, because Rust reads `+2` as a number.
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         *slot = u8::from_str_radix(part, 16).ok()?;
@@ -388,5 +389,7 @@ mod tests {
         assert_eq!(parse_mac("52:54:00:12:34:56:78"), None);
         assert_eq!(parse_mac("52:54:00:12:34:5"), None);
         assert_eq!(parse_mac("gg:54:00:12:34:56"), None);
+        assert_eq!(parse_mac("+2:54:00:12:34:56"), None);
+        assert_eq!(parse_mac("52:54:00:12:34:56,x=y"), None);
     }
 }

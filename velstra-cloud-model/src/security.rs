@@ -278,10 +278,9 @@ fn programmable_shape(protocol: Protocol, ports: Option<PortRange>) -> Result<()
 /// Asked by the local load balancer, which is the last thing that still knows
 /// the client's address: the connection it opens to a member is sourced from
 /// the node, so the member's own firewall chains — which judge the *forward*
-/// hook — never see it. A client a member's rules deny reached it anyway.
-/// This is the half of that which can be made true in userspace; the half
-/// that cannot (the member seeing the client's address) is written down in
-/// the balancer.
+/// hook — never see it. This is the half of that which can be made true in
+/// userspace; the half that cannot (the member seeing the client's address) is
+/// written down in the balancer.
 pub fn admits(
     rules: &[ResolvedRule],
     direction: Direction,

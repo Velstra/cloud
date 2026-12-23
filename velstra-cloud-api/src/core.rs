@@ -11576,7 +11576,16 @@ fn check_network(spec: &Value, document: Document) -> ApiResult<()> {
 /// refuses it, the filter widens. It is refused here instead — and *not*
 /// normalised down to its host part, because a value that quietly means
 /// something other than what was typed is the failure this exists to prevent.
+///
+/// **And a MAC is six bytes.** A node starts no guest whose port says anything
+/// else. Better said here, to whoever is writing it.
 fn check_port(spec: &Value, document: Document) -> ApiResult<()> {
+    let mac = spec.get("mac").and_then(Value::as_str);
+    if mac.is_some_and(|m| velstra_cloud_model::network::parse_mac(m).is_none()) {
+        return Err(
+            ApiError::invalid("a MAC address is six bytes, like 52:54:00:12:34:56").at("spec.mac"),
+        );
+    }
     let address = spec
         .get("address")
         .and_then(Value::as_str)

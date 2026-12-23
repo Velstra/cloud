@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     members::Members,
+    network::{format_mac, parse_mac},
     public::Delivery,
     resources::{FloatingIp, Port, PortSpec},
     security::{Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with},
@@ -269,10 +270,29 @@ fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, Stri
         port: name.to_string(),
         tap: tap.to_string(),
         addresses: held_addresses(name, port, &cell.floating_for_ports()),
-        mac: port.spec.mac.clone(),
+        // What is not one binds nothing. No guest is started with it, and one
+        // that is running keeps being held to its addresses.
+        mac: port
+            .spec
+            .mac
+            .as_deref()
+            .and_then(parse_mac)
+            .map(|mac| format_mac(&mac)),
         rules: cell.rules.rules_for(&port.spec)?,
         closed: false,
     }))
+}
+
+/// The MAC a hypervisor is given for this port, written the one way this
+/// platform writes them. Nothing for a text that is anything else.
+pub(super) fn mac_of(name: &str, port: &Port) -> Result<Option<String>, String> {
+    let Some(text) = port.spec.mac.as_deref() else {
+        return Ok(None);
+    };
+    match parse_mac(text) {
+        Some(mac) => Ok(Some(format_mac(&mac))),
+        None => Err(format!("the MAC address of {name} is not one")),
+    }
 }
 
 fn closed(port: &str, tap: &str) -> Guarded {
