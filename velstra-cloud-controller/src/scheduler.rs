@@ -169,15 +169,27 @@ impl Scheduler {
     /// is about to unplug, which costs one migration; treating every node as
     /// closed would stop the cell placing anything at all because one read
     /// failed, which is the worse of the two by a distance.
+    ///
+    /// One window nobody can read is another matter: it closes the node it names.
     async fn closed_nodes(&self) -> Vec<velstra_cloud_model::maintenance::Closed> {
         let Some(store) = &self.windows else {
             return Vec::new();
         };
-        match store.list().await {
-            Ok(all) => velstra_cloud_model::maintenance::closed_now(
-                &all.iter().map(window_view).collect::<Vec<_>>(),
-                velstra_cloud_model::meta::Timestamp::now(),
-            ),
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        match store.list_accounted().await {
+            Ok(all) => {
+                let mut windows: Vec<_> = all.objects.iter().map(window_view).collect();
+                for unread in &all.unreadable {
+                    match velstra_cloud_model::maintenance::made_out(unread, now) {
+                        Some(window) => windows.push(window),
+                        None => tracing::warn!(
+                            window = %unread,
+                            "a maintenance window cannot be read and does not say for which node"
+                        ),
+                    }
+                }
+                velstra_cloud_model::maintenance::closed_now(&windows, now)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "could not read this cell's maintenance windows");
                 Vec::new()

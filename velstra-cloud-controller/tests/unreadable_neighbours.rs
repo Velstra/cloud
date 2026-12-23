@@ -246,6 +246,33 @@ async fn a_guest_nobody_can_read_still_keeps_its_rival_off_its_node() {
     assert_eq!(placed(&cell, RIVAL).await.as_deref(), Some("b"));
 }
 
+/// Its machine gets no new guest, and the other machines do.
+#[tokio::test]
+async fn a_maintenance_window_nobody_can_read_closes_the_node_it_names() {
+    use velstra_cloud_model::maintenance::{MaintenanceWindowSpec, MaintenanceWindowStatus};
+    let cell = Cell::new();
+    a_node(&cell, "a", 65536, false).await;
+    a_node(&cell, "b", 8192, false).await;
+    a_guest(&cell, RIVAL, None).await;
+    let window = "maintenance-windows/w";
+    let spec = MaintenanceWindowSpec {
+        node: "a".into(),
+        ..Default::default()
+    };
+    let status = MaintenanceWindowStatus::default();
+    cell.put("maintenance-windows", window, spec, status).await;
+    let spoil = json!({ "minutes": "sixty" });
+    cell.spoil("maintenance-windows", window, spoil).await;
+    let guest: Instance = cell.read("instances", RIVAL).await;
+    scheduler(&cell)
+        .with_maintenance(cell.of("maintenance-windows"))
+        .reconcile(RIVAL, Some(&guest))
+        .await
+        .unwrap();
+    let placed: Instance = cell.read("instances", RIVAL).await;
+    assert_eq!(placed.spec.node.as_deref(), Some("b"));
+}
+
 #[tokio::test]
 async fn a_guest_nobody_can_read_still_keeps_its_range_on_its_node() {
     let cell = Cell::new();
