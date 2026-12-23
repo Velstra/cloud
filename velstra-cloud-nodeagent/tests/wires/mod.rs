@@ -368,11 +368,12 @@ try:
 except OSError: sys.exit(1)
 "#;
 
+/// Three seconds, so that one lost or late packet on a busy machine is not a no.
 const CONNECT: &str = r#"
 import socket, sys
 frm, to, port = sys.argv[1:]
 try:
-    c = socket.create_connection((to, int(port)), 1, (frm, 0) if frm else None)
+    c = socket.create_connection((to, int(port)), 3, (frm, 0) if frm else None)
     c.sendall(b"x"); sys.exit(0 if c.recv(1) else 1)
 except OSError: sys.exit(1)
 "#;
