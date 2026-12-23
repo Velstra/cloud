@@ -1034,16 +1034,16 @@ impl Datapath for FabricDatapath {
             .groups
             .into_iter()
             .find(|g| g.name == group);
-        if !declared.as_ref().is_some_and(|g| {
+        let Some(declared) = declared.filter(|g| {
             g.default_action() == pb::Action::Pass
                 && g.egress_default_drop
                 && g.stateful
                 && same_rules(&g.rules, &fabric_rules)
-        }) {
+        }) else {
             return Err(HostError::failed(format!(
                 "fabric did not confirm the guest ingress policy for {port}"
             )));
-        }
+        };
 
         let info = client
             .create_port(pb::CreatePortRequest {
@@ -1051,7 +1051,8 @@ impl Datapath for FabricDatapath {
                 host: self.host.clone(),
                 tap: tap.clone(),
                 ip: spec.address.clone().unwrap_or_default(),
-                policy: None,
+                // Created together with its security groups.
+                policy: Some(declared.policy_id),
                 // The platform's MAC, not one the fabric derives. Two allocators
                 // for one identity is every frame dropped and a network that
                 // looks like it simply does not work.

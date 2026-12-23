@@ -1218,6 +1218,59 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
     assert!(config.srv6_floods.is_empty());
 }
 
+/// The configs a node is served from now on, as an agent sees them.
+async fn every_config_of(
+    fabric: &Fabric,
+    node: &str,
+) -> tokio::sync::mpsc::UnboundedReceiver<pb::NodeConfig> {
+    let mut stream = fabric
+        .control()
+        .await
+        .expect("the agent-facing channel")
+        .watch_config(pb::NodeRequest {
+            node_id: node.into(),
+        })
+        .await
+        .expect("watching this node's config")
+        .into_inner();
+    let (tell, configs) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(Some(config)) = stream.message().await {
+            if tell.send(config).is_err() {
+                return;
+            }
+        }
+    });
+    configs
+}
+
+/// Wait for a config with this tap. Its rules come with it.
+async fn comes_with_its_rules(
+    configs: &mut tokio::sync::mpsc::UnboundedReceiver<pb::NodeConfig>,
+    tap: &str,
+) {
+    let mut seen = 0;
+    while let Ok(Some(config)) =
+        tokio::time::timeout(Duration::from_millis(1500), configs.recv()).await
+    {
+        let Some(interface) = config.interfaces.iter().find(|i| i.name == tap) else {
+            continue;
+        };
+        seen += 1;
+        let policy = config
+            .policies
+            .iter()
+            .find(|p| p.id == interface.policy)
+            .expect("an interface without a policy");
+        assert!(
+            policy.egress_default_drop && policy.port_rules.iter().any(|r| r.port == 443),
+            "config {}: {policy:?}",
+            config.version
+        );
+    }
+    assert!(seen > 0, "this node was never served the port");
+}
+
 /// Two nodes of one cell, and a port with a rule and a ceiling.
 struct TwoNodes {
     fabric: Fabric,
@@ -1379,6 +1432,28 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
     );
     let _ = cell.destination.unprogram(other).await;
     assert_eq!(cell.ports().await[0].host, "node-a");
+    let _ = cell.source.unprogram(PORT).await;
+}
+
+#[tokio::test]
+async fn a_port_is_created_together_with_its_security_groups() {
+    let Some(cell) = TwoNodes::new(20971, "vo", "10.20.0.37").await else {
+        return;
+    };
+    // The host has to be there before its config can be watched.
+    cell.source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming the port");
+    cell.source.unprogram(PORT).await.expect("and taking it");
+
+    let mut configs = every_config_of(&cell.fabric, "node-a").await;
+    let tap = cell
+        .source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming it again");
+    comes_with_its_rules(&mut configs, &tap).await;
     let _ = cell.source.unprogram(PORT).await;
 }
 

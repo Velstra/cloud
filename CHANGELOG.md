@@ -43,6 +43,7 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A recovered guest takes its ports and volumes along,** also on a cell with Fabric, once
   the lost node is confirmed off. That node takes neither back when it returns, and no
   open migration gives the guest back to it. The guest can be moved back later.
+- **A port is created together with its security groups.**
 - **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by
   the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
   `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered
