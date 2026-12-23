@@ -2634,14 +2634,15 @@
             # keeping positional rather than driving it with expect: this is the
             # cheapest check in the tree and it is the one that catches a
             # question nobody meant to add.
-            ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false <<'ANSWERS' > out 2>&1
+            answers() {
+              cat <<ANSWERS
             1 2 3
             https://cell-7.example:8443
             ${lib.concatStrings (lib.replicate 32 "ab")}
             eu-north
             cell-7
             node-a
-            2
+            $1
             nvme
             1
             10.0.0.1:2379
@@ -2654,6 +2655,21 @@
             y
             y
             ANSWERS
+            }
+
+            # Cloud Hypervisor first, which this sandbox does not have: the
+            # wizard says so and writes nothing.
+            if answers 2 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1; then
+              cat out
+              echo "a node was set up without the hypervisor it is to use" >&2
+              exit 1
+            fi
+            grep -q "Nothing was written" out || { cat out; exit 1; }
+            test -z "$(ls -A seed)"
+
+            # The same answers with QEMU.
+            answers 1 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1 \
+              || { cat out; exit 1; }
 
             seed=$(cat seed/node.env)
             echo "$seed"
@@ -2663,7 +2679,7 @@
             grep -qx "VELSTRA_CELL=cell-7" seed/node.env
             grep -qx "VELSTRA_ROLES=control-plane,hypervisor,pool" seed/node.env
             grep -qx "VELSTRA_NODE=node-a" seed/node.env
-            grep -qx "VELSTRA_VMM=cloud-hypervisor" seed/node.env
+            grep -qx "VELSTRA_VMM=qemu" seed/node.env
             grep -qx "VELSTRA_POOL=nvme" seed/node.env
             grep -qx "VELSTRA_POOL_BACKEND=directory" seed/node.env
             grep -qx "VELSTRA_STORE=10.0.0.1:2379" seed/node.env
