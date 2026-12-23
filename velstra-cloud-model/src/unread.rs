@@ -172,6 +172,11 @@ impl Unread {
         }
     }
 
+    /// A label of the object, if it can be made out.
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.at("meta/labels")?.get(key)?.as_str()
+    }
+
     /// Whether this field may say `value`: it does, or it cannot be told.
     pub fn may_be(&self, path: &str, value: &str) -> bool {
         match self.text(path) {

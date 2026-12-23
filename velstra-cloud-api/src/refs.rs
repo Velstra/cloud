@@ -21,7 +21,10 @@
 //! was meant for it.
 
 use serde_json::Value;
-use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_model::{
+    meta::ResourceName,
+    unread::{Told, Unread},
+};
 
 use crate::{
     error::{ApiError, ApiResult},
@@ -183,6 +186,54 @@ pub fn names_referenced(kind: &str, spec: &Value) -> Vec<String> {
     out
 }
 
+/// Which collections a reference field can point into.
+fn points_into(field: &str) -> &'static [&'static str] {
+    match field {
+        "node" | "from_node" | "to_node" => &["nodes"],
+        "image" | "source_image" => &["images"],
+        "port" | "ports" | "members" => &["ports"],
+        "volume" => &["volumes"],
+        "instance" => &["instances"],
+        "source_snapshot" => &["snapshots"],
+        "source_backup" => &["backups"],
+        "target" => &["backup-targets"],
+        "network" | "networks" => &["networks"],
+        "subnet" => &["subnets"],
+        "security_groups" => &["security-groups"],
+        "parent" => &["projects", "folders"],
+        "pool" => &["pools"],
+        _ => &[],
+    }
+}
+
+/// Whether an object nobody can read may name `target`.
+///
+/// It does if a field says so. A field that cannot be made out may say anything,
+/// but only of what it can point at, and only inside its own project: one spoiled
+/// object must not keep everybody's networks from being deleted.
+pub fn may_reference(kind: &str, unread: &Unread, target: &ResourceName) -> bool {
+    let name = target.to_string();
+    let within_reach = !name.starts_with("projects/")
+        || target.collection() == "projects"
+        || unread.is_beside(&name);
+    fields(kind)
+        .iter()
+        .filter(|(field, _)| points_into(field).contains(&target.collection()))
+        .any(|(field, form)| {
+            let path = format!("spec/{field}");
+            let wanted = match form {
+                Form::BareId => target.id(),
+                Form::Name => name.as_str(),
+            };
+            match (unread.text(&path), unread.texts(&path)) {
+                (Told::Is(one), _) => one == wanted,
+                (_, Told::Is(many)) => many.contains(&wanted),
+                (Told::Unknown, Told::Unknown) => within_reach,
+                _ => false,
+            }
+        })
+}
+
 /// Every resource this spec names that a caller can be asked a permission
 /// question about.
 ///
@@ -282,6 +333,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_field_nobody_can_read_may_name_what_it_can_point_at() {
+        let named = |name: &str| ResourceName::parse(name).unwrap();
+        let guest =
+            |spec: Value| Unread::document("projects/p1/instances/i", json!({ "spec": spec }));
+        let port = named("projects/p1/ports/a");
+        let whole = json!({ "ports": ["projects/p1/ports/a"], "node": "n1", "image": null });
+        assert!(may_reference("instances", &guest(whole.clone()), &port));
+        assert!(may_reference(
+            "instances",
+            &guest(whole.clone()),
+            &named("nodes/n1")
+        ));
+        for other in ["projects/p1/ports/b", "nodes/n2", "images/x"] {
+            assert!(!may_reference(
+                "instances",
+                &guest(whole.clone()),
+                &named(other)
+            ));
+        }
+        let spoiled = guest(json!({ "ports": 7, "node": "n1", "image": "images/x" }));
+        assert!(may_reference("instances", &spoiled, &port));
+        for other in ["projects/p2/ports/a", "projects/p1/networks/n", "images/y"] {
+            assert!(!may_reference("instances", &spoiled, &named(other)));
+        }
+        // Every field that names something says into which collection.
+        for kind in REFERRING_KINDS {
+            assert!(fields(kind).iter().all(|(f, _)| !points_into(f).is_empty()));
+        }
+    }
 
     #[test]
     fn a_node_is_a_bare_id_and_a_full_name_is_refused() {

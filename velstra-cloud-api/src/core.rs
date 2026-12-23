@@ -5605,19 +5605,31 @@ impl Api {
                 if kind == "projects" || velstra_cloud_model::reconcile::is_a_record(kind) {
                     continue;
                 }
-                for document in self.collection(kind)?.list().await? {
+                let found = self.collection(kind)?.list_accounted().await?;
+                for document in &found.documents {
                     if let Some(name) = joined(&document["meta"]["name"])
                         && name.starts_with(&prefix)
                     {
                         held_by.push(name);
                     }
                 }
+                // Its name says where it is, whatever else cannot be read.
+                let unread = found.unreadable.into_iter().map(|u| u.name);
+                held_by.extend(unread.filter(|name| name.starts_with(&prefix)));
             }
             return Ok(held_by);
         }
 
         for kind in crate::refs::REFERRING_KINDS {
-            for document in self.collection(kind)?.list().await? {
+            let found = self.collection(kind)?.list_accounted().await?;
+            let minted_for = velstra_cloud_model::resources::MINTED_FOR;
+            let unread = found.unreadable.into_iter().filter(|u| {
+                u.name != wanted
+                    && u.label(minted_for) != Some(wanted.as_str())
+                    && crate::refs::may_reference(kind, u, target)
+            });
+            held_by.extend(unread.map(|u| format!("{} (which cannot be read)", u.name)));
+            for document in found.documents {
                 let Some(name) = joined(&document["meta"]["name"]) else {
                     continue;
                 };

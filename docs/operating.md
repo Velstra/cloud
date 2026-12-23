@@ -102,6 +102,8 @@ to anybody else, and only what depends on it waits:
 | Pool | Open disks keep their limits. New disks from this pool do not open, unless its ceiling can still be made out. |
 | Node | Nothing new is placed there. A rollout that includes it stands still, and a Ceph cluster takes no step. |
 | Volume, or an instance, that does not say its image | No old image version is removed. |
+| Maintenance window | It closes the node it names to new guests, unless it still says that it is over or has not begun. It moves no guest away. |
+| Anything that names another object | What it names, or may name in its own project, is not deleted. The refusal says which object cannot be read. |
 
 Upgrade the side that is older. If the object is damaged, delete it and make it
 again; a delete works on an object that cannot be read, and frees what it held.

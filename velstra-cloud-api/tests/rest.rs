@@ -5079,6 +5079,42 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
     );
 }
 
+/// What an object holds is held whether or not this build can read the object.
+#[tokio::test]
+async fn what_an_unreadable_object_names_is_not_deleted_from_under_it() {
+    let h = Harness::new();
+    h.post("projects", json!({ "id": "p1", "spec": {} })).await;
+    for id in ["held", "free"] {
+        let made = h
+            .post("projects/p1/networks", json!({ "id": id, "spec": {} }))
+            .await;
+        assert!(made.status.is_success(), "{:?}", made.body);
+    }
+    let port = json!({
+        "meta": { "name": "projects/p1/ports/broken" },
+        "spec": { "network": "projects/p1/networks/held", "subnet": "", "mtu": "large",
+                  "address": 7 },
+    });
+    h.store
+        .put(
+            "/cell-1/ports/projects/p1/ports/broken",
+            serde_json::to_vec(&port).unwrap(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    for held in ["projects/p1/networks/held", "projects/p1"] {
+        let refused = h.send("DELETE", held, None, &[]).await;
+        assert!(refused.status.is_client_error(), "{held} was deleted");
+        let said = refused.body.to_string();
+        assert!(said.contains("projects/p1/ports/broken"), "{said}");
+    }
+    let free = h
+        .send("DELETE", "projects/p1/networks/free", None, &[])
+        .await;
+    assert!(free.status.is_success(), "{:?}", free.body);
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances
