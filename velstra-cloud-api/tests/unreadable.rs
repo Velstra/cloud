@@ -131,15 +131,14 @@ async fn an_operator_and_nobody_else_can_force_an_unreadable_object_away() {
     let refused = cell.api.force_delete(&name(volume), &who(ADA)).await;
     assert_eq!(refused.err().unwrap().code, Code::PermissionDenied);
 
-    cell.api
-        .force_delete(&name(volume), &who(OPERATOR))
-        .await
-        .unwrap();
+    let gone = cell.api.force_delete(&name(volume), &who(OPERATOR)).await;
+    // The answer says what was not asked any further.
+    assert_eq!(gone.unwrap().resource["passed_over"], json!([backup]));
     let left = cell.store.list("/cell-1/volumes/").await.unwrap();
     assert!(left.is_empty());
     cell.delete(backup, OPERATOR).await.unwrap();
 
-    // It is written down who did it, to what, and that it was forced.
+    // It is written down who did it, to what, that it was forced, and past what.
     let filter = velstra_cloud_api::Filter::none();
     let audit = cell
         .api
@@ -154,6 +153,8 @@ async fn an_operator_and_nobody_else_can_force_an_unreadable_object_away() {
     assert_eq!(forced.len(), 1, "{:?}", audit.items);
     assert_eq!(forced[0]["spec"]["target"], volume);
     assert_eq!(forced[0]["spec"]["subject"], OPERATOR);
+    let said = forced[0]["spec"]["detail"].as_str().unwrap();
+    assert!(said.contains(backup), "{said}");
 }
 
 /// Force is for what cannot be told. An object that can be read and names it is
@@ -175,6 +176,22 @@ async fn force_does_not_take_an_object_from_under_one_that_names_it() {
     let refused = cell.api.force_delete(&name("folders/top"), &ops).await;
     let why = refused.err().unwrap().to_string();
     assert!(why.contains("folders/below"), "{why}");
+    // So nobody is sent to it either, whatever else may name the folder.
+    cell.unreadable("folders/other", json!({ "parent": 7 }))
+        .await;
+    let why = cell.delete("folders/top", OPERATOR).await.unwrap_err();
+    assert!(why.contains("folders/other"), "{why}");
+    assert!(!why.contains("force"), "{why}");
+}
+
+#[tokio::test]
+async fn an_object_that_is_not_there_is_not_there_to_force_either() {
+    let cell = Cell::new().await;
+    let asked = cell
+        .api
+        .force_delete(&name("folders/none"), &who(OPERATOR))
+        .await;
+    assert_eq!(asked.err().unwrap().code, Code::NotFound);
 }
 
 #[tokio::test]
@@ -194,12 +211,17 @@ async fn force_is_a_parameter_of_the_delete() {
             request = request.header("if-match", revision);
         }
         let request = request.body(Body::empty()).unwrap();
-        app.clone().oneshot(request).await.unwrap().status()
+        app.clone().oneshot(request).await.unwrap()
     };
-    assert_eq!(send("", None).await, 400);
-    assert_eq!(send("?force=false", None).await, 400);
-    assert_eq!(send("?force=yes", None).await, 400);
+    for query in ["", "?force=false", "?force=yes"] {
+        assert_eq!(send(query, None).await.status(), 400, "{query}");
+    }
     // One that cannot be read has no revision anybody could have seen.
-    assert_eq!(send("?force=true", Some("\"3\"")).await, 400);
-    assert_eq!(send("?force=true", None).await, 202);
+    let matched = send("?force=true", Some("\"3\"")).await;
+    assert_eq!(matched.status(), 400);
+    let gone = send("?force=true", None).await;
+    assert_eq!(gone.status(), 202);
+    let body = axum::body::to_bytes(gone.into_body(), 4096).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["passedOver"], json!(["projects/p1/volumes/v"]));
 }

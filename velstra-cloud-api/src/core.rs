@@ -1530,7 +1530,6 @@ impl Api {
             "create" => "created it",
             "update" => "changed it",
             "delete" => "asked for it to be deleted",
-            "force-delete" => "deleted it by force: it could not be read",
             other => other,
         };
         self.record(
@@ -5527,18 +5526,25 @@ impl Api {
         // request.
         let unread = self.is_unreadable(name).await?;
         if forced && !unread {
+            let kind = self.collection(name.collection())?;
+            if kind.get(&name.to_string()).await?.is_none() {
+                return Err(ApiError::not_found(name));
+            }
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!("{name} can be read, so its delete is not one to force"),
             ));
         }
-        let holders = self.holders(name, unread).await?;
-        let held_by = match forced {
-            true => holders.known,
-            false => [holders.known, holders.possible.clone()].concat(),
-        };
+        let Holders { known, possible } = self.holders(name, unread).await?;
+        // Force helps where nothing that can be read stands in the way.
+        let force_would_do = unread && known.is_empty();
+        let mut held_by = known;
+        if !forced {
+            let unreadable = possible.iter();
+            held_by.extend(unreadable.map(|name| format!("{name} (which cannot be read)")));
+        }
         if !held_by.is_empty() {
-            let way_out = match unread && !holders.possible.is_empty() {
+            let way_out = match force_would_do {
                 true => {
                     " An operator of the cell can force the delete of an object that cannot be \
                      read."
@@ -5607,16 +5613,17 @@ impl Api {
         // Recorded whether the object went now or is waiting on a finalizer:
         // both are "somebody asked for this to go", and that is the question
         // the line answers.
+        let mut deleted = deleted;
         if forced {
-            tracing::warn!(object = %name, by = %who.subject, "an unreadable object was deleted by force");
+            self.record_force(who, name, &possible).await;
+            deleted.resource["passed_over"] = json!(possible);
+        } else {
+            self.record_change(who, "delete", name).await;
         }
-        let verb = if forced { "force-delete" } else { "delete" };
-        self.record_change(who, verb, name).await;
         // Same reason as a patch: a delete that is waiting on a finalizer is
         // work in progress, and "did my volume actually go" had no handle. An
         // object that went on the spot mints nothing — there is nothing left
         // to follow.
-        let mut deleted = deleted;
         if !deleted.gone {
             let generation = deleted.resource["meta"]["generation"].as_u64().unwrap_or(0);
             deleted.operation = self
@@ -5626,6 +5633,25 @@ impl Api {
                 .and_then(|op| op["meta"]["name"].as_str().map(str::to_string));
         }
         Ok(deleted)
+    }
+
+    /// Note a forced delete, and every object that may still name what is gone:
+    /// those are what somebody has to look at next.
+    async fn record_force(&self, who: &Identity, name: &ResourceName, passed_over: &[String]) {
+        let past = passed_over.join(", ");
+        tracing::warn!(object = %name, by = %who.subject, passed_over = %past, "an unreadable object was deleted by force");
+        let mut said = String::from("deleted it by force: it could not be read");
+        if !past.is_empty() {
+            said += &format!(". These cannot be read either and may name it: {past}");
+        }
+        self.record(
+            velstra_cloud_model::audit::AuditKind::Changed,
+            &who.subject,
+            "force-delete",
+            &name.to_string(),
+            &said,
+        )
+        .await;
     }
 
     /// Whether this is stored and cannot be read.
@@ -5697,7 +5723,7 @@ impl Api {
                     && u.label(minted_for) != Some(wanted.as_str())
                     && crate::refs::may_reference(kind, u, target, unread)
             });
-            possible.extend(unreadable.map(|u| format!("{} (which cannot be read)", u.name)));
+            possible.extend(unreadable.map(|u| u.name));
             for document in found.documents {
                 let Some(name) = joined(&document["meta"]["name"]) else {
                     continue;
@@ -8154,10 +8180,11 @@ impl Api {
         // What the drain would cost, computed whether or not one is running:
         // the answer is only useful *before* somebody commits to the window,
         // and after it has opened it is too late to be told.
-        let draining = open.map(|w| w.drain).unwrap_or(false)
-            || next.map(|w| w.drain).unwrap_or(false)
-            || node.spec.evacuate;
-        let (going, stranded) = if draining {
+        //
+        // Any open window that says so drains the node, not only the one shown.
+        let draining =
+            velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
+        let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
             let nodes: Vec<Node> = self.typed_list("", "nodes").await?;
             let mine: Vec<&Instance> = all
@@ -8210,7 +8237,7 @@ impl Api {
             // Whether the guests are being asked to leave right now, from
             // either source: the switch an operator flipped, or a window that
             // is open with `drain` set.
-            "draining": open.map(|w| w.drain).unwrap_or(false) || node.spec.evacuate,
+            "draining": draining,
             // Windows that may be this node's and cannot be read. Somebody who
             // waits for a drain has to be told that none is coming from these.
             "unreadableWindows": unread

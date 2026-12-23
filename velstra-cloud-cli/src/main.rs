@@ -295,8 +295,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let force = if *force { "?force=true" } else { "" };
-            cell.delete(&format!("{base}/{name}{force}")).await?;
+            let answer = cell.delete(&format!("{base}/{name}{force}")).await?;
             println!("{}/{name}: deletion asked for", c.id);
+            for other in answer["passedOver"].as_array().into_iter().flatten() {
+                let other = other.as_str().unwrap_or_default();
+                println!("{other} cannot be read either and may still name it");
+            }
             Ok(())
         }
         What::Explain {

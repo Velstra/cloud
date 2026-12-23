@@ -5151,6 +5151,35 @@ async fn a_node_whose_window_cannot_be_read_is_reported_as_closed() {
     assert_eq!(other["unreadableWindows"], json!([]), "{other}");
 }
 
+/// Beside a window that cannot be read, one that can be and asks for a drain
+/// still moves the guests, and the answer says so.
+#[tokio::test]
+async fn a_drain_is_reported_beside_a_window_that_cannot_be_read() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let now = velstra_cloud_model::meta::Timestamp::now().0;
+    let drain = json!({ "id": "d", "spec": {
+        "node": "node-a", "startsAt": now, "minutes": 60, "drain": true,
+    }});
+    let made = h.post("maintenance-windows", drain).await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+    let unreadable = json!({
+        "meta": { "name": "maintenance-windows/w" },
+        "spec": { "node": "node-a", "starts_at": now - 60_000, "minutes": 60, "note": 7 },
+    });
+    h.store
+        .put(
+            "/cell-1/maintenance-windows/maintenance-windows/w",
+            unreadable.to_string().into_bytes(),
+            velstra_cloud_store::Expect::Absent,
+        )
+        .await
+        .unwrap();
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["open"]["window"], "maintenance-windows/w", "{told}");
+    assert_eq!(told["draining"], true, "{told}");
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances
