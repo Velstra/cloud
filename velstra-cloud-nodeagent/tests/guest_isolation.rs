@@ -231,15 +231,15 @@ async fn a_guest_sends_from_its_own_addresses_only() {
     let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
     let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
     site.pass().await;
-    web.run("ip addr add 10.0.0.99/24 dev eth0; ip addr add fd00:10::99/64 dev eth0 nodad");
-    db.run("ip addr add fd00:10::99/64 dev eth0 nodad");
+    web.run("ip addr add 10.0.0.99/24 dev eth0");
+    db.run("ip addr add fd00:11::99/64 dev eth0 nodad");
     assert!(web.reaches_from("10.0.0.5", FRIEND, 80));
     assert!(db.reaches_from("fd00:10::6", FRIEND6, 80));
     assert!(!web.reaches_from("10.0.0.99", FRIEND, 80));
     // Above all where the address is the whole of who is asking.
     assert!(web.reaches_from("10.0.0.5", "169.254.169.254", 80));
     assert!(!web.reaches_from("10.0.0.99", "169.254.169.254", 80));
-    assert!(!db.reaches_from("fd00:10::99", FRIEND6, 80));
+    assert!(!db.reaches_from("fd00:11::99", FRIEND6, 80));
     // The lease of a neighbour is asked for with the neighbour's MAC.
     assert!(!web.is_answered(68, "255.255.255.255", 67, &dhcp_for(DB)));
     // And with another MAC than its own it sends nothing at all.
@@ -275,6 +275,108 @@ async fn an_ipv6_guest_may_use_the_address_it_makes_for_itself() {
     assert!(db.reaches_from(&made(DB), FRIEND6, 80));
     assert!(site.lets_in(FRIEND6, &made(WEB)));
     assert!(!site.lets_in(STRANGER6, &made(WEB)));
+}
+
+/// Most systems begin what they begin from an address nobody gave them and nobody
+/// was told of. It is the guest's as long as it is nobody else's.
+#[tokio::test]
+async fn an_ipv6_guest_may_choose_addresses_that_are_nobodys() {
+    if !in_a_namespace("an_ipv6_guest_may_choose_addresses_that_are_nobodys") {
+        return;
+    }
+    let (webs, dbs, named) = ("fd00:10::a:b:c:1", "fd00:10::a:b:c:2", "fd00:10::77");
+    for routed in [false, true] {
+        bridged_frames_are_routed_ones(routed);
+        let site = Site::new().await;
+        let friends = vec![
+            from_range(&format!("{named}/128")),
+            from_range(&format!("{FRIEND6}/128")),
+            to_range(&format!("{FRIEND6}/128")),
+        ];
+        create_security_group(&site.store, RULES, friends).await;
+        let web = site.guest(WEB_GUEST, WEB, "fd00:10::5", &[RULES]).await;
+        let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+        let agent = first_hop(&site.store, &site.vmm);
+        agent.resync().await;
+        let takes = |guest: &Host, address: &str| {
+            guest.run(&format!("ip addr add {address}/64 dev eth0 nodad"))
+        };
+        takes(&web, webs);
+        takes(&db, dbs);
+        assert!(db.reaches_from(dbs, FRIEND6, 80) && db.reaches_from(dbs, STRANGER6, 80));
+        // Its rules are for whatever it sends from.
+        assert!(web.reaches_from(webs, FRIEND6, 80));
+        assert!(!web.reaches_from(webs, STRANGER6, 80));
+        assert!(!db.reaches_from(dbs, "fd00:10::5", 80));
+        assert!(
+            !db.reaches_from("fd00:10::6", webs, 80),
+            "br_netfilter {routed}"
+        );
+        // Nobody begins anything with it from elsewhere.
+        assert!(site.lets_in(FRIEND6, "fd00:10::6") && !site.lets_in(FRIEND6, dbs));
+
+        // Not what a rule names, nor what the node has, nor what somebody uses,
+        // also after a pass that finds nothing to do.
+        agent.resync().await;
+        for others in [named, "fd00:10::5", "fd00:10::1", webs] {
+            takes(&db, others);
+            assert!(!db.reaches_from(others, FRIEND6, 80), "{others}");
+        }
+        assert!(web.reaches_from(webs, FRIEND6, 80));
+        assert!(!site.lets_in(FRIEND6, webs));
+    }
+}
+
+/// The node remembers every neighbour it hears of, and has room for so many.
+#[tokio::test]
+async fn a_guest_chooses_only_so_many_addresses() {
+    if !in_a_namespace("a_guest_chooses_only_so_many_addresses") {
+        return;
+    }
+    let site = Site::new().await;
+    let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    site.pass().await;
+    db.run(
+        "for i in $(seq 1000 1199); do ip addr add fd00:10::$i/64 dev eth0 nodad;
+         ping -c 1 -W 1 -I fd00:10::$i fd00:10::1 >/dev/null & done; wait",
+    );
+    let heard = says("ip -6 neigh show");
+    let of = heard.matches("fd00:10::1").count();
+    assert!((1..=64).contains(&of), "{of}: {heard}");
+    assert!(db.reaches_from("fd00:10::6", FRIEND6, 80));
+}
+
+/// A neighbour's default route is an address of the node nobody gave out either.
+#[tokio::test]
+async fn a_guest_does_not_answer_for_the_router() {
+    if !in_a_namespace("a_guest_does_not_answer_for_the_router") {
+        return;
+    }
+    let site = Site::new().await;
+    let web = site.guest(WEB_GUEST, WEB, "fd00:10::5", &[]).await;
+    let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    // A new bridge gets this address a moment after its first guest is on it.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    agent.resync().await;
+    let router = link_local_of(&bridge_of(WEB));
+    web.run(&format!(
+        "ip -6 route replace default via {router} dev eth0"
+    ));
+    assert!(web.reaches(FRIEND6, 80));
+    let of_the_router = || {
+        let known = web.says(&format!("ip -6 neigh show {router}"));
+        let mut words = known.split_whitespace();
+        words.by_ref().find(|word| *word == "lladdr");
+        words.next().unwrap().to_string()
+    };
+    let was = of_the_router();
+    // "It is me", to everybody and over whatever they knew.
+    db.claims(&router, &mac_of(DB));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(of_the_router(), was);
+    assert!(web.reaches(FRIEND6, 80));
 }
 
 #[tokio::test]

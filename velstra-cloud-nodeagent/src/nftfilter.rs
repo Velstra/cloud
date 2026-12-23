@@ -115,6 +115,9 @@ pub struct Guarded {
     /// Whether it is on a wire of the machine's own, where this platform hands
     /// out no addresses. Its rules are entered by the tap there.
     pub foreign: bool,
+    /// The IPv6 `/64` of its segment, where a guest makes addresses for itself
+    /// that are in nobody's list; see [`crate::antispoof`].
+    pub range: Option<String>,
     /// What the port may do. A direction it does not restrict is unfiltered.
     pub allowed: Allowed,
     /// Nothing passes, either way. For a port nobody can say anything about,
@@ -161,6 +164,33 @@ pub struct Isolation {
     pub bridges: Vec<String>,
     /// The routed public addresses held by guests on this node.
     pub routed_public: Vec<std::net::IpAddr>,
+    /// The bridges whose guests make IPv6 addresses for themselves, each with the
+    /// range they are in and the addresses in it that are known.
+    pub choosing: Vec<Choosing>,
+}
+
+/// See [`Isolation::choosing`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choosing {
+    pub bridge: String,
+    pub range: String,
+    pub known: Vec<String>,
+}
+
+impl Choosing {
+    /// Nothing new comes in for an address a guest chose: whose it is, and so
+    /// which rules it is under, is not known where frames are routed. It is what a
+    /// guest begins things from. On the segment itself its tap says whose it is.
+    fn unasked(&self) -> String {
+        let Self { bridge, range, .. } = self;
+        let but = match self.known.is_empty() {
+            true => String::new(),
+            false => format!("ip6 daddr != {{ {} }} ", self.known.join(", ")),
+        };
+        format!(
+            "    iifname != \"{bridge}\" oifname \"{bridge}\" ip6 daddr {range} {but}counter drop\n"
+        )
+    }
 }
 
 impl Isolation {
@@ -233,7 +263,7 @@ pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
             "    iifname {any} oifname {any} jump {CROSS_SEGMENT}\n"
         ));
     }
-    if !filtered.is_empty() {
+    if !filtered.is_empty() || !isolation.choosing.is_empty() {
         // The answer to something this node already allowed. Before the
         // per-port chains, because a reply must not have to match an egress
         // rule somebody did not think to write.
@@ -241,6 +271,10 @@ pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
         // Never routed, but with `br_netfilter` this hook sees what is switched.
         out.push_str(NEIGHBOURS);
     }
+    for segment in &isolation.choosing {
+        out.push_str(&segment.unasked());
+    }
+    out.push_str(&from_an_address_of_its_own(&filtered, ""));
     // Every egress first: a frame between two guests of this node is judged by
     // both, and what the one admits must not decide what the other may send.
     //
@@ -305,6 +339,19 @@ fn entered<'a>(
         .flat_map(|g| g.addresses.iter().map(move |a| (*g, a.as_str())))
 }
 
+/// The egress rules of a guest are for whatever it sends from. An address it made
+/// for itself is in no list, but the MAC it sends it with is its own.
+fn from_an_address_of_its_own(filtered: &[&Guarded], what: &str) -> String {
+    let judged = filtered.iter().filter(|g| restricts(g, Direction::Egress));
+    judged
+        .filter_map(|g| Some((g, g.range.as_ref()?, g.mac.as_ref()?)))
+        .map(|(g, range, mac)| {
+            let out = chain(&g.tap, Direction::Egress);
+            format!("    ether saddr {mac} ip6 saddr {range} {what}jump {out}\n")
+        })
+        .collect()
+}
+
 /// What a guest sends to a balancer of this node is for the node itself and passes
 /// no `forward` hook. The metadata service is no choice of the tenant.
 fn to_the_node(filtered: &[&Guarded]) -> String {
@@ -326,6 +373,7 @@ fn to_the_node(filtered: &[&Guarded]) -> String {
             chain(&g.tap, Direction::Egress)
         ));
     }
+    out.push_str(&from_an_address_of_its_own(filtered, "meta l4proto tcp "));
     out.push_str("  }\n");
     out
 }
@@ -664,6 +712,7 @@ mod tests {
             closed: false,
             mac: None,
             foreign: false,
+            range: None,
             port: "projects/p1/ports/web".into(),
             tap: "vt0web1a2b".into(),
             addresses: vec!["10.19.136.5".into()],
@@ -684,6 +733,7 @@ mod tests {
             prefix: "vbr".into(),
             bridges: vec!["vbrfront5ddb".into(), "vbrback8a3f".into()],
             routed_public: routed_public.iter().map(|a| a.parse().unwrap()).collect(),
+            choosing: Vec::new(),
         }
     }
 
@@ -816,6 +866,7 @@ mod tests {
             prefix: String::new(),
             bridges: vec!["vbra".into(), "vbrb".into()],
             routed_public: Vec::new(),
+            choosing: Vec::new(),
         };
         assert_eq!(
             named.any_bridge().as_deref(),
@@ -1187,6 +1238,7 @@ mod tests {
                 closed: false,
                 mac: None,
                 foreign: false,
+                range: None,
                 port: "projects/p1/ports/db".into(),
                 tap: "vt0db99ff".into(),
                 addresses: vec!["10.19.136.6".into()],

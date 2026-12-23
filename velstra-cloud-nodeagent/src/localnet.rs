@@ -47,9 +47,11 @@ use std::{
     net::IpAddr,
 };
 
+use velstra_cloud_model::network::Cidr;
+
 use crate::{
     host::{HostError, Result},
-    nftfilter::Guarded,
+    nftfilter::{Choosing, Guarded},
 };
 
 /// The kernel's limit on an interface name, minus the terminator.
@@ -346,11 +348,19 @@ fn already_in_force(wanted: &str, recorded: Option<&InForce>, current: Option<&s
 }
 
 /// An `nft -j list table` answer with everything that changes by itself
-/// removed: every `handle`, and every counter's packets and bytes.
+/// removed: every `handle`, every counter's packets and bytes, and what a set
+/// notes by itself.
 fn settled(value: &mut serde_json::Value) {
+    let fills_itself = |set: &serde_json::Map<String, serde_json::Value>| {
+        let flags = set.get("flags").and_then(|f| f.as_array());
+        flags.is_some_and(|flags| flags.iter().any(|f| f == "dynamic"))
+    };
     match value {
         serde_json::Value::Object(map) => {
             map.remove("handle");
+            if fills_itself(map) {
+                map.remove("elem");
+            }
             if let Some(counter) = map.get_mut("counter").and_then(|c| c.as_object_mut()) {
                 counter.insert("packets".into(), serde_json::json!(0));
                 counter.insert("bytes".into(), serde_json::json!(0));
@@ -598,7 +608,7 @@ impl LocalNet {
         out.push_str(
             "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n",
         );
-        let ours = self.isolation(segments).any_bridge();
+        let ours = self.isolation(segments, &[]).any_bridge();
         for segment in segments.iter().filter(|s| s.gateway.is_ipv4()) {
             let ours = ours
                 .clone()
@@ -616,7 +626,11 @@ impl LocalNet {
     /// [`crate::nftfilter::Isolation`]. Every bridge this node holds a segment
     /// on, the prefix all of them share, and the routed public addresses its
     /// guests hold: the one thing a guest may reach on another segment.
-    pub fn isolation(&self, segments: &[Segment]) -> crate::nftfilter::Isolation {
+    pub fn isolation(
+        &self,
+        segments: &[Segment],
+        guarded: &[Guarded],
+    ) -> crate::nftfilter::Isolation {
         let mut routed_public: Vec<IpAddr> = segments
             .iter()
             .flat_map(|s| s.public.iter().copied())
@@ -630,7 +644,25 @@ impl LocalNet {
                 .map(|s| self.bridge_for(&s.subnet))
                 .collect(),
             routed_public,
+            choosing: segments
+                .iter()
+                .filter_map(|s| self.choosing(s, guarded))
+                .collect(),
         }
+    }
+
+    fn choosing(&self, segment: &Segment, guarded: &[Guarded]) -> Option<Choosing> {
+        let range = choosing_in(&segment.network)?;
+        let here = guarded.iter().filter(|g| g.range.as_ref() == Some(&range));
+        Some(Choosing {
+            bridge: self.bridge_for(&segment.subnet),
+            known: here
+                .flat_map(|g| &g.addresses)
+                .filter(|a| a.contains(':'))
+                .cloned()
+                .collect(),
+            range,
+        })
     }
 
     /// What this node currently has of ours: bridge name, its addresses, and
@@ -687,6 +719,24 @@ impl LocalNet {
                     members,
                 })
             })
+            .collect()
+    }
+
+    /// The link-local addresses the kernel gave this node's bridges. Its guests'
+    /// default route is one of them.
+    async fn link_locals(&self) -> Vec<String> {
+        let args = ["-6", "-j", "addr", "show", "scope", "link"];
+        let Ok(out) = self.ip_output(&args).await else {
+            return Vec::new();
+        };
+        let links: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap_or_default();
+        let ours = links.iter().filter(|link| {
+            let name = link.get("ifname").and_then(|n| n.as_str());
+            name.is_some_and(|n| n.starts_with(&self.prefix))
+        });
+        ours.flat_map(|link| link.get("addr_info").and_then(|a| a.as_array()))
+            .flatten()
+            .filter_map(|a| Some(a.get("local")?.as_str()?.to_string()))
             .collect()
     }
 
@@ -1017,13 +1067,23 @@ impl LocalNet {
     ///
     /// `segments` is for the separation between them, which the `inet` table
     /// carries whether or not any port has a rule.
-    fn tables(&self, segments: &[Segment], guarded: &[Guarded]) -> Vec<Table<'_>> {
+    ///
+    /// `routers` are the addresses this node itself has on their links.
+    fn tables(
+        &self,
+        segments: &[Segment],
+        guarded: &[Guarded],
+        routers: &[String],
+    ) -> Vec<Table<'_>> {
         vec![
             Table {
                 in_force: &self.antispoof_in_force,
                 family: "bridge",
                 name: crate::antispoof::TABLE,
-                text: crate::antispoof::ruleset(&bounds(guarded)),
+                text: crate::antispoof::ruleset(
+                    &bounds(guarded),
+                    &taken(segments, guarded, routers),
+                ),
             },
             Table {
                 in_force: &self.bridge_filter_in_force,
@@ -1035,7 +1095,7 @@ impl LocalNet {
                 in_force: &self.filter_in_force,
                 family: "inet",
                 name: crate::nftfilter::TABLE,
-                text: crate::nftfilter::ruleset(guarded, &self.isolation(segments)),
+                text: crate::nftfilter::ruleset(guarded, &self.isolation(segments, guarded)),
             },
         ]
     }
@@ -1050,7 +1110,8 @@ impl LocalNet {
     /// every pass like the others — and for what "in force" has to mean for that
     /// to be safe.
     async fn filter(&self, segments: &[Segment], guarded: &[Guarded]) -> Result<()> {
-        let wanted = whole(&self.tables(segments, guarded));
+        let routers = self.link_locals().await;
+        let wanted = whole(&self.tables(segments, guarded, &routers));
         // Taken out, and put back only when this attempt worked.
         let before = self.written().take();
         // Asked again while a port is shut: what stood in the way may have had
@@ -1058,7 +1119,7 @@ impl LocalNet {
         let known_good = before.is_some_and(|w| w.wanted == wanted && w.refused.is_empty());
         let refused = match known_good {
             true => BTreeMap::new(),
-            false => self.refused(segments, guarded, &wanted).await?,
+            false => self.refused(segments, guarded, &routers, &wanted).await?,
         };
         let judged: Vec<Guarded> = guarded
             .iter()
@@ -1067,7 +1128,7 @@ impl LocalNet {
                 false => g.clone(),
             })
             .collect();
-        for table in self.tables(segments, &judged) {
+        for table in self.tables(segments, &judged, &routers) {
             self.write_once(table).await?;
         }
         let now = Written {
@@ -1089,6 +1150,7 @@ impl LocalNet {
         &self,
         segments: &[Segment],
         guarded: &[Guarded],
+        routers: &[String],
         wanted: &str,
     ) -> Result<BTreeMap<String, String>> {
         const ONLY_ASKING: &[&str] = &["-c", "-f", "-"];
@@ -1097,7 +1159,7 @@ impl LocalNet {
             return Ok(refused);
         };
         for port in guarded {
-            let alone = whole(&self.tables(segments, std::slice::from_ref(port)));
+            let alone = whole(&self.tables(segments, std::slice::from_ref(port), routers));
             if let Err(e) = self.nft_with(ONLY_ASKING, &alone).await {
                 refused.insert(port.port.clone(), e.to_string());
             }
@@ -1326,9 +1388,44 @@ fn bounds(guarded: &[Guarded]) -> Vec<crate::antispoof::Bound> {
             addresses: g.addresses.clone(),
             mac: g.mac.clone(),
             foreign: g.foreign,
+            // Only a MAC of its own tells what it sends from there.
+            range: g.range.clone().filter(|_| g.mac.is_some()),
             closed: g.closed,
         })
         .collect()
+}
+
+/// The range in which a guest makes IPv6 addresses for itself, if it does on a
+/// segment with this one: only on a `/64`.
+pub(crate) fn choosing_in(cidr: &str) -> Option<String> {
+    let cidr = Cidr::parse(cidr).ok()?;
+    (cidr.address.is_ipv6() && cidr.prefix_len == 64).then(|| cidr.range())
+}
+
+/// What no guest may choose as an address of its own: what a port has, what this
+/// node answers on, and what a rule of a port on the same segment admits by name,
+/// which is how the members of a group on other nodes are known here.
+fn taken(segments: &[Segment], guarded: &[Guarded], routers: &[String]) -> Vec<String> {
+    let given = guarded.iter().flat_map(|g| g.addresses.iter().cloned());
+    let node = segments
+        .iter()
+        .flat_map(|s| std::iter::once(&s.gateway).chain(&s.vips))
+        .map(ToString::to_string);
+    let named = guarded.iter().flat_map(|g| {
+        let range = g.range.as_deref().and_then(|r| Cidr::parse(r).ok());
+        g.allowed.rules.iter().filter_map(move |rule| {
+            let remote = Cidr::parse(&rule.remote).ok()?;
+            let within = range?.contains(remote.address) && remote.prefix_len > 64;
+            within.then(|| remote.range())
+        })
+    });
+    let all: BTreeSet<String> = given
+        .chain(node)
+        .chain(routers.iter().cloned())
+        .chain(named)
+        .filter(|a| a.contains(':'))
+        .collect();
+    all.into_iter().collect()
 }
 
 fn step<const N: usize>(args: [&str; N]) -> Step {
@@ -2647,6 +2744,7 @@ mod balancer_addresses {
         net.nft = "/nonexistent/bin/nft".to_string();
         let guarded = vec![crate::nftfilter::Guarded {
             foreign: false,
+            range: None,
             closed: false,
             mac: None,
             port: "projects/p1/ports/web".into(),
@@ -2719,6 +2817,7 @@ mod segment_isolation {
     fn guarded(port: &str, tap: &str, mac: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
         crate::nftfilter::Guarded {
             foreign: false,
+            range: None,
             closed: false,
             port: port.into(),
             tap: tap.into(),
@@ -2821,12 +2920,69 @@ mod segment_isolation {
         }
     }
 
+    /// A rule keeps an address for the one it names, and for nobody on another
+    /// segment: what one tenant writes does not take addresses from another.
+    #[test]
+    fn a_rule_keeps_the_addresses_it_names_on_its_own_segment() {
+        let rule = |remote: &str| ResolvedRule {
+            direction: Direction::Ingress,
+            protocol: Protocol::Icmp,
+            ports: None,
+            remote: remote.into(),
+        };
+        let port = crate::nftfilter::Guarded {
+            range: choosing_in("fd00:10::1/64"),
+            allowed: [
+                "fd00:10::7/128",
+                "fd00:10::5:0/112",
+                "fd00:10::/64",
+                "fd00:11::/65",
+                "::/0",
+                "10.0.0.7/32",
+            ]
+            .map(rule)
+            .to_vec()
+            .into(),
+            ..guarded("projects/p1/ports/a", "vta", "", &["fd00:10::6"])
+        };
+        assert_eq!(port.range.as_deref(), Some("fd00:10::/64"));
+        assert_eq!(
+            taken(&[], &[port], &["fe80::1".into()]),
+            [
+                "fd00:10::5:0/112",
+                "fd00:10::6",
+                "fd00:10::7/128",
+                "fe80::1"
+            ]
+        );
+        assert_eq!(
+            choosing_in("fd00:10::/112").or(choosing_in("10.0.0.0/8")),
+            None
+        );
+    }
+
+    /// What a set notes by itself is no reason to write the table again.
+    #[test]
+    fn a_set_that_fills_itself_is_still_the_set_we_wrote() {
+        let table = |elements: serde_json::Value, flags: &str| {
+            let mut listing = serde_json::json!({ "set": { "flags": [flags], "elem": elements } });
+            settled(&mut listing);
+            listing
+        };
+        let (one, none) = (serde_json::json!(["fd00::1"]), serde_json::json!([]));
+        assert_eq!(
+            table(one.clone(), "dynamic"),
+            table(none.clone(), "dynamic")
+        );
+        assert_ne!(table(one, "interval"), table(none, "interval"));
+    }
+
     /// Every segment this node holds is separated, and the one way across —
     /// a routed public address held here — is handed to the firewall.
     #[test]
     fn the_firewall_is_told_every_segment_and_every_routed_address() {
         let net = LocalNet::new("vbr");
-        let isolation = net.isolation(&two_tenants());
+        let isolation = net.isolation(&two_tenants(), &two_tenants_ports());
         assert_eq!(isolation.prefix, "vbr");
         assert_eq!(
             isolation.bridges,
@@ -2902,11 +3058,17 @@ mod segment_isolation {
         matches_fixture("local-isolation-nat.nft", &net.ruleset(&segments));
         matches_fixture(
             "local-isolation-filter.nft",
-            &crate::nftfilter::ruleset(&two_tenants_ports(), &net.isolation(&segments)),
+            &crate::nftfilter::ruleset(
+                &two_tenants_ports(),
+                &net.isolation(&segments, &two_tenants_ports()),
+            ),
         );
         matches_fixture(
             "local-isolation-antispoof.nft",
-            &crate::antispoof::ruleset(&bounds(&two_tenants_ports())),
+            &crate::antispoof::ruleset(
+                &bounds(&two_tenants_ports()),
+                &taken(&segments, &two_tenants_ports(), &[]),
+            ),
         );
     }
 }

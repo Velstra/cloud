@@ -293,8 +293,14 @@ fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, Stri
         return Err(format!("it is on {unread}, which cannot be read"));
     }
     let network = cell.networks.get(&port.spec.network);
+    let foreign = network.is_some_and(|n| !n.host_bridge.is_empty());
     Ok(Some(Guarded {
-        foreign: network.is_some_and(|n| !n.host_bridge.is_empty()),
+        foreign,
+        range: cell
+            .subnets
+            .get(&port.spec.subnet)
+            .filter(|_| !foreign)
+            .and_then(|subnet| crate::localnet::choosing_in(&subnet.spec.cidr)),
         port: name.to_string(),
         tap: tap.to_string(),
         addresses: held_addresses(name, port, &cell.floating_for_ports()),

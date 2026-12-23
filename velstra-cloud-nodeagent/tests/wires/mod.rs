@@ -247,6 +247,14 @@ impl Host {
             .success()
     }
 
+    /// Tell everybody on the link that `address` is at `mac`, whatever they knew.
+    pub fn claims(&self, address: &str, mac: &str) {
+        let done = self
+            .python(CLAIM, &[address, &mac.replace(':', "")])
+            .status();
+        assert!(done.unwrap().success());
+    }
+
     /// Whether one ping from here is answered.
     pub fn pings(&self, to: &str) -> bool {
         self.says(&format!(
@@ -338,6 +346,15 @@ s.bind(("0.0.0.0", int(sys.argv[1])))
 print("ready", flush=True)
 while True:
     d, a = s.recvfrom(2048); print(a[0], d.hex(), flush=True)
+"#;
+
+/// An unsolicited neighbour advertisement that overrides.
+const CLAIM: &str = r#"
+import socket as s, sys
+u = s.socket(s.AF_INET6, s.SOCK_RAW, s.IPPROTO_ICMPV6)
+u.setsockopt(s.IPPROTO_IPV6, s.IPV6_MULTICAST_HOPS, 255)
+said = bytes.fromhex("8800000020000000") + s.inet_pton(s.AF_INET6, sys.argv[1])
+u.sendto(said + bytes.fromhex("0201" + sys.argv[2]), ("ff02::1%eth0", 0))
 "#;
 
 const ASK: &str = r#"

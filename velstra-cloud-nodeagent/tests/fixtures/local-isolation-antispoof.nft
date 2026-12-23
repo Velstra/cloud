@@ -1,6 +1,17 @@
 add table bridge velstra-antispoof
 delete table bridge velstra-antispoof
 table bridge velstra-antispoof {
+  set taken {
+    type ipv6_addr
+    flags interval
+    auto-merge
+  }
+  set chosen {
+    type ifname . ipv6_addr
+    size 65535
+    flags dynamic,timeout
+    timeout 1h
+  }
   chain claims {
     type filter hook prerouting priority dstnat; policy accept;
     iifname "vtporta" jump claim-vtporta
