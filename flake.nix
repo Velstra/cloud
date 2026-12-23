@@ -1125,7 +1125,8 @@
                 # agent does — a stub that exited would make "the unit is
                 # active" untestable.
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
-                  echo "$@" > /run/fabric-agent-argv
+                  echo "$@" > /run/fabric-agent-argv.new
+                  mv /run/fabric-agent-argv.new /run/fabric-agent-argv
                   exec sleep infinity
                 '';
               };
@@ -1173,6 +1174,8 @@
                 node.wait_for_unit("velstra-fabric-agent.service")
 
             with subtest("it watches the agent-facing service, under the cell's node id"):
+                # The unit is active before the stub has written its first line.
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
                 argv = node.succeed("cat /run/fabric-agent-argv").strip()
                 # The config service, NOT the orchestrator on :50052. They are
                 # different services on different ports with different amounts
@@ -1195,8 +1198,12 @@
                     "VELSTRA_FABRIC_AGENT_KEY=/run/fabric-node.key\n'"
                     " > /var/lib/velstra/node.env"
                 )
+                # Or the wait below finds what the start before has left.
+                node.succeed("rm /run/fabric-agent-argv")
                 node.succeed("systemctl restart velstra-fabric-agent.service")
                 node.wait_for_unit("velstra-fabric-agent.service")
+                # The unit is active before the stub has written its first line.
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
                 argv = node.succeed("cat /run/fabric-agent-argv").strip()
                 assert "--controller https://fab:50051" in argv, argv
                 assert "--tls-ca /run/fabric-ca.pem" in argv, argv
