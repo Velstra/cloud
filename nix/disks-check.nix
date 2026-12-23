@@ -22,6 +22,7 @@ let
       runHook preBuild
       cargo test --offline --locked --no-run -p velstra-cloud-nodeagent --lib \
         --test guests_use_every_pool --test pools_finish_what_they_start \
+        --test a_disk_is_only_itself --test lvm_volumes \
         --message-format=json > built.json
       runHook postBuild
     '';
@@ -32,7 +33,7 @@ let
         while read -r program name; do
           install -m 0755 "$program" "$out/bin/$name"
         done
-      test "$(ls $out/bin | wc -l)" = 3
+      test "$(ls $out/bin | wc -l)" = 5
       runHook postInstall
     '';
     # They are run on a machine and not shipped to one.
@@ -98,6 +99,8 @@ pkgs.testers.runNixOSTest {
       enable = true;
       package = velstra-cloud;
     };
+    # For the thin pool in `lvm_volumes`.
+    services.lvm.boot.thin.enable = true;
     virtualisation = {
       memorySize = 4096;
       cores = 4;
@@ -134,6 +137,10 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a logical volume counts only once it is full"):
         run("pools_finish_what_they_start")
+
+    with subtest("a volume begins empty, under a name of its own, and is only itself"):
+        run("lvm_volumes")
+        run("a_disk_is_only_itself")
 
     # Not with QEMU, whose guests stand still for minutes in a machine that is
     # itself a guest. The `guest` check starts one of those.
