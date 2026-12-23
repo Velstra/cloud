@@ -312,11 +312,16 @@ impl Agent {
         let Some(localnet) = &self.localnet else {
             return true;
         };
-        // Once per process: whether the kernel can track a bridged flow. The
-        // bridge-family filter is written only where the answer is yes, and
-        // the ports say so where it is no.
-        if !self.verified_same_segment.swap(true, Ordering::Relaxed) {
-            localnet.verify_same_segment_filtering().await;
+        // Whether the kernel can track a bridged flow. Asked until it can, and
+        // said once that it cannot.
+        if !localnet.filters_same_segment()
+            && !localnet.verify_same_segment_filtering().await
+            && !self.said_no_tracking.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "nf_conntrack_bridge is not loaded, so guests with security-group rules \
+                 exchange nothing with their neighbours on this node; the ports say so"
+            );
         }
         let judged = match self.guarded(cell, taps) {
             Ok(judged) => judged,
@@ -437,10 +442,10 @@ pub struct Agent {
     /// where the reason a guest on a first-hop-less node cannot be logged into
     /// is written down.
     localnet: Option<crate::localnet::LocalNet>,
-    /// Whether the local datapath has been asked, once, whether it can judge
-    /// frames between two guests on one bridge. See
+    /// Whether it has been said that this node cannot track what two guests on
+    /// one bridge exchange. See
     /// [`crate::localnet::LocalNet::verify_same_segment_filtering`].
-    verified_same_segment: AtomicBool,
+    said_no_tracking: AtomicBool,
     /// The ports the local datapath last refused a segment, by name, because
     /// their range overlaps one already on this node. Written by the pass that
     /// lays the segments out and read by the two that must agree with it: the
@@ -556,7 +561,7 @@ impl Agent {
             vmm,
             datapath,
             localnet: None,
-            verified_same_segment: AtomicBool::new(false),
+            said_no_tracking: AtomicBool::new(false),
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
@@ -2921,9 +2926,9 @@ impl Agent {
         // claim. Both only on the local datapath: a fabric judges elsewhere.
         if let Some(filters_same_segment) = facts.same_segment {
             // "This port's rules are in force" is exactly the claim the
-            // console makes, and it was false for the guest next door on a
-            // bare node. Said false here, with the reason, rather than true
-            // by omission.
+            // console makes, and on a node that cannot apply them to the guest
+            // next door it is shut towards that guest instead. Said here, with
+            // the reason.
             let condition = if !facts.has_rules || filters_same_segment {
                 Condition::new(
                     "SameSegmentFiltered",
@@ -2942,9 +2947,9 @@ impl Agent {
                     ConditionStatus::False,
                     "ModuleMissing",
                     "this node cannot track a bridged flow (nf_conntrack_bridge is not loaded), \
-                     so this port's rules are in force against the world and not against a \
-                     guest on the same segment. Load the module on the node and the next pass \
-                     writes the bridge-family filter.",
+                     so this port exchanges nothing with a guest on the same segment, whatever \
+                     its rules allow. Load the module on the node and the next pass applies \
+                     them there as well.",
                     stored.meta.generation,
                 )
             };

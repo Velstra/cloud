@@ -9,27 +9,36 @@ table bridge velstra-antispoof {
   }
   chain claim-vtporta {
     ether saddr != 52:54:00:00:00:0a counter drop
+    arp saddr ether != 52:54:00:00:00:0a counter drop
     udp dport 67 @th,288,48 != 0x52540000000a counter drop
+    udp sport { 67, 547 } counter drop
+    icmpv6 type { nd-router-advert, nd-redirect } counter drop
     arp operation request arp saddr ip 10.1.0.10 counter accept
     arp operation reply arp saddr ip 10.1.0.10 counter accept
     ip saddr 10.1.0.10 counter accept
     ip saddr 0.0.0.0 udp dport 67 counter accept
-    ip6 saddr :: counter accept
+    arp operation request arp saddr ip 0.0.0.0 counter accept
     counter drop
   }
   chain claim-vtporta2 {
     ether saddr != 52:54:00:00:00:a2 counter drop
+    arp saddr ether != 52:54:00:00:00:a2 counter drop
     udp dport 67 @th,288,48 != 0x5254000000a2 counter drop
+    udp sport { 67, 547 } counter drop
+    icmpv6 type { nd-router-advert, nd-redirect } counter drop
     arp operation request arp saddr ip 10.1.0.11 counter accept
     arp operation reply arp saddr ip 10.1.0.11 counter accept
     ip saddr 10.1.0.11 counter accept
     ip saddr 0.0.0.0 udp dport 67 counter accept
-    ip6 saddr :: counter accept
+    arp operation request arp saddr ip 0.0.0.0 counter accept
     counter drop
   }
   chain claim-vtportb {
     ether saddr != 52:54:00:00:00:0b counter drop
+    arp saddr ether != 52:54:00:00:00:0b counter drop
     udp dport 67 @th,288,48 != 0x52540000000b counter drop
+    udp sport { 67, 547 } counter drop
+    icmpv6 type { nd-router-advert, nd-redirect } counter drop
     arp operation request arp saddr ip 10.2.0.10 counter accept
     arp operation reply arp saddr ip 10.2.0.10 counter accept
     ip saddr 10.2.0.10 counter accept
@@ -37,7 +46,7 @@ table bridge velstra-antispoof {
     arp operation reply arp saddr ip 203.0.113.10 counter accept
     ip saddr 203.0.113.10 counter accept
     ip saddr 0.0.0.0 udp dport 67 counter accept
-    ip6 saddr :: counter accept
+    arp operation request arp saddr ip 0.0.0.0 counter accept
     counter drop
   }
 }

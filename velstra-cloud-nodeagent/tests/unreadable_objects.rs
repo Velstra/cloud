@@ -109,7 +109,7 @@ async fn an_unreadable_object_of_one_tenant_does_not_stop_the_others() {
             assert!(now.contains(&own), "{name} lost {own}:\n{now}");
         }
         assert!(
-            now.contains("    tcp dport 443 counter accept"),
+            now.contains("    tcp dport 443 counter return"),
             "{name}:\n{now}"
         );
         assert!(done.contains("ip saddr 10.0.0.0/24"), "{name}:\n{done}");

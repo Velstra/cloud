@@ -187,10 +187,9 @@ pub struct LocalNet {
     /// Whether this node can judge a frame between two guests on one bridge.
     ///
     /// True only once `nf_conntrack_bridge` has been verified present — see
-    /// [`LocalNet::verify_same_segment_filtering`]. Until then the bridge-family
-    /// filter is not written, because without that module every reply on the
-    /// bridge is untracked and dropped: a whole-cell outage, not a partial
-    /// one. The port says so instead.
+    /// [`LocalNet::verify_same_segment_filtering`]. Until then a port with rules
+    /// exchanges nothing with its neighbours, because without that module an
+    /// answer on the bridge cannot be told from a question. The port says so.
     same_segment: std::sync::atomic::AtomicBool,
     /// Where [`Recorded`] is kept, next to nothing that outlives a reboot: the
     /// kernel's tables do not either.
@@ -461,8 +460,7 @@ impl LocalNet {
     ///
     /// `nf_conntrack_bridge` is what makes `ct state` mean anything on a
     /// bridged frame. Without it the established/related accept never
-    /// matches and every reply to an allowed request is dropped — so the
-    /// bridge filter is written only once this has said yes. Verified by
+    /// matches, and the bridge filter shuts every port that has rules. Verified by
     /// asking the kernel whether the module is present, **not** by a probe
     /// ruleset: `nft -c` accepts `ct state` in the bridge family whether or
     /// not the module is loaded (checked on a real Debian 13), so a probe
@@ -478,12 +476,6 @@ impl LocalNet {
         let present = tokio::fs::metadata("/sys/module/nf_conntrack_bridge")
             .await
             .is_ok();
-        if !present {
-            tracing::warn!(
-                "nf_conntrack_bridge is not loaded, so frames between two guests on one \
-                 bridge are not judged by their security groups on this node; the ports say so"
-            );
-        }
         self.same_segment
             .store(present, std::sync::atomic::Ordering::Relaxed);
         present
@@ -1024,31 +1016,28 @@ impl LocalNet {
     /// claim to be, then what it may do to a neighbour, then to everybody else.
     ///
     /// `segments` is for the separation between them, which the `inet` table
-    /// carries whether or not any port has a rule. The `bridge` one is there only
-    /// once [`LocalNet::verify_same_segment_filtering`] has said the kernel can
-    /// track a bridged flow; without that every reply would be dropped.
+    /// carries whether or not any port has a rule.
     fn tables(&self, segments: &[Segment], guarded: &[Guarded]) -> Vec<Table<'_>> {
-        let mut tables = vec![Table {
-            in_force: &self.antispoof_in_force,
-            family: "bridge",
-            name: crate::antispoof::TABLE,
-            text: crate::antispoof::ruleset(&bounds(guarded)),
-        }];
-        if self.filters_same_segment() {
-            tables.push(Table {
+        vec![
+            Table {
+                in_force: &self.antispoof_in_force,
+                family: "bridge",
+                name: crate::antispoof::TABLE,
+                text: crate::antispoof::ruleset(&bounds(guarded)),
+            },
+            Table {
                 in_force: &self.bridge_filter_in_force,
                 family: "bridge",
                 name: crate::nftfilter::BRIDGE_TABLE,
-                text: crate::nftfilter::ruleset_bridge(guarded),
-            });
-        }
-        tables.push(Table {
-            in_force: &self.filter_in_force,
-            family: "inet",
-            name: crate::nftfilter::TABLE,
-            text: crate::nftfilter::ruleset(guarded, &self.isolation(segments)),
-        });
-        tables
+                text: crate::nftfilter::ruleset_bridge(guarded, self.filters_same_segment()),
+            },
+            Table {
+                in_force: &self.filter_in_force,
+                family: "inet",
+                name: crate::nftfilter::TABLE,
+                text: crate::nftfilter::ruleset(guarded, &self.isolation(segments)),
+            },
+        ]
     }
 
     /// Put in force what each guest may claim to be and what it may do.
@@ -1186,14 +1175,10 @@ impl LocalNet {
     pub async fn filter_counters(&self) -> Result<serde_json::Value> {
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut first_error: Option<String> = None;
-        let tables: &[(&str, &str)] = if self.filters_same_segment() {
-            &[
-                ("inet", crate::nftfilter::TABLE),
-                ("bridge", crate::nftfilter::BRIDGE_TABLE),
-            ]
-        } else {
-            &[("inet", crate::nftfilter::TABLE)]
-        };
+        let tables = [
+            ("inet", crate::nftfilter::TABLE),
+            ("bridge", crate::nftfilter::BRIDGE_TABLE),
+        ];
         for (family, table) in tables {
             let out = tokio::process::Command::new(&self.nft)
                 .args(["-j", "list", "table", family, table])
@@ -1228,57 +1213,66 @@ impl LocalNet {
     }
 
     async fn nft_with(&self, args: &[&str], ruleset: &str) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-        let mut child = tokio::process::Command::new(&self.nft)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                HostError::failed(format!(
-                    "running `nft`: {e} — a node that is a first hop needs nftables. \
-                     Install it, or turn --local-network off and let a fabric carry the segment."
-                ))
-            })?;
-        // The write is not the verdict; `nft`'s exit status is.
-        //
-        // A failed write used to return here, and the one that happens in
-        // practice is `EPIPE`: the child has already gone, which says nothing
-        // about whether it did the job. A process that read the ruleset and
-        // exited 0 succeeded whatever happened to the last bytes of the pipe,
-        // and one that did not is caught by the status and its stderr below —
-        // a truncated ruleset is a parse error, not a silent accept. So the
-        // error is remembered and only spoken if the status gives it weight.
-        let mut wrote = Ok(());
-        if let Some(mut stdin) = child.stdin.take() {
-            wrote = stdin.write_all(ruleset.as_bytes()).await;
-            // Dropped before the wait, so the child sees end-of-input rather
-            // than blocking on a pipe this side is still holding open.
-            drop(stdin);
-        }
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| HostError::failed(format!("waiting for nft: {e}")))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        // What it said is the better answer: a child that stops reading at the
-        // first thing it does not like breaks the pipe as well.
-        if said.is_empty()
-            && let Err(e) = wrote
-        {
-            return Err(HostError::failed(format!(
-                "writing the ruleset to nft: {e} — and it exited {}",
-                output.status
-            )));
-        }
-        Err(HostError::failed(format!(
-            "nft refused the ruleset: {said}"
-        )))
+        run_nft(&self.nft, args, ruleset).await
     }
+}
+
+/// Load a table that belongs to no segment.
+pub async fn load(ruleset: &str) -> Result<()> {
+    run_nft("nft", &["-f", "-"], ruleset).await
+}
+
+async fn run_nft(nft: &str, args: &[&str], ruleset: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(nft)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            HostError::failed(format!(
+                "running `nft`: {e} — a node with guests needs nftables to keep them apart from \
+                 one another and from the node itself. Install it."
+            ))
+        })?;
+    // The write is not the verdict; `nft`'s exit status is.
+    //
+    // A failed write used to return here, and the one that happens in
+    // practice is `EPIPE`: the child has already gone, which says nothing
+    // about whether it did the job. A process that read the ruleset and
+    // exited 0 succeeded whatever happened to the last bytes of the pipe,
+    // and one that did not is caught by the status and its stderr below —
+    // a truncated ruleset is a parse error, not a silent accept. So the
+    // error is remembered and only spoken if the status gives it weight.
+    let mut wrote = Ok(());
+    if let Some(mut stdin) = child.stdin.take() {
+        wrote = stdin.write_all(ruleset.as_bytes()).await;
+        // Dropped before the wait, so the child sees end-of-input rather
+        // than blocking on a pipe this side is still holding open.
+        drop(stdin);
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| HostError::failed(format!("waiting for nft: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    // What it said is the better answer: a child that stops reading at the
+    // first thing it does not like breaks the pipe as well.
+    if said.is_empty()
+        && let Err(e) = wrote
+    {
+        return Err(HostError::failed(format!(
+            "writing the ruleset to nft: {e} — and it exited {}",
+            output.status
+        )));
+    }
+    Err(HostError::failed(format!(
+        "nft refused the ruleset: {said}"
+    )))
 }
 
 /// The global addresses on one link, from `ip -j addr show`.
@@ -1331,6 +1325,7 @@ fn bounds(guarded: &[Guarded]) -> Vec<crate::antispoof::Bound> {
             tap: g.tap.clone(),
             addresses: g.addresses.clone(),
             mac: g.mac.clone(),
+            foreign: g.foreign,
             closed: g.closed,
         })
         .collect()
@@ -2651,6 +2646,7 @@ mod balancer_addresses {
         // ruleset is in force.
         net.nft = "/nonexistent/bin/nft".to_string();
         let guarded = vec![crate::nftfilter::Guarded {
+            foreign: false,
             closed: false,
             mac: None,
             port: "projects/p1/ports/web".into(),
@@ -2722,6 +2718,7 @@ mod segment_isolation {
 
     fn guarded(port: &str, tap: &str, mac: &str, addresses: &[&str]) -> crate::nftfilter::Guarded {
         crate::nftfilter::Guarded {
+            foreign: false,
             closed: false,
             port: port.into(),
             tap: tap.into(),

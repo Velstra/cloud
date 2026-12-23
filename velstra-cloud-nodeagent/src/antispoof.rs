@@ -42,10 +42,18 @@
 //! sends before anything looks at it, and what is meant for it on its way out
 //! of the bridge, which is also where a frame the host itself routed passes.
 //!
-//! **A tap with no address is not filtered.** A port the platform has not
-//! addressed yet, or one on a network whose addresses are somebody else's
-//! (a host bridge), has nothing to check against, and a chain that dropped
-//! everything for want of a fact would take a working guest off the air.
+//! **A tap with no address may ask for one, and that is all.** A port the
+//! platform has not addressed yet has nothing to send from, and whatever it does
+//! send is a claim to an address nobody gave it.
+//!
+//! **On a wire of the machine's own only the MAC is bound.** Whoever runs that
+//! network hands out the addresses there, and this platform does not know them.
+//!
+//! **What a guest is not.** It is no router and no DHCP server, so it sends
+//! neither's messages: a neighbour would take its default route or its resolver
+//! from them. And on IPv6 an advertisement is a claim to the address it names,
+//! whatever address it is sent from, so that one is checked and not only the
+//! source. A guest's own link-local address is its own to choose.
 
 use std::collections::BTreeMap;
 
@@ -66,6 +74,8 @@ pub struct Bound {
     pub addresses: Vec<String>,
     /// The MAC the platform gave the guest, when it chose one.
     pub mac: Option<String>,
+    /// Whether the addresses on its wire are somebody else's to give.
+    pub foreign: bool,
     /// Nothing crosses this tap at all. See [`crate::nftfilter::Guarded::closed`].
     pub closed: bool,
 }
@@ -112,7 +122,7 @@ pub fn ruleset(bound: &[Bound]) -> String {
         .collect();
     let bound: Vec<&Bound> = bound
         .iter()
-        .filter(|b| !b.closed && !b.tap.is_empty() && !b.addresses.is_empty())
+        .filter(|b| !b.closed && !b.tap.is_empty())
         .collect();
 
     let mut out = String::new();
@@ -170,6 +180,7 @@ pub fn ruleset(bound: &[Bound]) -> String {
         // address says.
         if let Some(mac) = b.mac.as_deref().filter(|m| !m.is_empty()) {
             out.push_str(&format!("    ether saddr != {mac} counter drop\n"));
+            out.push_str(&format!("    arp saddr ether != {mac} counter drop\n"));
             // And the MAC a DHCP request names inside its payload: see the
             // module doc. `chaddr` sits 28 bytes into BOOTP, after the 8-byte
             // UDP header — bit 288 of the transport header, 48 bits wide.
@@ -184,10 +195,14 @@ pub fn ruleset(bound: &[Bound]) -> String {
                 ));
             }
         }
+        if b.foreign {
+            out.push_str("    counter accept\n  }\n");
+            continue;
+        }
+        out.push_str(NOT_A_GUESTS);
+        out.push_str(&neighbour_discovery(&b.addresses));
         for address in &b.addresses {
             if address.contains(':') {
-                // Neighbour discovery carries the claim in the packet's own
-                // source, so the address check below covers it.
                 out.push_str(&format!("    ip6 saddr {address} counter accept\n"));
             } else {
                 // ARP is where a claim is *made*: the sender protocol address
@@ -208,13 +223,47 @@ pub fn ruleset(bound: &[Bound]) -> String {
         // allocated address would refuse the guest the very thing that gives
         // it one.
         out.push_str("    ip saddr 0.0.0.0 udp dport 67 counter accept\n");
-        out.push_str("    ip6 saddr :: counter accept\n");
+        // And before it uses one it asks whether anybody else does.
+        out.push_str("    arp operation request arp saddr ip 0.0.0.0 counter accept\n");
         // Anything else claiming to be somebody. Counted, so an operator can
         // ask afterwards.
         out.push_str("    counter drop\n");
         out.push_str("  }\n");
     }
     out.push_str("}\n");
+    out
+}
+
+/// The answers of a DHCP server and of a router, which no guest gives.
+const NOT_A_GUESTS: &str = "    udp sport { 67, 547 } counter drop
+    icmpv6 type { nd-router-advert, nd-redirect } counter drop
+";
+
+/// How an IPv6 guest finds its neighbours and its router: from its own addresses,
+/// from its link-local one, and from none at all before it has one.
+///
+/// The address an advertisement claims is the 16 bytes behind the first 8 of
+/// ICMPv6. Nothing is let through here for a guest that has no IPv6 address.
+fn neighbour_discovery(addresses: &[String]) -> String {
+    let own: Vec<std::net::Ipv6Addr> = addresses.iter().filter_map(|a| a.parse().ok()).collect();
+    if own.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for address in own {
+        out.push_str(&format!(
+            "    icmpv6 type nd-neighbor-advert @th,64,128 0x{:032x} counter accept\n",
+            u128::from(address)
+        ));
+    }
+    out.push_str(
+        "    icmpv6 type nd-neighbor-advert @th,64,10 0x3fa ip6 saddr fe80::/10 counter accept\n",
+    );
+    out.push_str("    icmpv6 type nd-neighbor-advert counter drop\n");
+    out.push_str(
+        "    ip6 saddr { ::, fe80::/10 } icmpv6 type { nd-router-solicit, nd-neighbor-solicit, \
+         mld-listener-report, mld2-listener-report } counter accept\n",
+    );
     out
 }
 
@@ -227,7 +276,7 @@ pub fn ruleset(bound: &[Bound]) -> String {
 pub fn spoofed(listing: &serde_json::Value, bound: &[Bound]) -> BTreeMap<String, Spoofed> {
     let mut out: BTreeMap<String, Spoofed> = bound
         .iter()
-        .filter(|b| !b.closed && !b.tap.is_empty() && !b.addresses.is_empty())
+        .filter(|b| !b.closed && !b.tap.is_empty())
         .map(|b| (b.port.clone(), Spoofed::default()))
         .collect();
     let by_chain: BTreeMap<String, &Bound> = bound.iter().map(|b| (chain(&b.tap), b)).collect();
@@ -288,6 +337,7 @@ mod tests {
             tap: tap.to_string(),
             addresses: vec![address.to_string()],
             mac: mac.map(str::to_string),
+            foreign: false,
             closed: false,
         }
     }
@@ -405,22 +455,30 @@ mod tests {
         );
     }
 
-    /// A port with nothing to check against is not guarded.
-    ///
-    /// A port the platform has not addressed yet, or one on a network whose
-    /// addresses belong to somebody else, has no claim to verify — and a chain
-    /// that dropped everything for want of a fact would take a working guest
-    /// off the air.
+    /// A port without an address may ask for one, and one on a wire whose
+    /// addresses are somebody else's sends from any: there only the MAC is known.
     #[test]
-    fn a_port_with_no_address_is_left_alone() {
-        let mut unaddressed = bound("vtb", "10.19.136.3", None);
+    fn a_port_with_no_address_asks_for_one_and_a_foreign_one_is_bound_to_its_mac() {
+        let mut unaddressed = bound("vtb", "10.19.136.3", Some("52:54:00:aa:bb:cc"));
         unaddressed.addresses.clear();
-        let text = ruleset(&[unaddressed]);
-        assert!(!text.contains("claim-vtb"), "{text}");
-        // The table still exists, and is empty: a table that is absent is one
+        let foreign = Bound {
+            foreign: true,
+            ..unaddressed.clone()
+        };
+        let asking = ruleset(&[unaddressed]);
+        assert!(!asking.contains("ip6 saddr"), "{asking}");
+        assert!(
+            asking.contains("ip saddr 0.0.0.0 udp dport 67 counter accept"),
+            "{asking}"
+        );
+        assert!(asking.ends_with("    counter drop\n  }\n}\n"), "{asking}");
+        let text = ruleset(&[foreign]);
+        assert!(text.contains("ether saddr != 52:54:00:aa:bb:cc"), "{text}");
+        assert!(text.ends_with("    counter accept\n  }\n}\n"), "{text}");
+        // With nobody on it the table still exists: one that is absent is one
         // whose counters cannot be read, and "nobody has tried" would be
         // indistinguishable from "nothing is guarded".
-        assert!(text.contains("table bridge velstra-antispoof"), "{text}");
+        assert!(ruleset(&[]).contains("table bridge velstra-antispoof"));
     }
 
     /// **The table is replaced, not added to.**
@@ -454,8 +512,16 @@ mod tests {
         assert!(text.contains("ip saddr 10.19.136.4"), "{text}");
         assert!(text.contains("ip6 saddr fd00:1::4"), "{text}");
         // Neighbour discovery needs a source of `::` before an address is
-        // settled, exactly as DHCP does for v4.
-        assert!(text.contains("ip6 saddr :: counter accept"), "{text}");
+        // settled, exactly as DHCP does for v4 — and nothing else does.
+        assert!(
+            text.contains("ip6 saddr { ::, fe80::/10 } icmpv6 type { nd-router-solicit"),
+            "{text}"
+        );
+        // An advertisement is a claim to the address it names.
+        assert!(
+            text.contains("@th,64,128 0xfd000001000000000000000000000004 counter accept"),
+            "{text}"
+        );
     }
 
     /// The counter is read back per port, and a port nobody has attacked
