@@ -2736,7 +2736,8 @@ Four windows are refused at the moment they are declared, because all four are
 knowable then and the alternative is finding out at three in the morning: a
 length of zero, a length past `20160` minutes, a window whose end is already
 past, and one that overlaps another window on the same node. A start time in the
-past is *accepted* — work that has already begun is a true thing to declare.
+past is *accepted* — work that has already begun is a true thing to declare. A
+stored window that cannot be read counts here as far as it can be made out.
 
 A node in an open window is rejected by placement like any other unsuitable
 node, with the reason on the instance:

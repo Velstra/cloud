@@ -7484,29 +7484,20 @@ impl Api {
             serde_json::from_value(spec.clone()).map_err(|e| {
                 ApiError::invalid(format!("that is not a maintenance window: {e}")).at("spec")
             })?;
-        let existing: Vec<velstra_cloud_model::resources::MaintenanceWindow> =
-            self.typed_list("", "maintenance-windows").await?;
-        let view =
-            |name: String, spec: &velstra_cloud_model::maintenance::MaintenanceWindowSpec| {
-                velstra_cloud_model::maintenance::WindowView {
-                    name,
-                    node: spec.node.clone(),
-                    starts_at: spec.starts_at,
-                    minutes: spec.minutes,
-                    drain: spec.drain,
-                    note: spec.note.clone(),
-                }
-            };
-        let others: Vec<_> = existing
-            .iter()
-            .map(|w| view(w.meta.name.to_string(), &w.spec))
-            .collect();
-        velstra_cloud_model::maintenance::may_declare(
-            &view(name.to_string(), &asked),
-            &others,
-            velstra_cloud_model::meta::Timestamp::now(),
-        )
-        .map_err(|why| ApiError::new(Code::FailedPrecondition, why.to_string()).at("spec"))
+        let asked = velstra_cloud_model::maintenance::WindowView {
+            name: name.to_string(),
+            node: asked.node,
+            starts_at: asked.starts_at,
+            minutes: asked.minutes,
+            drain: asked.drain,
+            note: asked.note,
+        };
+        // One nobody can read counts as far as it can be made out. What it does not
+        // say is no reason to keep every other machine out of maintenance.
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        let (others, _) = self.windows(now).await?;
+        velstra_cloud_model::maintenance::may_declare(&asked, &others, now)
+            .map_err(|why| ApiError::new(Code::FailedPrecondition, why.to_string()).at("spec"))
     }
 
     /// The nodes that are out of service this instant.
