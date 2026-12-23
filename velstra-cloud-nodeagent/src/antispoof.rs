@@ -62,10 +62,14 @@
 //! guest of the segment has been using. Only so many at a time, because the node
 //! remembers every neighbour it hears of and has room for a limited number.
 //!
-//! Who has been using which is kept in the table, so it is forgotten when the table
-//! is written again. Whoever speaks first then has it.
+//! Who has been using which is kept in the table, and is carried over when the table
+//! is written again: see [`carried_over`].
+
+mod carried;
 
 use std::collections::BTreeMap;
+
+pub use carried::carried_over;
 
 /// The table this module owns, and nothing else writes.
 pub const TABLE: &str = "velstra-antispoof";

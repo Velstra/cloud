@@ -327,6 +327,37 @@ async fn an_ipv6_guest_may_choose_addresses_that_are_nobodys() {
     }
 }
 
+/// A guest that joins or leaves has the table written again. Whose the chosen
+/// addresses are outlasts that, for a new agent as well.
+#[tokio::test]
+async fn a_chosen_address_stays_its_owners_when_the_table_is_written_again() {
+    if !in_a_namespace("a_chosen_address_stays_its_owners_when_the_table_is_written_again") {
+        return;
+    }
+    let site = Site::new().await;
+    let chosen = "fd00:10::a:b:c:1";
+    let web = site.guest(WEB_GUEST, WEB, "fd00:10::5", &[]).await;
+    let db = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    site.pass().await;
+    for guest in [&web, &db] {
+        guest.run(&format!("ip addr add {chosen}/64 dev eth0 nodad"));
+    }
+    assert!(web.reaches_from(chosen, FRIEND6, 80));
+    let table = || says("nft list table bridge velstra-antispoof");
+    let before = table();
+    let third = "projects/p1/ports/third";
+    let _third = site
+        .guest("projects/p1/instances/third", third, "fd00:10::7", &[])
+        .await;
+    site.pass().await;
+    assert!(!before.contains(&tap_of(third)) && table().contains(&tap_of(third)));
+    // The other one speaks first.
+    assert!(!db.reaches_from(chosen, FRIEND6, 80), "{}", table());
+    assert!(web.reaches_from(chosen, FRIEND6, 80));
+    // And it does not begin anew with every table.
+    assert!(!table().contains("expires 1h"), "{}", table());
+}
+
 /// The node remembers every neighbour it hears of, and has room for so many.
 #[tokio::test]
 async fn a_guest_chooses_only_so_many_addresses() {

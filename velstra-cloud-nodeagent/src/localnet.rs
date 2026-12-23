@@ -383,6 +383,11 @@ fn settled(value: &mut serde_json::Value) {
     }
 }
 
+fn without_what_changes(mut listing: serde_json::Value) -> String {
+    settled(&mut listing);
+    listing.to_string()
+}
+
 impl LocalNet {
     pub fn new(prefix: &str) -> Self {
         Self {
@@ -1212,27 +1217,54 @@ impl LocalNet {
             name,
             text: wanted,
         } = table;
-        let current = self.as_held(family, name).await;
+        let held = self.listed(family, name).await;
+        let current = held.clone().map(without_what_changes);
         {
             let recorded = cache.lock().expect("the cache is never poisoned");
             if already_in_force(&wanted, recorded.as_ref(), current.as_deref()) {
                 return Ok(());
             }
         }
-        self.nft(&wanted).await?;
+        self.write_with_what_was_chosen(name, &wanted, held.as_ref())
+            .await?;
         // Only after it took: a remembered ruleset that was never applied is
         // the one way this cache could skip a write that mattered. And the
         // kernel's account taken straight after, which is what the next pass
         // compares against.
-        let kernel = self.as_held(family, name).await;
+        let kernel = self.listed(family, name).await.map(without_what_changes);
         *cache.lock().expect("the cache is never poisoned") = Some(InForce { wanted, kernel });
         Ok(())
     }
 
-    /// The table as `nft` holds it, with everything that changes by itself
-    /// removed. `None` when it cannot be read at all — including when the
-    /// table is gone, which is the case this exists for.
-    async fn as_held(&self, family: &str, table: &str) -> Option<String> {
+    /// Write a table, and into it the addresses the guests have chosen as the one it
+    /// replaces knows them. In one step, so that there is no moment without them.
+    ///
+    /// They are not what the table is for: if `nft` does not take them, it is
+    /// written without.
+    async fn write_with_what_was_chosen(
+        &self,
+        name: &str,
+        wanted: &str,
+        held: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let chosen = held
+            .filter(|_| name == crate::antispoof::TABLE)
+            .map(|held| crate::antispoof::carried_over(held, wanted))
+            .unwrap_or_default();
+        if !chosen.is_empty() {
+            match self.nft(&format!("{wanted}{chosen}")).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, "the addresses guests have chosen could not be taken along");
+                }
+            }
+        }
+        self.nft(wanted).await
+    }
+
+    /// The table as `nft` holds it. `None` when it cannot be read at all —
+    /// including when the table is gone, which is the case this exists for.
+    async fn listed(&self, family: &str, table: &str) -> Option<serde_json::Value> {
         let out = tokio::process::Command::new(&self.nft)
             .args(["-j", "list", "table", family, table])
             .output()
@@ -1241,9 +1273,7 @@ impl LocalNet {
         if !out.status.success() {
             return None;
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        settled(&mut value);
-        Some(value.to_string())
+        serde_json::from_slice(&out.stdout).ok()
     }
 
     /// The firewall tables as `nft` reports them, counters and all — both
