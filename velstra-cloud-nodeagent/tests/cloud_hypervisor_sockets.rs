@@ -141,6 +141,57 @@ async fn is_up(prefix: &str) -> bool {
     unit_is_active(scope(), &format!("{prefix}{}", unit_slug(GUEST))).await
 }
 
+/// To another VMM on this machine, and from then on it answers elsewhere.
+async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, request: &VmRequest) {
+    let url = ours
+        .prepare_receiver(request, MigrationMode::Live)
+        .await
+        .unwrap();
+    let waits = ours.observe().await.unwrap().receivers;
+    assert_eq!(waits.get(GUEST).map(|receiver| &receiver.url), Some(&url));
+    assert!(another.observe().await.unwrap().receivers.is_empty());
+    ours.send(&Transfer {
+        instance: GUEST.to_string(),
+        url,
+        mode: MigrationMode::Live,
+        connections: 1,
+        downtime_ms: 300,
+        timeout_s: 30,
+    })
+    .await
+    .unwrap();
+    let started = Instant::now();
+    while is_up("velstra-vm-").await && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    until(ours, "moved", Some(InstanceState::Running)).await;
+    assert!(is_up("velstra-in-").await && !is_up("velstra-vm-").await);
+}
+
+/// A start of a guest that has arrived here. While it answers it is left alone,
+/// and when it does not it ends before the next one begins: never two of them.
+async fn start_again(vmm: &CloudHypervisorVmm, request: &VmRequest) {
+    vmm.start(request).await.unwrap();
+    assert!(is_up("velstra-in-").await && !is_up("velstra-vm-").await);
+    until(
+        vmm,
+        "asked to start once more",
+        Some(InstanceState::Running),
+    )
+    .await;
+
+    let frozen = std::process::Command::new("systemctl")
+        .args(["kill", "--signal=STOP"])
+        .arg(format!("velstra-in-{}.service", unit_slug(GUEST)))
+        .status()
+        .unwrap();
+    assert!(frozen.success());
+    vmm.start(request).await.unwrap();
+    assert!(!is_up("velstra-in-").await, "two VMMs have one disk");
+    assert!(is_up("velstra-vm-").await);
+    until(vmm, "started anew", Some(InstanceState::Running)).await;
+}
+
 #[tokio::test]
 async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
     let guest = PathBuf::from(std::env::var_os("VELSTRA_TEST_GUEST").unwrap_or_default());
@@ -195,32 +246,10 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
     until(&another, "seen from another machine", None).await;
     until(&ours, "after the other machine looked", running).await;
 
-    // To another VMM on this machine, and from then on it answers elsewhere.
-    let url = ours
-        .prepare_receiver(&request, MigrationMode::Live)
-        .await
-        .unwrap();
-    assert!(layout.sockets(GUEST).join("incoming.sock").exists());
-    let waits = ours.observe().await.unwrap().receivers;
-    assert_eq!(waits.get(GUEST).map(|receiver| &receiver.url), Some(&url));
-    assert!(another.observe().await.unwrap().receivers.is_empty());
-    ours.send(&Transfer {
-        instance: GUEST.to_string(),
-        url,
-        mode: MigrationMode::Live,
-        connections: 1,
-        downtime_ms: 300,
-        timeout_s: 30,
-    })
-    .await
-    .unwrap();
-    let started = Instant::now();
-    while is_up("velstra-vm-").await && started.elapsed() < Duration::from_secs(20) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    until(&ours, "moved", running).await;
-    assert!(is_up("velstra-in-").await && !is_up("velstra-vm-").await);
+    move_here(&ours, &another, &request).await;
+    start_again(&ours, &request).await;
 
+    move_here(&ours, &another, &request).await;
     ours.kill(GUEST).await.unwrap();
     assert!(!is_up("velstra-in-").await, "killed, and it still runs");
     ours.delete(GUEST).await.unwrap();

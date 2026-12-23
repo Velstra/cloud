@@ -196,6 +196,49 @@ impl CloudHypervisorVmm {
             )
     }
 
+    /// Whether the VMM on `socket` has a guest that runs, or that is only held
+    /// for a moment.
+    async fn holds_guest(&self, socket: &Path) -> bool {
+        let Ok(body) = self.api_at(socket, "GET", "/api/v1/vm.info", "").await else {
+            return false;
+        };
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        matches!(info["state"].as_str(), Some("Running" | "Paused"))
+    }
+
+    /// Before a guest is started: whether it still has to be. One that is here
+    /// is left alone, with its sockets. A VMM without a guest that answers is
+    /// ended, the one it arrived in like the ordinary one, because a disk has
+    /// one VMM at a time.
+    async fn make_way(&self, instance: &str) -> Result<bool> {
+        let vmms = [
+            (self.unit(instance), self.socket(instance).await),
+            (
+                self.incoming_unit(instance),
+                self.incoming_socket(instance).await,
+            ),
+        ];
+        let mut idle = Vec::new();
+        for (unit, socket) in vmms {
+            if !hostfs::unit_is_active(self.layout.scope, &unit).await {
+                continue;
+            }
+            if self.holds_guest(&socket).await {
+                return Ok(false);
+            }
+            idle.push(unit);
+        }
+        for unit in idle {
+            hostfs::stop_unit(self.layout.scope, &unit).await;
+            if hostfs::unit_is_active(self.layout.scope, &unit).await {
+                return Err(HostError::failed(format!(
+                    "{instance} does not answer, and {unit} did not stop"
+                )));
+            }
+        }
+        Ok(true)
+    }
+
     /// Which of the two VMMs is this guest's, right now.
     ///
     /// The ordinary pair wins when both are present, which is the state during a
@@ -580,6 +623,9 @@ impl Vmm for CloudHypervisorVmm {
                     request.instance
                 )));
             }
+        }
+        if !self.make_way(&request.instance).await? {
+            return Ok(());
         }
         let dir = self.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
