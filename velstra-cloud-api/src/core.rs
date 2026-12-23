@@ -8296,7 +8296,18 @@ impl Api {
                 .iter()
                 .filter(|n| n.meta.name.id() != here && !n.meta.is_deleting())
                 .collect();
-            let cached = |image: &str| velstra_cloud_model::resources::nodes_holding(image, &nodes);
+            // By image, because a node files the bytes under their digest and only
+            // the object says which that is.
+            let mut scratch = Scratch::default();
+            let mut holding: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for guest in &mine {
+                let image = &guest.spec.image;
+                if !holding.contains_key(image) {
+                    let nodes = self.image_cached_on(image, &mut scratch).await?;
+                    holding.insert(image.clone(), nodes);
+                }
+            }
+            let cached = |image: &str| holding.get(image).cloned().unwrap_or_default();
             let migrations: Vec<
                 velstra_cloud_model::resources::Resource<
                     velstra_cloud_model::migration::MigrationSpec,

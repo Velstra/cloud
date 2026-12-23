@@ -14,7 +14,7 @@
 //! A guest that cannot move is left where it is. Some never can: one holding a
 //! passed-through device is bound to that machine. A node that refused to drain
 //! the rest because of it would be worse than one that moves what it can and
-//! leaves the reason answerable at `:explainMigration`.
+//! leaves the reason answerable at the node's `:explainMaintenance`.
 //!
 //! ## Level-triggered, like everything else
 //!
@@ -335,13 +335,15 @@ impl Reconciler for EvacuationController {
 
         for stuck in stranded {
             // Said once per pass rather than written onto the guest: the agent
-            // on this node owns that status, and `:explainMigration` answers
-            // the same question on demand and cannot go stale.
+            // on this node owns that status, and `:explainMaintenance` answers
+            // the same question on demand and cannot go stale. Not
+            // `:explainMigration`: a move somebody asks for may go to a node
+            // this one passes over.
             warn!(
                 node = %name,
                 instance = %stuck.instance,
                 refused_by = stuck.refusals.len(),
-                "a guest cannot be moved off a node being emptied; ask :explainMigration why"
+                "a guest cannot be moved off a node being emptied; ask :explainMaintenance of the node why"
             );
         }
         Ok(())
@@ -720,7 +722,7 @@ mod tests {
         // maintenance window booked around it.
         //
         // Nothing is asked for now. The guest stays, and the reason is
-        // answerable at `:explainMigration` like every other refusal.
+        // answerable at `:explainMaintenance` like every other refusal.
         let f = fixture(false, false).await;
         for id in ["node-a", "node-b"] {
             let mut node = f.nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();

@@ -2262,7 +2262,7 @@ name a node in a window.
 
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that
-machine — and `:explainMigration` says which node refused for what. Turning
+machine — and `:explainMaintenance` says which node refused for what. Turning
 `evacuate` off stops further moves; it does not bring anything back, because a
 transfer that has started is a thing to see through rather than a state to
 unwind.

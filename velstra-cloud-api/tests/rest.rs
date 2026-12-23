@@ -2411,6 +2411,29 @@ async fn a_migration_that_cannot_work_is_refused_before_it_costs_anything() {
     );
 }
 
+/// Before a node is emptied, the answer says who will move and where to.
+#[tokio::test]
+async fn a_node_that_is_emptied_says_who_will_move() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    who_moves_off_node_a(&h, &name).await;
+}
+
+async fn who_moves_off_node_a(h: &Harness, name: &str) {
+    let emptied = h
+        .patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))
+        .await;
+    assert_eq!(emptied.status, StatusCode::OK, "{:?}", emptied.body);
+    let answer = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(
+        answer["willMove"],
+        json!([{ "instance": name, "to": "node-b" }]),
+        "{answer}"
+    );
+    assert_eq!(answer["cannotMove"], json!([]));
+}
+
 /// Room a guest on its way will take is not offered to another one, and every
 /// answer about room says so.
 #[tokio::test]

@@ -162,6 +162,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   guest and has not the memory says so in the migration's `HostActions` condition
   and waits. *Upgrading:* nothing to do. A migration that never finished holds its
   room at the destination until it is deleted.
+- **`:explainMaintenance` knows which nodes hold an image.** It took an image's
+  name for its digest and said of every guest without a boot volume that no node
+  had its image. The log line about a guest that stays on a node being emptied now
+  points there.
 - **A maintenance window can be declared while another one cannot be read.** The
   API answered 500 to every new window until that one was gone.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
