@@ -24,6 +24,7 @@
 //! | `ceph-osd-down` | a disk is not up, or is up and out, so the cluster is carrying data on fewer disks than it has |
 //! | `ceph-nearly-full` | the cluster holds more than a share of its raw capacity; at its full ratio every tenant's writes stop |
 //! | `stuck` | an object has disagreed with itself — unconverged, unreported, not ready, or blocked from deleting — for longer than a threshold (15 min unless told otherwise) |
+//! | `object-unreadable` | something is stored that this version cannot read; one alert per object, by kind, project and name |
 //!
 //! Each one is `critical` or `warning` — see [`RULES`].
 //!
@@ -107,7 +108,10 @@ use velstra_cloud_model::{
     resources::{NodeSpec, NodeStatus, PoolSpec, PoolStatus, ProjectSpec, ProjectStatus, Resource},
 };
 
-use crate::{Metrics, drift::Divergent};
+use crate::{
+    Metrics,
+    drift::{Divergent, Unreadable},
+};
 
 mod dispatch;
 
@@ -239,6 +243,10 @@ pub const RULES: &[(&str, Severity)] = &[
     ("backup-target-unwatched", Severity::Warning),
     ("quota-exhausted", Severity::Warning),
     ("stuck", Severity::Warning),
+    // Something is stored that this build cannot read. Nothing is taken from
+    // it and nothing it may hold is given out, so it holds things up until
+    // somebody repairs it — and only its name says where to look.
+    ("object-unreadable", Severity::Warning),
 ];
 
 /// How loud a rule is, or `Warning` for one nothing has decided about — the
@@ -274,6 +282,28 @@ impl Alert {
 pub struct Transitions {
     pub fired: Vec<Alert>,
     pub resolved: Vec<Alert>,
+}
+
+/// One alert for each object that is stored and cannot be read, whatever depends
+/// on it: an operator repairs an object.
+pub fn for_unreadable(objects: &[Unreadable]) -> Vec<Alert> {
+    objects.iter().map(cannot_be_read).collect()
+}
+
+fn cannot_be_read(object: &Unreadable) -> Alert {
+    let project = match object.name.split('/').nth(1) {
+        Some(project) if object.name.starts_with("projects/") => format!(" of project {project}"),
+        _ => String::new(),
+    };
+    Alert {
+        rule: "object-unreadable",
+        subject: object.name.clone(),
+        message: format!(
+            "{}{project} is stored in {} and this version cannot read it. What it may hold stays \
+             taken, and what depends on it waits, until it is repaired or deleted",
+            object.name, object.kind
+        ),
+    }
 }
 
 /// The rules, applied.
@@ -2132,6 +2162,26 @@ mod tests {
             quiet.is_empty(),
             "a healthy cluster woke somebody up: {quiet:?}"
         );
+    }
+
+    #[test]
+    fn an_object_nobody_can_read_is_one_alert_that_names_it() {
+        let object = |kind, name: &str| Unreadable {
+            kind,
+            name: name.into(),
+        };
+        let found = for_unreadable(&[
+            object("instances", "projects/p1/instances/i1"),
+            object("nodes", "nodes/a"),
+        ]);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|a| a.rule == "object-unreadable"));
+        assert!(RULES.iter().any(|(rule, _)| *rule == found[0].rule));
+        assert_eq!(found[0].subject, "projects/p1/instances/i1");
+        assert!(found[0].message.contains("of project p1"), "{found:?}");
+        assert!(found[0].message.contains("instances"));
+        assert_eq!(found[1].subject, "nodes/a");
+        assert!(!found[1].message.contains("of project"), "{found:?}");
     }
 
     /// A pool object whose agent was never started is a black hole: volumes

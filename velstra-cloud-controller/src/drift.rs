@@ -17,13 +17,16 @@
 //! objects converging normally and one that has been stuck since Tuesday are
 //! the same average and very different clusters.
 
+use std::sync::Arc;
+
 use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     meta::Timestamp,
     reconcile::{DivergenceReason, divergence},
     resources::Observed,
+    unread::Unread,
 };
-use velstra_cloud_store::TypedStore;
+use velstra_cloud_store::{Store, TypedStore};
 
 use crate::{Metrics, Result};
 
@@ -39,6 +42,21 @@ pub struct Divergent {
     pub explained: bool,
 }
 
+/// One object that is stored and that this build cannot read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// What one look at a collection found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scanned {
+    pub divergent: Vec<Divergent>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+pub const UNREADABLE: &str = "objects_unreadable";
 pub const MISMATCH: &str = "objects_with_spec_status_mismatch";
 pub const AGE: &str = "spec_status_divergence_age_seconds";
 
@@ -48,17 +66,19 @@ pub const AGE: &str = "spec_status_divergence_age_seconds";
 /// operator that something is wrong, and the list tells them which object,
 /// without a second query against a different system.
 pub async fn scan<S, T>(
-    kind: &str,
+    kind: &'static str,
     store: &TypedStore<S, T>,
     metrics: &Metrics,
     now: Timestamp,
-) -> Result<Vec<Divergent>>
+) -> Result<Scanned>
 where
     S: Serialize + DeserializeOwned + PartialEq + Send + Sync,
     T: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
 {
+    let read = store.list_accounted().await?;
+    let unreadable = unreadable(kind, &read.unreadable, metrics);
     let mut found = Vec::new();
-    for object in store.list().await? {
+    for object in read.objects {
         if let Some(d) = divergence(&object) {
             found.push(Divergent {
                 name: object.meta.name.to_string(),
@@ -91,13 +111,92 @@ where
             matching.iter().map(|d| d.age_seconds).max().unwrap_or(0) as f64,
         );
     }
-    Ok(found)
+    Ok(Scanned {
+        divergent: found,
+        unreadable,
+    })
+}
+
+/// What cannot be read in the collections [`scan`] is not asked about: nothing
+/// converges in most of them, and an object there holds others up all the same.
+pub async fn unreadable_elsewhere(
+    store: &Arc<dyn Store>,
+    cell: &str,
+    metrics: &Metrics,
+) -> Vec<Result<Scanned>> {
+    use velstra_cloud_model::{
+        backup::{BackupScheduleSpec, BackupScheduleStatus},
+        images::{ImageSourceSpec, ImageSourceStatus},
+        maintenance::{MaintenanceWindowSpec, MaintenanceWindowStatus},
+        pci::DeviceClassSpec,
+        release::{ReleaseSpec, ReleaseStatus},
+        resources::{
+            DeviceClassStatus, ImageSpec, ImageStatus, NodeSpec, NodeStatus, PoolSpec, PoolStatus,
+            SubnetSpec, SubnetStatus,
+        },
+        rollout::{RolloutSpec, RolloutStatus},
+        security::{SecurityGroupSpec, SecurityGroupStatus},
+    };
+    macro_rules! look {
+        ($($kind:literal: $spec:ty, $status:ty;)*) => {
+            vec![$(
+                unreadable_in(
+                    $kind,
+                    &TypedStore::<$spec, $status>::new(store.clone(), cell, $kind),
+                    metrics,
+                )
+                .await
+            ),*]
+        };
+    }
+    look! {
+        "nodes": NodeSpec, NodeStatus;
+        "pools": PoolSpec, PoolStatus;
+        "subnets": SubnetSpec, SubnetStatus;
+        "security-groups": SecurityGroupSpec, SecurityGroupStatus;
+        "images": ImageSpec, ImageStatus;
+        "image-sources": ImageSourceSpec, ImageSourceStatus;
+        "device-classes": DeviceClassSpec, DeviceClassStatus;
+        "maintenance-windows": MaintenanceWindowSpec, MaintenanceWindowStatus;
+        "backup-schedules": BackupScheduleSpec, BackupScheduleStatus;
+        "releases": ReleaseSpec, ReleaseStatus;
+        "rollouts": RolloutSpec, RolloutStatus;
+    }
+}
+
+/// Only what cannot be read, in one collection.
+async fn unreadable_in<S, T>(
+    kind: &'static str,
+    store: &TypedStore<S, T>,
+    metrics: &Metrics,
+) -> Result<Scanned>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync,
+    T: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
+{
+    let read = store.list_accounted().await?;
+    Ok(Scanned {
+        divergent: Vec::new(),
+        unreadable: unreadable(kind, &read.unreadable, metrics),
+    })
+}
+
+fn unreadable(kind: &'static str, unread: &[Unread], metrics: &Metrics) -> Vec<Unreadable> {
+    metrics.clear(UNREADABLE, &[("type", kind)]);
+    if !unread.is_empty() {
+        metrics.set(UNREADABLE, &[("type", kind)], unread.len() as f64);
+    }
+    unread
+        .iter()
+        .map(|object| Unreadable {
+            kind,
+            name: object.name.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use velstra_cloud_model::{
         Condition, ConditionStatus,
         meta::{Meta, Placement, ResourceName, set_condition},
@@ -149,13 +248,54 @@ mod tests {
         let metrics = Metrics::new();
         let found = scan("instances", &store, &metrics, Timestamp(10_000))
             .await
-            .unwrap();
+            .unwrap()
+            .divergent;
         assert!(found.is_empty());
         assert_eq!(
             metrics.render(),
             "",
             "a healthy cluster still published drift"
         );
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_is_counted_and_named_until_it_can() {
+        use velstra_cloud_store::{Expect, key_for};
+        let raw = Arc::new(MemoryStore::new());
+        let store: Instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let name = "projects/p1/instances/i1";
+        let key = key_for("cell-1", "instances", name);
+        let revision = raw.put(&key, b"{}".to_vec(), Expect::Absent).await.unwrap();
+        let metrics = Metrics::new();
+        let now = Timestamp(10_000);
+        let found = scan("instances", &store, &metrics, now).await.unwrap();
+        let named = Unreadable {
+            kind: "instances",
+            name: name.into(),
+        };
+        assert_eq!(found.unreadable, [named]);
+        assert_eq!(metrics.get(UNREADABLE, &[("type", "instances")]), Some(1.0));
+
+        // One in a collection nothing converges in is found as well.
+        let subnet = key_for("cell-1", "subnets", "projects/p1/subnets/s1");
+        let shared: Arc<dyn Store> = raw.clone();
+        shared
+            .put(&subnet, b"{}".to_vec(), Expect::Absent)
+            .await
+            .unwrap();
+        let elsewhere = unreadable_elsewhere(&shared, "cell-1", &metrics).await;
+        let names: Vec<String> = elsewhere
+            .into_iter()
+            .flat_map(|found| found.unwrap().unreadable)
+            .map(|object| object.name)
+            .collect();
+        assert_eq!(names, ["projects/p1/subnets/s1"]);
+        metrics.clear(UNREADABLE, &[("type", "subnets")]);
+
+        raw.delete(&key, Expect::Revision(revision)).await.unwrap();
+        let found = scan("instances", &store, &metrics, now).await.unwrap();
+        assert_eq!(found, Scanned::default());
+        assert_eq!(metrics.render(), "");
     }
 
     #[tokio::test]
@@ -188,7 +328,8 @@ mod tests {
         let metrics = Metrics::new();
         let found = scan("instances", &store, &metrics, Timestamp(100_000))
             .await
-            .unwrap();
+            .unwrap()
+            .divergent;
         assert_eq!(found.len(), 3);
 
         let labels = |reason: &'static str| [("type", "instances"), ("reason", reason)];
