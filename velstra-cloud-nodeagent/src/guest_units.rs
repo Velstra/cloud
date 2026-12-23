@@ -43,6 +43,13 @@ pub async fn end(scope: Scope, units: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// End a VMM that has no guest. There is nothing in it to save, and one that
+/// waited for a guest does not end when it is asked to.
+pub async fn end_empty(scope: Scope, unit: String) -> Result<()> {
+    hostfs::kill_unit(scope, &unit).await;
+    end(scope, &[unit]).await
+}
+
 /// Questions that have to stay unanswered, however long they took. One that is
 /// asked twice in an hour was not silent for an hour.
 const UNANSWERED: u32 = 4;

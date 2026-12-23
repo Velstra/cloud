@@ -1,0 +1,331 @@
+//! A guest whose VMM ends as soon as it is started, on each hypervisor.
+//!
+//! Needs root, systemd, `/dev/kvm`, both hypervisors, and a guest in `VELSTRA_TEST_GUEST` as in `guests_use_every_pool.rs`.
+
+use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use velstra_cloud_model::{
+    migration::MigrationMode,
+    resources::{ImageFormat, InstanceState},
+};
+use velstra_cloud_nodeagent::{
+    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, Transfer, VmRequest, Vmm,
+    hostfs::{unit_property, unit_slug},
+};
+
+/// What each is started with that it does not know, and what it says then.
+const HYPERVISORS: [(&str, &str, &str); 2] = [
+    ("cloud-hypervisor", "--no-such-option", "--no-such-option"),
+    (
+        "qemu-system-x86_64",
+        "-cpu no-such-model",
+        "unable to find CPU model 'no-such-model'",
+    ),
+];
+const IMAGE: &str = "projects/p1/images/i";
+
+/// The guest to start, if this machine can start one.
+fn guest() -> Option<PathBuf> {
+    let guest = PathBuf::from(std::env::var_os("VELSTRA_TEST_GUEST")?);
+    let paths = std::env::var_os("PATH")?;
+    let on_path = |program: &str| std::env::split_paths(&paths).any(|d| d.join(program).is_file());
+    let can = std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+        && Path::new("/dev/kvm").exists()
+        && guest.join("vmlinuz").exists()
+        && HYPERVISORS.iter().all(|(program, ..)| on_path(program))
+        && ["ch-remote", "systemd-run"].into_iter().all(on_path);
+    can.then_some(guest)
+}
+
+struct Node {
+    layout: Layout,
+    vmm: Box<dyn Vmm>,
+    request: VmRequest,
+    hypervisor: &'static str,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Node {
+    async fn new(hypervisor: &'static str, name: &str, guest: &Path) -> Self {
+        let dir = |parent| {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("vf").tempdir_in(parent).unwrap()
+        };
+        // Nothing may be run from `/tmp` everywhere, and a socket needs a short path.
+        let (root, bin) = (dir("/tmp"), dir("/var/tmp"));
+        let layout = Layout {
+            run_dir: root.path().join("disks"),
+            sockets_dir: Some(root.path().join("run")),
+            image_dir: root.path().join("images"),
+            incoming_dir: root.path().join("images/incoming"),
+            binary: bin.path().join("vmm").display().to_string(),
+            boot: Boot::Kernel {
+                kernel: guest.join("vmlinuz"),
+                cmdline: "console=ttyS0".into(),
+                initrd: Some(guest.join("initrd.gz")),
+            },
+            scope: Scope::System,
+            slice: "velstra-test.slice".into(),
+            ..Layout::default()
+        };
+        let request = VmRequest {
+            devices: Vec::new(),
+            instance: format!("projects/p1/instances/{name}"),
+            vcpus: 1,
+            memory_mib: 512,
+            image: IMAGE.into(),
+            root_disk_gib: 1,
+            boot_disk: None,
+            boot_volume: None,
+            nics: vec![],
+            cpu_baseline: None,
+            cloud_init: None,
+        };
+        write_vmm(Path::new(&layout.binary), hypervisor, "");
+        let vmm: Box<dyn Vmm> = match hypervisor {
+            "cloud-hypervisor" => Box::new(CloudHypervisorVmm::new(layout.clone())),
+            _ => Box::new(QemuVmm::new(layout.clone())),
+        };
+        vmm.create_disk(&request.instance, 1, IMAGE, ImageFormat::Raw)
+            .await
+            .unwrap();
+        Self {
+            layout,
+            vmm,
+            request,
+            hypervisor,
+            _dirs: [root, bin],
+        }
+    }
+
+    /// The hypervisor of this node, from now on started with this as well.
+    fn add_option(&self, option: &str) {
+        write_vmm(Path::new(&self.layout.binary), self.hypervisor, option);
+    }
+
+    fn instance(&self) -> &str {
+        &self.request.instance
+    }
+
+    async fn property(&self, prefix: &str, property: &str) -> String {
+        let unit = format!("{prefix}{}", unit_slug(self.instance()));
+        unit_property(Scope::System, &unit, property)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn until(&self, wanted: InstanceState) -> String {
+        let started = Instant::now();
+        loop {
+            let seen = self.vmm.observe().await.unwrap();
+            let vm = seen.vms.get(self.instance());
+            if let Some(vm) = vm.filter(|vm| vm.state == wanted) {
+                return vm.console_tail.clone();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{}: {:?} instead of {wanted:?}",
+                self.hypervisor,
+                vm.map(|vm| vm.state)
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    fn kill_it(&self) {
+        let killed = std::process::Command::new("systemctl")
+            .args(["kill", "--signal=KILL"])
+            .arg(format!("velstra-vm-{}.service", unit_slug(self.instance())))
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    }
+
+    async fn receive(&self) -> String {
+        let done = self
+            .vmm
+            .prepare_receiver(&self.request, MigrationMode::Live)
+            .await;
+        done.expect_err("a receiver that has failed").to_string()
+    }
+
+    async fn start(&self) -> String {
+        let done = self.vmm.start(&self.request).await;
+        done.expect_err("a guest that has failed").to_string()
+    }
+}
+
+/// Where a program is: a unit does not look in the same places.
+fn found(program: &str) -> String {
+    let paths = std::env::var_os("PATH").unwrap();
+    let mut places = std::env::split_paths(&paths).map(|dir| dir.join(program));
+    places.find(|p| p.is_file()).unwrap().display().to_string()
+}
+
+/// `--version` is answered as always: the node asks for it first.
+fn write_vmm(path: &Path, hypervisor: &str, option: &str) {
+    let real = found(hypervisor);
+    let script = format!(
+        "#!/bin/bash\n[ \"$1\" = --version ] && exec {real} --version\n\
+         exec -a {hypervisor} {real} \"$@\" {option}\n"
+    );
+    // By another name first: one that is being started cannot be written.
+    let new = path.with_extension("new");
+    std::fs::write(&new, script).unwrap();
+    std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(new, path).unwrap();
+}
+
+/// No unit of this guest is left behind in systemd.
+fn assert_forgotten(instance: &str) {
+    let units = std::process::Command::new("systemctl")
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .arg(format!("velstra-*-{}.service", unit_slug(instance)))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&units.stdout), "");
+}
+
+#[tokio::test]
+async fn a_guest_that_cannot_start_says_why_and_is_not_tried_all_the_time() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, option, reason) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-1", &guest).await;
+        node.add_option(option);
+        for _ in 0..2 {
+            let why = node.start().await;
+            assert!(why.contains(reason), "{hypervisor}: {why}");
+            let shown = node.until(InstanceState::Failed).await;
+            assert!(shown.contains(reason), "{hypervisor}: {shown:?}");
+        }
+
+        let started = "ExecMainStartTimestampMonotonic";
+        let last = node.property("velstra-vm-", started).await;
+        let why = node.start().await;
+        assert!(why.contains(reason), "{hypervisor}: {why}");
+        assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
+        assert_eq!(node.property("velstra-vm-", started).await, last);
+
+        // Whoever stops it and starts it again does not wait.
+        node.vmm.kill(node.instance()).await.unwrap();
+        assert_forgotten(node.instance());
+        node.add_option("");
+        node.vmm.start(&node.request).await.unwrap();
+        node.until(InstanceState::Running).await;
+        node.vmm.delete(node.instance()).await.unwrap();
+        assert_forgotten(node.instance());
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+#[tokio::test]
+async fn a_receiver_that_cannot_start_says_why() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, option, reason) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-2", &guest).await;
+        node.add_option(option);
+        for _ in 0..2 {
+            let why = node.receive().await;
+            assert!(why.contains(reason), "{hypervisor}: {why}");
+            // It holds no guest, so there is none to report.
+            let seen = node.vmm.observe().await.unwrap();
+            assert!(seen.vms.is_empty() && seen.receivers.is_empty());
+            assert_forgotten(node.instance());
+        }
+        let why = node.receive().await;
+        assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
+        node.vmm.delete(node.instance()).await.unwrap();
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// The receiver's own half on Cloud Hypervisor: the VMM is well, and what waits
+/// for the guest is not.
+#[tokio::test]
+async fn a_receiver_that_does_not_listen_is_none() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::new("cloud-hypervisor", "fails-3", &guest).await;
+    // In the place of the socket the transfer is to arrive over.
+    let taken = node.layout.socket(node.instance(), "migrate.sock");
+    std::fs::create_dir_all(taken.join("full")).unwrap();
+    let asked = Instant::now();
+    let why = node.receive().await;
+    assert!(why.contains("Address in use"), "{why}");
+    // Its VMM has no guest to be careful with.
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    let seen = node.vmm.observe().await.unwrap();
+    assert!(seen.vms.is_empty() && seen.receivers.is_empty());
+    std::fs::remove_dir_all(taken).unwrap();
+    node.vmm
+        .prepare_receiver(&node.request, MigrationMode::Live)
+        .await
+        .unwrap();
+    let seen = node.vmm.observe().await.unwrap();
+    assert!(seen.receivers.contains_key(node.instance()));
+    node.vmm.delete(node.instance()).await.unwrap();
+    assert_forgotten(node.instance());
+}
+
+#[tokio::test]
+async fn a_guest_that_was_killed_is_started_again_at_once() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, ..) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-4", &guest).await;
+        node.vmm.start(&node.request).await.unwrap();
+        node.until(InstanceState::Running).await;
+        node.kill_it();
+        let shown = node.until(InstanceState::Failed).await;
+        assert!(shown.contains("signal, status 9"), "{hypervisor}: {shown}");
+        node.vmm.start(&node.request).await.unwrap();
+        node.until(InstanceState::Running).await;
+        node.vmm.delete(node.instance()).await.unwrap();
+        assert_forgotten(node.instance());
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// It may be running where it was sent to, so it is not started again from here.
+#[tokio::test]
+async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::new("cloud-hypervisor", "fails-5", &guest).await;
+    node.vmm.start(&node.request).await.unwrap();
+    node.until(InstanceState::Running).await;
+    let transfer = Transfer {
+        instance: node.instance().to_string(),
+        url: format!("unix:{}", node.layout.run_dir.join("nobody").display()),
+        mode: MigrationMode::Live,
+        downtime_ms: 300,
+        timeout_s: 10,
+        connections: 1,
+    };
+    node.vmm.send(&transfer).await.unwrap();
+    node.until(InstanceState::Running).await;
+    node.kill_it();
+    let started = Instant::now();
+    while !node.vmm.observe().await.unwrap().vms.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    node.vmm.delete(node.instance()).await.unwrap();
+    assert_forgotten(node.instance());
+}

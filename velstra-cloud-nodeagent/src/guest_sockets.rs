@@ -40,6 +40,9 @@ pub const INCOMING_API: &str = "incoming.sock";
 /// does. It is about a process like they are, so it is kept with them.
 pub const RECEIVER_URL: &str = "receiver.url";
 
+/// Not a socket either: the guest was being sent away.
+pub const SENT: &str = "sent";
+
 /// The sockets that say, by being there, that a VMM was asked for here.
 const MONITORS: [&str; 4] = [MONITOR, INCOMING_MONITOR, API, INCOMING_API];
 
@@ -101,7 +104,7 @@ impl Layout {
         if self.sockets_dir.is_some() {
             let _ = std::fs::remove_dir_all(self.sockets(instance));
         } else {
-            for name in MONITORS.into_iter().chain([RECEIVER_URL]) {
+            for name in MONITORS.into_iter().chain([RECEIVER_URL, SENT]) {
                 let _ = std::fs::remove_file(self.socket(instance, name));
             }
         }

@@ -184,6 +184,13 @@ is. A tag makes that revision a real one instead of `dirty`.
   answers late. After that it is ended and the guest is started again, never two
   at once. A guest that is deleted or stopped has ended before the node goes on,
   also when it arrived by migration.
+- **A guest whose hypervisor fails says why.** The instance is `Failed` and carries
+  the hypervisor's own words, on QEMU and on Cloud Hypervisor, also when it ended
+  before anything could speak to it; a migration says the same of a receiver. The
+  next attempt is made at once, and when it fails again 10 seconds later, then
+  after twice as long each time, up to 5 minutes. Stopping the guest and starting
+  it again does not wait. On the node, `systemctl --failed` lists such a guest
+  until it is started, stopped or deleted.
 - **A volume has its full size before it has its name,** in a directory pool and in
   Ceph. An agent that ends while it makes one starts it anew.
 - **Creates and changes sent in parallel are no longer refused for each other's

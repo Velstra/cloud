@@ -45,6 +45,7 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     disk_image,
+    guest_failures::{Failures, unit_failure, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
@@ -54,6 +55,9 @@ use crate::{
 
 /// A guest's unit, and the unit of one that arrived by migration.
 const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
+
+/// How long to wait for a VMM that was just started to answer.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct QemuVmm {
     layout: Layout,
@@ -66,6 +70,7 @@ pub struct QemuVmm {
     /// every pass the first one.
     cephadm: CephAdmin,
     silences: Silences,
+    failures: Failures,
 }
 
 impl QemuVmm {
@@ -76,6 +81,7 @@ impl QemuVmm {
             layout,
             cephadm: CephAdmin::default(),
             silences: Silences::default(),
+            failures: Failures::default(),
         }
     }
 
@@ -304,6 +310,7 @@ impl QemuVmm {
         for socket in &sockets {
             self.silences.heard(socket);
         }
+        self.failures.forget(&self.units(instance));
         Ok(())
     }
 
@@ -346,6 +353,22 @@ impl QemuVmm {
             self.silences.heard(monitor);
         }
         Ok(true)
+    }
+
+    /// Wait until a VMM that was just started answers. An error with the reason
+    /// when it failed; one that takes long is not over, and is asked again by the
+    /// next pass.
+    async fn come_up(&self, unit: &str, monitor: &Path) -> Result<()> {
+        let deadline = std::time::Instant::now() + START_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            if self.run_state_at(monitor).await.is_some()
+                || self.failures.is_over(self.layout.scope, unit).await?
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     /// What is listening here for that guest, if anything.
@@ -592,17 +615,19 @@ impl Vmm for QemuVmm {
                 // was told `Stopped`, the console was empty, and the reason
                 // existed only in the unit's journal. Found live, from a CPU
                 // baseline this platform advised.
-                let ordinary_active =
-                    hostfs::unit_is_active(self.layout.scope, &self.unit(&instance)).await;
-                let incoming_active =
-                    hostfs::unit_is_active(self.layout.scope, &self.incoming_unit(&instance)).await;
-                let failure = if ordinary_active || incoming_active {
+                let pid = match hostfs::main_pid(self.layout.scope, &self.unit(&instance)).await {
+                    Some(pid) => Some(pid),
+                    None => {
+                        hostfs::main_pid(self.layout.scope, &self.incoming_unit(&instance)).await
+                    }
+                };
+                let failure = if pid.is_some() {
                     Some(
                         "the guest process is active but its QMP monitor socket is missing; it will be restarted automatically"
                             .to_string(),
                     )
                 } else {
-                    hostfs::unit_failure(self.layout.scope, &self.unit(&instance)).await
+                    unit_failure(self.layout.scope, &self.unit(&instance)).await
                 };
                 if let Some(why) = failure {
                     host.vms.insert(
@@ -615,7 +640,7 @@ impl Vmm for QemuVmm {
                             console_tail: why,
                             console_bytes: 0,
                             state: InstanceState::Failed,
-                            pid: None,
+                            pid,
                             started_at,
                             devices: Vec::new(),
                         },
@@ -636,9 +661,11 @@ impl Vmm for QemuVmm {
                 velstra_cloud_model::resources::CONSOLE_TAIL_BYTES,
             );
             let Some(state) = self.run_state(&instance).await else {
-                // The socket is there and nobody is behind it: the VMM died and
-                // left it. A failure, not a stop — the two want different
-                // things done about them.
+                // The socket is there and nobody answers: the VMM died and left
+                // it, or it is busy. A failure, not a stop — the two want
+                // different things done about them.
+                let (unit, _) = self.live(&instance).await;
+                let why = unit_failure(self.layout.scope, &unit).await;
                 host.vms.insert(
                     instance,
                     VmObservation {
@@ -648,10 +675,10 @@ impl Vmm for QemuVmm {
                         size: None,
                         // Especially here. A VMM that died and left its socket
                         // behind is the case this whole capture exists for.
-                        console_tail,
+                        console_tail: with_reason(console_tail, why),
                         console_bytes,
                         state: InstanceState::Failed,
-                        pid: None,
+                        pid: hostfs::main_pid(self.layout.scope, &unit).await,
                         started_at,
                         // A dead VMM holds nothing: whatever it had is back
                         // with the host, and reporting otherwise would keep a
@@ -807,6 +834,10 @@ impl Vmm for QemuVmm {
         if !self.make_way(&request.instance).await? {
             return Ok(());
         }
+        let unit = self.unit(&request.instance);
+        self.failures.may_start(self.layout.scope, &unit).await?;
+        // The one it arrived in, if it did and failed there.
+        hostfs::forget_failure(self.layout.scope, &self.incoming_unit(&request.instance)).await;
         // A socket left by a dead VMM would stop the new one binding, and one
         // left by an arrival would be asked in its place.
         self.layout.forget_sockets(&request.instance);
@@ -817,13 +848,14 @@ impl Vmm for QemuVmm {
         }
         hostfs::systemd_run(
             self.layout.scope,
-            &self.unit(&request.instance),
+            &unit,
             &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, None)?,
         )
-        .await
+        .await?;
+        self.come_up(&unit, &monitor).await
     }
 
     /// **Untested:** ACPI power button, the graceful stop. A guest that ignores
@@ -957,7 +989,9 @@ impl Vmm for QemuVmm {
         if let Some(receiver) = self.observe_receiver(&request.instance).await {
             return Ok(receiver.url);
         }
-        if hostfs::unit_is_active(self.layout.scope, &self.incoming_unit(&request.instance)).await {
+        let unit = self.incoming_unit(&request.instance);
+        self.failures.may_start(self.layout.scope, &unit).await?;
+        if hostfs::unit_is_active(self.layout.scope, &unit).await {
             return Err(HostError::failed(format!(
                 "the receiver for {} is active but its monitor is not answering",
                 request.instance
@@ -1007,13 +1041,21 @@ impl Vmm for QemuVmm {
         }
         hostfs::systemd_run(
             self.layout.scope,
-            &self.incoming_unit(&request.instance),
+            &unit,
             &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
         )
         .await?;
+        if let Err(why) = self.come_up(&unit, &monitor).await {
+            // The reason is known, and nobody comes back for this unit when the
+            // migration is given up.
+            hostfs::forget_failure(self.layout.scope, &unit).await;
+            // One that is left reads as a guest that arrived and died.
+            let _ = std::fs::remove_file(&monitor);
+            return Err(why);
+        }
         self.published_url(&incoming)
             .ok_or_else(|| HostError::failed("this node has no migration address to publish"))
     }
@@ -1030,6 +1072,7 @@ impl Vmm for QemuVmm {
             hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
             let _ = std::fs::remove_file(&monitor);
         }
+        self.failures.forget(&[self.incoming_unit(instance)]);
         let _ = std::fs::remove_file(self.migrate_socket(instance));
         Ok(())
     }
