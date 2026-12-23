@@ -95,11 +95,18 @@ velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "Guest
 | `GuestsFiltered` | Meaning |
 |---|---|
 | absent, or `True` | What guests may do here is in force. |
-| `False`, `NotGuarded` | The table that says what guests get from this node is not in force. No guest starts. Usually `nft` is missing or refuses the table; the message has its answer. |
-| `False`, `NotWritten` | Rules, addresses or bridges could not be written. Guests whose rules are not in force do not start. |
-| `False`, `ModuleMissing` | The kernel has no `nf_conntrack_bridge`. Guests with security-group rules do not start. The module is part of the distribution's kernel package; a container or a cut-down kernel may lack it. |
+| `False`, `NotGuarded` | The table that says what guests get from this node is not in force. No guest starts, and none is placed here. Usually `nft` is missing or refuses the table; the message has its answer. |
+| `False`, `NotWritten` | Rules, addresses or bridges could not be written. Guests whose rules are not in force do not start, and none is placed here. |
+| `False`, `PortsShut` | `nft` refused the rules of single ports. The message names them; they are shut, and their guests do not start. The node takes guests like any other. |
+| `False`, `ModuleMissing` | The kernel has no `nf_conntrack_bridge`. Guests with security-group rules do not start, and none of them is placed here. The module is part of the distribution's kernel package; a container or a cut-down kernel may lack it. |
 
 Guests that run are not stopped. Everything starts by itself once the cause is gone.
+The alert `node-cannot-filter` fires for each such node, with the node's message.
+
+Placement, a migration, an evacuation and the recovery of a silent node's guests pass
+over the node, and its capacity is not counted as free where it takes nobody. The
+explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
+is on the node already waits there: move it by hand, or repair the node.
 
 ## When an object cannot be read
 

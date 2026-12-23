@@ -214,7 +214,10 @@ an answer from a neighbour cannot be told from a question. On a node that lacks
 either, guests with rules do not start, those that run keep running and exchange
 nothing with their neighbours, and the node has the condition
 `GuestsFiltered=False` with the reason `ModuleMissing`, `NotWritten` or
-`NotGuarded`.
+`NotGuarded`. No guest it would not start is placed on it or moved to it; the
+refusal is `CannotFilter`, or `DestinationCannotFilter` for a move. With the reason
+`PortsShut` only the ports in the message are shut, and the node takes guests as
+before.
 
 **Who is in a group takes effect with a delay.** A node learns of a member that
 joined or left with its next full pass, every 30 seconds by default, so allow up
@@ -232,7 +235,12 @@ the addresses there are not this platform's.
 On an IPv6 `/64` a guest may also choose addresses for itself, as most systems do
 for the connections they open (privacy addresses): any address of the segment that
 no port, gateway, balancer or rule known to the node names and no other guest is
-using, up to 64 at a time. The guest's egress rules hold for them. A rule that
+using, up to 64 at a time. Such an address, a link-local one included, is the
+guest's until it has not sent from it for an hour, also when the node writes its
+rules again or its agent is restarted. It is free again after a restart of the
+machine or once the guest has left it, and one first used while the rules are being
+written may have to be used again before it counts. The guest's egress rules hold for
+them. A rule that
 admits a group does not, and new connections that are routed to such an address are
 dropped, so publish the port's own address.
 
@@ -311,8 +319,19 @@ one line in the node agent's log, written again when it changes.
 | Setting | Effect |
 |---|---|
 | `VELSTRA_GUEST_DENY_NETWORKS=10.9.0.0/24,fd00:9::/64` | Closes these too. |
-| `VELSTRA_GUEST_ALLOW_NETWORKS=192.0.2.0/24` | Opens a network the node is on. The closest range decides; of two equal ones, the denied one. |
+| `VELSTRA_GUEST_ALLOW_NETWORKS=192.0.2.0/24` | Opens a network the node is on. |
 | `VELSTRA_GUEST_API=1` | Opens the API's own address and port, for automation that runs in a guest. |
+
+The machines of the cell come first and are closed whatever these say, except for
+what `VELSTRA_GUEST_API` opens. Then the networks in the two lists decide, and only
+then those the node found by itself: a denied `10.0.0.0/8` closes every network of the
+node inside it. Within the lists the closest range decides, and of two equal ones the
+denied one.
+
+**All of this holds for a guest from the first pass of the agent that knows it**, every
+30 seconds by default. A guest starts after its rules are written. One that is running
+already, after an upgrade for example, and a bridge that is new stay as they are until
+that pass.
 
 **A guest reaches what is on the network of the default route**: a NAS, a printer or
 the management page of a switch there. In a home cell with one network that is
@@ -2174,7 +2193,7 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`DestinationLacksImage`) and
+`DestinationLacksImage`, `DestinationCannotFilter`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 

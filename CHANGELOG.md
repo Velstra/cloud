@@ -461,8 +461,9 @@ send and receive:
   network the node is on, and `VELSTRA_GUEST_API=1` opens the API.
 - **A guest starts once its rules are in force.** The node needs `nft` and
   `nf_conntrack_bridge` for that. Without them guests with rules wait, and the node
-  says so in its condition `GuestsFiltered`. Each port has its own rules: one whose
-  rules `nft` refuses is shut, and the others get theirs.
+  says so in its condition `GuestsFiltered` and with the alert `node-cannot-filter`. No
+  guest is placed on or moved to a node that would not start it. Each port has its own
+  rules: one whose rules `nft` refuses is shut, and the others get theirs.
 - **Both ends are asked.** Between two guests, on one segment as well, and between a
   guest and a balancer, the egress rules of the one and the ingress rules of the other
   have to allow a connection.
@@ -471,16 +472,25 @@ send and receive:
   exist is closed in both directions. The local load balancer goes by the same answer
   and by the rules its members have at that moment.
 - **A guest sends from its own MAC and addresses only.** It sends no answers of a
-  router or a DHCP server. IPv6 privacy addresses work for what a guest begins.
+  router or a DHCP server. IPv6 privacy addresses work for what a guest begins, and
+  stay the guest's while it uses them.
+- **A tap whose port does not exist is closed.**
 
 *Upgrading:* upgrade the API first and the nodes after it. The rules above hold for the
-guests of a node as soon as it is upgraded, so look first whether yours depend on
-something else:
+guests of a node from the first pass of its new agent; until then a running guest stays
+as it is. So look first whether yours depend on something else:
 
-- a service on the node, on another machine of the cell, or on another network the node
-  is on. Set `VELSTRA_GUEST_ALLOW_NETWORKS` for a network they need;
+- a service on the node, on a machine of the cell that is known to the node (the API,
+  the store, and every node that reports where its console answers), or on another
+  network the node is on. Set `VELSTRA_GUEST_ALLOW_NETWORKS` for a network they need;
 - a virtual IP, bridged containers or another MAC than the port's. There is no setting
   for these yet;
+- a DHCP server or router advertisements of a guest's own, for its neighbours;
+- an address set inside a guest whose port has none. Give the port that address;
+- neighbours, for a guest with rules on a node without `nf_conntrack_bridge`: it
+  exchanges nothing with them until the module is loaded;
+- a node with a plain tap and without `VELSTRA_LOCAL_NETWORK` that forwards for its
+  guests by routes or rules of your own. What enters by a tap is not forwarded there;
 - a neighbour or a balancer, where one of the two has rules that do not say so;
 - a rule from a group that has no ports in it, or a group that does not exist.
 
