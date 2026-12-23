@@ -14,6 +14,7 @@
 
 use velstra_cloud_model::{
     backup::{BackupSpec, BackupStatus},
+    holdings::UnreadHoldings,
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{Meta, ResourceName, Timestamp, set_condition},
     reconcile::{count_quota, quota_condition},
@@ -383,6 +384,28 @@ impl Reconciler for QuotaController {
             &snapshots,
             &backups,
         );
+        // What cannot be read is held all the same, and charged for.
+        let (guests, disks) = (
+            self.instances.unreadable().await,
+            self.volumes.unreadable().await,
+        );
+        let (addresses, balancers) = (
+            self.floating.unreadable().await,
+            self.balancers.unreadable().await,
+        );
+        let (snapshots, backups) = (
+            self.snapshots.unreadable().await,
+            self.backups.unreadable().await,
+        );
+        let used = UnreadHoldings {
+            instances: &guests,
+            volumes: &disks,
+            floating_ips: &addresses,
+            load_balancers: &balancers,
+            snapshots: &snapshots,
+            backups: &backups,
+        }
+        .counted_in(&project.meta.name, &used, &project.status.used);
 
         let mut next = project.clone();
         next.status.used = used;

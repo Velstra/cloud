@@ -21,8 +21,9 @@ use velstra_cloud_model::{
         InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
     },
     rollout::{self, Action, RolloutPhase, RolloutSpec, RolloutStatus, Seen},
+    unread::{Told, Unread},
 };
-use velstra_cloud_store::{TypedStore, prefix_for};
+use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
 
 use crate::{
     Result,
@@ -124,7 +125,7 @@ impl RolloutController {
 /// One node as the plan sees it.
 fn seen(
     node: &Node,
-    instances: &[Resource<InstanceSpec, InstanceStatus>],
+    instances: &Accounted<InstanceSpec, InstanceStatus>,
     control_plane: Option<&str>,
 ) -> Seen {
     let id = node.meta.name.id();
@@ -149,6 +150,7 @@ fn seen(
             .filter(|c| c.status == ConditionStatus::False && c.reason == "Failed")
             .map(|c| c.message.clone()),
         running_guests: instances
+            .objects
             .iter()
             .filter(|i| {
                 i.status.node.as_deref() == Some(id)
@@ -156,7 +158,64 @@ fn seen(
                     && !i.meta.is_deleting()
             })
             .count() as u32,
+        unreadable_guests: instances
+            .unreadable
+            .iter()
+            .filter(|guest| may_run_on(guest, id))
+            .map(|guest| guest.name.clone())
+            .collect(),
         control_plane: control_plane == Some(id),
+    }
+}
+
+/// Whether a guest nobody can read may be running on this node.
+pub(crate) fn may_run_on(guest: &Unread, node: &str) -> bool {
+    let runs = match guest.text("status/state") {
+        Told::Is(state) => state == "Running",
+        Told::Nothing | Told::Unknown => true,
+    };
+    runs && guest.may_be("status/node", node)
+}
+
+/// Why this rollout stands still, when one of its own machines or its release
+/// cannot be read.
+///
+/// All of it, and not only that machine: which of them is out of service is what
+/// decides whether another may be, and a machine that is merely unreadable would
+/// have been given up as one that does not exist.
+fn in_the_way(spec: &RolloutSpec, releases: &[Unread], nodes: &[Unread]) -> Option<String> {
+    let id = |object: &Unread| object.name.rsplit('/').next().map(str::to_string);
+    let release = releases
+        .iter()
+        .find(|r| r.name == spec.release || id(r).as_ref() == Some(&spec.release));
+    let node = nodes
+        .iter()
+        .find(|n| spec.nodes.is_empty() || id(n).is_some_and(|node| spec.nodes.contains(&node)));
+    let object = release.or(node)?;
+    Some(format!(
+        "{object} cannot be read; nothing moves until it is repaired"
+    ))
+}
+
+impl RolloutController {
+    /// Say why nothing moves, and leave every machine as it is.
+    async fn wait(&self, rollout: &Resource<RolloutSpec, RolloutStatus>, why: &str) -> Result<()> {
+        let mut next = rollout.clone();
+        next.status.message = why.to_string();
+        set_condition(
+            &mut next.status.conditions,
+            Condition::new(
+                "Ready",
+                ConditionStatus::False,
+                "ObjectUnreadable",
+                why,
+                rollout.meta.generation,
+            ),
+        );
+        if next.status == rollout.status {
+            return Ok(());
+        }
+        self.status.write(rollout, &next).await.map(|_| ())
     }
 }
 
@@ -188,19 +247,26 @@ impl Reconciler for RolloutController {
         if rollout.meta.is_deleting() {
             return Ok(());
         }
-        let releases = self.releases.list().await?;
-        let release = releases.iter().find(|r| {
+        let releases = self.releases.list_accounted().await?;
+        let found = self.nodes.list_accounted().await?;
+        let over = matches!(
+            rollout.status.phase,
+            RolloutPhase::Done | RolloutPhase::Failed
+        );
+        let waits = in_the_way(&rollout.spec, &releases.unreadable, &found.unreadable);
+        if let Some(why) = waits.filter(|_| !over) {
+            return self.wait(rollout, &why).await;
+        }
+        let release = releases.objects.iter().find(|r| {
             r.meta.name.to_string() == rollout.spec.release
                 || r.meta.name.id() == rollout.spec.release
         });
-        let nodes: Vec<Node> = self
-            .nodes
-            .list()
-            .await?
+        let nodes: Vec<Node> = found
+            .objects
             .into_iter()
             .filter(|n| !n.meta.is_deleting())
             .collect();
-        let instances = self.instances.list().await?;
+        let instances = self.instances.list_accounted().await?;
         let fleet: Vec<Seen> = nodes
             .iter()
             .map(|n| {

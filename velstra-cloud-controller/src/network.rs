@@ -29,10 +29,11 @@ use velstra_cloud_model::{
         FABRIC_RELEASE_FINALIZER, Network, NetworkSpec, NetworkStatus, Subnet, SubnetSpec,
         SubnetStatus,
     },
+    unread::Told,
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{Error, Related, Result, runner::Reconciler, status::StatusWriter};
 
 const WHO: &str = "network";
 
@@ -99,12 +100,26 @@ impl NetworkController {
     /// error naming a subnet the operator never asked about. So a network with
     /// more than one subnet is **not mirrored**, and says so on itself.
     async fn subnet_for(&self, network: &str) -> Result<std::result::Result<Subnet, String>> {
-        // Strictly: "no subnet" takes the network off the fabric, and one that
-        // cannot be read may be this network's.
-        let mut found: Vec<Subnet> = self
-            .subnets
-            .list_strict()
-            .await?
+        let read = self.subnets.list_accounted().await?;
+        // "No subnet" takes the network off the fabric, and one that cannot be
+        // read may be this network's. An error, so that nothing is taken away
+        // and it is tried again; the other networks have nothing to do with it.
+        let unread = read
+            .unreadable
+            .iter()
+            .find(|s| match s.text("spec/network") {
+                Told::Is(of) => of == network,
+                Told::Nothing => false,
+                Told::Unknown => s.is_beside(network),
+            });
+        if let Some(subnet) = unread {
+            return Err(Error::Refused(format!(
+                "{subnet} may be this network's subnet and cannot be read; the network stays on \
+                 the fabric as it is"
+            )));
+        }
+        let mut found: Vec<Subnet> = read
+            .objects
             .into_iter()
             .filter(|s| s.spec.network == network)
             .collect();

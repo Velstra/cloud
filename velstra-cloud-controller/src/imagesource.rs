@@ -19,10 +19,11 @@ use velstra_cloud_model::{
     images::{ImageSourceSpec, ImageSourceStatus},
     meta::{Condition, Meta, Placement, ResourceName, Timestamp, set_condition},
     resources::{ImageFormat, ImageSpec, ImageState, ImageStatus, Resource},
+    unread::Told,
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler, status::StatusWriter};
+use crate::{Error, Result, runner::Reconciler, status::StatusWriter};
 
 const WRITER: &str = "images";
 
@@ -299,22 +300,39 @@ impl<F: Fetch> ImageSourceController<F> {
         }
         mine.sort_by_key(|i| std::cmp::Reverse(i.meta.created_at.0));
 
-        // Strictly, both of them: what one that cannot be read was built from is
-        // not known, and it may be the image about to go.
-        let mut in_use: std::collections::BTreeSet<String> = self
-            .instances
-            .list_strict()
-            .await?
+        let instances = self.instances.list_accounted().await?;
+        let volumes = self.volumes.list_accounted().await?;
+        let mut in_use: std::collections::BTreeSet<String> = instances
+            .objects
             .into_iter()
-            .map(|i| i.spec.image.clone())
+            .map(|i| i.spec.image)
+            .chain(
+                volumes
+                    .objects
+                    .into_iter()
+                    .filter_map(|v| v.spec.source_image),
+            )
             .collect();
-        in_use.extend(
-            self.volumes
-                .list_strict()
-                .await?
-                .into_iter()
-                .filter_map(|v| v.spec.source_image.clone()),
-        );
+        // One that cannot be read and does not say what it was built from may
+        // have been built from any of them.
+        let unread = instances
+            .unreadable
+            .iter()
+            .map(|i| (i, "spec/image"))
+            .chain(volumes.unreadable.iter().map(|v| (v, "spec/source_image")));
+        for (user, field) in unread {
+            match user.text(field) {
+                Told::Is(image) => {
+                    in_use.insert(image.to_string());
+                }
+                Told::Nothing => {}
+                Told::Unknown => {
+                    return Err(Error::Refused(format!(
+                        "{user} cannot be read and may be made from one of them"
+                    )));
+                }
+            }
+        }
 
         let mut removed = Vec::new();
         let mut spared = 0usize;
@@ -475,6 +493,7 @@ impl<F: Fetch> Reconciler for ImageSourceController<F> {
         // reading every image and every instance in the cell six times a day to
         // find nothing to do; nothing can fall out of `keep` unless something new
         // came in.
+        let mut left = None;
         let (removed, spared) = if is_new {
             // The new image is out either way. What could not be judged stays,
             // and is looked at again with the next one.
@@ -482,6 +501,7 @@ impl<F: Fetch> Reconciler for ImageSourceController<F> {
                 .await
                 .unwrap_or_else(|e| {
                     warn!(family = source.spec.family, error = %e, "left the older versions where they are");
+                    left = Some(e.to_string());
                     (Vec::new(), 0)
                 })
         } else {
@@ -506,6 +526,9 @@ impl<F: Fetch> Reconciler for ImageSourceController<F> {
         // Said out loud, because "why is this family still holding eleven
         // versions when keep is three" has exactly one answer worth reading, and
         // an operator should not have to work it out from a list of guests.
+        if let Some(why) = left {
+            message.push_str(&format!("; the older ones stay for now: {why}"));
+        }
         if spared > 0 {
             message.push_str(&format!(
                 "; {spared} past `keep` kept because guests or volumes are built from them"

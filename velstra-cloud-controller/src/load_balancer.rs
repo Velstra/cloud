@@ -44,10 +44,11 @@ use velstra_cloud_model::{
         FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, PortSpec, PortStatus, SubnetSpec,
         SubnetStatus,
     },
+    unread::Told,
 };
-use velstra_cloud_store::TypedStore;
+use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, runner::Reconciler, status::StatusWriter};
+use crate::{Result, address::beside_unread, runner::Reconciler, status::StatusWriter};
 
 const WHO: &str = "load-balancer";
 
@@ -123,11 +124,19 @@ impl LoadBalancerController {
         // [`crate::address`] for the race this closes.
         let range = self.balancers.ipam_admission(&lb.spec.subnet).await?;
         let subnet = self.subnets.get(&lb.spec.subnet).await?;
-        // Strictly: an address held by an object nobody can read is held.
-        let ports = self.ports.list_strict().await?;
-        let floating = self.floating.list_strict().await?;
-        let others = self.balancers.list_strict().await?;
-        match assign_vip(lb, subnet.as_ref(), &ports, &floating, &others) {
+        let ports = self.ports.list_accounted().await?;
+        let floating = self.floating.list_accounted().await?;
+        let others = self.balancers.list_accounted().await?;
+        let subnet = subnet
+            .map(|subnet| beside_unread(&subnet, &ports, &floating, &others))
+            .transpose()?;
+        match assign_vip(
+            lb,
+            subnet.as_ref(),
+            &ports.objects,
+            &floating.objects,
+            &others.objects,
+        ) {
             Ok(None) => Ok(false),
             Ok(Some(vip)) => {
                 let mut next = lb.clone();
@@ -317,6 +326,30 @@ impl LoadBalancerController {
     }
 }
 
+/// The nodes that say they answer for this balancer, and the ones that may and
+/// cannot be read well enough to say.
+fn serving_on(
+    name: &str,
+    nodes: &Accounted<
+        velstra_cloud_model::resources::NodeSpec,
+        velstra_cloud_model::resources::NodeStatus,
+    >,
+) -> (Vec<String>, Vec<String>) {
+    let mut serving = velstra_cloud_model::resources::nodes_serving(name, &nodes.objects);
+    let mut silent = Vec::new();
+    for node in &nodes.unreadable {
+        match node.texts("status/balancers") {
+            Told::Is(held) if held.contains(&name) => {
+                let id = node.name.rsplit('/').next().unwrap_or(&node.name);
+                serving.push(id.to_string());
+            }
+            Told::Is(_) | Told::Nothing => {}
+            Told::Unknown => silent.push(node.name.clone()),
+        }
+    }
+    (serving, silent)
+}
+
 impl Reconciler for LoadBalancerController {
     type Spec = LoadBalancerSpec;
     type Status = LoadBalancerStatus;
@@ -432,13 +465,23 @@ impl Reconciler for LoadBalancerController {
             // datapath each node answers for the balancers whose members it
             // carries, in userspace, and says so on its own status. Nobody owns
             // a balancer's status, so this is where those reports are added up.
-            let serving = match self.nodes.list().await {
-                Ok(nodes) => velstra_cloud_model::resources::nodes_serving(name, &nodes),
+            let (serving, silent) = match self.nodes.list_accounted().await {
+                Ok(nodes) => serving_on(name, &nodes),
                 Err(e) => {
                     warn!(load_balancer = %name, error = %e, "cannot read the nodes");
                     return Ok(());
                 }
             };
+            if serving.is_empty() && !silent.is_empty() {
+                // One of these may be the one that answers. What was last said
+                // of this balancer stands until it can be read.
+                warn!(
+                    load_balancer = %name,
+                    nodes = %silent.join(", "),
+                    "nobody says it answers for this address, and these nodes cannot be read"
+                );
+                return Ok(());
+            }
             if serving.is_empty() {
                 return self
                     .settle(

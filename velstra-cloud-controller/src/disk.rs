@@ -124,7 +124,10 @@ impl DiskController {
             if attachment.meta.is_deleting() || gone.contains(guest) {
                 continue;
             }
-            if self.instances.get(guest).await?.is_none() {
+            // Whether it is there, not whether it can be read: another guest's
+            // object in a shape nobody understands is no reason to stop this
+            // one's disks, and no reason to take that one's away.
+            if !self.instances.exists(guest).await? {
                 gone.push(guest.clone());
             }
         }

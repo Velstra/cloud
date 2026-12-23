@@ -5,8 +5,11 @@
 //! what it goes by, and an object in a shape this build does not understand may
 //! be the one that asks.
 
+mod common;
+
 use std::sync::Arc;
 
+use common::{CELL, Cell, GUEST, meta};
 use velstra_cloud_controller::{
     Reconciler,
     address::AddressController,
@@ -22,61 +25,19 @@ use velstra_cloud_model::{
     access::Writer,
     images::{ImageSourceSpec, ImageSourceStatus},
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
-    meta::{Meta, Placement, ResourceName},
     resources::*,
 };
-use velstra_cloud_store::{Cached, Expect, MemoryStore, Store, TypedStore, key_for, prefix_for};
+use velstra_cloud_store::{Cached, TypedStore, prefix_for};
 
-const CELL: &str = "cell-1";
-const GUEST: &str = "projects/p1/instances/i1";
 const PORT: &str = "projects/p1/ports/w1";
 
-fn meta(name: &str) -> Meta {
-    Meta::new(
-        ResourceName::parse(name).unwrap(),
-        Placement::new("eu-central", CELL),
-    )
+/// What the port tests ask of a cell.
+trait Wires {
+    fn port_controller(&self) -> PortController;
+    async fn port(&self) -> Option<Port>;
 }
 
-struct Cell(Arc<dyn Store>);
-
-impl Cell {
-    fn new() -> Self {
-        Self(Arc::new(MemoryStore::new()))
-    }
-
-    fn of<S, T>(&self, kind: &'static str) -> TypedStore<S, T>
-    where
-        S: serde::Serialize + serde::de::DeserializeOwned + PartialEq + Send + Sync,
-        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + Observed + Send + Sync,
-    {
-        TypedStore::new(self.0.clone(), CELL, kind)
-    }
-
-    async fn put<S, T>(&self, kind: &'static str, name: &str, spec: S, status: T)
-    where
-        S: serde::Serialize + serde::de::DeserializeOwned + PartialEq + Send + Sync,
-        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + Observed + Send + Sync,
-    {
-        self.of::<S, T>(kind)
-            .create(
-                &Resource::new(meta(name), spec, status),
-                &Writer::controller("test"),
-            )
-            .await
-            .unwrap();
-    }
-
-    /// Put something in its place that this build cannot read.
-    async fn garble(&self, kind: &str, name: &str) {
-        let key = key_for(CELL, kind, name);
-        let expect = match self.0.get(&key).await.unwrap() {
-            Some(entry) => Expect::Revision(entry.revision),
-            None => Expect::Absent,
-        };
-        self.0.put(&key, b"{}".to_vec(), expect).await.unwrap();
-    }
-
+impl Wires for Cell {
     fn port_controller(&self) -> PortController {
         PortController::new(
             self.of("ports"),
@@ -231,7 +192,23 @@ async fn a_network_whose_subnet_cannot_be_read_is_not_taken_off_the_fabric() {
     let network = networks.get(name).await.unwrap().unwrap();
     controller.reconcile(name, Some(&network)).await.unwrap();
     let network = networks.get(name).await.unwrap().unwrap();
-    assert!(controller.reconcile(name, Some(&network)).await.is_err());
+    let stopped = controller.reconcile(name, Some(&network)).await;
+    let why = stopped.expect_err("the pass went on").to_string();
+    assert!(why.contains("projects/p1/subnets/s1"), "{why}");
+
+    // A network of another project has nothing to do with it.
+    let other = "projects/p2/networks/n1";
+    cell.put(
+        "networks",
+        other,
+        NetworkSpec::default(),
+        NetworkStatus::default(),
+    )
+    .await;
+    for _ in 0..2 {
+        let network = networks.get(other).await.unwrap().unwrap();
+        controller.reconcile(other, Some(&network)).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -272,6 +249,27 @@ async fn an_address_held_by_a_port_nobody_can_read_is_not_given_out_again() {
     let port = cell.port().await.unwrap();
     assert!(controller.reconcile(PORT, Some(&port)).await.is_err());
     assert_eq!(cell.port().await.unwrap().spec.address, None);
+
+    // Told which one it holds, that one is taken and the next is given out.
+    let holder = PortSpec {
+        subnet: subnet.into(),
+        address: Some("10.0.0.2".into()),
+        ..Default::default()
+    };
+    let held = "projects/p1/ports/told";
+    cell.put("ports", held, holder, PortStatus::default()).await;
+    cell.spoil("ports", held, serde_json::json!({ "mac": 7 }))
+        .await;
+    let store = cell.of::<PortSpec, PortStatus>("ports");
+    store
+        .delete_unreadable("projects/p1/ports/holder")
+        .await
+        .unwrap();
+    controller.reconcile(PORT, Some(&port)).await.unwrap();
+    assert_eq!(
+        cell.port().await.unwrap().spec.address.as_deref(),
+        Some("10.0.0.3")
+    );
 }
 
 /// The disk of a running guest has the same ceiling before, during and after.

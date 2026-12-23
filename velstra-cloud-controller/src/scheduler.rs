@@ -17,6 +17,7 @@ use std::{
 use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
+    holdings::{Read, groups_of_unread},
     meta::{condition, set_condition},
     reconcile::{
         Footprint, LOCAL_NETWORK_DATAPATH, needs_placement, place, scheduled_condition,
@@ -24,12 +25,13 @@ use velstra_cloud_model::{
     },
     resources::{
         Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, PortSpec, PortStatus,
-        SubnetSpec, SubnetStatus,
+        Resource, SubnetSpec, SubnetStatus,
     },
+    unread::{Told, Unread},
 };
-use velstra_cloud_store::{TypedStore, prefix_for};
+use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
 
-use crate::{Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{Error, Related, Result, runner::Reconciler, status::StatusWriter};
 
 /// One stored window as the model's decisions see it.
 pub(crate) fn window_view(
@@ -130,9 +132,19 @@ impl Scheduler {
         if instance.spec.devices.is_empty() {
             return Ok(Default::default());
         }
-        Ok(store
-            .list_strict()
-            .await?
+        let classes = store.list_accounted().await?;
+        let asked = |class: &Unread| {
+            let id = class.name.rsplit('/').next();
+            let mut devices = instance.spec.devices.iter();
+            devices.any(|device| Some(device.as_str()) == id)
+        };
+        if let Some(class) = classes.unreadable.iter().find(|c| asked(c)) {
+            return Err(Error::Refused(format!(
+                "{class} cannot be read, and this guest asks for it"
+            )));
+        }
+        Ok(classes
+            .objects
             .into_iter()
             .map(|c| (c.meta.name.id().to_string(), c.spec))
             .collect())
@@ -182,7 +194,7 @@ impl Scheduler {
     async fn footprint(
         &self,
         instance: &Instance,
-        all: &[Instance],
+        all: &Accounted<InstanceSpec, InstanceStatus>,
         nodes: &[Node],
     ) -> Result<Footprint> {
         if !nodes
@@ -191,9 +203,9 @@ impl Scheduler {
         {
             return Ok(Footprint::default());
         }
-        let ports = self.ports.list().await?;
-        let subnets = self.subnets.list().await?;
-        Ok(Footprint::of(instance, all, &ports, &subnets))
+        let ports = self.ports.list_accounted().await?;
+        let subnets = self.subnets.list_accounted().await?;
+        footprint_of(instance, all, &ports, &subnets, nodes)
     }
 
     /// Which anti-affinity group already occupies which node.
@@ -201,18 +213,58 @@ impl Scheduler {
     /// Derived from the instances themselves on every pass rather than cached:
     /// a group membership that outlives its instance is an anti-affinity rule
     /// that refuses a node forever, for a guest that stopped existing.
-    fn occupied_groups(instances: &[Instance]) -> Vec<(String, String)> {
-        Self::groups_by(instances, |i| {
+    ///
+    /// A guest nobody can read is in its group all the same, and one that does
+    /// not say its group may be in this one.
+    fn occupied_groups(
+        instance: &Instance,
+        all: &Accounted<InstanceSpec, InstanceStatus>,
+        nodes: &[Node],
+    ) -> Vec<(String, String)> {
+        let mut occupied = Self::groups_by(&all.objects, |i| {
             i.spec.placement_policy.anti_affinity_group.clone()
-        })
+        });
+        occupied.extend(groups_of_unread(
+            &all.unreadable,
+            "spec/placement_policy/anti_affinity_group",
+            instance,
+            instance
+                .spec
+                .placement_policy
+                .anti_affinity_group
+                .as_deref(),
+            nodes,
+        ));
+        occupied
     }
 
     /// Which affinity group is already on which node — the opposite ask, read
-    /// the same way and for the same reason.
-    fn grouped_with(instances: &[Instance]) -> Vec<(String, String)> {
-        Self::groups_by(instances, |i| {
+    /// the same way and for the same reason. Only a guest that says its group
+    /// counts here: being drawn to a node by one that may be a stranger takes
+    /// nothing from anybody and helps nobody.
+    fn grouped_with(
+        instance: &Instance,
+        all: &Accounted<InstanceSpec, InstanceStatus>,
+        nodes: &[Node],
+    ) -> Vec<(String, String)> {
+        let field = "spec/placement_policy/affinity_group";
+        let mut together = Self::groups_by(&all.objects, |i| {
             i.spec.placement_policy.affinity_group.clone()
-        })
+        });
+        let told: Vec<Unread> = all
+            .unreadable
+            .iter()
+            .filter(|guest| matches!(guest.text(field), Told::Is(_)))
+            .cloned()
+            .collect();
+        together.extend(groups_of_unread(
+            &told,
+            field,
+            instance,
+            instance.spec.placement_policy.affinity_group.as_deref(),
+            nodes,
+        ));
+        together
     }
 
     fn groups_by(
@@ -224,6 +276,30 @@ impl Scheduler {
             .filter_map(|i| Some((group_of(i)?, i.spec.node.clone()?)))
             .collect()
     }
+}
+
+/// [`Footprint::beside_unread`] over what the store answered. An error only when
+/// it is this guest's own port or subnet that cannot be read.
+pub(crate) fn footprint_of(
+    instance: &Instance,
+    guests: &Accounted<InstanceSpec, InstanceStatus>,
+    ports: &Accounted<PortSpec, PortStatus>,
+    subnets: &Accounted<SubnetSpec, SubnetStatus>,
+    nodes: &[Node],
+) -> Result<Footprint> {
+    fn read<S, T>(found: &Accounted<S, T>) -> Read<'_, Resource<S, T>> {
+        Read {
+            objects: &found.objects,
+            unread: &found.unreadable,
+        }
+    }
+    Footprint::beside_unread(instance, read(guests), read(ports), read(subnets), nodes).map_err(
+        |unread| {
+            Error::Refused(format!(
+                "{unread} cannot be read, so it is not known which range this guest brings"
+            ))
+        },
+    )
 }
 
 impl Reconciler for Scheduler {
@@ -257,7 +333,7 @@ impl Reconciler for Scheduler {
         }
 
         let nodes = self.nodes.list().await?;
-        let all = self.instances.list().await?;
+        let all = self.instances.list_accounted().await?;
         let generation = instance.meta.generation;
 
         let classes = self.device_classes(instance).await?;
@@ -266,8 +342,8 @@ impl Reconciler for Scheduler {
         match place(
             instance,
             &nodes,
-            &Self::occupied_groups(&all),
-            &Self::grouped_with(&all),
+            &Self::occupied_groups(instance, &all, &nodes),
+            &Self::grouped_with(instance, &all, &nodes),
             &classes,
             &closed,
             velstra_cloud_model::meta::Timestamp::now(),

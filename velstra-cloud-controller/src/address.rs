@@ -29,16 +29,17 @@ use std::{
 use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
-    ipam::{assign, needs_assignment, unaddressable_condition},
+    ipam::{self, assign, needs_assignment, unaddressable_condition},
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{condition, set_condition},
     resources::{
-        FloatingIpSpec, FloatingIpStatus, Port, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
+        FloatingIpSpec, FloatingIpStatus, Port, PortSpec, PortStatus, Subnet, SubnetSpec,
+        SubnetStatus,
     },
 };
-use velstra_cloud_store::{TypedStore, prefix_for};
+use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
 
-use crate::{Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{Error, Related, Result, runner::Reconciler, status::StatusWriter};
 
 pub struct AddressController {
     ports: TypedStore<PortSpec, PortStatus>,
@@ -102,6 +103,29 @@ impl AddressController {
     }
 }
 
+/// The subnet as an allocator may use it, with what unreadable objects hold in it
+/// reserved. An error when one of them may hold any address in it: the pass is
+/// tried again, and only for this subnet's askers.
+pub(crate) fn beside_unread(
+    subnet: &Subnet,
+    ports: &Accounted<PortSpec, PortStatus>,
+    floating: &Accounted<FloatingIpSpec, FloatingIpStatus>,
+    balancers: &Accounted<LoadBalancerSpec, LoadBalancerStatus>,
+) -> Result<Subnet> {
+    ipam::beside_unread(
+        subnet,
+        &ports.unreadable,
+        &floating.unreadable,
+        &balancers.unreadable,
+    )
+    .map_err(|holder| {
+        Error::Refused(format!(
+            "no address is given out in {}: {holder} may hold one of them and cannot be read",
+            subnet.meta.name
+        ))
+    })
+}
+
 impl Reconciler for AddressController {
     type Spec = PortSpec;
     type Status = PortStatus;
@@ -139,15 +163,23 @@ impl Reconciler for AddressController {
         // again, rather than hand out what that one was just given.
         let range = self.ports.ipam_admission(&port.spec.subnet).await?;
         let subnet = self.subnets.get(&port.spec.subnet).await?;
-        // Strictly: an address held by an object nobody can read is held.
-        let others = self.ports.list_strict().await?;
+        let others = self.ports.list_accounted().await?;
         // Floating IPs and load balancer VIPs come out of the same range.
         // Reading them here is what keeps one allocator over that range rather
         // than three — see [`velstra_cloud_model::ipam`].
-        let floating = self.floating.list_strict().await?;
-        let balancers = self.balancers.list_strict().await?;
+        let floating = self.floating.list_accounted().await?;
+        let balancers = self.balancers.list_accounted().await?;
+        let subnet = subnet
+            .map(|subnet| beside_unread(&subnet, &others, &floating, &balancers))
+            .transpose()?;
 
-        let assignment = match assign(port, subnet.as_ref(), &others, &floating, &balancers) {
+        let assignment = match assign(
+            port,
+            subnet.as_ref(),
+            &others.objects,
+            &floating.objects,
+            &balancers.objects,
+        ) {
             Ok(assignment) => assignment,
             Err(why) => {
                 self.explain(port, &why).await?;
