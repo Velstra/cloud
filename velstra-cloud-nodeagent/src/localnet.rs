@@ -555,7 +555,13 @@ impl LocalNet {
         let mut steps: Vec<Step> = Vec::new();
         for segment in segments {
             let bridge = self.bridge_for(&segment.subnet);
-            steps.push(step(["link", "add", "name", &bridge, "type", "bridge"]));
+            // With an address of its own. Without one it has the lowest of its ports'
+            // and changes it when a guest joins or leaves, and the others do not find
+            // their gateway until they have asked for it anew.
+            let mac = velstra_cloud_model::network::mac_for(&segment.subnet);
+            steps.push(step([
+                "link", "add", "name", &bridge, "address", &mac, "type", "bridge",
+            ]));
             // A bridge that learns is a bridge that waits: STP would hold every
             // new tap down for the better part of a minute, which a guest's DHCP
             // client reads as a link with nothing on it.

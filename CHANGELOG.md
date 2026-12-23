@@ -149,6 +149,12 @@ is. A tag makes that revision a real one instead of `dirty`.
   image or a backup that is not a whole number of GiB kept the size of that when
   the request was the next whole GiB. *Upgrading:* a volume that was made so gets
   its full size when it is next grown.
+- **A guest that starts or stops does not cut its neighbours off from their
+  gateway.** On a node that is its guests' first hop a bridge now has a MAC of its
+  own. It used to have the lowest one of its guests' wires, and when that changed
+  the others lost their gateway for up to half a minute. *Upgrading:* nothing to
+  do. A bridge that exists keeps its behaviour until it is made anew, after a
+  restart of the machine or once no guest is on it.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name

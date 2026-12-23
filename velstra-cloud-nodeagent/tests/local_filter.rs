@@ -283,6 +283,30 @@ async fn a_segment_ip_refuses_is_closed_until_it_does_not() {
     assert!(open("10.0.0.5") && open("10.1.0.5") && translated());
 }
 
+/// A bridge without an address of its own takes the lowest of its wires, and a guest
+/// that joins would change the address its neighbours know their gateway by.
+#[tokio::test]
+async fn a_guest_that_joins_leaves_the_others_their_gateway() {
+    if !in_a_namespace("a_guest_that_joins_leaves_the_others_their_gateway") {
+        return;
+    }
+    let site = Site::new().await;
+    let wire = |port: &str, mac: &str| run(&format!("ip link set w{} address {mac}", tap_of(port)));
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let db = site.guest(DB_GUEST, DB, "10.0.0.6", &[]).await;
+    wire(WEB, "02:00:00:00:00:20");
+    wire(DB, "02:00:00:00:00:30");
+    site.pass().await;
+    assert!(web.reaches(FRIEND, 80) && db.reaches(FRIEND, 80));
+    let third = "projects/p1/ports/third";
+    let _third = site
+        .guest("projects/p1/instances/third", third, "10.0.0.7", &[])
+        .await;
+    wire(third, "02:00:00:00:00:01");
+    site.pass().await;
+    assert!(web.reaches(FRIEND, 80) && db.reaches(FRIEND, 80));
+}
+
 /// A guest waits for its rules, however long they take.
 #[tokio::test]
 async fn a_guest_does_not_start_before_its_rules_are_in_force() {
