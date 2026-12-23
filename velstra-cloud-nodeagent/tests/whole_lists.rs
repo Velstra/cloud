@@ -502,9 +502,11 @@ async fn an_agent_is_told_what_a_list_had_to_leave_out() {
         o.spec.node = Some(NODE.into())
     })
     .await;
-    for kind in ["security-groups", "ports"] {
+    // The ports are another project's: one that cannot be read puts the groups
+    // of its own project in doubt, which is another test's business.
+    for (project, kind) in [("p1", "security-groups"), ("p0", "ports")] {
         for n in 0..1001 {
-            let name = format!("projects/p1/{kind}/a{n:05}");
+            let name = format!("projects/{project}/{kind}/a{n:05}");
             cell.store
                 .put(
                     &velstra_cloud_store::key_for("cell-1", kind, &name),
@@ -525,7 +527,7 @@ async fn an_agent_is_told_what_a_list_had_to_leave_out() {
     let ports = node.ports().await.unwrap();
     assert_eq!((ports.len(), ports.unreadable.len()), (3, 1001));
     // By name it is an error, and never "there is no such port".
-    assert!(node.port("projects/p1/ports/a00000").await.is_err());
+    assert!(node.port("projects/p0/ports/a00000").await.is_err());
     assert!(
         node.port("projects/p1/ports/nobody")
             .await

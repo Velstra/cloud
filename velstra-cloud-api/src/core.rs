@@ -45,6 +45,7 @@ use crate::{
     collection::{Collection, Deleted, DocumentPage, Patch, TypedCollection, merge},
     error::{ApiError, ApiResult, Code},
     json::joined,
+    membership::{self, Membership},
     paging::{PageToken, Paging},
     served::{self, Served},
 };
@@ -1141,6 +1142,12 @@ impl Api {
         // every pass, for ever.
         if crate::sessions::agent_node(who).is_none() {
             self.answer(&mut document, &mut Scratch::default()).await?;
+        } else if name.collection() == membership::GROUPS {
+            document = self.membership().await?.tell(document).map_err(|name| {
+                ApiError::internal(format!(
+                    "who is in {name} cannot be told: a port of its project cannot be read"
+                ))
+            })?;
         }
         self.redact_for(who, name.collection(), &mut document);
         Ok(document)
@@ -2522,6 +2529,21 @@ impl Api {
         self.inner.served.read().unwrap().get(kind).cloned()
     }
 
+    /// Who is in each security group, from the ports of the whole cell — from
+    /// memory where this process keeps them, because every node asks.
+    async fn membership(&self) -> ApiResult<Membership> {
+        let served = self.inner.served.read().unwrap().get("ports").cloned();
+        if let Some(ports) = served {
+            let view = ports.all().await?;
+            return Ok(Membership::of(
+                view.objects.iter().map(AsRef::as_ref),
+                &view.unreadable,
+            ));
+        }
+        let page = self.collection("ports")?.list_accounted().await?;
+        Ok(Membership::of(&page.documents, &page.unreadable))
+    }
+
     pub async fn list(&self, parent: &str, kind: &str) -> ApiResult<Listing> {
         self.list_filtered(parent, kind, &Filter::none()).await
     }
@@ -2930,6 +2952,11 @@ impl Api {
         // difference between a list that costs the cell once and one that costs
         // it once per object.
         let mut scratch = Scratch::default();
+        let membership = if matches!(gate, Gate::Machine) && kind == membership::GROUPS {
+            Some(self.membership().await?)
+        } else {
+            None
+        };
         let mut after: Option<String> = paging.token.as_ref().map(|t| t.after.clone());
         let mut revision = None;
         let mut more;
@@ -3058,6 +3085,14 @@ impl Api {
                 }
                 if !matches!(gate, Gate::Machine) {
                     self.answer(&mut document, &mut scratch).await?;
+                } else if let Some(membership) = &membership {
+                    match membership.tell(document) {
+                        Ok(told) => document = told,
+                        Err(name) => {
+                            unreadable.push(name);
+                            continue;
+                        }
+                    }
                 }
                 // The same trimming a single read gets. A list gated on the
                 // reader is a tenant's list, and their board is where the
@@ -10788,6 +10823,9 @@ enum Gate {
     /// pass, for ever. Found live as three writes a second on a settled cell:
     /// `answer_port` rewrote `Ready` on the way out, the agent rewrote it on
     /// the way back, and each write woke the watch that started the next pass.
+    ///
+    /// Except for who is in a security group, which nobody but the API can tell
+    /// it and which it never writes back. See [`crate::membership`].
     Machine,
     Readable(Identity),
 }
