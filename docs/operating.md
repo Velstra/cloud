@@ -111,7 +111,8 @@ Check on the node first that nothing of it still runs. If two damaged objects ke
 each other, an operator of the cell can delete one of them with
 `velstra delete <collection> <name> --force`. That passes over other unreadable
 objects only: one that can be read and names it has to be changed or deleted first.
-The answer and the audit log, as `force-delete`, name every object it passed over.
+The answer names every object it passed over. The audit log has it as
+`force-delete`, names those of the same project and counts the others.
 
 ## Choose the right copy
 

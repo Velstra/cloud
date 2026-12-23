@@ -5637,12 +5637,29 @@ impl Api {
 
     /// Note a forced delete, and every object that may still name what is gone:
     /// those are what somebody has to look at next.
+    ///
+    /// The log of the API names all of them. The audit line is read by whoever may
+    /// read the target, so it names those of the target's project and counts the rest.
     async fn record_force(&self, who: &Identity, name: &ResourceName, passed_over: &[String]) {
         let past = passed_over.join(", ");
         tracing::warn!(object = %name, by = %who.subject, passed_over = %past, "an unreadable object was deleted by force");
+        let of_the_project = name.project().map(|project| format!("projects/{project}/"));
+        let (near, far): (Vec<&str>, Vec<&str>) = passed_over
+            .iter()
+            .map(String::as_str)
+            .partition(|other| matches!(&of_the_project, Some(own) if other.starts_with(own)));
         let mut said = String::from("deleted it by force: it could not be read");
-        if !past.is_empty() {
-            said += &format!(". These cannot be read either and may name it: {past}");
+        if !near.is_empty() {
+            said += &format!(
+                ". These cannot be read either and may name it: {}",
+                near.join(", ")
+            );
+        }
+        if !far.is_empty() {
+            said += &format!(
+                ". Outside its project, {} that cannot be read may name it",
+                far.len()
+            );
         }
         self.record(
             velstra_cloud_model::audit::AuditKind::Changed,

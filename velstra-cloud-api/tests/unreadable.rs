@@ -157,6 +157,36 @@ async fn an_operator_and_nobody_else_can_force_an_unreadable_object_away() {
     assert!(said.contains(backup), "{said}");
 }
 
+/// Everybody may read an image of the cell, and with it the audit lines about it.
+#[tokio::test]
+async fn the_audit_line_of_a_forced_delete_counts_what_is_not_of_the_project() {
+    let cell = Cell::new().await;
+    let image = "images/x";
+    let elsewhere = "projects/p2/instances/y";
+    cell.unreadable(image, json!({ "project": 7 })).await;
+    cell.unreadable(elsewhere, json!({ "image": 7, "ports": 7 }))
+        .await;
+
+    let gone = cell.api.force_delete(&name(image), &who(OPERATOR)).await;
+    let told = gone.unwrap().resource["passed_over"].to_string();
+    assert!(told.contains(elsewhere), "{told}");
+
+    let filter = velstra_cloud_api::Filter::none();
+    let audit = cell
+        .api
+        .list_for("", "audit", &filter, &who(ADA))
+        .await
+        .unwrap();
+    let line = audit
+        .items
+        .iter()
+        .find(|line| line["spec"]["verb"] == "force-delete")
+        .expect("Ada may read the image, so the line about it as well");
+    let said = line["spec"]["detail"].as_str().unwrap();
+    assert!(!said.contains("projects/"), "{said}");
+    assert!(said.contains("Outside its project, 1 "), "{said}");
+}
+
 /// Force is for what cannot be told. An object that can be read and names it is
 /// a fact, and something can be done about it.
 #[tokio::test]
