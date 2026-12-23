@@ -48,6 +48,7 @@ use crate::{
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, Layout, unslug},
+    options::{Options, checked_path, checked_transfer_url},
 };
 
 /// A guest's unit, and the unit of one that arrived by migration.
@@ -813,7 +814,7 @@ impl Vmm for QemuVmm {
             &self.layout.slice,
             &dir,
             &self.layout.binary,
-            &qemu_args(&self.layout, request, &monitor, None),
+            &qemu_args(&self.layout, request, &monitor, None)?,
         )
         .await
     }
@@ -888,7 +889,7 @@ impl Vmm for QemuVmm {
         self.qmp(
             instance,
             "blockdev-add",
-            volume_blockdev(&self.layout.ceph, at, &node, read_only),
+            volume_blockdev(&self.layout.ceph, at, &node, read_only)?,
         )
         .await?;
         self.qmp(
@@ -1009,7 +1010,7 @@ impl Vmm for QemuVmm {
             &self.layout.slice,
             &dir,
             &self.layout.binary,
-            &qemu_args(&self.layout, request, &monitor, Some(&incoming)),
+            &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
         )
         .await?;
         self.published_url(&incoming)
@@ -1262,20 +1263,23 @@ fn volume_blockdev(
     at: &str,
     node: &str,
     read_only: bool,
-) -> Value {
+) -> Result<Value> {
     let file = match crate::ceph_access::split(at) {
         Some(rbd) => ceph.blockdev(&rbd),
-        // `file` is for regular files and refuses a device.
-        None if at.starts_with("/dev/") => json!({ "driver": "host_device", "filename": at }),
-        None => json!({ "driver": "file", "filename": at }),
+        None => {
+            let at = checked_path(Path::new(at))?;
+            // `file` is for regular files and refuses a device.
+            let is_device = at.starts_with("/dev/");
+            json!({ "driver": if is_device { "host_device" } else { "file" }, "filename": at })
+        }
     };
     let driver = disk_image::name(disk_image::volume_format(at));
-    json!({
+    Ok(json!({
         "node-name": node,
         "driver": driver,
         "read-only": read_only,
         "file": file,
-    })
+    }))
 }
 
 fn named_block_node_exists(listing: &Value, node: &str) -> Option<bool> {
@@ -1315,36 +1319,32 @@ fn volume_from_block(block: &serde_json::Value) -> Option<(String, String)> {
 /// A guest that boots from a volume boots the place the pool put it: a path for
 /// a directory or LVM pool, an `rbd:` image for Ceph. The kind of storage says
 /// the format; see [`disk_image::volume_format`].
-fn boot_drive(request: &VmRequest, layout: &Layout) -> OsString {
+fn boot_drive(request: &VmRequest, layout: &Layout) -> Result<OsString> {
+    let drive = Options::qemu("");
     let Some(place) = request.boot_disk.as_deref() else {
-        return format!(
-            "file={},format=raw,if=virtio",
-            layout.disk(&request.instance).display()
-        )
-        .into();
+        return drive
+            .path("file", &layout.disk(&request.instance))
+            .set("format", "raw")
+            .set("if", "virtio")
+            .done();
     };
-    let identity = request
-        .boot_volume
-        .as_deref()
-        .map(|v| {
-            let (id, node) = (crate::hostfs::qmp_id(v), block_node_name(v));
-            if id == node {
-                // One string cannot be both; the node name identifies it too.
-                format!(",node-name={node}")
-            } else {
-                format!(",id={id},node-name={node}")
-            }
-        })
-        .unwrap_or_default();
-    if let Some(rbd) = crate::ceph_access::split(place) {
-        return format!(
-            "{},format=raw,if=virtio{identity}",
-            layout.ceph.drive_options(&rbd)
-        )
-        .into();
-    }
+    let drive = match crate::ceph_access::split(place) {
+        Some(rbd) => drive.list(layout.ceph.drive_options(&rbd)),
+        None => drive.path("file", Path::new(place)),
+    };
     let format = disk_image::name(disk_image::volume_format(place));
-    format!("file={place},format={format},if=virtio{identity}").into()
+    let drive = drive.set("format", format).set("if", "virtio");
+    let Some(volume) = request.boot_volume.as_deref() else {
+        return drive.done();
+    };
+    let (id, node) = (crate::hostfs::qmp_id(volume), block_node_name(volume));
+    // One string cannot be both; the node name identifies it too.
+    let drive = if id == node {
+        drive
+    } else {
+        drive.set("id", id)
+    };
+    drive.set("node-name", node).done()
 }
 
 fn qemu_args(
@@ -1352,7 +1352,7 @@ fn qemu_args(
     request: &VmRequest,
     monitor: &Path,
     incoming: Option<&str>,
-) -> Vec<OsString> {
+) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = vec![
         "-machine".into(),
         "accel=kvm".into(),
@@ -1423,9 +1423,12 @@ fn qemu_args(
         "-m".into(),
         request.memory_mib.to_string().into(),
         "-drive".into(),
-        boot_drive(request, layout),
+        boot_drive(request, layout)?,
         "-qmp".into(),
-        format!("unix:{},server=on,wait=off", monitor.display()).into(),
+        Options::qemu_socket(monitor)
+            .set("server", "on")
+            .set("wait", "off")
+            .done()?,
         // A socket **and** a file, which is one chardev doing both.
         //
         // The file half is not negotiable and predates the socket: a guest that
@@ -1442,12 +1445,14 @@ fn qemu_args(
         // be watched failing and not reached. `wait=off` because a guest must
         // never wait for somebody to look at it.
         "-chardev".into(),
-        format!(
-            "socket,id=serial0,path={},server=on,wait=off,logfile={},logappend=on",
-            layout.console_socket(&request.instance).display(),
-            layout.console(&request.instance).display(),
-        )
-        .into(),
+        Options::qemu("socket")
+            .set("id", "serial0")
+            .path("path", &layout.console_socket(&request.instance))
+            .set("server", "on")
+            .set("wait", "off")
+            .path("logfile", &layout.console(&request.instance))
+            .set("logappend", "on")
+            .done()?,
         "-serial".into(),
         "chardev:serial0".into(),
         // The display, reachable. `-display none` above keeps the *host*
@@ -1458,7 +1463,7 @@ fn qemu_args(
         // getty — was invisible: the serial line showed the past and the
         // screen showed the truth, and nothing could reach the screen.
         "-vnc".into(),
-        format!("unix:{}", layout.vnc_socket(&request.instance).display()).into(),
+        Options::qemu_socket(&layout.vnc_socket(&request.instance)).done()?,
     ];
     if request.cloud_init.is_none() {
         args.push("-smbios".into());
@@ -1473,11 +1478,12 @@ fn qemu_args(
     if request.cloud_init.is_some() {
         args.push("-drive".into());
         args.push(
-            format!(
-                "file={},format=raw,if=virtio,readonly=on",
-                layout.dir(&request.instance).join("seed.iso").display()
-            )
-            .into(),
+            Options::qemu("")
+                .path("file", &layout.dir(&request.instance).join("seed.iso"))
+                .set("format", "raw")
+                .set("if", "virtio")
+                .set("readonly", "on")
+                .done()?,
         );
     }
     // Passed-through hardware. `vfio-pci` is the only device model here:
@@ -1485,7 +1491,7 @@ fn qemu_args(
     // device would need a `sysfsdev` this build has nothing to fill in with.
     for address in &request.devices {
         args.push("-device".into());
-        args.push(format!("vfio-pci,host={address}").into());
+        args.push(Options::qemu("vfio-pci").set("host", address).done()?);
     }
     match &layout.boot {
         // `-bios`, not `-kernel`. QEMU's `-kernel` takes a Linux kernel and
@@ -1522,7 +1528,14 @@ fn qemu_args(
         // finds its addresses on the wrong NIC after a move is an outage with
         // no error message.
         args.push("-netdev".into());
-        args.push(format!("tap,id=n{index},ifname={},script=no,downscript=no", nic.tap).into());
+        args.push(
+            Options::qemu("tap")
+                .set("id", format!("n{index}"))
+                .set("ifname", &nic.tap)
+                .set("script", "no")
+                .set("downscript", "no")
+                .done()?,
+        );
         args.push("-device".into());
         // Stated rather than left to QEMU, which would otherwise hand every
         // guest the same default address and give the second one on a link a
@@ -1531,11 +1544,14 @@ fn qemu_args(
         // host network stack completes a guest's partial L4 checksum. Keep
         // checksums and segmentation in the guest so redirected TCP packets
         // arrive at the destination with a valid checksum.
-        let mut device = format!("virtio-net-pci,netdev=n{index},csum=off,gso=off");
+        let mut device = Options::qemu("virtio-net-pci")
+            .set("netdev", format!("n{index}"))
+            .set("csum", "off")
+            .set("gso", "off");
         if let Some(mac) = &nic.mac {
-            device.push_str(&format!(",mac={mac}"));
+            device = device.set("mac", mac);
         }
-        args.push(device.into());
+        args.push(device.done()?);
     }
     if let Some(dir) = &layout.migration_tls_dir {
         for (id, endpoint) in [
@@ -1544,11 +1560,11 @@ fn qemu_args(
         ] {
             args.push("-object".into());
             args.push(
-                format!(
-                    "tls-creds-x509,id={id},endpoint={endpoint},dir={}",
-                    dir.display()
-                )
-                .into(),
+                Options::qemu("tls-creds-x509")
+                    .set("id", id)
+                    .set("endpoint", endpoint)
+                    .path("dir", dir)
+                    .done()?,
             );
         }
         if incoming.is_some_and(|uri| uri.starts_with("tcp:")) {
@@ -1560,13 +1576,13 @@ fn qemu_args(
     }
     if let Some(incoming) = incoming {
         args.push("-incoming".into());
-        args.push(incoming.into());
+        args.push(checked_transfer_url(incoming)?.into());
     }
-    args
+    Ok(args)
 }
 
 fn outgoing_tls_credentials(layout: &Layout, url: &str) -> Result<&'static str> {
-    if url.starts_with("tcp:") {
+    if checked_transfer_url(url)?.starts_with("tcp:") {
         hostfs::migration_tls_dir(layout)?;
         Ok("migration-client")
     } else {
@@ -1712,6 +1728,15 @@ mod tests {
         assert_eq!(named_block_node_exists(&json!({"return": []}), &node), None);
     }
 
+    fn qemu_args(
+        l: &Layout,
+        r: &VmRequest,
+        monitor: &Path,
+        incoming: Option<&str>,
+    ) -> Vec<OsString> {
+        super::qemu_args(l, r, monitor, incoming).unwrap()
+    }
+
     fn layout() -> Layout {
         Layout {
             run_dir: PathBuf::from("/var/lib/velstra/instances"),
@@ -1750,6 +1775,50 @@ mod tests {
         args.iter()
             .map(|a| a.to_string_lossy().to_string())
             .collect()
+    }
+
+    /// The settings an argument has, by name, as QEMU takes it apart.
+    fn names(word: &str) -> Vec<String> {
+        word.replace(",,", "")
+            .split(',')
+            .map(|part| part.split('=').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn no_value_of_a_guest_adds_an_option() {
+        let monitor = Path::new("/run/qmp.sock");
+        let mut usual = request();
+        usual.devices = vec!["0000:01:00.0".into()];
+        usual.boot_disk = Some("/dev/vg/usual".into());
+        usual.boot_volume = Some("projects/p1/volumes/usual".into());
+        let shape = |args: Vec<OsString>| -> Vec<Vec<String>> {
+            // What begins with a value has no name to compare.
+            let named = |word: &String| !word.starts_with("unix:") && !word.starts_with('/');
+            let lists = words(&args).into_iter().filter(named);
+            // `id` beside `node-name` depends on how long a name is.
+            let given = |word: String| names(&word).into_iter().filter(|n| n != "id").collect();
+            lists.map(given).collect()
+        };
+        let expected = shape(qemu_args(&layout(), &usual, monitor, None));
+        let mut said = 0;
+        for (what, request) in crate::options::unusual_requests(&usual) {
+            let Ok(args) = super::qemu_args(&layout(), &request, monitor, None) else {
+                continue;
+            };
+            said += 1;
+            assert_eq!(shape(args), expected, "{what}");
+        }
+        assert!(said > 0, "nothing was let through, so nothing was compared");
+    }
+
+    #[test]
+    fn a_guest_is_not_sent_to_anything_but_a_node() {
+        for url in ["exec:true", "file:/a", "tcp:h:1,k=v", "fd:3"] {
+            assert!(outgoing_tls_credentials(&layout(), url).is_err(), "{url}");
+            let args = super::qemu_args(&layout(), &request(), Path::new("/q"), Some(url));
+            assert!(args.is_err(), "{url}");
+        }
     }
 
     fn transfer(url: &str) -> Transfer {
@@ -1803,7 +1872,10 @@ mod tests {
         let mut wants = request();
         wants.boot_disk = Some("rbd:tenant-volumes/projects~p1~volumes~root".into());
         wants.boot_volume = Some("projects/p1/volumes/root".into());
-        let drive = boot_drive(&wants, &layout()).to_string_lossy().into_owned();
+        let drive = boot_drive(&wants, &layout())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(drive.contains("node-name=projects_p1_volumes_root"));
         assert_eq!(
             crate::hostfs::from_qmp_id("projects_p1_volumes_root").as_deref(),
@@ -1828,7 +1900,7 @@ mod tests {
             ),
             ("rbd:volumes/projects~p1~volumes~d", "rbd", "raw"),
         ] {
-            let sent = volume_blockdev(&ceph, at, "n1", true);
+            let sent = volume_blockdev(&ceph, at, "n1", true).unwrap();
             assert_eq!(sent["driver"], format, "{at}");
             assert_eq!(sent["file"]["driver"], storage, "{at}");
             assert_eq!(sent["read-only"], true);
@@ -1844,7 +1916,10 @@ mod tests {
             let mut wants = request();
             wants.boot_disk = Some("/srv/pool/root.qcow2".into());
             wants.boot_volume = Some(volume.into());
-            boot_drive(&wants, &layout()).to_string_lossy().into_owned()
+            boot_drive(&wants, &layout())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
         };
         let short = drive("projects/p1/volumes/root");
         assert!(

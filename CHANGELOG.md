@@ -406,6 +406,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   is gone needs `--unrecorded-backups` to say what it is.
   `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
   are always opened as raw, whatever they are called.
+- **The options of both hypervisors are written in one place.** Names, paths
+  and addresses are quoted for QEMU. Cloud Hypervisor is given only what needs
+  no quoting. A guest's files have absolute paths without `..`, and a guest is
+  sent to `tcp:<host>:<port>` or to a local socket.
 - **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
   the NixOS module have it. The node agent starts no guest with an older release
   or one that does not name its version, and says so as `GuestsCanStart=False`;

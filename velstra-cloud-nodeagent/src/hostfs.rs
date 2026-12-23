@@ -1091,7 +1091,7 @@ pub async fn systemd_run(
         .arg(format!("--property=WorkingDirectory={}", dir.display()))
         .arg("--")
         .arg(program)
-        .args(args);
+        .args(args.iter().map(crate::disk_image::as_written));
 
     let output = command.output().await?;
     if !output.status.success() {

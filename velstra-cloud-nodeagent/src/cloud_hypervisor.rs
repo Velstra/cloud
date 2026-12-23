@@ -76,6 +76,7 @@ use crate::{
     disk_image,
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, slug, unslug},
+    options::{Options, checked_path},
     release_gate::ReleaseGate,
 };
 
@@ -566,7 +567,7 @@ impl Vmm for CloudHypervisorVmm {
             &self.layout.slice,
             &dir,
             &self.layout.binary,
-            &vmm_args(&self.layout, request, &socket),
+            &vmm_args(&self.layout, request, &socket)?,
         )
         .await?;
         // Boot is asynchronous, and this method does not wait for it. Whether
@@ -648,7 +649,7 @@ impl Vmm for CloudHypervisorVmm {
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
         let _ = (instance, volume);
-        let body = add_disk_body(at, read_only, limits).to_string();
+        let body = add_disk_body(at, read_only, limits)?.to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
             .await?;
@@ -814,9 +815,9 @@ fn add_disk_body(
     at: &str,
     read_only: bool,
     limits: velstra_cloud_model::throttle::Limits,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
     let mut disk = serde_json::json!({
-        "path": at,
+        "path": checked_path(Path::new(at))?,
         "readonly": read_only,
         // The API spells the same two formats with a capital, and answers 400
         // to the command line's spelling.
@@ -834,25 +835,32 @@ fn add_disk_body(
     {
         disk["rate_limiter_config"] = rate;
     }
-    disk
+    Ok(disk)
 }
 
 /// The command line for a guest's VMM.
 ///
 /// Pure, so the argument list can be argued about without a hypervisor.
-fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> Vec<OsString> {
+fn vmm_args(
+    layout: &Layout,
+    request: &VmRequest,
+    socket: &std::path::Path,
+) -> Result<Vec<OsString>> {
     // The disk this agent makes for a guest is raw. A volume is whatever its
     // pool keeps.
     let (root_disk, format) = match &request.boot_disk {
-        Some(place) => (place.clone(), disk_image::volume_format(place)),
-        None => (
-            layout.disk(&request.instance).display().to_string(),
-            ImageFormat::Raw,
-        ),
+        Some(place) => (PathBuf::from(place), disk_image::volume_format(place)),
+        None => (layout.disk(&request.instance), ImageFormat::Raw),
     };
+    let mut disk = Options::cloud_hypervisor()
+        .path("path", &root_disk)
+        .set("image_type", disk_image::name(format));
+    if let Some(volume) = &request.boot_volume {
+        disk = disk.set("id", hostfs::slug(volume));
+    }
     let mut args: Vec<OsString> = vec![
         "--api-socket".into(),
-        socket.into(),
+        checked_path(socket)?.into(),
         "--cpus".into(),
         format!("boot={}", request.vcpus).into(),
         "--memory".into(),
@@ -863,20 +871,13 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // Hypervisor takes a path and nothing else here; an `rbd:` image is
         // turned away in `start`, with the reason, rather than handed over as
         // a filename that was never one.
-        format!(
-            "path={root_disk},image_type={}{}",
-            disk_image::name(format),
-            request
-                .boot_volume
-                .as_deref()
-                .map(|v| format!(",id={}", hostfs::slug(v)))
-                .unwrap_or_default()
-        )
-        .into(),
+        disk.done()?,
         // To a file, always: a guest that will not boot is the one with the most
         // to say and the least chance of being heard.
         "--serial".into(),
-        format!("file={}", layout.console(&request.instance).display()).into(),
+        Options::cloud_hypervisor()
+            .path("file", &layout.console(&request.instance))
+            .done()?,
     ];
     match &layout.boot {
         // Cloud Hypervisor takes either a Linux kernel or a firmware blob here,
@@ -913,13 +914,13 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
         // The MAC is stated so that the guest's NIC is the one the platform
         // recorded: DHCP, the metadata service and the fabric all key off it,
         // and a VMM-invented address is an identity nothing else has heard of.
-        let mut net = format!("tap={}", nic.tap);
+        let mut net = Options::cloud_hypervisor().set("tap", &nic.tap);
         if let Some(mac) = &nic.mac {
-            net.push_str(&format!(",mac={mac}"));
+            net = net.set("mac", mac);
         }
-        args.push(net.into());
+        args.push(net.done()?);
     }
-    args
+    Ok(args)
 }
 
 /// `ch-remote … receive-migration receiver_url=<URL>[,tls_dir=<DIR>]`, as
@@ -930,18 +931,15 @@ fn vmm_args(layout: &Layout, request: &VmRequest, socket: &std::path::Path) -> V
 /// fails — and accepts a guest from anybody who does not. Over a unix socket
 /// both ends refuse it, and there is no network between them.
 fn receive_args(layout: &Layout, socket: &std::path::Path, url: &str) -> Result<Vec<OsString>> {
-    let mut settings = format!("receiver_url={url}");
+    let mut settings = Options::cloud_hypervisor().transfer_url("receiver_url", url);
     if !url.starts_with("unix:") {
-        settings.push_str(&format!(
-            ",tls_dir={}",
-            hostfs::migration_tls_dir(layout)?.display()
-        ));
+        settings = settings.path("tls_dir", hostfs::migration_tls_dir(layout)?);
     }
     Ok(vec![
         "--api-socket".into(),
         socket.into(),
         "receive-migration".into(),
-        settings.into(),
+        settings.done()?,
     ])
 }
 
@@ -977,34 +975,30 @@ fn send_args(
     // after it with "unexpected argument", which is how the transfer failed
     // silently as far as the platform could see: the source reported its action
     // done, the destination sat listening, and the migration stayed at 0 MiB.
-    let mut settings = vec![
-        format!("destination_url={}", transfer.url),
-        format!("downtime_ms={}", transfer.downtime_ms),
-        format!("timeout_s={}", transfer.timeout_s),
+    let mut settings = Options::cloud_hypervisor()
+        .transfer_url("destination_url", &transfer.url)
+        .set("downtime_ms", transfer.downtime_ms)
+        .set("timeout_s", transfer.timeout_s)
         // Give the guest back rather than leaving it paused with half its
         // memory somewhere else. `ignore` is the setting that loses guests.
-        "timeout_strategy=cancel".to_string(),
-        format!("connections={}", transfer.connections),
-        format!("memory_mode={memory_mode}"),
-    ];
+        .set("timeout_strategy", "cancel")
+        .set("connections", transfer.connections)
+        .set("memory_mode", memory_mode);
     if local {
         // The flag the tool wants for a unix-socket transfer, and it has to be
         // said: without it the URL is taken as a network destination.
-        settings.push("local=on".to_string());
+        settings = settings.set("local", "on");
     }
     // TLS is only available over TCP, and over TCP it is not optional: what is
     // being sent is a guest's whole memory.
     if !local {
-        settings.push(format!(
-            "tls_dir={}",
-            hostfs::migration_tls_dir(layout)?.display()
-        ));
+        settings = settings.path("tls_dir", hostfs::migration_tls_dir(layout)?);
     }
     Ok(vec![
         "--api-socket".into(),
         socket.into(),
         "send-migration".into(),
-        settings.join(",").into(),
+        settings.done()?,
     ])
 }
 
@@ -1321,6 +1315,52 @@ mod tests {
             downtime_ms: 300,
             timeout_s: 3600,
             connections: 1,
+        }
+    }
+
+    fn vmm_args(l: &Layout, r: &VmRequest, socket: &Path) -> Vec<OsString> {
+        super::vmm_args(l, r, socket).unwrap()
+    }
+
+    #[test]
+    fn no_value_of_a_guest_adds_an_option() {
+        let mut usual = request_booting(Some("/dev/vg/usual"));
+        usual.boot_volume = Some("projects/p1/volumes/usual".into());
+        usual.nics = vec![crate::host::Nic {
+            tap: "tap0".into(),
+            mac: Some("02:00:00:00:00:01".into()),
+        }];
+        usual.devices = vec![String::new()];
+        let names = |args: Vec<OsString>| -> Vec<Vec<String>> {
+            let name = |part: &str| part.split('=').next().unwrap().to_string();
+            words(&args)
+                .iter()
+                .map(|word| word.split(',').map(name).collect())
+                .collect()
+        };
+        let layout = Layout::default();
+        let socket = Path::new("/run/api.sock");
+        let expected = names(vmm_args(&layout, &usual, socket));
+        let mut said = 0;
+        for (what, request) in crate::options::unusual_requests(&usual) {
+            if let Ok(args) = super::vmm_args(&layout, &request, socket) {
+                assert_eq!(names(args), expected, "{what}");
+                said += 1;
+            }
+        }
+        assert!(said > 0, "nothing was let through, so nothing was compared");
+        for at in ["relative", "/a/../b", "/a\nb", "rbd:pool/image"] {
+            assert!(
+                add_disk_body(at, false, Default::default()).is_err(),
+                "{at:?}"
+            );
+        }
+        for url in ["tcp:h:1,tls_dir=/a", "exec:true", "unix:/a,b"] {
+            assert!(
+                send_args(&encrypted(), &transfer(url), socket).is_err(),
+                "{url}"
+            );
+            assert!(receive_args(&encrypted(), socket, url).is_err(), "{url}");
         }
     }
 
@@ -1846,10 +1886,10 @@ mod tests {
     #[test]
     fn a_plugged_disk_always_says_what_format_it_is() {
         let limits = velstra_cloud_model::throttle::Limits::default();
-        let device = add_disk_body("/dev/vg0/velstra-data", false, limits);
+        let device = add_disk_body("/dev/vg0/velstra-data", false, limits).unwrap();
         assert_eq!(device["image_type"], "Raw");
         assert_eq!(device["readonly"], false);
-        let file = add_disk_body("/srv/pool/data.qcow2", true, limits);
+        let file = add_disk_body("/srv/pool/data.qcow2", true, limits).unwrap();
         assert_eq!(file["image_type"], "Qcow2");
         assert_eq!(file["path"], "/srv/pool/data.qcow2");
     }

@@ -362,7 +362,7 @@ fn unit_path(path: &Path) -> String {
 
 /// An argument that reaches the program as it is written here. The manager puts
 /// variables into a unit's arguments; the option not to is newer than Debian 12.
-fn as_written(arg: &OsString) -> OsString {
+pub(crate) fn as_written(arg: &OsString) -> OsString {
     arg.to_str()
         .map_or_else(|| arg.clone(), |arg| arg.replace('$', "$$").into())
 }

@@ -23,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) use confine::as_written;
 use confine::{Limits, find_program};
 use velstra_cloud_model::{disk_image, resources::ImageFormat};
 
