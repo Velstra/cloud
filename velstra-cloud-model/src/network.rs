@@ -136,6 +136,44 @@ impl Cidr {
         self.contains(other.network()) || other.contains(self.network())
     }
 
+    /// What is in this range that no machine can have as an address of its own, if
+    /// anything is.
+    pub fn no_hosts_address(&self) -> Option<&'static str> {
+        const V4: [(Cidr, &str); 4] = [
+            (Cidr::v4([0, 0, 0, 0], 8), "the unspecified address"),
+            (Cidr::v4([127, 0, 0, 0], 8), "loopback addresses"),
+            (Cidr::v4([224, 0, 0, 0], 4), "multicast addresses"),
+            (Cidr::v4([255; 4], 32), "the broadcast address"),
+        ];
+        const V6: [(Cidr, &str); 3] = [
+            (
+                Cidr::v6(Ipv6Addr::UNSPECIFIED, 128),
+                "the unspecified address",
+            ),
+            (Cidr::v6(Ipv6Addr::LOCALHOST, 128), "the loopback address"),
+            (
+                Cidr::v6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+                "multicast addresses",
+            ),
+        ];
+        let within = |(range, what): &(Cidr, &'static str)| self.overlaps(range).then_some(*what);
+        V4.iter().chain(&V6).find_map(within)
+    }
+
+    const fn v4([a, b, c, d]: [u8; 4], prefix_len: u8) -> Self {
+        Self {
+            address: IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+            prefix_len,
+        }
+    }
+
+    const fn v6(address: Ipv6Addr, prefix_len: u8) -> Self {
+        Self {
+            address: IpAddr::V6(address),
+            prefix_len,
+        }
+    }
+
     /// How many addresses a guest could be given here, saturating at `u64::MAX`
     /// because an IPv6 subnet's size is not a number anybody needs exactly.
     pub fn usable(&self) -> u64 {
@@ -311,6 +349,34 @@ mod tests {
         assert!(c("2001:db8::/48").overlaps(&c("2001:db8:0:1::/64")));
         // The same bits in two families are two different addresses.
         assert!(!c("0.0.0.0/0").overlaps(&c("::/0")));
+    }
+
+    #[test]
+    fn a_range_with_an_address_no_machine_can_have_is_told_apart() {
+        let what = |s: &str| Cidr::parse(s).unwrap().no_hosts_address();
+        for (range, named) in [
+            ("127.0.0.0/8", "loopback"),
+            ("127.1.0.0/24", "loopback"),
+            ("::1/128", "loopback"),
+            ("224.0.0.0/24", "multicast"),
+            ("239.1.2.3/32", "multicast"),
+            ("ff05::/64", "multicast"),
+            ("0.0.0.0/8", "unspecified"),
+            ("0.0.0.0/32", "unspecified"),
+            ("::/64", "unspecified"),
+            ("255.255.255.0/24", "broadcast"),
+        ] {
+            assert!(what(range).is_some_and(|w| w.contains(named)), "{range}");
+        }
+        for range in [
+            "10.0.0.0/8",
+            "126.0.0.0/8",
+            "223.255.255.0/24",
+            "fd00::/16",
+            "fe80::/64",
+        ] {
+            assert_eq!(what(range), None, "{range}");
+        }
     }
 
     /// `+8` is a number to Rust and an error to `nft`.

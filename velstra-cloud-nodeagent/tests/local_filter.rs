@@ -191,6 +191,98 @@ async fn a_port_nft_refuses_is_shut_and_the_others_get_their_rules() {
     assert!(site.lets_in(FRIEND, "10.0.0.6"));
 }
 
+/// A subnet no node can be the gateway of. The API takes none, but one may be there.
+const NOWHERE6: Subnet = Subnet {
+    name: "projects/p2/subnets/nowhere6",
+    gateway: "ff05::1",
+    ..THEIRS6
+};
+/// One `ip` puts on a bridge without a word.
+const NOWHERE4: Subnet = Subnet {
+    name: "projects/p2/subnets/nowhere4",
+    gateway: "127.7.0.1",
+    ..THEIRS4
+};
+
+/// A segment that cannot be set up is its own trouble: its guests do not start, and
+/// the node goes on taking the guests of everybody else.
+#[tokio::test]
+async fn a_segment_that_cannot_be_set_up_costs_no_other_its_guests() {
+    if !in_a_namespace("a_segment_that_cannot_be_set_up_costs_no_other_its_guests") {
+        return;
+    }
+    let site = Site::new().await;
+    let lost = [
+        (
+            NOWHERE6,
+            "projects/p2/ports/lost6",
+            "projects/p2/instances/lost6",
+            "ff05::5",
+        ),
+        (
+            NOWHERE4,
+            "projects/p2/ports/lost4",
+            "projects/p2/instances/lost4",
+            "127.7.0.5",
+        ),
+    ];
+    let mut wires = Vec::new();
+    for (subnet, port, guest, address) in lost {
+        create_subnet(&site.store, subnet).await;
+        wires.push(site.plug(subnet, guest, port, address, &[]).await);
+    }
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    for _ in 0..2 {
+        agent.resync().await;
+        assert!(site.vmm.is_running(WEB_GUEST));
+        assert!(site.lets_in(FRIEND, "10.0.0.5"));
+        let node = read_node(&site.store, NODE).await;
+        let said = condition(&node.status.conditions, "GuestsFiltered");
+        assert_eq!(said.reason, "PortsShut", "{}", said.message);
+        assert!(!said.message.contains(WEB), "{}", said.message);
+        for (_, port, guest, _) in lost {
+            assert!(!site.vmm.is_running(guest));
+            assert!(said.message.contains(port), "{}", said.message);
+        }
+        for has_rules in [false, true] {
+            assert_eq!(
+                velstra_cloud_model::filtering::cannot_take(&node, has_rules),
+                None
+            );
+        }
+    }
+    assert!(!says("ip addr").contains("127.7.0.1"));
+    assert!(!says("nft list ruleset").contains("127.7.0.0/24"));
+}
+
+/// The same for a segment that worked, and that `ip` refuses from then on: what is
+/// on it is closed until it does not.
+#[tokio::test]
+async fn a_segment_ip_refuses_is_closed_until_it_does_not() {
+    if !in_a_namespace("a_segment_ip_refuses_is_closed_until_it_does_not") {
+        return;
+    }
+    let site = Site::new().await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let (theirs, port) = ("projects/p2/instances/t", "projects/p2/ports/t");
+    let guest = site.guest_on(THEIRS4, theirs, port, "10.1.0.5", &[]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    agent.resync().await;
+    let open = |to: &str| site.lets_in(FRIEND, to);
+    let translated = || says("nft list ruleset").contains("ip saddr 10.1.0.0/24");
+    assert!(open("10.0.0.5") && open("10.1.0.5") && translated());
+    assert!(guest.reaches(FRIEND, 80));
+    {
+        let _ip = Refusing::new("ip", "addr replace 10.1.0.1/24");
+        agent.resync().await;
+        assert!(open("10.0.0.5") && !open("10.1.0.5") && !translated());
+        assert!(!guest.reaches(FRIEND, 80));
+    }
+    agent.resync().await;
+    assert!(open("10.0.0.5") && open("10.1.0.5") && translated());
+}
+
 /// A guest waits for its rules, however long they take.
 #[tokio::test]
 async fn a_guest_does_not_start_before_its_rules_are_in_force() {
@@ -217,17 +309,21 @@ async fn a_guest_does_not_start_before_its_rules_are_in_force() {
     assert!(!site.lets_in(STRANGER, "10.0.0.5"));
 }
 
-/// The rules do not wait for the bridges either.
+/// The rules do not wait for the rest of the first hop, and what fails there for the
+/// whole node is not taken for the trouble of one segment.
 #[tokio::test]
-async fn a_failing_bridge_does_not_keep_the_rules_from_being_written() {
-    if !in_a_namespace("a_failing_bridge_does_not_keep_the_rules_from_being_written") {
+async fn a_node_that_cannot_translate_still_gets_its_rules() {
+    if !in_a_namespace("a_node_that_cannot_translate_still_gets_its_rules") {
         return;
     }
     let site = Site::new().await;
     create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
     let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
-    let _ip = Refusing::new("ip", "addr replace");
+    let _nft = Refusing::new("nft", "type nat hook postrouting");
     site.pass().await;
+    let node = read_node(&site.store, NODE).await;
+    let said = condition(&node.status.conditions, "GuestsFiltered");
+    assert_eq!(said.reason, "NotWritten", "{}", said.message);
     let table = says("nft list table inet velstra-filter");
     assert!(table.contains("203.0.113.9 tcp dport 80"), "{table}");
 }

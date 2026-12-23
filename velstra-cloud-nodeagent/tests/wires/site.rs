@@ -74,6 +74,21 @@ impl Site {
         address: &str,
         groups: &[&str],
     ) -> Host {
+        let host = self.plug(subnet, guest, port, address, groups).await;
+        host.address(&format!("{address}/{}", subnet.prefix_len), subnet.gateway);
+        host.serve(80);
+        host
+    }
+
+    /// The same without anything set up inside the guest.
+    pub async fn plug(
+        &self,
+        subnet: Subnet,
+        guest: &str,
+        port: &str,
+        address: &str,
+        groups: &[&str],
+    ) -> Host {
         create_port_in_groups(&self.store, port, address, NODE, groups).await;
         self.change_port(port, |spec| {
             spec.network = subnet.network.into();
@@ -82,10 +97,7 @@ impl Site {
         })
         .await;
         create_instance(&self.store, guest, Some(NODE), Some(NODE), &[port]).await;
-        let host = Host::behind(&format!("w{}", tap_of(port)), &mac_of(port));
-        host.address(&format!("{address}/{}", subnet.prefix_len), subnet.gateway);
-        host.serve(80);
-        host
+        Host::behind(&format!("w{}", tap_of(port)), &mac_of(port))
     }
 
     /// Say that the network of [`V4`] is this bridge of the machine's own.
@@ -170,7 +182,7 @@ pub fn mac_of(port: &str) -> String {
     format!("52:54:00:12:34:{sum:02x}")
 }
 
-async fn create_subnet(store: &Arc<dyn Store>, subnet: Subnet) {
+pub async fn create_subnet(store: &Arc<dyn Store>, subnet: Subnet) {
     let subnets: TypedStore<SubnetSpec, SubnetStatus> =
         TypedStore::new(store.clone(), CELL, "subnets");
     let spec = SubnetSpec {

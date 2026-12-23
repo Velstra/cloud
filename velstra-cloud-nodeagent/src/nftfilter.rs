@@ -483,6 +483,16 @@ pub fn bridge_chain(tap: &str, direction: Direction) -> String {
 }
 
 impl Guarded {
+    /// A port nothing crosses at all.
+    pub fn closed(port: &str, tap: &str) -> Self {
+        Self {
+            port: port.to_string(),
+            tap: tap.to_string(),
+            closed: true,
+            ..Default::default()
+        }
+    }
+
     /// The same port with nothing let through either way that is not an answer.
     /// For one whose rules could not be written.
     pub fn shut(&self) -> Self {

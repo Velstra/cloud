@@ -332,15 +332,6 @@ pub(super) fn mac_of(name: &str, port: &Port) -> Result<Option<String>, String> 
     }
 }
 
-fn closed(port: &str, tap: &str) -> Guarded {
-    Guarded {
-        port: port.to_string(),
-        tap: tap.to_string(),
-        closed: true,
-        ..Default::default()
-    }
-}
-
 /// An address without the length of its prefix.
 fn bare(address: &str) -> &str {
     address.split('/').next().unwrap_or(address)
@@ -356,7 +347,7 @@ fn still_its_own(held: Guarded, taken: &BTreeSet<&str>) -> Guarded {
         .cloned()
         .collect();
     if addresses.is_empty() && !held.addresses.is_empty() {
-        return closed(&held.port, &held.tap);
+        return Guarded::closed(&held.port, &held.tap);
     }
     Guarded { addresses, ..held }
 }
@@ -389,7 +380,7 @@ impl Agent {
                             tap: tap.clone(),
                             ..before.clone()
                         }),
-                        None => judged.guarded.push(closed(name, tap)),
+                        None => judged.guarded.push(Guarded::closed(name, tap)),
                     }
                 }
                 Err(why) => {
@@ -401,7 +392,7 @@ impl Agent {
                             tap: tap.clone(),
                             ..before.clone()
                         },
-                        None => closed(name, tap),
+                        None => Guarded::closed(name, tap),
                     });
                     judged.why.insert(name.clone(), why);
                 }
