@@ -102,12 +102,16 @@ to anybody else, and only what depends on it waits:
 | Pool | Open disks keep their limits. New disks from this pool do not open, unless its ceiling can still be made out. |
 | Node | Nothing new is placed there. A rollout that includes it stands still, and a Ceph cluster takes no step. |
 | Volume, or an instance, that does not say its image | No old image version is removed. |
-| Maintenance window | It closes the node it names to new guests, unless it still says that it is over or has not begun. It moves no guest away. |
-| Anything that names another object | What it names, or may name in its own project, is not deleted. The refusal says which object cannot be read. |
+| Maintenance window | It closes the node it names to new guests, unless it still says that it is over or has not begun. It moves no guest away, also if it says `drain`; `velstra explain nodes <node> maintenance` names it in `unreadableWindows`. |
+| Anything that names another object | What it names, or may name in its own project, is not deleted. The refusal says which object cannot be read. Beside another object that cannot be read, a field that is missing holds nothing back. |
 
 Upgrade the side that is older. If the object is damaged, delete it and make it
 again; a delete works on an object that cannot be read, and frees what it held.
-Check on the node first that nothing of it still runs.
+Check on the node first that nothing of it still runs. If two damaged objects keep
+each other, an operator of the cell can delete one of them with
+`velstra delete <collection> <name> --force`. That passes over other unreadable
+objects only: one that can be read and names it has to be changed or deleted first.
+The audit log records it as `force-delete`.
 
 ## Choose the right copy
 

@@ -197,6 +197,14 @@ const CONSOLE_RECORD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 /// a page that asks again and again does not leave a day of them behind.
 const UNUSED_CONSOLE_LIFETIME_MS: u64 = 10 * 60 * 1000;
 
+/// What keeps an object from being deleted.
+struct Holders {
+    /// Objects that name it, or are in it.
+    known: Vec<String>,
+    /// Objects that cannot be read and may name it.
+    possible: Vec<String>,
+}
+
 /// One stored maintenance window as the model's decisions see it.
 fn window_view(
     w: &velstra_cloud_model::resources::MaintenanceWindow,
@@ -1522,6 +1530,7 @@ impl Api {
             "create" => "created it",
             "update" => "changed it",
             "delete" => "asked for it to be deleted",
+            "force-delete" => "deleted it by force: it could not be read",
             other => other,
         };
         self.record(
@@ -5482,6 +5491,30 @@ impl Api {
         expect: Option<Revision>,
         who: &Identity,
     ) -> ApiResult<Deleted> {
+        self.delete_unless_held(name, expect, who, false).await
+    }
+
+    /// Take away an object nobody can read although others that cannot be read
+    /// either may name it.
+    ///
+    /// For a cell operator, who can look into the store and at the machines. What
+    /// can be read and names it still keeps it: that is known, and can be changed.
+    pub async fn force_delete(&self, name: &ResourceName, who: &Identity) -> ApiResult<Deleted> {
+        if !self.is_operator(who) {
+            return Err(ApiError::forbidden(
+                "only an operator of this cell can force a delete",
+            ));
+        }
+        self.delete_unless_held(name, None, who, true).await
+    }
+
+    async fn delete_unless_held(
+        &self,
+        name: &ResourceName,
+        expect: Option<Revision>,
+        who: &Identity,
+        forced: bool,
+    ) -> ApiResult<Deleted> {
         self.may_write_now(who)?;
         if name.collection() == "usage" {
             return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
@@ -5574,7 +5607,11 @@ impl Api {
         // Recorded whether the object went now or is waiting on a finalizer:
         // both are "somebody asked for this to go", and that is the question
         // the line answers.
-        self.record_change(who, "delete", name).await;
+        if forced {
+            tracing::warn!(object = %name, by = %who.subject, "an unreadable object was deleted by force");
+        }
+        let verb = if forced { "force-delete" } else { "delete" };
+        self.record_change(who, verb, name).await;
         // Same reason as a patch: a delete that is waiting on a finalizer is
         // work in progress, and "did my volume actually go" had no handle. An
         // object that went on the spot mints nothing — there is nothing left
@@ -5612,9 +5649,10 @@ impl Api {
     /// A scan per delete, which is affordable precisely because a delete is rare
     /// and somebody is waiting for the answer — unlike a reconcile, which
     /// happens constantly and where the same shape was worth removing.
-    async fn holders(&self, target: &ResourceName) -> ApiResult<Vec<String>> {
+    async fn holders(&self, target: &ResourceName, unread: bool) -> ApiResult<Holders> {
         let wanted = target.to_string();
         let mut held_by = Vec::new();
+        let mut possible = Vec::new();
 
         // A project holds everything under it. Nothing names a project as a
         // *reference*, so this is its own question — and the answer somebody
@@ -5642,21 +5680,24 @@ impl Api {
                     }
                 }
                 // Its name says where it is, whatever else cannot be read.
-                let unread = found.unreadable.into_iter().map(|u| u.name);
-                held_by.extend(unread.filter(|name| name.starts_with(&prefix)));
+                let unreadable = found.unreadable.into_iter().map(|u| u.name);
+                held_by.extend(unreadable.filter(|name| name.starts_with(&prefix)));
             }
-            return Ok(held_by);
+            return Ok(Holders {
+                known: held_by,
+                possible,
+            });
         }
 
         for kind in crate::refs::REFERRING_KINDS {
             let found = self.collection(kind)?.list_accounted().await?;
             let minted_for = velstra_cloud_model::resources::MINTED_FOR;
-            let unread = found.unreadable.into_iter().filter(|u| {
+            let unreadable = found.unreadable.into_iter().filter(|u| {
                 u.name != wanted
                     && u.label(minted_for) != Some(wanted.as_str())
-                    && crate::refs::may_reference(kind, u, target)
+                    && crate::refs::may_reference(kind, u, target, unread)
             });
-            held_by.extend(unread.map(|u| format!("{} (which cannot be read)", u.name)));
+            possible.extend(unreadable.map(|u| format!("{} (which cannot be read)", u.name)));
             for document in found.documents {
                 let Some(name) = joined(&document["meta"]["name"]) else {
                     continue;
@@ -5691,7 +5732,10 @@ impl Api {
                 }
             }
         }
-        Ok(held_by)
+        Ok(Holders {
+            known: held_by,
+            possible,
+        })
     }
 
     // ---- watching ---------------------------------------------------------

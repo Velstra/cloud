@@ -211,7 +211,18 @@ fn points_into(field: &str) -> &'static [&'static str] {
 /// It does if a field says so. A field that cannot be made out may say anything,
 /// but only of what it can point at, and only inside its own project: one spoiled
 /// object must not keep everybody's networks from being deleted.
-pub fn may_reference(kind: &str, unread: &Unread, target: &ResourceName) -> bool {
+///
+/// A field that is not there cannot be made out either: it may have another name
+/// in that document, or it was empty and not written down. When `target` cannot
+/// be read itself (`target_unread`), only fields that are there count. Two such
+/// objects that are silent about each other would otherwise each wait for the
+/// other to go first.
+pub fn may_reference(
+    kind: &str,
+    unread: &Unread,
+    target: &ResourceName,
+    target_unread: bool,
+) -> bool {
     let name = target.to_string();
     let within_reach = !name.starts_with("projects/")
         || target.collection() == "projects"
@@ -228,7 +239,9 @@ pub fn may_reference(kind: &str, unread: &Unread, target: &ResourceName) -> bool
             match (unread.text(&path), unread.texts(&path)) {
                 (Told::Is(one), _) => one == wanted,
                 (_, Told::Is(many)) => many.contains(&wanted),
-                (Told::Unknown, Told::Unknown) => within_reach,
+                (Told::Unknown, Told::Unknown) => {
+                    within_reach && (unread.has(&path) || !target_unread)
+                }
                 _ => false,
             }
         })
@@ -341,24 +354,36 @@ mod tests {
             |spec: Value| Unread::document("projects/p1/instances/i", json!({ "spec": spec }));
         let port = named("projects/p1/ports/a");
         let whole = json!({ "ports": ["projects/p1/ports/a"], "node": "n1", "image": null });
-        assert!(may_reference("instances", &guest(whole.clone()), &port));
         assert!(may_reference(
             "instances",
             &guest(whole.clone()),
-            &named("nodes/n1")
+            &port,
+            false
+        ));
+        assert!(may_reference(
+            "instances",
+            &guest(whole.clone()),
+            &named("nodes/n1"),
+            false
         ));
         for other in ["projects/p1/ports/b", "nodes/n2", "images/x"] {
             assert!(!may_reference(
                 "instances",
                 &guest(whole.clone()),
-                &named(other)
+                &named(other),
+                false
             ));
         }
         let spoiled = guest(json!({ "ports": 7, "node": "n1", "image": "images/x" }));
-        assert!(may_reference("instances", &spoiled, &port));
+        assert!(may_reference("instances", &spoiled, &port, false));
         for other in ["projects/p2/ports/a", "projects/p1/networks/n", "images/y"] {
-            assert!(!may_reference("instances", &spoiled, &named(other)));
+            assert!(!may_reference("instances", &spoiled, &named(other), false));
         }
+        // A field that is not there says nothing beside another unreadable one.
+        let silent = guest(json!({ "node": "n1", "image": "images/x" }));
+        assert!(may_reference("instances", &silent, &port, false));
+        assert!(!may_reference("instances", &silent, &port, true));
+        assert!(may_reference("instances", &spoiled, &port, true));
         // Every field that names something says into which collection.
         for kind in REFERRING_KINDS {
             assert!(fields(kind).iter().all(|(f, _)| !points_into(f).is_empty()));

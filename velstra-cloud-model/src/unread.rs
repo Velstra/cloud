@@ -172,6 +172,11 @@ impl Unread {
         }
     }
 
+    /// Whether this field is written down at all, whatever it holds.
+    pub fn has(&self, path: &str) -> bool {
+        self.at(path).is_some()
+    }
+
     /// A label of the object, if it can be made out.
     pub fn label(&self, key: &str) -> Option<&str> {
         self.at("meta/labels")?.get(key)?.as_str()

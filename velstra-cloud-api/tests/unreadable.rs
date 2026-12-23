@@ -1,0 +1,205 @@
+//! Taking away an object nobody can read.
+//!
+//! What such an object may name is kept. Between two of them only what is
+//! written there counts, so that neither keeps the other for good, and a cell
+//! operator can always take one away.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use velstra_cloud_api::{Api, Code, Identity, StaticTokenVerifier, TokenVerifier};
+use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_store::{Expect, MemoryStore, Store};
+
+const OPERATOR: &str = "ops";
+const ADA: &str = "ada";
+
+fn who(subject: &str) -> Identity {
+    Identity::new(subject)
+}
+
+fn name(text: &str) -> ResourceName {
+    ResourceName::parse(text).unwrap()
+}
+
+struct Cell {
+    api: Api,
+    store: Arc<dyn Store>,
+}
+
+impl Cell {
+    /// A cell with one project, which is Ada's.
+    async fn new() -> Self {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single("t"));
+        let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+            .with_cell_admins(vec![OPERATOR.to_string(), "dev".to_string()]);
+        let project = json!({"id": "p1", "spec": {
+            "quota": {}, "bindings": [{"role": "admin", "members": [ADA]}],
+        }});
+        api.create("", "projects", &project, &who(OPERATOR))
+            .await
+            .unwrap();
+        Self { api, store }
+    }
+
+    async fn put(&self, object: &str, bytes: &[u8]) {
+        let kind = name(object).collection().to_string();
+        let key = format!("/cell-1/{kind}/{object}");
+        self.store
+            .put(&key, bytes.to_vec(), Expect::Any)
+            .await
+            .unwrap();
+    }
+
+    /// An object this build cannot read: it says no more of itself than `spec`.
+    async fn unreadable(&self, object: &str, spec: Value) {
+        let document = json!({ "meta": { "name": object }, "spec": spec });
+        self.put(object, document.to_string().as_bytes()).await;
+    }
+
+    async fn delete(&self, object: &str, subject: &str) -> Result<(), String> {
+        let asked = self.api.delete(&name(object), None, &who(subject)).await;
+        asked.map(|_| ()).map_err(|why| why.to_string())
+    }
+}
+
+#[tokio::test]
+async fn two_objects_nobody_can_read_do_not_keep_each_other() {
+    // Neither says a word about the other: a field with nothing in it is not
+    // written down, and that is all that is missing here.
+    for (one, other) in [
+        ("folders/a", "folders/b"),
+        ("projects/p1/volumes/v", "projects/p1/backups/b"),
+    ] {
+        for (first, second) in [(one, other), (other, one)] {
+            let cell = Cell::new().await;
+            cell.unreadable(one, json!({})).await;
+            cell.unreadable(other, json!({})).await;
+            cell.delete(first, OPERATOR).await.unwrap();
+            cell.delete(second, OPERATOR).await.unwrap();
+            // Nor when nothing at all can be made out of them.
+            cell.put(one, b"not json").await;
+            cell.put(other, b"not json").await;
+            cell.delete(first, OPERATOR).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_an_unreadable_object_does_say_counts_beside_another_one() {
+    let cell = Cell::new().await;
+    let (volume, backup) = ("projects/p1/volumes/v", "projects/p1/backups/b");
+    cell.unreadable(volume, json!({})).await;
+    for says in [json!(volume), json!(7)] {
+        cell.unreadable(backup, json!({ "volume": says })).await;
+        let why = cell.delete(volume, ADA).await.unwrap_err();
+        assert!(why.contains(backup), "{why}");
+        // And who can do something about it.
+        assert!(why.contains("operator"), "{why}");
+    }
+    cell.delete(backup, ADA).await.unwrap();
+    cell.delete(volume, ADA).await.unwrap();
+}
+
+/// One that can be read is kept as before: it is the unreadable one that has to
+/// go first, and it can.
+#[tokio::test]
+async fn a_readable_object_is_kept_for_an_unreadable_one() {
+    let cell = Cell::new().await;
+    let folder = json!({"id": "a", "spec": {}});
+    let ops = who(OPERATOR);
+    cell.api.create("", "folders", &folder, &ops).await.unwrap();
+    cell.unreadable("folders/b", json!({})).await;
+    let why = cell.delete("folders/a", OPERATOR).await.unwrap_err();
+    assert!(why.contains("folders/b"), "{why}");
+    let forced = cell.api.force_delete(&name("folders/a"), &ops).await;
+    assert_eq!(forced.err().unwrap().code, Code::FailedPrecondition);
+    cell.delete("folders/b", OPERATOR).await.unwrap();
+    cell.delete("folders/a", OPERATOR).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operator_and_nobody_else_can_force_an_unreadable_object_away() {
+    let cell = Cell::new().await;
+    let (volume, backup) = ("projects/p1/volumes/v", "projects/p1/backups/b");
+    cell.unreadable(volume, json!({ "source_backup": 7 })).await;
+    cell.unreadable(backup, json!({ "volume": 7 })).await;
+    for held in [volume, backup] {
+        assert!(cell.delete(held, OPERATOR).await.is_err());
+    }
+    let refused = cell.api.force_delete(&name(volume), &who(ADA)).await;
+    assert_eq!(refused.err().unwrap().code, Code::PermissionDenied);
+
+    cell.api
+        .force_delete(&name(volume), &who(OPERATOR))
+        .await
+        .unwrap();
+    let left = cell.store.list("/cell-1/volumes/").await.unwrap();
+    assert!(left.is_empty());
+    cell.delete(backup, OPERATOR).await.unwrap();
+
+    // It is written down who did it, to what, and that it was forced.
+    let filter = velstra_cloud_api::Filter::none();
+    let audit = cell
+        .api
+        .list_for("", "audit", &filter, &who(OPERATOR))
+        .await
+        .unwrap();
+    let forced: Vec<_> = audit
+        .items
+        .iter()
+        .filter(|line| line["spec"]["verb"] == "force-delete")
+        .collect();
+    assert_eq!(forced.len(), 1, "{:?}", audit.items);
+    assert_eq!(forced[0]["spec"]["target"], volume);
+    assert_eq!(forced[0]["spec"]["subject"], OPERATOR);
+}
+
+/// Force is for what cannot be told. An object that can be read and names it is
+/// a fact, and something can be done about it.
+#[tokio::test]
+async fn force_does_not_take_an_object_from_under_one_that_names_it() {
+    let cell = Cell::new().await;
+    let ops = who(OPERATOR);
+    cell.unreadable("folders/top", json!({ "parent": 7 })).await;
+    let made = json!({"id": "below", "spec": {}});
+    cell.api.create("", "folders", &made, &ops).await.unwrap();
+    let key = "/cell-1/folders/folders/below";
+    let entry = cell.store.get(key).await.unwrap().unwrap();
+    let mut document: Value = serde_json::from_slice(&entry.value).unwrap();
+    document["spec"]["parent"] = json!("folders/top");
+    cell.put("folders/below", document.to_string().as_bytes())
+        .await;
+
+    let refused = cell.api.force_delete(&name("folders/top"), &ops).await;
+    let why = refused.err().unwrap().to_string();
+    assert!(why.contains("folders/below"), "{why}");
+}
+
+#[tokio::test]
+async fn force_is_a_parameter_of_the_delete() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let cell = Cell::new().await;
+    let backup = "projects/p1/backups/b";
+    cell.unreadable("projects/p1/volumes/v", json!({ "source_backup": 7 }))
+        .await;
+    cell.unreadable(backup, json!({ "volume": 7 })).await;
+    let app = velstra_cloud_api::server(cell.api.clone());
+    let send = async |query: &str, revision: Option<&str>| {
+        let mut request =
+            Request::delete(format!("/api/v1/{backup}{query}")).header("authorization", "Bearer t");
+        if let Some(revision) = revision {
+            request = request.header("if-match", revision);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+    assert_eq!(send("", None).await, 400);
+    assert_eq!(send("?force=false", None).await, 400);
+    assert_eq!(send("?force=yes", None).await, 400);
+    // One that cannot be read has no revision anybody could have seen.
+    assert_eq!(send("?force=true", Some("\"3\"")).await, 400);
+    assert_eq!(send("?force=true", None).await, 202);
+}

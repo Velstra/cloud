@@ -273,6 +273,11 @@ operators and to the cell's own machines; a machine is told of all that may be
 its own, which is all but those that still say they are another's. A `GET` of
 such an object is an error, never `NOT_FOUND`, and a `DELETE` removes it.
 
+What such an object names, or may name, is not deleted. If two of them keep each
+other, an operator of the cell can send `DELETE …?force=true` for one. It is refused
+with `PERMISSION_DENIED` for anybody else, and with `FAILED_PRECONDITION` for an
+object that can be read, or that a readable object still names.
+
 ### Narrowing a list by time
 
 Every object carries `meta.createdAt`, so every collection takes the same

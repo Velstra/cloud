@@ -133,6 +133,10 @@ enum What {
         /// Do not ask first.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Delete an object that cannot be read although others that cannot be
+        /// read may name it. For an operator of the cell.
+        #[arg(long)]
+        force: bool,
     },
     /// Ask the API to explain something: `velstra explain instances db-1 placement`.
     Explain {
@@ -274,6 +278,7 @@ async fn run(cli: Cli) -> Result<()> {
             collection,
             name,
             yes,
+            force,
         } => {
             let c = find(collection)?;
             let base = base_path(c, cli.project.as_deref())?;
@@ -289,7 +294,8 @@ async fn run(cli: Cli) -> Result<()> {
                     bail!("nothing was deleted");
                 }
             }
-            cell.delete(&format!("{base}/{name}")).await?;
+            let force = if *force { "?force=true" } else { "" };
+            cell.delete(&format!("{base}/{name}{force}")).await?;
             println!("{}/{name}: deletion asked for", c.id);
             Ok(())
         }

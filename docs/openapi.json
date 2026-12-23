@@ -2518,6 +2518,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -2845,6 +2854,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3236,6 +3254,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -3626,6 +3653,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -4015,6 +4051,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -4749,6 +4794,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5138,6 +5192,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5529,6 +5592,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5918,6 +5990,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -6456,6 +6537,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -7374,6 +7464,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -7816,6 +7915,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8329,6 +8437,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -8826,6 +8943,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9261,6 +9387,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9625,6 +9760,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9988,6 +10132,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -10423,6 +10576,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -10911,6 +11073,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -11345,6 +11516,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -12140,6 +12320,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12575,6 +12764,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12938,6 +13136,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -13587,6 +13794,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -14084,6 +14300,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -14518,6 +14743,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -14954,6 +15188,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -15389,6 +15632,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -15823,6 +16075,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16472,6 +16733,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -16986,6 +17256,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -17376,6 +17655,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -17765,6 +18053,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -18543,6 +18840,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

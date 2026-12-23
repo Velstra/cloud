@@ -1758,9 +1758,20 @@ async fn patch(
     ))
 }
 
+/// `?force=true` on a delete. Anything that is not plainly a yes or a no is
+/// refused rather than guessed at.
+fn forced(query: &BTreeMap<String, String>) -> ApiResult<bool> {
+    match query.get("force").map(String::as_str) {
+        None | Some("" | "false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(ApiError::invalid("`force` is `true` or `false`").at("force")),
+    }
+}
+
 async fn delete(
     State(api): State<Api>,
     Path(path): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
     Extension(who): Extension<Identity>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -1769,7 +1780,18 @@ async fn delete(
             "a delete addresses one object, not a collection",
         ));
     };
-    let deleted = api.delete(&name, if_match(&headers)?, &who).await?;
+    let expect = if_match(&headers)?;
+    let deleted = match (forced(&query)?, expect) {
+        (false, expect) => api.delete(&name, expect, &who).await?,
+        (true, None) => api.force_delete(&name, &who).await?,
+        (true, Some(_)) => {
+            return Err(ApiError::invalid(
+                "a forced delete is for an object that cannot be read, and such an object has no \
+                 revision to match",
+            )
+            .at("If-Match"));
+        }
+    };
     // 202 whether or not anything still holds the object: the client asked, the
     // deletion is recorded, and "gone" is something it learns by getting a 404
     // rather than by reading a different success code.
