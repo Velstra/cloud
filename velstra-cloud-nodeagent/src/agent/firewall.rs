@@ -12,6 +12,9 @@
 //! * it cannot, and it has nothing: it is **closed**. A guest that has not
 //!   started yet does not start; see [`Agent::may_wire`].
 //!
+//! A tap whose port the cell does not have is closed as well, unless a guest of
+//! this node names the port. Then it may be on its way here, and is held.
+//!
 //! Never "no rules", which is what a port has that needs none.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,7 +382,16 @@ impl Agent {
         for (name, tap) in taps {
             match judge(cell, name, tap) {
                 Ok(Some(guarded)) => judged.guarded.push(guarded),
-                Ok(None) => {}
+                Ok(None) => {
+                    let before = recorded.as_ref().and_then(|r| r.guarded(name));
+                    match before.filter(|_| cell.is_named_by_a_guest(name)) {
+                        Some(before) => judged.held.push(Guarded {
+                            tap: tap.clone(),
+                            ..before.clone()
+                        }),
+                        None => judged.guarded.push(closed(name, tap)),
+                    }
+                }
                 Err(why) => {
                     let Some(recorded) = &recorded else {
                         return Err(format!("{name}: {why}"));

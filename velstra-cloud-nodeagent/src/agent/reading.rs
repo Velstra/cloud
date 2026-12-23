@@ -287,6 +287,14 @@ impl CellView {
             .any(|migration| migration.is_beside(port))
     }
 
+    /// Whether a guest this node was told of, one on its way here included, is
+    /// plugged into this port.
+    pub fn is_named_by_a_guest(&self, port: &str) -> bool {
+        self.instances
+            .iter()
+            .any(|guest| guest.spec.ports.iter().any(|named| named == port))
+    }
+
     /// The guests nobody could read that may be this node's.
     pub fn unread_guests(&self) -> impl Iterator<Item = &Unread> {
         self.unread_instances.values()

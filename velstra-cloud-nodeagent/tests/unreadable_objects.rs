@@ -244,6 +244,31 @@ async fn a_wire_nothing_was_ever_put_in_front_of_is_closed() {
     assert!(claims.contains("claim-") && shut >= 3, "{claims}");
 }
 
+/// Nobody has a say in what crosses the wire of a port that is not there. While a
+/// guest names the port it may only be on its way here, and keeps what it had.
+#[tokio::test]
+async fn a_wire_whose_port_is_gone_is_closed_unless_a_guest_names_it() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("gone");
+    let agent = first_hop_agent(&cell, &machine);
+    settle(&agent).await;
+    cell.add_second_guest().await;
+    settle(&agent).await;
+    machine.done();
+    for port in [PORT, OTHER_PORT] {
+        ports(&cell.store).delete_unreadable(port).await.unwrap();
+    }
+    let guests = instances(&cell.store);
+    guests.delete_unreadable(OTHER).await.unwrap();
+    first_hop_agent(&cell, &machine).resync().await;
+    let done = machine.done();
+    let claims = table(&done, "bridge velstra-antispoof");
+    assert!(claims.contains("chain closed"), "{claims}");
+    assert_eq!(claims.matches("oifname").count(), 1, "{claims}");
+    assert!(claims.contains("ip saddr 10.0.0.5"), "{claims}");
+    assert!(filter(&done).contains(&judged("10.0.0.5")));
+}
+
 /// The first pass after an upgrade: there is a table, and nobody has written
 /// down what is in it.
 #[tokio::test]
