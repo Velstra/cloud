@@ -282,12 +282,13 @@ impl Agent {
             }
         }
         for (at, service) in wanted {
-            if self
+            if let Some(running) = self
                 .balancing
                 .lock()
                 .expect("the map is never poisoned")
-                .contains_key(&at)
+                .get(&at)
             {
+                running.take(&service);
                 continue;
             }
             // Only what actually bound goes in the map, because the map is what

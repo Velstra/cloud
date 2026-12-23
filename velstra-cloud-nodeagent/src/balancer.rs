@@ -55,7 +55,8 @@ use velstra_cloud_model::{
 ///
 /// Compared for equality *without* the rules — see `PartialEq` below — so a
 /// security-group change does not restart a listener and drop its open
-/// connections; the rules are refreshed in place by the next plan.
+/// connections; the next plan hands it the rules in place, see
+/// [`Running::take`].
 #[derive(Clone, Debug)]
 pub struct Member {
     pub at: SocketAddr,
@@ -213,7 +214,8 @@ pub fn plan(
                 .filter_map(|name| ports.get(name))
                 .filter(|port| mine(port))
                 .filter_map(|port| {
-                    let address = port.spec.address.as_ref()?.parse::<IpAddr>().ok()?;
+                    let address =
+                        velstra_cloud_model::network::host_address(port.spec.address.as_ref()?)?;
                     Some(Member {
                         at: SocketAddr::new(address, member_port),
                         allowed: allowed(port),
@@ -242,10 +244,19 @@ pub struct Running {
     /// stops the task rather than reconfiguring it: a listener is cheap to
     /// replace and a half-updated one is a bug nobody can see.
     pub service: Service,
+    /// Whom each member lets in, as the last plan has it. The listener looks here
+    /// for every connection.
+    members: tokio::sync::watch::Sender<Arc<Vec<Member>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Running {
+    /// Judge every connection from now on by what this plan of the same service
+    /// says about its members.
+    pub fn take(&self, plan: &Service) {
+        self.members.send_replace(Arc::new(plan.members.clone()));
+    }
+
     pub fn stop(self) {
         self.task.abort();
     }
@@ -275,12 +286,12 @@ pub async fn start(service: Service) -> Option<Running> {
         }
     };
     let listening = service.clone();
+    let (members, judged) = tokio::sync::watch::channel(Arc::new(service.members.clone()));
     let task = tokio::spawn(async move {
         tracing::info!(
             balancer = %listening.balancer, at = %listening.at,
             members = listening.members.len(), "balancing"
         );
-        let members = Arc::new(listening.members.clone());
         let mut next = 0usize;
         loop {
             let Ok((client, from)) = listener.accept().await else {
@@ -289,7 +300,7 @@ pub async fn start(service: Service) -> Option<Running> {
             let first = start_at(&listening, from.ip(), next);
             next = next.wrapping_add(1);
             let balancer = listening.balancer.clone();
-            let members = members.clone();
+            let members = judged.borrow().clone();
             let from_ip = from.ip();
             tokio::spawn(async move {
                 match dial(&members, first, from_ip).await {
@@ -308,7 +319,11 @@ pub async fn start(service: Service) -> Option<Running> {
             });
         }
     });
-    Some(Running { service, task })
+    Some(Running {
+        service,
+        members,
+        task,
+    })
 }
 
 /// Connect to the member at `start_at`, and to each one after it in turn until
@@ -797,6 +812,45 @@ mod tests {
             affinity: false,
         };
         assert!(start(service).await.is_none());
+    }
+
+    /// A listener is kept when only the rules of its members changed, and it is
+    /// those rules it judges the next client by.
+    #[tokio::test]
+    async fn a_running_listener_judges_by_the_rules_of_the_last_plan() {
+        use tokio::io::AsyncReadExt;
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free = {
+            let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            taken.local_addr().unwrap()
+        };
+        let service = |member: Member| Service {
+            balancer: "projects/p/load-balancers/b".into(),
+            at: free,
+            members: vec![member],
+            affinity: false,
+        };
+        let open = open(up.local_addr().unwrap());
+        let shut = Member {
+            allowed: velstra_cloud_model::security::Allowed {
+                restricted: [velstra_cloud_model::security::Direction::Ingress].into(),
+                ..Default::default()
+            },
+            ..open.clone()
+        };
+        let running = start(service(open.clone())).await.unwrap();
+        let _through = tokio::net::TcpStream::connect(free).await.unwrap();
+        up.accept().await.unwrap();
+
+        assert!(running.service == service(shut.clone()));
+        running.take(&service(shut));
+        let mut refused = tokio::net::TcpStream::connect(free).await.unwrap();
+        // Closed with nothing said, and nothing arrived behind it.
+        assert_eq!(refused.read(&mut [0]).await.unwrap_or(0), 0);
+        running.take(&service(open));
+        let _again = tokio::net::TcpStream::connect(free).await.unwrap();
+        up.accept().await.unwrap();
+        running.stop();
     }
 
     /// Two passes over an unchanged world plan the same thing, in the same
