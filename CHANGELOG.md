@@ -154,6 +154,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   that is being emptied itself are left out, as in placement. `:explainMaintenance`
   names the reason for each. *Upgrading:* nothing to do. If no other machine is
   left, the guests stay until one is.
+- **A guest that was moved before is moved again when its node is emptied.** The
+  finished migration kept it where it was. The next one gets a name of its own,
+  `<guest>-off-<node>-2`. *Upgrading:* a node that is still marked for emptying
+  gives up the guests that stayed on it.
 - **A node's memory is given out once.** Every guest of a node that is being
   emptied is counted where it is sent, so they spread over the machines that have
   room, the largest first, and what fits nowhere stays until something does. A

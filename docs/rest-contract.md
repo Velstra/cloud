@@ -2260,6 +2260,10 @@ maintenance window, one that is not ready, one that has not reported for a while
 and one that is being emptied itself. A migration you create yourself may still
 name a node in a window.
 
+The migrations are named `<guest>-off-<node>`, and with a number from the second time
+on: `<guest>-off-<node>-2`. A finished migration is kept as a record until somebody
+deletes it, and it keeps no guest from being moved again.
+
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that
 machine — and `:explainMaintenance` says which node refused for what. Turning

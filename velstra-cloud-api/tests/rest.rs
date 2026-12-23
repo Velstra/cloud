@@ -2420,6 +2420,36 @@ async fn a_node_that_is_emptied_says_who_will_move() {
     who_moves_off_node_a(&h, &name).await;
 }
 
+/// And a guest that was moved before is no exception. The finished migration is
+/// still there.
+#[tokio::test]
+async fn a_guest_that_was_moved_before_is_among_those_that_will_move() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    let mut finished = Resource::new(
+        Meta::new(
+            ResourceName::parse("projects/p1/migrations/m1").unwrap(),
+            Placement::new("eu-central", "cell-1"),
+        ),
+        velstra_cloud_model::migration::MigrationSpec {
+            instance: name.clone(),
+            from_node: "node-b".into(),
+            to_node: "node-a".into(),
+            ..Default::default()
+        },
+        velstra_cloud_model::migration::MigrationStatus::default(),
+    );
+    finished.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    let migrations: TypedStore<
+        velstra_cloud_model::migration::MigrationSpec,
+        velstra_cloud_model::migration::MigrationStatus,
+    > = TypedStore::new(h.store.clone(), "cell-1", "migrations");
+    let who = velstra_cloud_model::access::Writer::controller("test");
+    migrations.create(&finished, &who).await.unwrap();
+    who_moves_off_node_a(&h, &name).await;
+}
+
 async fn who_moves_off_node_a(h: &Harness, name: &str) {
     let emptied = h
         .patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))

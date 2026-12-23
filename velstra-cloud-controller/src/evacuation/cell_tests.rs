@@ -56,6 +56,16 @@ impl Cell {
             .unwrap();
     }
 
+    /// Ask for this node to be emptied, or for no more of it.
+    async fn set_emptying(&self, node: &str, emptying: bool) {
+        let name = format!("nodes/{node}");
+        let mut object = self.nodes.get(&name).await.unwrap().unwrap();
+        object.spec.evacuate = emptying;
+        object.spec.schedulable = !emptying;
+        object.meta.generation += 1;
+        self.nodes.update(&object, &test()).await.unwrap();
+    }
+
     async fn migrations(&self) -> Vec<Migration> {
         self.migrations.list().await.unwrap()
     }
@@ -159,4 +169,41 @@ async fn two_nodes_emptied_at_once_share_the_room_there_is() {
     let sent = cell.sent().await;
     assert_within(&sent, &room);
     assert_eq!(sent.values().sum::<u64>(), 8 * GUEST_MIB, "{sent:?}");
+}
+
+/// A guest that was moved once is moved again when its new machine is emptied, and
+/// every move has a name of its own. The finished ones are still there.
+#[tokio::test]
+async fn a_guest_is_moved_off_every_node_that_is_emptied() {
+    let cell = Cell::new(&[
+        a_node("node-a", false, 65536),
+        a_node("node-b", false, 65536),
+    ])
+    .await;
+    cell.guests("node-a", 1).await;
+
+    let moves = [
+        ("node-a", "node-b", "node-a-0-off-node-a"),
+        ("node-b", "node-a", "node-a-0-off-node-b"),
+        ("node-a", "node-b", "node-a-0-off-node-a-2"),
+        ("node-b", "node-a", "node-a-0-off-node-b-2"),
+        ("node-a", "node-b", "node-a-0-off-node-a-3"),
+    ];
+    for (from, to, id) in moves {
+        cell.set_emptying(from, true).await;
+        cell.empty(from).await;
+        // Once, however often it is asked for.
+        cell.empty(from).await;
+        let asked = cell.migrations().await;
+        let mut open = asked.iter().filter(|m| m.status.completed_at.is_none());
+        let migration = open
+            .next()
+            .unwrap_or_else(|| panic!("{from} kept its guest"));
+        assert_eq!(migration.meta.name.id(), id);
+        assert_eq!(migration.spec.from_node, from);
+        assert_eq!(migration.spec.to_node, to);
+        assert!(open.next().is_none(), "one guest is moved twice at once");
+        cell.arrives(migration).await;
+        cell.set_emptying(from, false).await;
+    }
 }

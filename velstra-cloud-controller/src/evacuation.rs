@@ -21,16 +21,22 @@
 //! Every pass asks the same question — "which guests are still here, and where
 //! could each go" — and creates what is missing. A guest with a migration
 //! already in flight is not offered again, so a controller that dies mid-pass
-//! computes the same list next time minus what already happened. Turning
+//! computes the same list next time minus what already happened. One that is
+//! finished says nothing about today: the guest may be on this node again. Turning
 //! `evacuate` off stops further moves; it does not bring anything back, because
 //! a migration that has started is a thing to see through rather than a state
 //! to unwind.
+
+use std::collections::BTreeSet;
 
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, ResourceName},
-    migration::{MigrationMode, MigrationSpec, MigrationStatus, evacuate, out_of_service},
+    migration::{
+        Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, is_open, may_be_open,
+        out_of_service,
+    },
     reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
     resources::{
         Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
@@ -106,6 +112,54 @@ impl EvacuationController {
         self
     }
 
+    /// Create the migration that takes this guest off `node`.
+    async fn ask_for(
+        &self,
+        node: &Node,
+        migration: ResourceName,
+        handover: Handover,
+    ) -> Result<()> {
+        let asked = Resource::new(
+            Meta::new(migration, node.meta.placement.clone()),
+            MigrationSpec {
+                instance: handover.instance,
+                from_node: node.meta.name.id().to_string(),
+                to_node: handover.to_node,
+                // Live, because emptying a node is maintenance and the
+                // point of maintenance is that nobody notices. A guest
+                // that cannot move live is one of the stranded ones,
+                // with the reason on it.
+                mode: MigrationMode::Live,
+                ..MigrationSpec::default()
+            },
+            MigrationStatus::default(),
+        );
+        let (node, instance) = (&node.meta.name, &asked.spec.instance);
+        match self
+            .migrations
+            .create(&asked, &Writer::controller(WHO))
+            .await
+        {
+            Ok(_) => info!(
+                %node,
+                %instance,
+                to = %asked.spec.to_node,
+                "moving a guest off a node being emptied"
+            ),
+            // Somebody took the name since the list was read. If that is another
+            // controller asking for the same move, the guest is on its way; if not,
+            // the next pass finds the next name.
+            Err(e) if is_taken(&e) => warn!(
+                %node,
+                %instance,
+                migration = %asked.meta.name,
+                "not moved in this pass: somebody else created its migration first"
+            ),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
     /// Whether an open window is asking this node to empty right now.
     ///
     /// `false` when the windows cannot be read. A failed read must not start
@@ -138,8 +192,18 @@ impl EvacuationController {
 /// same pass ask for the *same* object and the second one's create is refused
 /// as a duplicate. A random name would give one guest two transfers, and the
 /// loser of that race is a machine nobody can account for.
-fn migration_name(instance: &ResourceName, from: &str) -> String {
-    format!("{}-off-{}", instance.id(), from)
+///
+/// A finished migration stays where it is, and a guest may leave the same node
+/// more than once. So the first name nobody has is taken, and that is the same one
+/// for everybody who read the same list.
+fn migration_name(guest: &Instance, from: &str, taken: &BTreeSet<String>) -> Option<ResourceName> {
+    let project = guest.meta.name.parent()?;
+    let first = format!("{project}/migrations/{}-off-{from}", guest.meta.name.id());
+    let later = (2..).map(|n| format!("{first}-{n}"));
+    let name = std::iter::once(first.clone())
+        .chain(later)
+        .find(|name| !taken.contains(name))?;
+    ResourceName::parse(&name).ok()
 }
 
 fn nothing_read<S, T>() -> Accounted<S, T> {
@@ -226,7 +290,7 @@ impl Reconciler for EvacuationController {
         let mut moving: Vec<String> = migrations
             .objects
             .iter()
-            .filter(|m| !m.meta.is_deleting())
+            .filter(|m| is_open(m))
             .map(|m| m.spec.instance.clone())
             .collect();
         // A guest an unreadable migration may be about may be on its way
@@ -236,6 +300,7 @@ impl Reconciler for EvacuationController {
             migrations
                 .unreadable
                 .iter()
+                .filter(|m| may_be_open(m))
                 .any(|m| match m.text("spec/instance") {
                     Told::Is(instance) => instance == guest,
                     Told::Nothing => false,
@@ -288,49 +353,19 @@ impl Reconciler for EvacuationController {
         let (going, stranded) =
             evacuate(node, &mine, &others, &cached, &moving, &footprint_of, &out);
 
+        let known = migrations.objects.iter().map(|m| m.meta.name.to_string());
+        let unread = migrations.unreadable.iter().map(|m| m.name.clone());
+        let taken: BTreeSet<String> = known.chain(unread).collect();
         for handover in going {
-            let Ok(instance_name) = ResourceName::parse(&handover.instance) else {
+            let guest = mine
+                .iter()
+                .find(|guest| guest.meta.name.to_string() == handover.instance);
+            let Some(migration) = guest.and_then(|guest| migration_name(guest, &here, &taken))
+            else {
+                warn!(node = %name, instance = %handover.instance, "no name for its migration");
                 continue;
             };
-            let Some(project) = instance_name.parent() else {
-                continue;
-            };
-            let id = migration_name(&instance_name, &here);
-            let full = format!("{project}/migrations/{id}");
-            let Ok(migration_name) = ResourceName::parse(&full) else {
-                continue;
-            };
-            let asked = Resource::new(
-                Meta::new(migration_name, node.meta.placement.clone()),
-                MigrationSpec {
-                    instance: handover.instance.clone(),
-                    from_node: here.clone(),
-                    to_node: handover.to_node.clone(),
-                    // Live, because emptying a node is maintenance and the
-                    // point of maintenance is that nobody notices. A guest
-                    // that cannot move live is one of the stranded ones below,
-                    // with the reason on it.
-                    mode: MigrationMode::Live,
-                    ..MigrationSpec::default()
-                },
-                MigrationStatus::default(),
-            );
-            match self
-                .migrations
-                .create(&asked, &Writer::controller(WHO))
-                .await
-            {
-                Ok(_) => info!(
-                    node = %name,
-                    instance = %handover.instance,
-                    to = %handover.to_node,
-                    "moving a guest off a node being emptied"
-                ),
-                // Already asked for, by an earlier pass or another controller.
-                // The derived name is what makes that harmless.
-                Err(e) if is_taken(&e) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.ask_for(node, migration, handover).await?;
         }
 
         for stuck in stranded {

@@ -8316,7 +8316,7 @@ impl Api {
             > = self.typed_list("", "migrations").await?;
             let moving: Vec<String> = migrations
                 .iter()
-                .filter(|m| !m.meta.is_deleting())
+                .filter(|m| velstra_cloud_model::migration::is_open(m))
                 .map(|m| m.spec.instance.clone())
                 .collect();
             let ports: Vec<velstra_cloud_model::resources::Port> =
