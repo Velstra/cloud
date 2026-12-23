@@ -1933,6 +1933,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         Refusal::NotRunning { .. } => "NotRunning",
         Refusal::NotFromThere { .. } => "NotFromThere",
         Refusal::DestinationDraining { .. } => "DestinationDraining",
+        Refusal::DestinationStartsNoGuests { .. } => "DestinationStartsNoGuests",
         Refusal::DestinationTooSmall { .. } => "DestinationTooSmall",
         Refusal::VersionsTooFarApart { .. } => "VersionsTooFarApart",
         Refusal::DestinationLacksImage { .. } => "DestinationLacksImage",
@@ -2028,6 +2029,10 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
             Rejected::NotReady => (
                 "NotReady",
                 "the node has not reported itself ready".to_string(),
+            ),
+            Rejected::StartsNoGuests => (
+                "StartsNoGuests",
+                "the node starts no guests with the hypervisor it has".to_string(),
             ),
             Rejected::Silent { quiet_ms } => (
                 "Silent",

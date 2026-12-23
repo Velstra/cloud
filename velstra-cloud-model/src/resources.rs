@@ -1042,6 +1042,20 @@ impl NodeSpec {
     }
 }
 
+/// The condition a node says with that its hypervisor starts guests, or does not.
+pub const GUESTS_CAN_START: &str = "GuestsCanStart";
+
+impl NodeStatus {
+    /// Whether this node said that it starts no guest and takes none over.
+    ///
+    /// The ones it has keep running, so it is still `Ready`. A node that says
+    /// nothing about it has an earlier agent, which starts whatever it is given.
+    pub fn starts_no_guests(&self) -> bool {
+        crate::meta::condition(&self.conditions, GUESTS_CAN_START)
+            .is_some_and(|c| c.status == crate::ConditionStatus::False)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub observed_generation: u64,

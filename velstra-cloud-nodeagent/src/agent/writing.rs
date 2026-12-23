@@ -229,7 +229,7 @@ impl Agent {
         set_condition(
             &mut next.status.conditions,
             Condition::new(
-                "GuestsCanStart",
+                velstra_cloud_model::resources::GUESTS_CAN_START,
                 status,
                 reason,
                 &message,

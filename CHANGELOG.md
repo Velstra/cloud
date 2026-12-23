@@ -400,7 +400,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
   the NixOS module have it. The node agent starts no guest with an older release
   or one that does not name its version, and says so as `GuestsCanStart=False`;
-  guests that are already running are left alone.
+  guests that are already running are left alone. New guests are placed on other
+  nodes, and none is moved to this one.
   **What to do on a 0.1.0 node with `VELSTRA_VMM=cloud-hypervisor`:** update,
   then stop and start every guest on it once. A running guest keeps the old
   hypervisor until then, and a reboot from inside the guest does not change

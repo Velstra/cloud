@@ -2086,7 +2086,8 @@ greys out what cannot work *before* the click, and a destination missing from
 the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
-`DestinationTooSmall`, `VersionsTooFarApart`, `DestinationLacksImage`) and
+`DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
+`DestinationLacksImage`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 
