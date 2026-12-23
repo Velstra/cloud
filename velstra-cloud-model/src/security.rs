@@ -43,12 +43,10 @@
 //!
 //! ## A group that does not exist
 //!
-//! Naming a group nobody created is reported on the port and is otherwise
-//! harmless *by construction*: rules only add allowances, so a missing group is
-//! strictly fewer allowances — the safe direction. That is why the port is
-//! still programmed with what it does have rather than left unprogrammed. It is
-//! reported anyway, loudly, because "your firewall rule silently did nothing"
-//! is exactly the failure this module exists to stop.
+//! Naming a group nobody created is not an error, and it closes the port in
+//! both directions for whatever its other groups do not allow. It is reported
+//! as well, because "your firewall rule silently did nothing" is exactly the
+//! failure this module exists to stop.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -267,42 +265,6 @@ fn programmable_shape(protocol: Protocol, ports: Option<PortRange>) -> Result<()
     }
 }
 
-/// Whether these rules admit a connection from `remote` to `port` over
-/// `protocol`, in `direction`.
-///
-/// **No rules admits everything** — that is the platform's stance with nothing
-/// added, and it is what an unfiltered port means. With rules, the client is
-/// admitted only if some rule in that direction names its protocol (or any),
-/// contains its address, and contains the port (or names no port range).
-///
-/// Asked by the local load balancer, which is the last thing that still knows
-/// the client's address: the connection it opens to a member is sourced from
-/// the node, so the member's own firewall chains — which judge the *forward*
-/// hook — never see it. A client a member's rules deny reached it anyway.
-/// This is the half of that which can be made true in userspace; the half
-/// that cannot (the member seeing the client's address) is written down in
-/// the balancer.
-pub fn admits(
-    rules: &[ResolvedRule],
-    direction: Direction,
-    remote: std::net::IpAddr,
-    port: u16,
-    protocol: Protocol,
-) -> bool {
-    if rules.is_empty() {
-        return true;
-    }
-    rules
-        .iter()
-        .filter(|r| r.direction == direction)
-        .filter(|r| r.protocol == Protocol::Any || r.protocol == protocol)
-        .filter(|r| match r.ports {
-            None => true,
-            Some(range) => range.from <= port && port <= range.to,
-        })
-        .any(|r| crate::network::Cidr::parse(&r.remote).is_ok_and(|prefix| prefix.contains(remote)))
-}
-
 /// Refuse a rule that cannot mean what it appears to mean.
 ///
 /// Deliberately narrow: it rejects rules that are self-contradictory, never
@@ -340,10 +302,74 @@ pub struct ResolvedRule {
     pub remote: String,
 }
 
+/// What a port may do: its allowances, and the directions they are the whole of.
+///
+/// Two facts, because the second does not follow from the first. A direction
+/// somebody wrote a rule for is closed except for what the rule comes to — and
+/// "from the group `web`" comes to nothing while `web` has no members. The
+/// allowances alone do not tell that port from one nobody wrote a rule for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowed {
+    pub rules: Vec<ResolvedRule>,
+    pub restricted: BTreeSet<Direction>,
+}
+
+impl From<Vec<ResolvedRule>> for Allowed {
+    fn from(rules: Vec<ResolvedRule>) -> Self {
+        Self {
+            restricted: rules.iter().map(|r| r.direction).collect(),
+            rules,
+        }
+    }
+}
+
+impl Allowed {
+    /// Whether a connection from `remote` to `port` over `protocol` is let
+    /// through in `direction`.
+    ///
+    /// **A direction nobody restricted admits everything** — that is the
+    /// platform's stance with nothing added, and it is what an unfiltered port
+    /// means. In a restricted one the client is admitted only if some rule names
+    /// its protocol (or any), contains its address, and contains the port (or
+    /// names no port range).
+    ///
+    /// Asked by the local load balancer, which is the last thing that still
+    /// knows the client's address: the connection it opens to a member is
+    /// sourced from the node, so the member's own firewall chains — which judge
+    /// the *forward* hook — never see it. This is the half of that which can be
+    /// made true in userspace; the half that cannot (the member seeing the
+    /// client's address) is written down in the balancer.
+    pub fn admits(
+        &self,
+        direction: Direction,
+        remote: std::net::IpAddr,
+        port: u16,
+        protocol: Protocol,
+    ) -> bool {
+        if !self.restricted.contains(&direction) {
+            return true;
+        }
+        self.rules
+            .iter()
+            .filter(|r| r.direction == direction)
+            .filter(|r| r.protocol == Protocol::Any || r.protocol == protocol)
+            .filter(|r| match r.ports {
+                None => true,
+                Some(range) => range.from <= port && port <= range.to,
+            })
+            .any(|r| {
+                crate::network::Cidr::parse(&r.remote).is_ok_and(|prefix| prefix.contains(remote))
+            })
+    }
+}
+
 /// What a port is actually allowed, plus what it asked for and did not get.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Effective {
     pub rules: Vec<ResolvedRule>,
+    /// The directions somebody wrote a rule for, whatever it came to. See
+    /// [`Allowed`].
+    pub restricted: BTreeSet<Direction>,
     /// Groups the port names that do not exist. Empty in the ordinary case.
     pub unknown_groups: Vec<String>,
 }
@@ -382,14 +408,19 @@ pub fn effective_rules_with(
     members: &dyn Fn(&str) -> Vec<String>,
 ) -> Effective {
     let mut rules: BTreeSet<ResolvedRule> = BTreeSet::new();
+    let mut restricted = BTreeSet::new();
     let mut unknown = Vec::new();
 
     for name in &port.security_groups {
         let Some(group) = groups.get(name) else {
+            // What it said about this port is lost, for both directions, and
+            // what is left must not be more than it allowed.
+            restricted.extend([Direction::Ingress, Direction::Egress]);
             unknown.push(name.clone());
             continue;
         };
         for rule in &group.rules {
+            restricted.insert(rule.direction);
             if validate(rule).is_err() {
                 // A rule that cannot mean what it says is not silently
                 // approximated. Skipping it is the safe direction — one fewer
@@ -400,23 +431,26 @@ pub fn effective_rules_with(
             }
             match &rule.remote {
                 Remote::Cidr(cidr) => {
+                    let Ok(range) = crate::network::Cidr::parse(cidr) else {
+                        continue;
+                    };
                     rules.insert(ResolvedRule {
                         direction: rule.direction,
                         protocol: rule.protocol,
                         ports: rule.ports,
-                        remote: cidr.clone(),
+                        remote: range.range(),
                     });
                 }
                 Remote::Group(remote) => {
                     // Every address currently held by a port in that group. A
                     // group with no members yields nothing, which is an empty
                     // allowance and emphatically not an open one.
-                    for member in members(remote) {
+                    for member in members(remote).iter().filter_map(|m| host_prefix(m)) {
                         rules.insert(ResolvedRule {
                             direction: rule.direction,
                             protocol: rule.protocol,
                             ports: rule.ports,
-                            remote: host_prefix(&member),
+                            remote: member,
                         });
                     }
                 }
@@ -426,6 +460,7 @@ pub fn effective_rules_with(
 
     Effective {
         rules: rules.into_iter().collect(),
+        restricted,
         unknown_groups: unknown,
     }
 }
@@ -440,19 +475,10 @@ fn members_of(group: &str, ports: &BTreeMap<String, PortSpec>) -> Vec<String> {
         .collect()
 }
 
-/// A single address as a prefix that covers only itself.
-fn host_prefix(address: &str) -> String {
-    if address.contains('/') {
-        return address.to_string();
-    }
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) => format!("{address}/32"),
-        Ok(std::net::IpAddr::V6(_)) => format!("{address}/128"),
-        // Not an address at all: hand it back unchanged rather than inventing a
-        // prefix length for it. The datapath refuses what it cannot parse, and
-        // that refusal is the right place for this to surface.
-        Err(_) => address.to_string(),
-    }
+/// A member's address as a prefix that covers only itself. Nothing for a text
+/// that is no address: one allowance fewer, and never a wider one.
+fn host_prefix(address: &str) -> Option<String> {
+    crate::network::host_address(address).map(|a| crate::network::Cidr::host(a).range())
 }
 
 /// Whether a group is in force, computed from the ports that reference it.
@@ -618,6 +644,68 @@ mod tests {
             "an empty group opened the port to everything: {:?}",
             e.rules
         );
+        // And whoever enforces it is told that the direction is closed, which
+        // the missing rules do not say by themselves.
+        assert_eq!(e.restricted, BTreeSet::from([Direction::Ingress]));
+    }
+
+    /// What is written for another program is never the text of a tenant.
+    #[test]
+    fn remotes_are_written_one_way_and_a_member_is_one_address() {
+        let from = |remote| rule(Direction::Ingress, Protocol::Any, None, remote);
+        let groups = BTreeMap::from([(
+            "db".to_string(),
+            SecurityGroupSpec {
+                rules: vec![
+                    from(Remote::Cidr(" 10.1.2.3/08 ".into())),
+                    from(Remote::Cidr("10.0.0.0/+8".into())),
+                    from(Remote::Group("web".into())),
+                ],
+            },
+        )]);
+        let ports = BTreeMap::from([
+            ("a".to_string(), port("10.0.0.5/24", &["web"])),
+            ("b".to_string(), port("10.0.0.6; drop", &["web"])),
+        ]);
+        let e = effective_rules(&port("10.0.0.20", &["db"]), &groups, &ports);
+        let remotes: Vec<&str> = e.rules.iter().map(|r| r.remote.as_str()).collect();
+        assert_eq!(remotes, vec!["10.0.0.0/8", "10.0.0.5/32"]);
+    }
+
+    #[test]
+    fn a_direction_is_restricted_by_what_was_written_and_not_by_what_it_came_to() {
+        let client = "10.0.0.9".parse().unwrap();
+        let open = Allowed::default();
+        assert!(open.admits(Direction::Ingress, client, 443, Protocol::Tcp));
+        let closed = Allowed {
+            rules: Vec::new(),
+            restricted: BTreeSet::from([Direction::Ingress]),
+        };
+        assert!(!closed.admits(Direction::Ingress, client, 443, Protocol::Tcp));
+        assert!(closed.admits(Direction::Egress, client, 443, Protocol::Tcp));
+        // Rules for one direction say nothing about the other.
+        let out_only = Allowed::from(vec![ResolvedRule {
+            direction: Direction::Egress,
+            protocol: Protocol::Tcp,
+            ports: None,
+            remote: "10.0.0.0/8".into(),
+        }]);
+        assert!(out_only.admits(Direction::Ingress, client, 443, Protocol::Tcp));
+
+        // A group that is not there: nobody knows what it said, either way.
+        let gone = effective_rules(
+            &port("10.0.0.5", &["gone"]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            gone.restricted,
+            BTreeSet::from([Direction::Ingress, Direction::Egress])
+        );
+        assert_eq!(gone.unknown_groups, ["gone"]);
+        // And no groups at all: nothing restricted.
+        let none = effective_rules(&port("10.0.0.5", &[]), &BTreeMap::new(), &BTreeMap::new());
+        assert!(none.restricted.is_empty());
     }
 
     #[test]
@@ -679,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_group_is_reported_and_costs_no_allowance() {
+    fn an_unknown_group_is_reported_and_closes_the_port_for_the_rest() {
         let groups = BTreeMap::from([("web".to_string(), web())]);
         let e = effective_rules(
             &port("10.0.0.5", &["web", "typo"]),
@@ -687,6 +775,8 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(e.unknown_groups, vec!["typo".to_string()]);
+        let both = BTreeSet::from([Direction::Ingress, Direction::Egress]);
+        assert_eq!(e.restricted, both);
         assert_eq!(e.rules.len(), 1, "the known group stopped working too");
     }
 

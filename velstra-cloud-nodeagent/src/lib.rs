@@ -83,6 +83,7 @@ pub mod guests;
 pub mod host;
 pub mod hostcpu;
 pub mod hostfs;
+pub mod hostguard;
 pub mod installed;
 mod listed;
 pub mod localnet;

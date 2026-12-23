@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::unread::{Told, Unread};
+use crate::{
+    network::{host_address, parse_mac, self_made},
+    unread::{Told, Unread},
+};
 
 /// Every group's members, from one walk over the ports.
 #[derive(Clone, Debug, Default)]
@@ -25,10 +28,26 @@ fn parent_of(name: &str) -> &str {
 }
 
 impl Members {
-    pub fn add<'a>(&mut self, address: &str, groups: impl IntoIterator<Item = &'a str>) {
+    /// A port with this address and MAC is in these groups.
+    ///
+    /// On IPv6 the guest may be using the address it makes for itself, so that
+    /// one is a member as well. Whether its subnet lets it make one is not asked:
+    /// where it does not, nobody sends from that address.
+    pub fn add<'a>(
+        &mut self,
+        address: &str,
+        mac: Option<&str>,
+        groups: impl IntoIterator<Item = &'a str>,
+    ) {
+        let made = host_address(address)
+            .zip(mac.and_then(parse_mac))
+            .and_then(|(given, mac)| self_made(given, &mac))
+            .map(|made| made.to_string())
+            .filter(|made| made != address);
         for group in groups.into_iter().collect::<BTreeSet<_>>() {
             let members = self.addresses.entry(group.to_string()).or_default();
             members.push(address.to_string());
+            members.extend(made.clone());
         }
     }
 
@@ -47,7 +66,13 @@ impl Members {
             }
         };
         match port.text("spec/address") {
-            Told::Is(address) => self.add(address, groups),
+            Told::Is(address) => match port.text("spec/mac") {
+                Told::Is(mac) => self.add(address, Some(mac), groups),
+                Told::Unknown if host_address(address).is_some_and(|a| a.is_ipv6()) => {
+                    self.in_doubt.extend(groups.into_iter().map(String::from))
+                }
+                Told::Nothing | Told::Unknown => self.add(address, None, groups),
+            },
             Told::Nothing => {}
             Told::Unknown => self.in_doubt.extend(groups.into_iter().map(String::from)),
         }
@@ -72,7 +97,7 @@ mod tests {
 
     fn with(spec: serde_json::Value) -> Members {
         let mut members = Members::default();
-        members.add("10.0.0.5", [GROUP]);
+        members.add("10.0.0.5", None, [GROUP]);
         members.add_unread(&Unread::document(
             "projects/p1/ports/w1",
             json!({ "spec": spec }),
@@ -84,6 +109,24 @@ mod tests {
     fn an_unreadable_port_that_says_enough_is_a_member() {
         let members = with(json!({"security_groups": [GROUP], "address": "10.0.0.6"}));
         assert_eq!(members.of(GROUP).unwrap(), ["10.0.0.5", "10.0.0.6"]);
+    }
+
+    /// Nothing tells an IPv6 guest which address the platform gave it, so it
+    /// sends from the one it made.
+    #[test]
+    fn an_ipv6_member_is_known_by_the_address_it_makes_for_itself() {
+        let mac = "52:54:00:12:34:56";
+        let mut members = Members::default();
+        members.add("fd00:10::5", Some(mac), [GROUP]);
+        members.add("10.0.0.5", Some(mac), [GROUP]);
+        let made = "fd00:10::5054:ff:fe12:3456";
+        assert_eq!(members.of(GROUP).unwrap(), ["fd00:10::5", made, "10.0.0.5"]);
+        let unread = |spec| Unread::document("projects/p1/ports/w1", json!({ "spec": spec }));
+        let whose = |mac| json!({"security_groups": [GROUP], "address": "fd00:10::6", "mac": mac});
+        members.add_unread(&unread(whose(json!("52:54:00:12:34:57"))));
+        assert_eq!(members.of(GROUP).unwrap().len(), 5);
+        members.add_unread(&unread(whose(json!(7))));
+        assert_eq!(members.of(GROUP), None);
     }
 
     #[test]

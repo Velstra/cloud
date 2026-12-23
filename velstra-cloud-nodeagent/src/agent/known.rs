@@ -310,10 +310,8 @@ impl Reads {
 
     /// What to say on the node, or `None` when every read answers in full.
     pub fn trouble(&self, generation: u64) -> Option<Condition> {
-        let failing: Vec<String> = self
-            .failing
-            .lock()
-            .expect("the map is never poisoned")
+        let failures = self.failing.lock().expect("the map is never poisoned");
+        let failing: Vec<String> = failures
             .iter()
             .filter(|(_, f)| f.times >= WORTH_SAYING)
             .map(|(what, f)| format!("{what} ({})", f.why))
@@ -333,7 +331,15 @@ impl Reads {
             .map(|(port, why)| format!("{port} ({why})"))
             .collect();
         let (reason, mut message) = match (failing.is_empty(), left_out.is_empty()) {
-            (true, true) => return None,
+            // One that has only just begun to fail is not worth saying, and neither
+            // is what follows from it.
+            (true, true) if held.is_empty() || !failures.is_empty() => return None,
+            (true, true) => (
+                "PortsHeld",
+                "this node can read all it asks for, and still not tell what every port is \
+                 allowed"
+                    .to_string(),
+            ),
             (false, _) => (
                 "ReadsFailing",
                 format!(

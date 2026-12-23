@@ -19,6 +19,7 @@ pub mod console;
 pub mod cpu;
 pub mod disk_image;
 pub mod enrollment;
+pub mod filtering;
 pub mod ha;
 pub mod hierarchy;
 pub mod holdings;

@@ -62,6 +62,7 @@ use crate::{
 
 mod ceph;
 mod firewall;
+mod guarding;
 mod known;
 mod migrate;
 mod reading;
@@ -248,8 +249,15 @@ impl Agent {
         let mine = |port: &Port| port.status.node.as_deref() == Some(node.as_str());
         // The same resolution the firewall gets, so what a member admits
         // through the VIP and what it admits on the wire are one answer.
-        let rules_of = |port: &Port| cell.rules.rules_for(&port.spec).unwrap_or_default();
-        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &rules_of);
+        let allowed = |port: &Port| {
+            // Not reached for the ports in `judged`; closed if it ever is.
+            let closed = |_| velstra_cloud_model::security::Allowed {
+                restricted: [velstra_cloud_model::security::Direction::Ingress].into(),
+                ..Default::default()
+            };
+            cell.rules.allowed_for(&port.spec).unwrap_or_else(closed)
+        };
+        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &allowed);
 
         let wanted: BTreeMap<std::net::SocketAddr, crate::balancer::Service> =
             want.into_iter().map(|s| (s.at, s)).collect();
@@ -275,12 +283,13 @@ impl Agent {
             }
         }
         for (at, service) in wanted {
-            if self
+            if let Some(running) = self
                 .balancing
                 .lock()
                 .expect("the map is never poisoned")
-                .contains_key(&at)
+                .get(&at)
             {
+                running.take(&service);
                 continue;
             }
             // Only what actually bound goes in the map, because the map is what
@@ -304,11 +313,16 @@ impl Agent {
         let Some(localnet) = &self.localnet else {
             return true;
         };
-        // Once per process: whether the kernel can track a bridged flow. The
-        // bridge-family filter is written only where the answer is yes, and
-        // the ports say so where it is no.
-        if !self.verified_same_segment.swap(true, Ordering::Relaxed) {
-            localnet.verify_same_segment_filtering().await;
+        // Whether the kernel can track a bridged flow. Asked until it can, and
+        // said once that it cannot.
+        if !localnet.filters_same_segment()
+            && !localnet.verify_same_segment_filtering().await
+            && !self.said_no_tracking.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "nf_conntrack_bridge is not loaded, so guests with security-group rules do not \
+                 start on this node, and those that run exchange nothing with their neighbours"
+            );
         }
         let judged = match self.guarded(cell, taps) {
             Ok(judged) => judged,
@@ -429,10 +443,12 @@ pub struct Agent {
     /// where the reason a guest on a first-hop-less node cannot be logged into
     /// is written down.
     localnet: Option<crate::localnet::LocalNet>,
-    /// Whether the local datapath has been asked, once, whether it can judge
-    /// frames between two guests on one bridge. See
+    /// Whether it has been said that this node cannot track what two guests on
+    /// one bridge exchange. See
     /// [`crate::localnet::LocalNet::verify_same_segment_filtering`].
-    verified_same_segment: AtomicBool,
+    said_no_tracking: AtomicBool,
+    /// What this node keeps its guests from. See [`guarding`].
+    guarding: Option<guarding::Guarding>,
     /// The ports the local datapath last refused a segment, by name, because
     /// their range overlaps one already on this node. Written by the pass that
     /// lays the segments out and read by the two that must agree with it: the
@@ -548,7 +564,8 @@ impl Agent {
             vmm,
             datapath,
             localnet: None,
-            verified_same_segment: AtomicBool::new(false),
+            said_no_tracking: AtomicBool::new(false),
+            guarding: None,
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
@@ -652,6 +669,7 @@ impl Agent {
         let mut next = stored.clone();
         next.status.last_heartbeat = velstra_cloud_model::meta::Timestamp::now();
         self.say_what_cannot_be_read(&mut next);
+        self.say_what_is_not_filtered(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
             match sink.write_status("nodes", &value, &self.writer).await {
@@ -1168,6 +1186,11 @@ impl Agent {
 
     pub async fn resync(&self) -> Pass {
         let mut pass = Pass::default();
+        // Before anything that can end the pass early: this one depends on nothing
+        // the cell says.
+        if !self.guard_host().await {
+            pass.failures += 1;
+        }
 
         let mut host = match self.vmm.observe().await {
             Ok(host) => host,
@@ -1253,8 +1276,13 @@ impl Agent {
         if !self.ensure_first_hop(&cell, &taps_now).await {
             pass.failures += 1;
         }
-        // And the listeners in front of them, once the addresses are held.
+        // And the listeners in front of them, once the addresses are held. What a
+        // guest may reach on this node follows from the listeners there are.
+        let before = self.listening_on();
         self.balance(&cell).await;
+        if self.listening_on() != before && !self.guard_host().await {
+            pass.failures += 1;
+        }
 
         let mut mine = Vec::new();
         // This node's too, and nothing is done about them. See
@@ -1486,7 +1514,7 @@ impl Agent {
                     Ok(judged) => judged
                         .guarded
                         .iter()
-                        .any(|g| g.port == name && !g.rules.is_empty()),
+                        .any(|g| g.port == name && g.is_restricted()),
                     Err(_) => !port.spec.security_groups.is_empty(),
                 };
                 self.port_pass(
@@ -1635,17 +1663,7 @@ impl Agent {
                     .ports
                     .iter()
                     .map(|p| match (programmed.get(p.as_str()), ports.get(p)) {
-                        (Some(have), Some(port)) => {
-                            // Asked of the datapath rather than compared here:
-                            // the fabric holds the rules in its own shape and a
-                            // comparison in this one can never come out equal.
-                            //
-                            // Rules that cannot be worked out are not rules it
-                            // disagrees with: what it has stays.
-                            cell.rules
-                                .rules_for(&port.spec)
-                                .map_or(true, |rules| self.datapath.agrees(p, have, &rules))
-                        }
+                        (Some(have), Some(port)) => self.in_force(cell, p, have, &port.spec),
                         // Carried, but its object has not reached this cell yet:
                         // there is nothing to compare against, and asking for it
                         // to be programmed again would fail for want of the very
@@ -1826,7 +1844,7 @@ impl Agent {
         let Some(localnet) = &self.localnet else {
             return BTreeMap::new();
         };
-        if guarded.iter().all(|g| g.rules.is_empty()) {
+        if !guarded.iter().any(crate::nftfilter::Guarded::is_restricted) {
             return BTreeMap::new();
         }
         match localnet.filter_counters().await {
@@ -1906,7 +1924,7 @@ impl Agent {
                     match networks.get(&p.spec.network) {
                         Some(network) => {
                             self.may_wire(cell, taps, port)?;
-                            let rules = match cell.rules.rules_for(&p.spec) {
+                            let rules = match self.rules_to_program(cell, port, &p.spec) {
                                 Ok(rules) => rules,
                                 // A port that has never been made begins with
                                 // no allowances, where that means closed. One
@@ -1918,25 +1936,10 @@ impl Agent {
                                 }
                                 Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
                             };
-                            let programmed =
-                                self.datapath.program(port, &p.spec, network, &rules).await;
-                            // The far end, before the guest that will use this
-                            // wire is started — which happens next, in this same
-                            // list of actions. Waiting for the next pass means
-                            // waiting past the whole of a stock image's
-                            // cloud-init.
-                            //
-                            // Counted by the pass that runs this before the
-                            // guests; here the line in the journal is the
-                            // record, because an action arm reports on the
-                            // *port*, and a bridge this node could not make is
-                            // not something the port did wrong.
-                            if programmed.is_ok()
-                                && let Ok(now) = self.datapath.observe().await
-                            {
-                                self.ensure_first_hop(cell, &taps_of(&now)).await;
+                            match self.datapath.program(port, &p.spec, network, &rules).await {
+                                Ok(_) => return self.far_end(cell, port).await,
+                                Err(e) => Err(e),
                             }
-                            programmed.map(|_| ())
                         }
                         None => Err(crate::host::HostError::failed(format!(
                             "{} is on {}, which is not in the store yet",
@@ -1953,6 +1956,7 @@ impl Agent {
             },
             Action::UnprogramPort { port } => self.datapath.unprogram(port).await,
             Action::StartVm { .. } | Action::RestartCrashedVm { .. } => {
+                self.all_filtered(cell, &instance.spec.ports, taps)?;
                 let devices = match self.devices_for(instance, host).await {
                     Ok(devices) => devices,
                     // Said on the instance rather than logged: an operator
@@ -2025,7 +2029,10 @@ impl Agent {
                     // rest of the platform already knows. A port whose object
                     // has not arrived yet still starts the guest — the tap is
                     // what it cannot boot without.
-                    mac: ports.get(port).and_then(|p| p.spec.mac.clone()),
+                    mac: match ports.get(port) {
+                        Some(stored) => firewall::mac_of(port, stored)?,
+                        None => None,
+                    },
                 }),
                 None => return Err(format!("{port} is not programmed on this node")),
             }
@@ -2934,9 +2941,9 @@ impl Agent {
         // claim. Both only on the local datapath: a fabric judges elsewhere.
         if let Some(filters_same_segment) = facts.same_segment {
             // "This port's rules are in force" is exactly the claim the
-            // console makes, and it was false for the guest next door on a
-            // bare node. Said false here, with the reason, rather than true
-            // by omission.
+            // console makes, and on a node that cannot apply them to the guest
+            // next door it is shut towards that guest instead. Said here, with
+            // the reason.
             let condition = if !facts.has_rules || filters_same_segment {
                 Condition::new(
                     "SameSegmentFiltered",
@@ -2955,9 +2962,9 @@ impl Agent {
                     ConditionStatus::False,
                     "ModuleMissing",
                     "this node cannot track a bridged flow (nf_conntrack_bridge is not loaded), \
-                     so this port's rules are in force against the world and not against a \
-                     guest on the same segment. Load the module on the node and the next pass \
-                     writes the bridge-family filter.",
+                     so this port exchanges nothing with a guest on the same segment, whatever \
+                     its rules allow. Load the module on the node and the next pass applies \
+                     them there as well.",
                     stored.meta.generation,
                 )
             };

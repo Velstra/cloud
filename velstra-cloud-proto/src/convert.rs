@@ -1934,6 +1934,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         Refusal::NotFromThere { .. } => "NotFromThere",
         Refusal::DestinationDraining { .. } => "DestinationDraining",
         Refusal::DestinationStartsNoGuests { .. } => "DestinationStartsNoGuests",
+        Refusal::DestinationCannotFilter { .. } => "DestinationCannotFilter",
         Refusal::DestinationTooSmall { .. } => "DestinationTooSmall",
         Refusal::VersionsTooFarApart { .. } => "VersionsTooFarApart",
         Refusal::DestinationLacksImage { .. } => "DestinationLacksImage",
@@ -2041,6 +2042,7 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
                     quiet_ms / 1000
                 ),
             ),
+            Rejected::CannotFilter { why } => ("CannotFilter", format!("the node says that {why}")),
             Rejected::InsufficientVcpus { free, want } => {
                 ("InsufficientVcpus", format!("{free} free, {want} wanted"))
             }

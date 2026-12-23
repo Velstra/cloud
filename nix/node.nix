@@ -531,6 +531,8 @@ in
         cfg.qemu
         cfg.cloudHypervisor
         pkgs.iproute2
+        pkgs.nftables
+        pkgs.kmod
         pkgs.ethtool
         pkgs.util-linux
         pkgs.coreutils

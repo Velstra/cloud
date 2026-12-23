@@ -149,6 +149,15 @@ is. A tag makes that revision a real one instead of `dirty`.
   image or a backup that is not a whole number of GiB kept the size of that when
   the request was the next whole GiB. *Upgrading:* a volume that was made so gets
   its full size when it is next grown.
+- **A guest that starts or stops does not cut its neighbours off from their
+  gateway.** On a node that is its guests' first hop a bridge now has a MAC of its
+  own. It used to have the lowest one of its guests' wires, and when that changed
+  the others lost their gateway for up to half a minute. *Upgrading:* a bridge that
+  exists keeps its behaviour until it is made anew, after a restart of the machine or
+  once no guest is on it. To change that at once, give it the MAC it has as its own:
+  `ip link set dev BRIDGE address $(cat /sys/class/net/BRIDGE/address)`. Its guests
+  notice nothing of that. Do not give it another one: they would lose their gateway
+  for the same half a minute.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name
@@ -442,6 +451,81 @@ is. A tag makes that revision a real one instead of `dirty`.
   that. On Debian the hypervisor is not part of the package: install v54.2 at
   `/usr/bin/cloud-hypervisor` first (`docs/install.md`), because the package
   refuses to upgrade a machine whose guests it could not start afterwards.
+- **What a guest gets from its node is a short list.** An address, the metadata
+  service and names on `169.254.169.254`, and where the node is its first hop, a ping
+  of its gateway and the balancers of its segment. The machine answers a guest nothing
+  else, on any of its addresses and with any datapath. See *What a guest reaches of
+  its node* in `docs/rest-contract.md`.
+- **A subnet or a balancer address that no machine can hold is refused:** loopback,
+  multicast, unspecified and broadcast addresses. *Upgrading:* one that is stored
+  already can be read and deleted. Guests on such a subnet do not start on a node that
+  is their first hop.
+- **A MAC, an address and a prefix are read strictly and written one way.** The API
+  refuses a port whose `mac` or `address` is not one, and a prefix length that is not
+  digits. A member of a group is one address, also when it is written with the length
+  of its subnet. A guest with a port whose MAC cannot be read does not start.
+
+A node that is the first hop for its guests (`VELSTRA_LOCAL_NETWORK=1`) judges what they
+send and receive:
+
+- **Guests are forwarded to the network of the default route and what lies behind
+  it,** and not to the machines of the cell or to another network the node is on.
+  `VELSTRA_GUEST_DENY_NETWORKS` closes more, `VELSTRA_GUEST_ALLOW_NETWORKS` opens a
+  network the node is on, and `VELSTRA_GUEST_API=1` opens the API.
+- **A guest starts once its rules are in force.** The node needs `nft` and
+  `nf_conntrack_bridge` for that. Without them guests with rules wait, and the node
+  says so in its condition `GuestsFiltered` and with the alert `node-cannot-filter`. No
+  guest is placed on or moved to a node that would not start it. Each port has its own
+  rules: one whose rules `nft` refuses is shut, and the others get theirs. In the same
+  way a segment that cannot be set up is closed, and the others work. One that works
+  already goes on as it is while `ip` refuses to set it up again, and the node says so.
+- **Both ends are asked.** Between two guests, on one segment as well, and between a
+  guest and a balancer, the egress rules of the one and the ingress rules of the other
+  have to allow a connection.
+- **A direction with a rule is closed for everybody the rule does not name,** also
+  while a group it admits has no members, and a port that names a group that does not
+  exist is closed in both directions. The local load balancer goes by the same answer
+  and by the rules its members have at that moment.
+- **A guest sends from its own MAC and addresses only.** It sends no answers of a
+  router or a DHCP server. IPv6 privacy addresses work for what a guest begins, and
+  stay the guest's while it uses them.
+- **A tap whose port does not exist is closed.**
+
+This was tested with packets between network namespaces and in the Nix checks.
+
+*Upgrading:* before you begin, check on every node that is a first hop that `nft` is
+installed and that `modprobe nf_conntrack_bridge` works. After the upgrade a node
+without `nft` takes no guest, and one without the module none with rules: it drops out
+of placement, and its free room out of the capacity of the cell.
+
+Upgrade the API first and the nodes after it. The rules above hold for the
+guests of a node from the first pass of its new agent; until then a running guest stays
+as it is. So look first whether yours depend on something else:
+
+- a service on the node, on a machine of the cell that is known to the node (the API,
+  the store, and every node that reports where its console answers), or on another
+  network the node is on. Set `VELSTRA_GUEST_ALLOW_NETWORKS` for a network they need;
+- a virtual IP, bridged containers or another MAC than the port's. There is no setting
+  for these yet;
+- a DHCP server or router advertisements of a guest's own, for its neighbours;
+- an address set inside a guest whose port has none. Give the port that address;
+- neighbours, for a guest with rules on a node without `nf_conntrack_bridge`: it
+  exchanges nothing with them until the module is loaded;
+- a node with a plain tap and without `VELSTRA_LOCAL_NETWORK` that forwards for its
+  guests by routes or rules of your own. What enters by a tap is not forwarded there;
+- a neighbour or a balancer, where one of the two has rules that do not say so;
+- a rule from a group that has no ports in it, or a group that does not exist.
+
+Then name what guests must not reach on the network of the default route in
+`VELSTRA_GUEST_DENY_NETWORKS`: it is open to them, a NAS or a switch on it included.
+Other machines see the node's address as the source of what a guest sends, so whatever
+trusts a node by its address, an NFS export for example, trusts its guests. Every node
+with guests needs `nft`, whatever its datapath; the package and the NixOS module bring
+it. A rule, subnet or port stored with an address or prefix length like `+8` has to be
+written again. The ports of live migration (4900 to 4950) and of etcd belong only
+between the machines of the cell: the Debian package brings no firewall, and the Nix
+image opens 8443, 8447 and 22 to every network. Drain a node before you downgrade it.
+
 - **Tenants on one node no longer route into each other.** On a node that is
   its guests' first hop (`--local-network`), every subnet is a bridge with its
   gateway on the host and forwarding on, and the firewall's `forward` chain

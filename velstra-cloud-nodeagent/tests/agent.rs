@@ -782,7 +782,7 @@ async fn a_group_naming_another_follows_its_members_as_they_arrive() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.5/24"],
+        vec!["10.0.0.5/32"],
         "the new member never reached the datapath"
     );
 }
@@ -1096,7 +1096,7 @@ async fn a_group_naming_another_expands_through_the_api_shaped_reader_too() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.5/24"],
+        vec!["10.0.0.5/32"],
         "a member on another machine never reached the datapath: the node worked membership \
          out from the ports it can see instead of reading what the API computed"
     );
@@ -1153,7 +1153,7 @@ async fn an_unbound_member_of_a_referenced_group_still_expands() {
     let rules = datapath.rules_programmed(PORT_A).unwrap();
     assert_eq!(
         rules.iter().map(|r| r.remote.as_str()).collect::<Vec<_>>(),
-        vec!["10.0.0.9/24"],
+        vec!["10.0.0.9/32"],
         "an unbound member of the referenced group was dropped"
     );
 }
@@ -1783,4 +1783,45 @@ async fn a_cached_image_nothing_needs_any_more_is_removed() {
         !vmm.cached_images().contains(&held),
         "the cache kept an image nothing needs"
     );
+}
+
+/// A guest starts with ports whose MAC is one, and with no others. One that
+/// already runs with such a port runs on.
+#[tokio::test]
+async fn a_port_whose_mac_is_not_one_keeps_its_guest_from_starting() {
+    for (mac, starts) in [
+        ("52-54-00-AB-CD-EF", true),
+        ("52:54:00:12:34:56,x=y", false),
+    ] {
+        let store = store();
+        create_node(&store, "node-a").await;
+        let port = "projects/p1/ports/web";
+        create_port(&store, port, "10.0.0.5", "node-a").await;
+        let guest = "projects/p1/instances/web";
+        create_instance(&store, guest, Some("node-a"), Some("node-a"), &[port]).await;
+        let write_mac = |mac: &str| {
+            let (store, mac) = (store.clone(), mac.to_string());
+            async move {
+                let mut stored = read_port(&store, port).await;
+                stored.spec.mac = Some(mac);
+                stored.meta.generation += 1;
+                let writer = velstra_cloud_model::access::Writer::controller("test");
+                ports(&store).update(&stored, &writer).await.unwrap();
+            }
+        };
+        write_mac(mac).await;
+        let vmm = FakeVmm::new();
+        let agent = node_agent(store.clone(), "node-a", &vmm, &FakeDatapath::new());
+        agent.resync().await;
+        assert_eq!(vmm.is_running(guest), starts, "{mac}");
+        if starts {
+            write_mac("52:54:00:12:34:56,x=y").await;
+            agent.resync().await;
+            assert!(vmm.is_running(guest), "a running guest was stopped");
+            continue;
+        }
+        let status = read_instance(&store, guest).await.status;
+        let said = condition(&status.conditions, "HostActions");
+        assert!(said.message.contains(port), "{}", said.message);
+    }
 }
