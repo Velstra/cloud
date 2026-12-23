@@ -21,7 +21,9 @@ use velstra_cloud_model::{
     network::{format_mac, parse_mac},
     public::Delivery,
     resources::{FloatingIp, Port, PortSpec},
-    security::{Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with},
+    security::{
+        Allowed, Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with,
+    },
     unread::{Told, Unread},
 };
 
@@ -114,8 +116,14 @@ impl Rulebook {
     /// An error is not "no rules". No rules is what a port has that names no
     /// group or whose groups allow nothing, and it is programmed as that.
     pub fn rules_for(&self, spec: &PortSpec) -> Result<Vec<ResolvedRule>, String> {
+        self.allowed_for(spec).map(|allowed| allowed.rules)
+    }
+
+    /// The same, with the directions those rules are the whole of — for whoever
+    /// decides what happens to everything else.
+    pub fn allowed_for(&self, spec: &PortSpec) -> Result<Allowed, String> {
         if spec.security_groups.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Allowed::default());
         }
         if !self.known {
             return Err("this cell's security groups cannot be read".to_string());
@@ -134,7 +142,10 @@ impl Rulebook {
                 effective.unknown_groups.join(", ")
             );
         }
-        Ok(effective.rules)
+        Ok(Allowed {
+            rules: effective.rules,
+            restricted: effective.restricted,
+        })
     }
 
     /// The first group this port's rules depend on that nobody can tell enough
@@ -278,7 +289,7 @@ fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, Stri
             .as_deref()
             .and_then(parse_mac)
             .map(|mac| format_mac(&mac)),
-        rules: cell.rules.rules_for(&port.spec)?,
+        allowed: cell.rules.allowed_for(&port.spec)?,
         closed: false,
     }))
 }

@@ -188,9 +188,13 @@ nothing.
 The rules mean the same thing they mean on the fabric:
 
 - A port with **no** rules is unfiltered.
-- A port with **any** rule is default-deny in both directions, and that rule is
-  the whole of what is allowed. Anything else would mean adding a rule could
-  silently widen a port.
+- A port is default-deny **in each direction somebody wrote a rule for**, and the
+  rules for that direction are the whole of what is allowed in it. A direction
+  without a rule stays open, so a port with only inbound rules can still reach
+  out. Adding a rule never widens a port.
+- That holds for a rule that currently admits nobody as well: "from the group
+  `web`" closes the port to everybody while `web` has no members. A port that
+  names a group which does not exist is closed inbound.
 - The **answer** to something already allowed comes back without a second rule
   in the other direction.
 - A port number in a rule always names the service being reached: ingress 443

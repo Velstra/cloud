@@ -355,3 +355,33 @@ async fn a_new_agent_that_cannot_read_the_group_of_a_guest_leaves_its_firewall()
         assert!(cell.vmm.is_running(GUEST) && cell.datapath.is_programmed(PORT));
     }
 }
+
+/// Nothing failed here: the group a rule admits is read, and nobody is in it.
+/// "Nobody" is what the firewall then has to say, and not nothing.
+#[tokio::test]
+async fn a_rule_that_admits_an_empty_group_closes_the_port() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("empty-group");
+    let closed = "projects/p1/security-groups/closed";
+    create_security_group(
+        &cell.store,
+        closed,
+        vec![https_from(velstra_cloud_model::security::Remote::Group(
+            FRIENDS.into(),
+        ))],
+    )
+    .await;
+    create_port_in_groups(&cell.store, OTHER_PORT, "10.0.0.6/24", NODE, &[closed]).await;
+    create_instance(&cell.store, OTHER, Some(NODE), Some(NODE), &[OTHER_PORT]).await;
+    first_hop_agent(&cell, &machine).resync().await;
+    let done = machine.done();
+    let inbound = done
+        .lines()
+        .find(|l| l.contains("ip daddr 10.0.0.6") && l.contains("jump"))
+        .unwrap_or_else(|| panic!("inbound is judged by nobody:\n{done}"));
+    let chain = inbound.split_whitespace().last().unwrap();
+    assert!(
+        done.contains(&format!("chain {chain} {{\n    counter drop")),
+        "{done}"
+    );
+}

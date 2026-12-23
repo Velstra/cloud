@@ -19,7 +19,8 @@
 //! segment shares it. The address does not: it is the one thing that
 //! identifies a port to the kernel at the layer this hook runs at.
 //!
-//! **Deny per direction, once a port has a rule in that direction.** A port
+//! **Deny per direction, once a port has a rule in that direction** — also one
+//! that admits a group with nobody in it, and so comes to no allowance. A port
 //! with no rules at all is unfiltered. A port that carries ingress rules is
 //! denied inbound except for those; a port that carries egress rules is denied
 //! outbound except for those. A direction nobody has written a rule for is
@@ -56,7 +57,7 @@
 
 use std::collections::BTreeMap;
 
-use velstra_cloud_model::security::{Direction, Protocol, ResolvedRule};
+use velstra_cloud_model::security::{Allowed, Direction, Protocol, ResolvedRule};
 
 /// The table this module owns, and nothing else writes.
 pub const TABLE: &str = "velstra-filter";
@@ -113,8 +114,8 @@ pub struct Guarded {
     /// firewall while filtering nobody. The next pass, once DHCP has settled,
     /// writes the real thing.
     pub addresses: Vec<String>,
-    /// What the port may do. Empty leaves the port unfiltered.
-    pub rules: Vec<ResolvedRule>,
+    /// What the port may do. A direction it does not restrict is unfiltered.
+    pub allowed: Allowed,
     /// Nothing passes, either way. For a port nobody can say anything about,
     /// not even its address — so it is closed by its tap, in
     /// [`crate::antispoof`], and the rest of this is empty.
@@ -203,7 +204,7 @@ impl Isolation {
 pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
     let filtered: Vec<&Guarded> = guarded
         .iter()
-        .filter(|g| !g.rules.is_empty() && !g.addresses.is_empty())
+        .filter(|g| g.is_restricted() && !g.addresses.is_empty())
         .collect();
     let any_bridge = isolation.any_bridge();
     let mut out = String::new();
@@ -249,7 +250,7 @@ pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
                 // by the `forward` policy above, which accepts. A chain with
                 // nothing in it but its own drop is a closed direction nobody
                 // asked to close.
-                if !has_rules(g, direction) {
+                if !restricts(g, direction) {
                     continue;
                 }
                 let which = match direction {
@@ -290,11 +291,11 @@ pub fn ruleset(guarded: &[Guarded], isolation: &Isolation) -> String {
     }
     for g in &filtered {
         for direction in [Direction::Ingress, Direction::Egress] {
-            if !has_rules(g, direction) {
+            if !restricts(g, direction) {
                 continue;
             }
             out.push_str(&format!("  chain {} {{\n", chain(&g.tap, direction)));
-            for rule in g.rules.iter().filter(|r| r.direction == direction) {
+            for rule in g.allowed.rules.iter().filter(|r| r.direction == direction) {
                 if let Some(line) = matcher(rule, direction) {
                     out.push_str(&format!("    {line} counter accept\n"));
                 }
@@ -332,7 +333,7 @@ fn address_set(name: &str, kind: &str, addresses: &[std::net::IpAddr]) -> String
 pub fn ruleset_bridge(guarded: &[Guarded]) -> String {
     let filtered: Vec<&Guarded> = guarded
         .iter()
-        .filter(|g| !g.rules.is_empty() && !g.addresses.is_empty() && !g.tap.is_empty())
+        .filter(|g| g.is_restricted() && !g.addresses.is_empty() && !g.tap.is_empty())
         .collect();
     let mut out = String::new();
     out.push_str(&format!("add table bridge {BRIDGE_TABLE}\n"));
@@ -348,7 +349,7 @@ pub fn ruleset_bridge(guarded: &[Guarded]) -> String {
     out.push_str("    ct state established,related counter accept\n");
     for g in &filtered {
         for direction in [Direction::Ingress, Direction::Egress] {
-            if !has_rules(g, direction) {
+            if !restricts(g, direction) {
                 continue;
             }
             // Towards the guest is *out of* the bridge into its tap; away
@@ -375,11 +376,11 @@ pub fn ruleset_bridge(guarded: &[Guarded]) -> String {
     out.push_str("  }\n");
     for g in &filtered {
         for direction in [Direction::Ingress, Direction::Egress] {
-            if !has_rules(g, direction) {
+            if !restricts(g, direction) {
                 continue;
             }
             out.push_str(&format!("  chain {} {{\n", bridge_chain(&g.tap, direction)));
-            for rule in g.rules.iter().filter(|r| r.direction == direction) {
+            for rule in g.allowed.rules.iter().filter(|r| r.direction == direction) {
                 if let Some(line) = matcher(rule, direction) {
                     out.push_str(&format!("    {line} counter accept\n"));
                 }
@@ -402,13 +403,22 @@ pub fn bridge_chain(tap: &str, direction: Direction) -> String {
     format!("{tap}-{side}")
 }
 
+impl Guarded {
+    /// Whether anything at all is judged on this port.
+    pub fn is_restricted(&self) -> bool {
+        !self.allowed.restricted.is_empty()
+    }
+}
+
 /// Whether this port has anything to say about that direction.
 ///
-/// The whole of the per-direction stance: a direction with a rule is denied
-/// except for it, and a direction with none is left to the `forward` policy,
-/// which accepts.
-fn has_rules(g: &Guarded, direction: Direction) -> bool {
-    g.rules.iter().any(|r| r.direction == direction)
+/// The whole of the per-direction stance: a direction somebody wrote a rule for
+/// is denied except for what it comes to, and any other is left to the
+/// `forward` policy, which accepts. Not read off the rules themselves: a rule
+/// that admits a group with nobody in it comes to none, and leaves the
+/// direction closed.
+fn restricts(g: &Guarded, direction: Direction) -> bool {
+    g.allowed.restricted.contains(&direction)
 }
 
 /// `ip` or `ip6`, from an address or prefix.
@@ -535,7 +545,7 @@ pub fn counters(listing: &serde_json::Value, guarded: &[Guarded]) -> BTreeMap<St
     let mut out = BTreeMap::new();
     for g in guarded
         .iter()
-        .filter(|g| !g.rules.is_empty() && !g.addresses.is_empty())
+        .filter(|g| g.is_restricted() && !g.addresses.is_empty())
     {
         // Both tables, summed: a drop is a drop whichever hook judged the
         // frame, and the question this answers — "why can my guest not reach
@@ -616,7 +626,7 @@ mod tests {
             port: "projects/p1/ports/web".into(),
             tap: "vt0web1a2b".into(),
             addresses: vec!["10.19.136.5".into()],
-            rules,
+            allowed: rules.into(),
         }
     }
 
@@ -1085,6 +1095,35 @@ mod tests {
         );
     }
 
+    /// A rule that admits a group nobody is in comes to no allowance, and
+    /// closes its direction all the same.
+    #[test]
+    fn a_direction_whose_rules_come_to_nothing_is_closed() {
+        let port = Guarded {
+            allowed: Allowed {
+                rules: Vec::new(),
+                restricted: [Direction::Ingress].into(),
+            },
+            ..guarded(Vec::new())
+        };
+        let routed = per_port(std::slice::from_ref(&port));
+        assert!(
+            routed.contains("ip daddr 10.19.136.5 jump vt0web1a2b-in"),
+            "{routed}"
+        );
+        assert!(
+            routed.contains("chain vt0web1a2b-in {\n    counter drop"),
+            "{routed}"
+        );
+        assert!(!routed.contains("vt0web1a2b-out"), "{routed}");
+        let switched = ruleset_bridge(&[port]);
+        assert!(
+            switched.contains("chain vt0web1a2b-bin {\n    counter drop"),
+            "{switched}"
+        );
+        assert!(!switched.contains("vt0web1a2b-bout"), "{switched}");
+    }
+
     /// Two passes over an unchanged world write the same bytes, which is what
     /// lets the caller tell "nothing to do" from "something moved".
     #[test]
@@ -1102,12 +1141,13 @@ mod tests {
                 port: "projects/p1/ports/db".into(),
                 tap: "vt0db99ff".into(),
                 addresses: vec!["10.19.136.6".into()],
-                rules: vec![rule(
+                allowed: vec![rule(
                     Direction::Ingress,
                     Protocol::Tcp,
                     Some((5432, 5432)),
                     "10.0.0.0/8",
-                )],
+                )]
+                .into(),
             },
         ];
         assert_eq!(per_port(&ports), per_port(&ports));

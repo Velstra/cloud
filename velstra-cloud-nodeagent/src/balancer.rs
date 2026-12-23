@@ -59,7 +59,7 @@ use velstra_cloud_model::{
 #[derive(Clone, Debug)]
 pub struct Member {
     pub at: SocketAddr,
-    pub rules: Vec<velstra_cloud_model::security::ResolvedRule>,
+    pub allowed: velstra_cloud_model::security::Allowed,
 }
 
 impl PartialEq for Member {
@@ -72,10 +72,10 @@ impl Eq for Member {}
 impl Member {
     /// Whether this member's own ingress rules admit `client` on `port`.
     ///
-    /// No rules admits everything — the platform's stance with nothing added.
+    /// Nothing written for inbound admits everything — the platform's stance
+    /// with nothing added.
     pub fn admits(&self, client: IpAddr, port: u16) -> bool {
-        velstra_cloud_model::security::admits(
-            &self.rules,
+        self.allowed.admits(
             velstra_cloud_model::security::Direction::Ingress,
             client,
             port,
@@ -152,7 +152,7 @@ pub fn plan(
     // What each port's security groups came to, already resolved. The agent
     // resolves them once per pass for the firewall; the balancer reads the
     // same answer so the two cannot disagree about what a member admits.
-    rules_of: &dyn Fn(&Port) -> Vec<velstra_cloud_model::security::ResolvedRule>,
+    allowed: &dyn Fn(&Port) -> velstra_cloud_model::security::Allowed,
 ) -> Vec<Service> {
     let mut out = Vec::new();
     for balancer in balancers {
@@ -216,7 +216,7 @@ pub fn plan(
                     let address = port.spec.address.as_ref()?.parse::<IpAddr>().ok()?;
                     Some(Member {
                         at: SocketAddr::new(address, member_port),
-                        rules: rules_of(port),
+                        allowed: allowed(port),
                     })
                 })
                 .collect();
@@ -351,7 +351,7 @@ async fn dial(
 fn open(at: SocketAddr) -> Member {
     Member {
         at,
-        rules: Vec::new(),
+        allowed: Default::default(),
     }
 }
 
@@ -365,8 +365,8 @@ mod tests {
 
     use super::*;
 
-    fn no_rules(_: &Port) -> Vec<velstra_cloud_model::security::ResolvedRule> {
-        Vec::new()
+    fn no_rules(_: &Port) -> velstra_cloud_model::security::Allowed {
+        Default::default()
     }
 
     /// **A client the member's rules do not admit is not given the member.**
@@ -381,12 +381,13 @@ mod tests {
         use velstra_cloud_model::security::{Direction, PortRange, Protocol, ResolvedRule};
         let guarded = Member {
             at: "10.19.136.2:443".parse().unwrap(),
-            rules: vec![ResolvedRule {
+            allowed: vec![ResolvedRule {
                 direction: Direction::Ingress,
                 protocol: Protocol::Tcp,
                 ports: Some(PortRange { from: 443, to: 443 }),
                 remote: "10.1.0.0/16".into(),
-            }],
+            }]
+            .into(),
         };
         let unfiltered = open("10.19.136.3:443".parse().unwrap());
 
@@ -414,12 +415,14 @@ mod tests {
     fn a_rule_change_is_not_a_different_service() {
         let a = open("10.19.136.2:443".parse().unwrap());
         let mut b = a.clone();
-        b.rules.push(velstra_cloud_model::security::ResolvedRule {
-            direction: velstra_cloud_model::security::Direction::Ingress,
-            protocol: velstra_cloud_model::security::Protocol::Tcp,
-            ports: None,
-            remote: "0.0.0.0/0".into(),
-        });
+        b.allowed
+            .rules
+            .push(velstra_cloud_model::security::ResolvedRule {
+                direction: velstra_cloud_model::security::Direction::Ingress,
+                protocol: velstra_cloud_model::security::Protocol::Tcp,
+                ports: None,
+                remote: "0.0.0.0/0".into(),
+            });
         assert_eq!(a, b);
     }
 

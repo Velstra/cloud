@@ -248,8 +248,15 @@ impl Agent {
         let mine = |port: &Port| port.status.node.as_deref() == Some(node.as_str());
         // The same resolution the firewall gets, so what a member admits
         // through the VIP and what it admits on the wire are one answer.
-        let rules_of = |port: &Port| cell.rules.rules_for(&port.spec).unwrap_or_default();
-        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &rules_of);
+        let allowed = |port: &Port| {
+            // Not reached for the ports in `judged`; closed if it ever is.
+            let closed = |_| velstra_cloud_model::security::Allowed {
+                restricted: [velstra_cloud_model::security::Direction::Ingress].into(),
+                ..Default::default()
+            };
+            cell.rules.allowed_for(&port.spec).unwrap_or_else(closed)
+        };
+        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &allowed);
 
         let wanted: BTreeMap<std::net::SocketAddr, crate::balancer::Service> =
             want.into_iter().map(|s| (s.at, s)).collect();
@@ -1486,7 +1493,7 @@ impl Agent {
                     Ok(judged) => judged
                         .guarded
                         .iter()
-                        .any(|g| g.port == name && !g.rules.is_empty()),
+                        .any(|g| g.port == name && g.is_restricted()),
                     Err(_) => !port.spec.security_groups.is_empty(),
                 };
                 self.port_pass(
@@ -1826,7 +1833,7 @@ impl Agent {
         let Some(localnet) = &self.localnet else {
             return BTreeMap::new();
         };
-        if guarded.iter().all(|g| g.rules.is_empty()) {
+        if !guarded.iter().any(crate::nftfilter::Guarded::is_restricted) {
             return BTreeMap::new();
         }
         match localnet.filter_counters().await {

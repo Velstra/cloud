@@ -2543,12 +2543,13 @@ mod balancer_addresses {
             port: "projects/p1/ports/web".into(),
             tap: "vtweb1a2b".into(),
             addresses: vec!["10.19.136.5".into()],
-            rules: vec![velstra_cloud_model::security::ResolvedRule {
+            allowed: vec![velstra_cloud_model::security::ResolvedRule {
                 direction: velstra_cloud_model::security::Direction::Ingress,
                 protocol: velstra_cloud_model::security::Protocol::Tcp,
                 ports: Some(velstra_cloud_model::security::PortRange { from: 443, to: 443 }),
                 remote: "0.0.0.0/0".into(),
-            }],
+            }]
+            .into(),
         }];
         assert!(net.filter(&[], &guarded).await.is_err());
         assert!(
@@ -2613,7 +2614,7 @@ mod segment_isolation {
             tap: tap.into(),
             mac: Some(mac.into()),
             addresses: addresses.iter().map(|a| a.to_string()).collect(),
-            rules: Vec::new(),
+            allowed: Default::default(),
         }
     }
 
@@ -2628,7 +2629,7 @@ mod segment_isolation {
             "52:54:00:00:00:0b",
             &["10.2.0.10", "203.0.113.10"],
         );
-        b.rules = vec![
+        b.allowed = vec![
             ResolvedRule {
                 direction: Direction::Ingress,
                 protocol: Protocol::Icmp,
@@ -2644,7 +2645,8 @@ mod segment_isolation {
                 }),
                 remote: "0.0.0.0/0".into(),
             },
-        ];
+        ]
+        .into();
         vec![
             guarded(
                 "projects/p1/ports/a",
