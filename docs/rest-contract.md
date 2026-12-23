@@ -252,6 +252,16 @@ reports the `revision` of the *first*, so a watch started from it misses nothing
 that happened between two pages. The walk is in name order, so an object that is
 there throughout is in it exactly once, whatever else comes and goes.
 
+**An object that is there and cannot be read is named.** An object written under
+a shape this build does not understand is not in `items`; one of them does not
+take the list down for everybody else. The answer then carries
+`"unreadable": ["projects/p1/ports/web"]` with the full names, and leaves the
+field out when there is nothing to name. A client that removes what is no longer
+listed has to treat those as still there. The names are given to operators and
+to the cell's own machines, whatever filter they asked with: which node an
+object is assigned to is part of what cannot be read. A `GET` of such an object
+is an error, never `NOT_FOUND`, and a `DELETE` removes it.
+
 ### Narrowing a list by time
 
 Every object carries `meta.createdAt`, so every collection takes the same

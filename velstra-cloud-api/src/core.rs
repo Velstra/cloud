@@ -42,7 +42,7 @@ use velstra_cloud_store::{Event, Expect, Refused, Store};
 
 use crate::{
     auth::{Identity, TokenVerifier},
-    collection::{Collection, Deleted, Patch, TypedCollection, merge},
+    collection::{Collection, Deleted, DocumentPage, Patch, TypedCollection, merge},
     error::{ApiError, ApiResult, Code},
     json::joined,
     paging::{PageToken, Paging},
@@ -241,6 +241,14 @@ pub struct Listing {
     /// on every page after it. See [`crate::paging`] for why that, and not each
     /// page's own, is what keeps list-then-watch correct.
     pub revision: Revision,
+    /// The names of objects that belong in this list and could not be read.
+    ///
+    /// Left out of `items`, because there is nothing to put there, and named,
+    /// because a reader that removes what is no longer listed would remove
+    /// exactly these. Not filtered the way the items are: what an object is
+    /// assigned to is part of what could not be read. Told only to those who may
+    /// read the whole collection.
+    pub unreadable: Vec<String>,
     /// Present exactly when there is more to fetch. Absent means the walk is
     /// over, so a caller loops until it is `None` and never has to guess.
     pub next_page_token: Option<String>,
@@ -2707,6 +2715,7 @@ impl Api {
         Ok(Listing {
             items,
             revision: at,
+            unreadable: Vec::new(),
             next_page_token: None,
         })
     }
@@ -2806,11 +2815,13 @@ impl Api {
                 _ => start,
             });
             loop {
-                let (documents, has_more) = collection
+                let page = collection
                     .list_page(after.as_deref(), READINGS_PER_PAGE)
                     .await?;
-                let empty = documents.is_empty();
-                for mut document in documents {
+                let Some(end) = page.last else {
+                    break;
+                };
+                for mut document in page.documents {
                     let Some(name) = name_of(&document) else {
                         continue;
                     };
@@ -2820,7 +2831,6 @@ impl Api {
                     if !name.starts_with(&format!("audit/{prefix}-")) {
                         continue 'kinds;
                     }
-                    after = Some(name.clone());
                     if !under(&document, parent) {
                         continue;
                     }
@@ -2856,9 +2866,10 @@ impl Api {
                         break 'kinds;
                     }
                 }
-                if empty || !has_more {
+                if !page.more {
                     break;
                 }
+                after = Some(end);
             }
         }
         let next_page_token = more
@@ -2877,6 +2888,7 @@ impl Api {
         Ok(Listing {
             items,
             revision,
+            unreadable: Vec::new(),
             next_page_token,
         })
     }
@@ -2913,6 +2925,7 @@ impl Api {
         let want = paging.resolved_size();
 
         let mut items = Vec::new();
+        let mut unreadable = Vec::new();
         // One scratch for the whole listing, not one per item: that is the whole
         // difference between a list that costs the cell once and one that costs
         // it once per object.
@@ -2922,11 +2935,18 @@ impl Api {
         let mut more;
 
         loop {
-            let (documents, has_more, at) = match self.served(kind, filter) {
+            let (page, at) = match self.served(kind, filter) {
                 // From memory, and no read of the store at all. This is the line
                 // that decides how many nodes a cell can hold.
                 Some(cache) => {
-                    let (held, at) = cache.all().await?;
+                    let view = cache.all().await?;
+                    let (held, at) = (view.objects, view.revision);
+                    // All of them with the first page, and not again.
+                    let unreadable = if after.is_none() {
+                        view.unreadable
+                    } else {
+                        Vec::new()
+                    };
                     // The cache holds a whole collection, so its page is a slice —
                     // and only the slice is copied out. It used to clone every
                     // held document and then keep a page of them, which on a
@@ -2954,18 +2974,22 @@ impl Api {
                     if !unpaged {
                         documents.truncate(want);
                     }
-                    (documents, has_more, at)
+                    let last = documents.last().and_then(name_of);
+                    let page = DocumentPage {
+                        documents,
+                        unreadable,
+                        last,
+                        more: has_more,
+                    };
+                    (page, at)
                 }
                 None if unpaged => (
-                    collection.list().await?,
-                    false,
+                    collection.list_accounted().await?,
                     collection.revision().await?,
                 ),
                 None => {
                     let at = collection.revision().await?;
-                    let (documents, has_more) =
-                        collection.list_page(after.as_deref(), want).await?;
-                    (documents, has_more, at)
+                    (collection.list_page(after.as_deref(), want).await?, at)
                 }
             };
             // The revision of the first page of this walk, and of no other — a
@@ -2977,10 +3001,16 @@ impl Api {
                     .map(|t| Revision(t.revision))
                     .unwrap_or(at),
             );
-            more = has_more;
-
-            let last = documents.last().and_then(name_of);
-            for mut document in documents {
+            more = page.more;
+            let last = page.last;
+            if !matches!(gate, Gate::Readable(_)) {
+                unreadable.extend(
+                    page.unreadable
+                        .into_iter()
+                        .filter(|name| name_under(name, parent)),
+                );
+            }
+            for mut document in page.documents {
                 if !under(&document, parent) {
                     continue;
                 }
@@ -3074,6 +3104,7 @@ impl Api {
         Ok(Listing {
             items,
             revision: revision.unwrap_or(Revision(0)),
+            unreadable,
             next_page_token,
         })
     }
@@ -10473,11 +10504,13 @@ impl Api {
         ));
         let mut found = Vec::new();
         loop {
-            let (page, more) = collection
+            let page = collection
                 .list_page(after.as_deref(), READINGS_PER_PAGE)
                 .await?;
-            let empty = page.is_empty();
-            for document in page {
+            let Some(end) = page.last else {
+                return Ok(found);
+            };
+            for document in page.documents {
                 // Through `joined`, because a stored name serialises as its
                 // segments and not as a string — the mistake that made this
                 // scan find nothing at all the first time.
@@ -10490,7 +10523,6 @@ impl Api {
                 if !name.starts_with(&under) {
                     return Ok(found);
                 }
-                after = Some(name);
                 let Ok(record) =
                     serde_json::from_value::<velstra_cloud_model::resources::UsageRecord>(document)
                 else {
@@ -10501,9 +10533,10 @@ impl Api {
                 }
                 found.push(record);
             }
-            if empty || !more {
+            if !page.more {
                 return Ok(found);
             }
+            after = Some(end);
         }
     }
 
@@ -10771,12 +10804,15 @@ fn name_of(document: &Value) -> Option<String> {
 /// Whether a document's name sits under `parent`. An empty parent is the whole
 /// collection, which is what a root collection like `nodes` always is.
 fn under(document: &Value, parent: &str) -> bool {
-    if parent.is_empty() {
-        return true;
-    }
-    joined(&document["meta"]["name"])
-        .map(|name| name.starts_with(&format!("{parent}/")))
-        .unwrap_or(false)
+    parent.is_empty() || name_of(document).is_some_and(|name| name_under(&name, parent))
+}
+
+/// The same question about a name, for an object of which nothing else is known.
+fn name_under(name: &str, parent: &str) -> bool {
+    parent.is_empty()
+        || name
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The halves a client does not own.

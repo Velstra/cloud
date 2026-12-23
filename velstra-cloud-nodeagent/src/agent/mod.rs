@@ -47,11 +47,9 @@ use velstra_cloud_model::{
     migration::{MigrationSpec, MigrationStatus},
     reconcile::{Action, instance_condition, reconcile_attachment, reconcile_instance},
     resources::{
-        Attachment, AttachmentSpec, AttachmentStatus, ImageSpec, Instance, InstanceSpec,
-        InstanceStatus, NODE_RELEASE_FINALIZER, Network, NetworkSpec, NodeSpec, NodeStatus, Port,
-        PortSpec, PortStatus,
+        Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
+        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
-    security::{ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with, members_in},
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -63,11 +61,14 @@ use crate::{
 };
 
 mod ceph;
+mod known;
 mod migrate;
+mod reading;
 mod status;
 mod writing;
 
 use migrate::Moving;
+use reading::{CellView, Known};
 use status::{attachment_condition, host_condition, observe_instance, release_condition};
 
 /// How often a single object may be pushed forward within one pass.
@@ -194,6 +195,12 @@ impl Agent {
         self
     }
 
+    /// The same, with the first hop handed over — see [`crate::localnet::LocalNet::in_dir`].
+    pub fn with_first_hop(mut self, localnet: crate::localnet::LocalNet) -> Self {
+        self.localnet = Some(localnet);
+        self
+    }
+
     /// Make the far end of every wire this node carries.
     ///
     /// Idempotent and computed whole every time — see [`crate::localnet`] — so
@@ -224,15 +231,13 @@ impl Agent {
     /// Started and stopped rather than reconfigured: a listener is cheap to
     /// replace and a half-updated one is a bug nobody can see. The plan is
     /// stable across passes, so an unchanged world starts nothing.
-    async fn balance(
-        &self,
-        balancers: &[velstra_cloud_model::loadbalancer::LoadBalancer],
-        ports: &BTreeMap<String, Port>,
-        groups: &BTreeMap<String, SecurityGroup>,
-    ) {
-        if self.localnet.is_none() {
+    async fn balance(&self, cell: &CellView) {
+        // Nor when it cannot be said what there is to answer for, or whom a
+        // member lets in: the listeners that are up stay up.
+        if self.localnet.is_none() || !cell.balancers.is_known() || !cell.groups.is_known() {
             return;
         }
+        let ports = &self.judged(cell);
         let answering: BTreeMap<String, Vec<u32>> = ports
             .iter()
             .map(|(name, port)| (name.clone(), port.status.answering.to_vec()))
@@ -241,8 +246,11 @@ impl Agent {
         let mine = |port: &Port| port.status.node.as_deref() == Some(node.as_str());
         // The same resolution the firewall gets, so what a member admits
         // through the VIP and what it admits on the wire are one answer.
-        let rules_of = |port: &Port| self.rules_for(&port.spec, groups, ports);
-        let want = crate::balancer::plan(balancers, ports, &mine, &answering, &rules_of);
+        let rules_of = |port: &Port| {
+            self.rules_for(&port.spec, &cell.groups, &cell.ports)
+                .unwrap_or_default()
+        };
+        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &rules_of);
 
         let wanted: BTreeMap<std::net::SocketAddr, crate::balancer::Service> =
             want.into_iter().map(|s| (s.at, s)).collect();
@@ -289,19 +297,30 @@ impl Agent {
         }
     }
 
-    async fn ensure_first_hop(
-        &self,
-        ports: &BTreeMap<String, Port>,
-        subnets: &BTreeMap<String, velstra_cloud_model::resources::Subnet>,
-        networks: &BTreeMap<String, NetworkSpec>,
-        taps: &BTreeMap<String, String>,
-        balancers: &[velstra_cloud_model::loadbalancer::LoadBalancer],
-        // What each port on this node is allowed. Resolved by the caller,
-        // which is the party that has the groups — this is a builder, and the
-        // rule the rest of this module follows is that a builder reads
-        // nothing.
-        guarded: &[crate::nftfilter::Guarded],
-    ) -> bool {
+    /// The ports whose rules can be worked out. A member behind a rule nobody
+    /// can read is not one to send anybody to.
+    fn judged<'a>(&self, cell: &'a CellView) -> std::borrow::Cow<'a, BTreeMap<String, Port>> {
+        let unjudged = |port: &Port| {
+            self.rules_for(&port.spec, &cell.groups, &cell.ports)
+                .is_err()
+        };
+        if !cell.ports.values().any(unjudged) {
+            return std::borrow::Cow::Borrowed(&cell.ports);
+        }
+        std::borrow::Cow::Owned(
+            cell.ports
+                .iter()
+                .filter(|(_, port)| !unjudged(port))
+                .map(|(name, port)| (name.clone(), port.clone()))
+                .collect(),
+        )
+    }
+
+    /// The far end of every wire on this machine, and what may cross it.
+    ///
+    /// Left exactly as it is when it cannot be worked out: see
+    /// [`Agent::guarded`].
+    async fn ensure_first_hop(&self, cell: &CellView, taps: &BTreeMap<String, String>) -> bool {
         let Some(localnet) = &self.localnet else {
             return true;
         };
@@ -311,20 +330,43 @@ impl Agent {
         if !self.verified_same_segment.swap(true, Ordering::Relaxed) {
             localnet.verify_same_segment_filtering().await;
         }
-        // The routed public addresses this node's guests hold: the segment
-        // holding such a guest answers for its next hop and routes back in.
-        let floating = self.cell.floating_ips().await.unwrap_or_default();
+        let guarded = match self.guarded(cell, taps) {
+            Ok(guarded) => guarded,
+            Err(why) => {
+                tracing::error!(
+                    "this node's bridges, addresses and firewall are left as they are, \
+                     because what they should be cannot be worked out: {why}"
+                );
+                return false;
+            }
+        };
         // Which segments are up with a guest on them, so an arrival whose range
         // overlaps one of them is the one refused, never the tenant already here.
         let observed = localnet.observed().await;
-        let standing = localnet.standing(subnets.keys(), &observed);
+        let standing = localnet.standing(cell.subnets.keys(), &observed);
         let layout = crate::localnet::layout(
-            ports, subnets, networks, taps, balancers, &floating, &standing,
+            &cell.ports,
+            &cell.subnets,
+            &cell.networks,
+            taps,
+            &cell.balancers(),
+            // The routed public addresses this node's guests hold: the segment
+            // holding such a guest answers for its next hop and routes back in.
+            &cell.floating(),
+            &standing,
         );
         *self.range_in_use.lock().expect("the map is never poisoned") = layout.refused;
         let segments = layout.segments;
-        match localnet.apply(&segments, guarded).await {
-            Ok(()) => true,
+        let balancers = if cell.balancers.is_known() && cell.balancers.unseen.is_empty() {
+            crate::localnet::Balancers::All
+        } else {
+            crate::localnet::Balancers::PerhapsNotAll
+        };
+        match localnet.apply(&segments, &guarded, balancers).await {
+            Ok(()) => {
+                self.now_in_force(&guarded);
+                true
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "could not make this node the first hop");
                 false
@@ -355,13 +397,6 @@ fn taps_of(programmed: &BTreeMap<String, ProgrammedPort>) -> BTreeMap<String, St
         .collect()
 }
 
-/// What one pass has read about the cell, handed down whole.
-///
-/// Both of these are needed together wherever either is: what a port is allowed
-/// is a function of the groups *and* of every port, so a caller holding one
-/// without the other cannot answer the question anyway.
-/// What the caller had to go and find out before a guest can be described.
-///
 /// Three answers with a store read behind each — the node's declared CPU
 /// baseline, the PCI addresses this guest is to be given, and where its root
 /// disk is — carried together so that [`Agent::vm_request`] stays a pure
@@ -372,47 +407,6 @@ pub(super) struct Resolved {
     pub baseline: Option<velstra_cloud_model::cpu::CpuLevel>,
     pub devices: Vec<String>,
     pub boot_disk: Option<String>,
-}
-
-pub(super) struct CellView<'a> {
-    pub ports: &'a BTreeMap<String, Port>,
-    /// The whole group object, not just its spec.
-    ///
-    /// `status.members` is the part that matters and it is easy to drop: the
-    /// API computes, once and centrally, every address in a group, precisely so
-    /// a node does not have to read every port in the cell to expand a rule
-    /// that names another group. Working it out from the ports this node can
-    /// see is *narrower* through the API, which hands a node only its own
-    /// ports.
-    pub groups: &'a BTreeMap<String, SecurityGroup>,
-    /// Read once per pass and handed down, for the same reason the groups are:
-    /// a port's segment is a fact about the cell, and looking it up again per
-    /// port would be the same answer fetched many times. It also replaces a
-    /// second read this pass used to make when it described guests.
-    pub networks: &'a BTreeMap<String, NetworkSpec>,
-    pub network_objects: &'a BTreeMap<String, Network>,
-    /// The segments those networks are cut into — where a port's address, mask
-    /// and gateway come from.
-    ///
-    /// Here rather than only in the guest description because the far end of a
-    /// wire has to exist before the guest on it starts, and the guest starts in
-    /// the same pass that makes the wire. See [`crate::localnet`].
-    pub subnets: &'a BTreeMap<String, velstra_cloud_model::resources::Subnet>,
-    /// The registered images, by name — where an image's bytes come from.
-    ///
-    /// Read once per pass and handed down like the networks above. A node can
-    /// verify an image from the digest in its name but cannot invent its
-    /// source, so without this the agent could refuse a bad image and never
-    /// obtain a good one.
-    pub images: &'a BTreeMap<String, ImageSpec>,
-    /// Every instance this cell holds.
-    ///
-    /// Here rather than as one more parameter, and that is what this struct is
-    /// for: it is what this pass read of the cell, handed down once. The start
-    /// order needs it — whether a guest may start is a question about the
-    /// machine, not about the guest, and it can only be answered with the
-    /// whole list in hand.
-    pub instances: &'a [Instance],
 }
 
 pub struct Agent {
@@ -441,6 +435,15 @@ pub struct Agent {
     /// grew with the cell rather than with this node's own work. See
     /// [`crate::cell`] for the two ways it can be answered and why it matters.
     cell: Arc<dyn CellReader>,
+    /// What the reads through `cell` last said, for the passes in which one of
+    /// them does not answer. See [`known`].
+    known: Known,
+    /// What the first hop was last told about each port, for a pass that cannot
+    /// work it out again.
+    in_force: std::sync::Mutex<BTreeMap<String, crate::nftfilter::Guarded>>,
+    /// The CPU baseline this node's own object last declared; `None` until it
+    /// has been read once.
+    baseline: std::sync::Mutex<Option<Option<velstra_cloud_model::cpu::CpuLevel>>>,
     /// Moving this machine to what it is wanted to run. See `update`.
     updater: crate::update::Updater,
     vmm: Arc<dyn Vmm>,
@@ -562,6 +565,9 @@ impl Agent {
             bgp_peers: TypedStore::new(store.clone(), &cell, "bgp-peers"),
             migrations: TypedStore::new(store, &cell, "migrations"),
             cell: reader,
+            known: Known::new(),
+            in_force: std::sync::Mutex::new(BTreeMap::new()),
+            baseline: std::sync::Mutex::new(None),
             updater: crate::update::Updater::new(config.updates_dir.clone()),
             config,
             vmm,
@@ -666,19 +672,28 @@ impl Agent {
                 return;
             }
         };
+        self.fence_after_s
+            .store(stored.spec.fence_after_s, Ordering::Relaxed);
         let mut next = stored.clone();
         next.status.last_heartbeat = velstra_cloud_model::meta::Timestamp::now();
+        self.say_what_cannot_be_read(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
-            if let crate::sink::SinkOutcome::Failed(why) =
-                sink.write_status("nodes", &value, &self.writer).await
-            {
-                tracing::debug!(error = %why, "could not write this node's heartbeat through the API");
+            match sink.write_status("nodes", &value, &self.writer).await {
+                crate::sink::SinkOutcome::Wrote => self.heard(),
+                crate::sink::SinkOutcome::Failed(why) => {
+                    tracing::debug!(error = %why, "could not write this node's heartbeat through the API");
+                }
+                _ => {}
             }
             return;
         }
-        if let Err(e) = self.nodes.update(&next, &self.writer).await {
-            tracing::debug!(error = %e, "could not write this node's heartbeat");
+        match self.nodes.update(&next, &self.writer).await {
+            // The deadline a node stops its guests by is about whether it is
+            // heard from, and this is it being heard from, whatever becomes of
+            // the rest of the pass.
+            Ok(_) => self.heard(),
+            Err(e) => tracing::debug!(error = %e, "could not write this node's heartbeat"),
         }
     }
 
@@ -823,7 +838,11 @@ impl Agent {
         if !instance.status.devices.is_empty() {
             return Ok(instance.status.devices.clone());
         }
-        let classes = self.device_classes().await;
+        let classes = self
+            .cell
+            .device_classes()
+            .await
+            .map_err(|e| format!("could not read this cell's device classes: {e}"))?;
         velstra_cloud_model::pci::assign(&instance.spec.devices, &classes, &host.pci_devices)
             .map_err(|why| why.to_string())
     }
@@ -903,23 +922,6 @@ impl Agent {
             ));
         }
         Ok(Some(mine.spec.at.clone()))
-    }
-
-    /// The cell's PCI device classes, by id.
-    ///
-    /// Empty when the cell has none or they cannot be read. A node that
-    /// invented a class would start a guest without the hardware it asked
-    /// for; an empty map refuses it by name instead.
-    async fn device_classes(
-        &self,
-    ) -> std::collections::BTreeMap<String, velstra_cloud_model::pci::DeviceClassSpec> {
-        match self.cell.device_classes().await {
-            Ok(all) => all,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read this cell's device classes");
-                Default::default()
-            }
-        }
     }
 
     /// Stop every guest on this machine, because nobody has heard from it.
@@ -1093,10 +1095,28 @@ impl Agent {
     /// Read from the node's spec rather than from local configuration so an
     /// operator can declare it through the API instead of editing files on
     /// every machine, and so what a node presents is visible to the same
-    /// people who decide it. Unreadable node, or none declared: the host's own
-    /// processor, which is the default everywhere else too.
-    pub(super) async fn declared_baseline(&self) -> Option<velstra_cloud_model::cpu::CpuLevel> {
-        self.own_node().await.ok().flatten()?.spec.cpu_baseline
+    /// people who decide it. None declared: the host's own processor, which is
+    /// the default everywhere else too.
+    ///
+    /// A node object that cannot be read is what it last said. One that never
+    /// could be is an error and not "none declared": a guest started on the
+    /// host's own processor in a cell that promised less cannot be moved for as
+    /// long as it runs.
+    pub(super) async fn declared_baseline(
+        &self,
+    ) -> Result<Option<velstra_cloud_model::cpu::CpuLevel>, String> {
+        let read = self.own_node().await;
+        let mut last = self.baseline.lock().expect("the value is never poisoned");
+        match read {
+            Ok(node) => {
+                let declared = node.and_then(|n| n.spec.cpu_baseline);
+                *last = Some(declared);
+                Ok(declared)
+            }
+            Err(e) => last.ok_or_else(|| {
+                format!("this node's own object cannot be read, so which CPU to give is open: {e}")
+            }),
+        }
     }
 
     /// Apply the declared baseline to what the VMM reported.
@@ -1202,7 +1222,7 @@ impl Agent {
             }
         };
         let baseline = self.declared_baseline().await;
-        Self::present_baseline(&mut host, baseline);
+        Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
         // The view the fence judges by, taken before the pass so it survives
         // an early exit. One clone per pass, against the cost of not fencing.
@@ -1226,153 +1246,32 @@ impl Agent {
             }
         };
 
-        let ports = match self.cell.ports().await {
-            Ok(ports) => ports
-                .into_iter()
-                .map(|p| (p.meta.name.to_string(), p))
-                .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                tracing::error!(error = %e, "could not list ports");
-                pass.failures += 1;
-                return;
-            }
+        let carried = programmed.keys().cloned().collect();
+        let held = host.vms.keys().cloned().collect();
+        let Some(cell) = self.read_cell(&carried, &held, pass).await else {
+            // Still here, and still able to say so: what did not answer is said
+            // on the node, and a node that is heard from has no reason to stop
+            // its guests.
+            self.touch_heartbeat().await;
+            return;
         };
-
-        // Read once per pass and handed down: what a port is allowed depends on
-        // every port in the cell, so recomputing it per instance would be the
-        // same answer fetched many times.
-        let groups = match self.cell.security_groups().await {
-            Ok(list) => list
-                .into_iter()
-                .map(|g| (g.meta.name.to_string(), g))
-                .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                // Fewer allowances, never more: a port is still programmed, with
-                // whatever its groups came to, which with none readable is
-                // nothing. A guest with no network at all would be the worse
-                // failure.
-                tracing::warn!(error = %e, "could not list security groups");
-                BTreeMap::new()
-            }
-        };
-
-        let network_objects = match self.cell.networks().await {
-            Ok(list) => list
-                .into_iter()
-                .map(|n| (n.meta.name.to_string(), n))
-                .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                // A port whose segment cannot be read is a port that must not be
-                // programmed: putting a frame on the wrong wire is worse than
-                // putting it on none.
-                //
-                // The pass **stops**, as it does for ports, rather than carrying
-                // on with an empty map. An empty map is not "nothing is known",
-                // it is "nothing exists" — every port loses its network, the
-                // host-bridge guard below reads false, and the plan that follows
-                // is a plan to take this machine's networking apart. One failed
-                // read is not a reason to do that.
-                tracing::error!(error = %e, "could not list networks; skipping the pass");
-                pass.failures += 1;
-                return;
-            }
-        };
-        let networks = network_objects
-            .iter()
-            .map(|(name, network)| (name.clone(), network.spec.clone()))
-            .collect::<BTreeMap<_, _>>();
-
-        // The same read `refresh_guests` used to make on its own, moved up so the
-        // pass that *creates* a wire can also make its far end. A segment that
-        // cannot be read leaves the far end alone rather than inventing one.
-        let subnets = match self.cell.subnets().await {
-            Ok(list) => list
-                .into_iter()
-                .map(|s| (s.meta.name.to_string(), s))
-                .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                // Same as networks and ports above, and for the sharper reason:
-                // a segment is built from the subnets a port names, so an empty
-                // map is zero segments, and zero segments is `ip link del` for
-                // every bridge on this node — every running guest's wire, its
-                // gateway, its DHCP and its route to the metadata address, gone
-                // because one list call timed out.
-                tracing::error!(error = %e, "could not list subnets; skipping the pass");
-                pass.failures += 1;
-                return;
-            }
-        };
-
-        let images = match self.cell.images().await {
-            Ok(list) => list
-                .into_iter()
-                .map(|i| (i.meta.name.to_string(), i.spec))
-                .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                // An image that cannot be looked up is an image that cannot be
-                // fetched; the pull below says so on the object rather than
-                // downloading from a guess.
-                tracing::warn!(error = %e, "could not list images");
-                BTreeMap::new()
-            }
-        };
-
-        let mut instances = match self.cell.instances().await {
-            Ok(instances) => instances,
-            Err(e) => {
-                tracing::error!(error = %e, "could not list instances");
-                pass.failures += 1;
-                return;
-            }
-        };
-
-        let migrations = match self.cell.migrations().await {
-            Ok(migrations) => migrations,
-            Err(e) => {
-                tracing::error!(error = %e, "could not list migrations");
-                pass.failures += 1;
-                return;
-            }
-        };
-        for migration in migrations.iter().filter(|m| {
-            !m.meta.is_deleting()
-                && m.status.completed_at.is_none()
-                && m.spec.to_node == self.config.node
-        }) {
-            if !instances
-                .iter()
-                .any(|i| i.meta.name.to_string() == migration.spec.instance)
-            {
-                match self.cell.instance(&migration.spec.instance).await {
-                    Ok(Some(instance)) => instances.push(instance),
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not read incoming instance");
-                        pass.failures += 1;
-                        return;
-                    }
-                }
-            }
-        }
-        let cell = CellView {
-            ports: &ports,
-            groups: &groups,
-            networks: &networks,
-            network_objects: &network_objects,
-            subnets: &subnets,
-            images: &images,
-            instances: &instances,
-        };
+        let CellView {
+            ports,
+            networks,
+            instances,
+            migrations,
+            ..
+        } = &cell;
 
         // Sending comes first in the pass because a send that lands changes
         // what the instance loop below is looking at: the guest is gone from
         // this machine, and the only right thing to do about that is to report
         // it, not to start it again.
-        let mut moving = self.source_pass(&migrations, &host, pass).await;
+        let mut moving = self.source_pass(migrations, &host, pass).await;
         // Both halves of "leave this instance alone", in one place and before
         // any instance is acted on: what this node is giving up, and what is on
         // its way here.
-        self.freeze_arrivals(&migrations, &host, &mut moving);
+        self.freeze_arrivals(migrations, &host, &mut moving);
         let host = if moving.released.is_empty() {
             host
         } else {
@@ -1386,34 +1285,18 @@ impl Agent {
             }
         };
 
-        // The cell's balancers, read once: the first hop needs their addresses
-        // on the bridge, and the balancing below needs the objects themselves.
-        // Empty when they cannot be read, which costs a pass of balancing and
-        // nothing else.
-        let balancers = self.cell.load_balancers().await.unwrap_or_default();
-
         // Before a single guest is acted on. A port programmed on an earlier
         // pass — after a restart, say — has a tap and no bridge until somebody
         // makes one, and the guest on it is already running.
         let taps_now = taps_of(&programmed);
-        // The cell's public addresses, read once: the firewall guards the ones
-        // this node's guests hold, and the first hop routes them.
-        let floating = self.cell.floating_ips().await.unwrap_or_default();
-        // What every port on this node is allowed, resolved once for the pass.
-        // On the local datapath this is the firewall; on the fabric it is
-        // programmed there instead and this list is unused.
-        let guarded = self.guarded(&ports, &groups, &taps_now, &floating);
-        if !self
-            .ensure_first_hop(&ports, &subnets, &networks, &taps_now, &balancers, &guarded)
-            .await
-        {
+        if !self.ensure_first_hop(&cell, &taps_now).await {
             pass.failures += 1;
         }
         // And the listeners in front of them, once the addresses are held.
-        self.balance(&balancers, &ports, &groups).await;
+        self.balance(&cell).await;
 
         let mut mine = Vec::new();
-        for instance in &instances {
+        for instance in instances {
             if moving.released.contains(&instance.meta.name.to_string()) {
                 // Handed over. Not this node's to act on any more — and in
                 // particular not to claim back, which is what the ownership
@@ -1576,21 +1459,19 @@ impl Agent {
         // What answers, for the members something is actually sending traffic
         // to. Before the ports are reported on, so the reading lands in the
         // same write as everything else this node says about them.
-        let answering = match self.cell.load_balancers().await {
-            Ok(balancers) => self.probe_members(&balancers, &ports).await,
-            Err(e) => {
-                // No health checking this pass, not a failed one: the balancer
-                // fails open, so every member keeps its share exactly as it did
-                // before any of this existed.
-                tracing::debug!(error = %e, "could not read the cell's balancers; not probing");
-                BTreeMap::new()
-            }
-        };
+        //
+        // Nothing is probed for balancers nobody could read, and the ports keep
+        // the last reading: the balancer fails open.
+        let answering = self.probe_members(&cell.balancers(), ports).await;
 
         // What each port's firewall turned away, read once for the pass. Empty
         // on a datapath that does not filter here, which is what makes the
         // status absent rather than zero.
-        let turned_away = self.turned_away(&ports, &groups, &taps, &floating).await;
+        let guarded = self.guarded(&cell, &taps);
+        let turned_away = match &guarded {
+            Ok(guarded) => self.turned_away(guarded).await,
+            Err(_) => BTreeMap::new(),
+        };
         // The wire a guest's frame leaves this node on, when this node is its
         // first hop — for the one check that can only be made here: does the
         // network's MTU fit it. Read once per pass.
@@ -1619,9 +1500,12 @@ impl Agent {
                 || (owner.is_none() && referenced.contains(name.as_str()));
             if mine_to_report {
                 let network_mtu = networks.get(&port.spec.network).map(|n| n.mtu).unwrap_or(0);
-                let has_rules = guarded
-                    .iter()
-                    .any(|g| g.port == name && !g.rules.is_empty());
+                let has_rules = match &guarded {
+                    Ok(guarded) => guarded
+                        .iter()
+                        .any(|g| g.port == name && !g.rules.is_empty()),
+                    Err(_) => !port.spec.security_groups.is_empty(),
+                };
                 self.port_pass(
                     port,
                     &taps,
@@ -1643,13 +1527,13 @@ impl Agent {
 
         // The routing daemon, after the wires: what this cell announces is a
         // statement about addresses the passes above have just made true.
-        self.bgp_pass(pass).await;
+        self.bgp_pass(&cell, pass).await;
 
         // Receiving comes last, so that on the pass where a guest arrives and
         // is claimed above, the receiver it came through is taken down in the
         // same sweep. A receiver left listening holds a memory reservation on a
         // node that is not running the guest.
-        self.destination_pass(&migrations, &taps, &cell, &host, pass)
+        self.destination_pass(migrations, &taps, &cell, &host, pass)
             .await;
 
         // After the guests, because a capture is of a stopped guest and the
@@ -1657,7 +1541,7 @@ impl Agent {
         // sweep rather than a resync later.
         self.capture_pass(&mine, pass).await;
 
-        self.refresh_guests(&mine, &ports, &taps, pass).await;
+        self.refresh_guests(&mine, &taps, &cell);
         // What this node keeps that nothing needs any more. After the guests,
         // because a guest that started this pass is what keeps its image.
         self.forget_unneeded_images(&host, &cell, &mine, pass).await;
@@ -1708,11 +1592,11 @@ impl Agent {
         stored: &Instance,
         host: &HostState,
         programmed: &BTreeMap<String, ProgrammedPort>,
-        cell: &CellView<'_>,
+        cell: &CellView,
         moving: &Moving,
         pass: &mut Pass,
     ) {
-        let (ports, groups) = (cell.ports, cell.groups);
+        let ports = &cell.ports;
         // Owned, because the loop below acts and then looks again: the decision
         // it makes on the second round has to be made against what the datapath
         // says *then*, not against the snapshot this pass opened with.
@@ -1761,8 +1645,8 @@ impl Agent {
                 // By digest, because that is what the bytes are stored under:
                 // an image may be called `debian-13` and a node's copy of it is
                 // the same file as every other object carrying those bytes.
-                cell.images
-                    .get(stored.spec.image.as_str())
+                cell.image(stored.spec.image.as_str())
+                    .ok()
                     .and_then(|i| crate::hostfs::stored_as(&i.digest))
                     .is_some_and(|name| host.images.contains(&name)),
                 // Not "is there a tap": a port whose group gained a member is
@@ -1777,11 +1661,11 @@ impl Agent {
                             // Asked of the datapath rather than compared here:
                             // the fabric holds the rules in its own shape and a
                             // comparison in this one can never come out equal.
-                            self.datapath.agrees(
-                                p,
-                                have,
-                                &self.rules_for(&port.spec, groups, ports),
-                            )
+                            //
+                            // Rules that cannot be worked out are not rules it
+                            // disagrees with: what it has stays.
+                            self.rules_for(&port.spec, &cell.groups, ports)
+                                .map_or(true, |rules| self.datapath.agrees(p, have, &rules))
                         }
                         // Carried, but its object has not reached this cell yet:
                         // there is nothing to compare against, and asking for it
@@ -1798,7 +1682,7 @@ impl Agent {
                 // What else is on this machine, and how far along it is. The
                 // order is a property of the node rather than of any guest, so
                 // it can only be answered here — with the whole list in hand.
-                Self::start_gate_for(stored, cell.instances, &host),
+                Self::start_gate_for(stored, &cell.instances, &host),
                 velstra_cloud_model::meta::Timestamp::now(),
             );
 
@@ -1951,58 +1835,6 @@ impl Agent {
         self.report(&self.instances, stored, next, pass).await;
     }
 
-    /// What this port's security groups currently come to.
-    ///
-    /// Recomputed from the objects rather than remembered, because it depends on
-    /// which ports hold which addresses right now: a guest joining a group
-    /// changes what its neighbours are allowed without any of their objects
-    /// being touched. Pure, so the same question asked twice in one pass gives
-    /// the same answer, which is what makes comparing it with the datapath's
-    /// observation meaningful.
-    fn rules_for(
-        &self,
-        spec: &PortSpec,
-        groups: &BTreeMap<String, SecurityGroup>,
-        ports: &BTreeMap<String, Port>,
-    ) -> Vec<ResolvedRule> {
-        if spec.security_groups.is_empty() {
-            return Vec::new();
-        }
-        let specs: BTreeMap<String, PortSpec> = ports
-            .iter()
-            .map(|(name, p)| (name.clone(), p.spec.clone()))
-            .collect();
-        let group_specs: BTreeMap<String, SecurityGroupSpec> = groups
-            .iter()
-            .map(|(name, g)| (name.clone(), g.spec.clone()))
-            .collect();
-        // Membership comes from the group where the group has it, and is worked
-        // out from the ports only where it does not.
-        //
-        // Which source answers is not a detail. Reading the store directly, a
-        // node sees every port in the cell and can work it out; reading the
-        // API, it sees only its own — so working it out there yields *fewer*
-        // members, and a rule naming a group whose members live on other
-        // machines quietly expands to nothing. The API computes this centrally
-        // and puts it on the group for exactly that reason. An empty
-        // `status.members` is not evidence of an empty group, so it falls
-        // through to counting rather than being taken as an answer.
-        let members = |group: &str| -> Vec<String> {
-            match groups.get(group) {
-                Some(g) if !g.status.members.is_empty() => g.status.members.clone(),
-                _ => members_in(group, &specs),
-            }
-        };
-        let effective = effective_rules_with(spec, &group_specs, &members);
-        if !effective.unknown_groups.is_empty() {
-            tracing::warn!(
-                "port names security groups that do not exist: {}",
-                effective.unknown_groups.join(", ")
-            );
-        }
-        effective.rules
-    }
-
     /// What each port's firewall turned away, from the kernel's own counters.
     ///
     /// Empty unless this node is the first hop: on any other datapath the
@@ -2010,20 +1842,16 @@ impl Agent {
     /// claim a firewall this node does not have.
     async fn turned_away(
         &self,
-        ports: &BTreeMap<String, Port>,
-        groups: &BTreeMap<String, SecurityGroup>,
-        taps: &BTreeMap<String, String>,
-        floating: &[velstra_cloud_model::resources::FloatingIp],
+        guarded: &[crate::nftfilter::Guarded],
     ) -> BTreeMap<String, crate::nftfilter::Dropped> {
         let Some(localnet) = &self.localnet else {
             return BTreeMap::new();
         };
-        let guarded = self.guarded(ports, groups, taps, floating);
         if guarded.iter().all(|g| g.rules.is_empty()) {
             return BTreeMap::new();
         }
         match localnet.filter_counters().await {
-            Ok(listing) => crate::nftfilter::counters(&listing, &guarded),
+            Ok(listing) => crate::nftfilter::counters(&listing, guarded),
             Err(e) => {
                 // A reading this node could not take is not a failed pass:
                 // everything else it says about the port is still true, and
@@ -2034,72 +1862,28 @@ impl Agent {
         }
     }
 
-    /// Every port on this node, its wire, and what it is allowed.
-    ///
-    /// One place, so the firewall and the datapath cannot disagree about which
-    /// rules are in force. A port with no tap yet is left out rather than
-    /// guarded on a name nothing carries.
-    fn guarded(
-        &self,
-        ports: &BTreeMap<String, Port>,
-        groups: &BTreeMap<String, SecurityGroup>,
-        taps: &BTreeMap<String, String>,
-        floating: &[velstra_cloud_model::resources::FloatingIp],
-    ) -> Vec<crate::nftfilter::Guarded> {
-        ports
-            .iter()
-            .filter_map(|(name, port)| {
-                // What the guest actually holds. The firewall matches on the
-                // address rather than the wire — see `crate::nftfilter` —
-                // because a tap enslaved to a bridge is not what the forward
-                // hook sees. One tenant address per port, which is what the
-                // model gives it (a dual-stack guest gets a second port), plus
-                // every routed public address bound to it: the guest holds
-                // those too, so the anti-spoof table has to let it claim them
-                // and the filter has to judge traffic to them.
-                let mut addresses: Vec<String> = port.spec.address.iter().cloned().collect();
-                for fip in floating {
-                    if fip.spec.delivery == velstra_cloud_model::public::Delivery::Routed
-                        && &fip.spec.port == name
-                        && let Some(a) = fip.spec.address.as_deref().filter(|a| !a.is_empty())
-                        && !addresses.iter().any(|held| held == a)
-                    {
-                        addresses.push(a.to_string());
-                    }
-                }
-                Some(crate::nftfilter::Guarded {
-                    port: name.clone(),
-                    tap: taps.get(name)?.clone(),
-                    addresses,
-                    mac: port.spec.mac.clone(),
-                    rules: self.rules_for(&port.spec, groups, ports),
-                })
-            })
-            .collect()
-    }
-
     async fn perform_instance(
         &self,
         action: &Action,
         instance: &Instance,
         taps: &BTreeMap<String, String>,
-        cell: &CellView<'_>,
+        cell: &CellView,
         // This machine as it was observed at the top of the pass. Needed to
         // choose PCI devices, which is a question about the hardware here.
         host: &crate::host::HostState,
     ) -> Result<(), String> {
-        let (ports, groups, networks) = (cell.ports, cell.groups, cell.networks);
+        let (ports, networks) = (&cell.ports, &cell.networks);
         let result = match action {
             // Resolved from the cell, exactly as ProgramPort resolves its port:
             // the decision names what must be present, the agent looks up what
             // it needs to make that true.
-            Action::PullImage { digest } => match cell.images.get(digest) {
+            Action::PullImage { digest } => match cell.image(digest) {
                 // `digest` is the image's *name* — what the decision refers to.
                 // What verifies the download is `spec.digest`, which is why it
                 // is passed separately: the two used to be the same string, and
                 // that forced every image to be called `sha256-<64 hex>` in
                 // every list an operator reads.
-                Some(image) => match self.image_may_be_used(digest, image) {
+                Ok(image) => match self.image_may_be_used(digest, image) {
                     Ok(()) => self
                         .vmm
                         .pull_image(digest, &image.digest, &image.source_url)
@@ -2107,10 +1891,7 @@ impl Agent {
                         .map(|_| ()),
                     Err(why) => Err(crate::host::HostError::failed(why)),
                 },
-                None => Err(crate::host::HostError::failed(format!(
-                    "{digest} is not a registered image in this cell, so this \
-                     node has nowhere to fetch it from"
-                ))),
+                Err(why) => Err(crate::host::HostError::failed(why)),
             },
             Action::GrowDisk { instance, gib } => self.vmm.grow_disk(instance, *gib).await,
             Action::CreateDisk {
@@ -2120,27 +1901,26 @@ impl Agent {
             } => {
                 // The image's declared format, taken from the object rather
                 // than assumed: the disk is handed to the VMM as raw, so a
-                // qcow2 image has to be converted and not copied. Absent means
-                // this node was told to make a disk from an image the cell does
-                // not have, which `pull_image` above refuses for the same
-                // reason — but the default is the safe one either way, since a
-                // raw copy of a raw image is what it always was.
-                let known = cell.images.get(image.as_str());
-                // The same judgement the fetch makes, here too. A cached image
-                // is one no `PullImage` is ever emitted for, so this is the
-                // only door left: without it, turning signature enforcement on
-                // stopped nothing that was already on the disk.
-                if let Some(spec) = known
-                    && let Err(why) = self.image_may_be_used(image, spec)
-                {
-                    return Err(why);
-                }
-                let format = known.map(|i| i.format).unwrap_or_default();
-                // The bytes are on disk under their digest, so that is what
-                // finds them. An image the cell does not have leaves this empty,
-                // and `create_disk` makes an empty disk — the same answer as
-                // before, reached the same way.
-                let digest = known.map(|i| i.digest.as_str()).unwrap_or("");
+                // qcow2 image has to be converted and not copied.
+                //
+                // A guest that names no image gets an empty disk. One that
+                // names an image this pass knows nothing about gets none: an
+                // empty disk under its name would be there on the next pass,
+                // and nothing would ever fill it.
+                let (digest, format) = if image.is_empty() {
+                    ("", Default::default())
+                } else {
+                    let spec = cell.image(image)?;
+                    // The same judgement the fetch makes, here too. A cached
+                    // image is one no `PullImage` is ever emitted for, so this
+                    // is the only door left: without it, turning signature
+                    // enforcement on stopped nothing that was already on the
+                    // disk.
+                    self.image_may_be_used(image, spec)?;
+                    // The bytes are on disk under their digest, so that is what
+                    // finds them.
+                    (spec.digest.as_str(), spec.format)
+                };
                 self.vmm.create_disk(instance, *gib, digest, format).await
             }
             Action::ProgramPort { port } => match ports.get(port) {
@@ -2150,7 +1930,19 @@ impl Agent {
                     // putting a tenant's frames somewhere nobody chose.
                     match networks.get(&p.spec.network) {
                         Some(network) => {
-                            let rules = self.rules_for(&p.spec, groups, ports);
+                            self.may_wire(cell, taps, port)?;
+                            let rules = match self.rules_for(&p.spec, &cell.groups, ports) {
+                                Ok(rules) => rules,
+                                // A port that has never been made begins with
+                                // no allowances, where that means closed. One
+                                // that has been is not here at all: what it was
+                                // given stands.
+                                Err(why) if self.datapath.denies_by_default() => {
+                                    tracing::warn!(%port, "made with no allowances for now: {why}");
+                                    Vec::new()
+                                }
+                                Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
+                            };
                             let programmed =
                                 self.datapath.program(port, &p.spec, network, &rules).await;
                             // The far end, before the guest that will use this
@@ -2158,31 +1950,16 @@ impl Agent {
                             // list of actions. Waiting for the next pass means
                             // waiting past the whole of a stock image's
                             // cloud-init.
-                            if programmed.is_ok() {
-                                if let Ok(now) = self.datapath.observe().await {
-                                    let taps = taps_of(&now);
-                                    // Counted by the pass that runs this before
-                                    // the guests; here the warning in the
-                                    // journal is the record, because an action
-                                    // arm reports on the *port*, and a bridge
-                                    // this node could not make is not something
-                                    // the port did wrong.
-                                    // Read again here rather than threaded through: this
-                                    // is the second, mid-pass call — the instant a port is
-                                    // programmed — and it costs one list.
-                                    let floating =
-                                        self.cell.floating_ips().await.unwrap_or_default();
-                                    let guarded = self.guarded(ports, groups, &taps, &floating);
-                                    self.ensure_first_hop(
-                                        ports,
-                                        cell.subnets,
-                                        networks,
-                                        &taps,
-                                        &[],
-                                        &guarded,
-                                    )
-                                    .await;
-                                }
+                            //
+                            // Counted by the pass that runs this before the
+                            // guests; here the line in the journal is the
+                            // record, because an action arm reports on the
+                            // *port*, and a bridge this node could not make is
+                            // not something the port did wrong.
+                            if programmed.is_ok()
+                                && let Ok(now) = self.datapath.observe().await
+                            {
+                                self.ensure_first_hop(cell, &taps_of(&now)).await;
                             }
                             programmed.map(|_| ())
                         }
@@ -2209,8 +1986,7 @@ impl Agent {
                     Err(why) => return Err(why),
                 };
                 let image_digest = cell
-                    .images
-                    .get(instance.spec.image.as_str())
+                    .image(instance.spec.image.as_str())
                     .map(|i| i.digest.clone())
                     .unwrap_or_default();
                 let boot_disk = match self.boot_disk_for(instance).await {
@@ -2221,14 +1997,14 @@ impl Agent {
                     // than in an agent's journal.
                     Err(why) => return Err(why),
                 };
-                let cloud_init = self.cloud_init_seed(instance, ports, taps, cell).await;
+                let cloud_init = self.cloud_init_seed(instance, ports, taps, cell)?;
                 match self.vm_request(
                     instance,
                     taps,
                     ports,
                     &image_digest,
                     Resolved {
-                        baseline: self.declared_baseline().await,
+                        baseline: self.declared_baseline().await?,
                         devices,
                         boot_disk,
                     },
@@ -2298,23 +2074,41 @@ impl Agent {
         })
     }
 
-    async fn cloud_init_seed(
+    /// Whether a public address handed to a guest leads anywhere from here.
+    ///
+    /// Only where this node answers for the next hop a routed address is told to
+    /// default through: its own bridges, or a fabric. A bare tap node handing
+    /// out that route would take the guest off the network.
+    pub(super) fn delivers_public(&self) -> bool {
+        self.localnet.is_some() || self.datapath.datapath_name() == "fabric"
+    }
+
+    /// What the guest is told on its first boot.
+    ///
+    /// Its first boot is the only one that asks, so an address left out here is
+    /// left out for good. A guest that may have a public address nobody could
+    /// read waits for the next pass.
+    fn cloud_init_seed(
         &self,
         instance: &Instance,
         ports: &BTreeMap<String, Port>,
         taps: &BTreeMap<String, String>,
-        cell: &CellView<'_>,
-    ) -> Option<CloudInitSeed> {
-        let floating = self.cell.floating_ips().await.unwrap_or_default();
-        let public = guests::public_addresses(
-            &floating,
-            self.localnet.is_some() || self.datapath.datapath_name() == "fabric",
-        );
-        guests::derive(
+        cell: &CellView,
+    ) -> Result<Option<CloudInitSeed>, String> {
+        let delivers = self.delivers_public();
+        if delivers && !instance.spec.ports.is_empty() && !cell.floating.is_known() {
+            return Err(
+                "this cell's public addresses cannot be read, and the guest is told of its own \
+                 only once"
+                    .to_string(),
+            );
+        }
+        let public = guests::public_addresses(&cell.floating(), delivers);
+        Ok(guests::derive(
             &[instance],
             ports,
-            cell.subnets,
-            cell.network_objects,
+            &cell.subnets,
+            &cell.network_objects,
             taps,
             &public,
         )
@@ -2326,7 +2120,7 @@ impl Agent {
                 user_data: view.user_data.unwrap_or_default(),
                 network_config,
             })
-        })
+        }))
     }
 
     // ---- attachments -----------------------------------------------------
@@ -2708,7 +2502,7 @@ impl Agent {
     /// to it — which is every machine on most cells — so the ordinary cost is
     /// one list read. See [`crate::bgp`] for what gets announced and why it is
     /// derived rather than listed.
-    async fn bgp_pass(&self, pass: &mut Pass) {
+    async fn bgp_pass(&self, cell: &CellView, pass: &mut Pass) {
         let Some(speaker) = &self.bgp else { return };
         let peers = match self.cell.bgp_peers().await {
             Ok(peers) => peers,
@@ -2718,6 +2512,16 @@ impl Agent {
                 return;
             }
         };
+        // A session nobody can read may be this gateway's, and "none of them
+        // names this machine" is what silences the daemon.
+        if !peers.is_whole() {
+            tracing::error!(
+                unreadable = peers.unreadable.len(),
+                "some bgp peers cannot be read; the routing daemon keeps what it has"
+            );
+            pass.failures += 1;
+            return;
+        }
         let me = self.config.node.as_str();
         let mine: Vec<_> = peers.iter().filter(|p| p.spec.node == me).collect();
         if mine.is_empty() {
@@ -2756,27 +2560,38 @@ impl Agent {
             }
             return;
         }
-        let (networks, subnets, floating, ports, nodes) = match (
-            self.cell.networks().await,
-            self.cell.subnets().await,
-            self.cell.floating_ips().await,
-            self.cell.ports().await,
-            self.cell.nodes().await,
-        ) {
-            (Ok(n), Ok(s), Ok(f), Ok(p), Ok(no)) => (n, s, f, p, no),
-            _ => {
-                // A daemon programmed from a half-read cell would announce a
-                // half-truth to the router in front of everything.
-                tracing::error!("could not read the cell for the bgp pass");
+        // A daemon programmed from a half-read cell would announce a half-truth
+        // to the router in front of everything.
+        let nodes = match self.cell.nodes().await {
+            Ok(nodes) if nodes.is_whole() && cell.announces_whole() => nodes,
+            Ok(_) => {
+                tracing::error!(
+                    "not all of the cell can be read; the routing daemon keeps what it has"
+                );
+                pass.failures += 1;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not read the cell for the bgp pass");
                 pass.failures += 1;
                 return;
             }
         };
+        let networks: Vec<_> = cell.network_objects.values().cloned().collect();
+        let subnets: Vec<_> = cell.subnets.values().cloned().collect();
+        let ports: Vec<_> = cell.ports.values().cloned().collect();
         // Whether a `FromGateway` address can reach the guest from here: only
         // over an overlay. A node that is its guests' first hop has none.
         let overlay = self.localnet.is_none() && self.datapath.datapath_name() == "fabric";
         let desired = crate::bgp::desired_for(
-            me, &peers, &networks, &subnets, &floating, &ports, &nodes, overlay,
+            me,
+            &peers,
+            &networks,
+            &subnets,
+            &cell.floating(),
+            &ports,
+            &nodes,
+            overlay,
         );
         let outcome = {
             let unchanged = self
@@ -2874,12 +2689,18 @@ impl Agent {
     async fn forget_unneeded_images(
         &self,
         host: &crate::host::HostState,
-        cell: &crate::agent::CellView<'_>,
+        cell: &CellView,
         mine: &[&Instance],
         pass: &mut Pass,
     ) {
         let keep_for = self.config.image_keep_seconds;
         if keep_for == 0 {
+            return;
+        }
+        // Told apart from "the cell has none" only by the read having worked.
+        // Without that, every image on this machine is one the cell no longer
+        // has.
+        if !cell.images.is_whole() {
             return;
         }
         // What the guests here are made from, by the name the bytes are filed
@@ -2889,14 +2710,14 @@ impl Agent {
             // A guest being torn down does not need the image it was made
             // from: its disk is a copy, and the copy is what is being removed.
             .filter(|i| !i.meta.is_deleting())
-            .filter_map(|i| cell.images.get(i.spec.image.as_str()))
+            .filter_map(|i| cell.image(i.spec.image.as_str()).ok())
             .filter_map(|i| crate::hostfs::stored_as(&i.digest))
             .collect();
         // Every digest the cell still knows, whoever holds it.
         let known: std::collections::BTreeSet<String> = cell
             .images
             .values()
-            .filter_map(|i| crate::hostfs::stored_as(&i.digest))
+            .filter_map(|i| crate::hostfs::stored_as(&i.spec.digest))
             .collect();
 
         // The same retention, applied to the half of the image directory

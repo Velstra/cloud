@@ -1564,6 +1564,11 @@ async fn read(
             {
                 body["nextPageToken"] = json!(token);
             }
+            // Only when there is something to say. Whoever takes away what is no
+            // longer listed needs it: these are there.
+            if !listing.unreadable.is_empty() {
+                body["unreadable"] = json!(listing.unreadable);
+            }
             // …but say that the answer was cut, so a caller asking for the
             // fifty newest of two hundred is not left thinking there were
             // fifty.

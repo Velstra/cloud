@@ -82,6 +82,7 @@ pub mod host;
 pub mod hostcpu;
 pub mod hostfs;
 pub mod installed;
+mod listed;
 pub mod localnet;
 pub mod lvm_pool;
 pub mod metadata;
@@ -107,6 +108,7 @@ pub use host::{
     VmRequest, Vmm,
 };
 pub use hostfs::{Boot, Layout, Scope};
+pub use listed::Listed;
 pub use pool::{FakePool, PoolAgent, PoolConfig, PoolState, Storage};
 pub use qemu::QemuVmm;
 

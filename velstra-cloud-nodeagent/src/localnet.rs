@@ -130,6 +130,8 @@ pub struct LocalNet {
     prefix: String,
     ip: String,
     nft: String,
+    /// Where the kernel's network settings are written.
+    settings: std::path::PathBuf,
     /// Which bridges have somebody advertising a route on them, and the handle
     /// to stop each.
     ///
@@ -184,6 +186,13 @@ pub struct LocalNet {
     /// bridge is untracked and dropped: a whole-cell outage, not a partial
     /// one. The port says so instead.
     same_segment: std::sync::atomic::AtomicBool,
+}
+
+/// Whether the load balancers a layout was made from are all there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Balancers {
+    All,
+    PerhapsNotAll,
 }
 
 /// One running router advertiser, and how to stop it.
@@ -254,11 +263,25 @@ impl LocalNet {
             prefix: prefix.to_string(),
             ip: "ip".to_string(),
             nft: "nft".to_string(),
+            settings: "/proc/sys/net".into(),
             advertising: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             filter_in_force: std::sync::Mutex::new(None),
             bridge_filter_in_force: std::sync::Mutex::new(None),
             antispoof_in_force: std::sync::Mutex::new(None),
             same_segment: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The same, on a machine that is not one: `ip`, `nft` and the kernel's
+    /// settings are files in `dir`. For a test of what an agent does to a
+    /// firewall, which needs a firewall it may be done to.
+    pub fn in_dir(prefix: &str, dir: &std::path::Path) -> Self {
+        let tool = |name: &str| dir.join(name).display().to_string();
+        Self {
+            ip: tool("ip"),
+            nft: tool("nft"),
+            settings: dir.join("settings"),
+            ..Self::new(prefix)
         }
     }
 
@@ -612,6 +635,15 @@ impl LocalNet {
         steps
     }
 
+    /// [`Self::removals`], less the ones that would be a guess.
+    fn sweep(&self, segments: &[Segment], observed: &[Bridge], balancers: Balancers) -> Vec<Step> {
+        let mut steps = self.removals(segments, observed);
+        if balancers == Balancers::PerhapsNotAll {
+            steps.retain(|step| step.first().map(String::as_str) != Some("addr"));
+        }
+        steps
+    }
+
     /// Apply the plan, then the ruleset, then turn forwarding on.
     ///
     /// In that order on purpose: a segment that is forwarded before it exists is
@@ -622,10 +654,15 @@ impl LocalNet {
     /// that ordering is the same rule as the one above: a guest that is
     /// routed for before its rules are in force is a guest that was briefly
     /// open to everything.
+    ///
+    /// `balancers` says whether the segments carry every address this node
+    /// answers on for a load balancer. When they may not, none is taken off a
+    /// bridge: it could be one of those nobody could read.
     pub async fn apply(
         &self,
         segments: &[Segment],
         guarded: &[crate::nftfilter::Guarded],
+        balancers: Balancers,
     ) -> Result<()> {
         // Before anything else, and unconditionally: what a guest may claim to
         // be does not depend on whether it carries firewall rules, and a pass
@@ -642,7 +679,7 @@ impl LocalNet {
             // has to take its NAT rule *and* its bridge with it. "Nothing to do"
             // is how a stale rule outlives the segment it was written for, and
             // how a bridge holding a gateway outlives the network it was for.
-            for step in self.removals(segments, &self.observed().await) {
+            for step in self.sweep(segments, &self.observed().await, balancers) {
                 let args: Vec<&str> = step.iter().map(String::as_str).collect();
                 if let Err(e) = self.ip(&args).await {
                     tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
@@ -654,7 +691,7 @@ impl LocalNet {
         }
         // Removals first: a bridge on its way out may be holding the very
         // address the bridge on its way in needs.
-        for step in self.removals(segments, &self.observed().await) {
+        for step in self.sweep(segments, &self.observed().await, balancers) {
             let args: Vec<&str> = step.iter().map(String::as_str).collect();
             if let Err(e) = self.ip(&args).await {
                 // Not fatal. Something that could not be taken away is a stale
@@ -677,7 +714,31 @@ impl LocalNet {
         }
         self.nft(&self.ruleset(segments)).await?;
         self.filter(segments, guarded).await?;
-        forwarding_on().await?;
+        self.forwarding_on().await?;
+        Ok(())
+    }
+
+    /// Turn forwarding on, saying which knob refused.
+    ///
+    /// Written through `/proc` rather than `sysctl(8)`, which is one fewer binary a
+    /// node has to have — and the file is the thing `sysctl` writes anyway.
+    async fn forwarding_on(&self) -> Result<()> {
+        // Both families. The v4 knob alone was enough for as long as this datapath
+        // silently dropped every v6 subnet; now that it carries one, a guest on it
+        // would have a gateway that answers and forwards nothing.
+        let v4 = self.settings.join("ipv4/ip_forward");
+        tokio::fs::write(&v4, b"1\n").await.map_err(|e| {
+            HostError::failed(format!(
+                "writing {}: {e} — this needs CAP_NET_ADMIN",
+                v4.display()
+            ))
+        })?;
+        // Best effort: a kernel built without IPv6 has no such file, and refusing
+        // to bring a v4 cell up because of that would be the wrong trade.
+        let v6 = self.settings.join("ipv6/conf/all/forwarding");
+        if let Err(e) = tokio::fs::write(&v6, b"1\n").await {
+            tracing::debug!(error = %e, "{} could not be written; v6 segments will not forward", v6.display());
+        }
         Ok(())
     }
 
@@ -981,27 +1042,6 @@ impl LocalNet {
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
-}
-
-/// Turn forwarding on, saying which knob refused.
-///
-/// Written through `/proc` rather than `sysctl(8)`, which is one fewer binary a
-/// node has to have — and the file is the thing `sysctl` writes anyway.
-async fn forwarding_on() -> Result<()> {
-    // Both families. The v4 knob alone was enough for as long as this datapath
-    // silently dropped every v6 subnet; now that it carries one, a guest on it
-    // would have a gateway that answers and forwards nothing.
-    let path = "/proc/sys/net/ipv4/ip_forward";
-    tokio::fs::write(path, b"1\n").await.map_err(|e| {
-        HostError::failed(format!("writing {path}: {e} — this needs CAP_NET_ADMIN"))
-    })?;
-    // Best effort: a kernel built without IPv6 has no such file, and refusing
-    // to bring a v4 cell up because of that would be the wrong trade.
-    let v6 = "/proc/sys/net/ipv6/conf/all/forwarding";
-    if let Err(e) = tokio::fs::write(v6, b"1\n").await {
-        tracing::debug!(error = %e, "{v6} could not be written; v6 segments will not forward");
-    }
-    Ok(())
 }
 
 /// The global addresses on one link, from `ip -j addr show`.
@@ -2240,7 +2280,7 @@ mod balancer_addresses {
             &["10.42.0.1/24", "10.42.0.9/32"],
         );
 
-        let steps = net.removals(std::slice::from_ref(&segment), &[held]);
+        let steps = net.removals(std::slice::from_ref(&segment), std::slice::from_ref(&held));
         let flat: Vec<String> = steps.iter().map(|s| s.join(" ")).collect();
         assert!(
             !flat.iter().any(|s| s.contains("10.42.0.9")),
@@ -2252,9 +2292,24 @@ mod balancer_addresses {
             &net.bridge_for("projects/p/subnets/s"),
             &["10.42.0.1/24", "10.42.0.9/32", "10.9.9.9/32"],
         );
-        let steps = net.removals(&[segment], &[stale]);
+        let steps = net.removals(std::slice::from_ref(&segment), &[stale]);
         let flat: Vec<String> = steps.iter().map(|s| s.join(" ")).collect();
         assert!(flat.iter().any(|s| s.contains("10.9.9.9")), "{flat:?}");
+
+        // Nor while the balancers cannot be read: the segment then says nothing
+        // of the address, and the bridge has it.
+        segment.vips = Vec::new();
+        let unsure = net.sweep(
+            std::slice::from_ref(&segment),
+            std::slice::from_ref(&held),
+            Balancers::PerhapsNotAll,
+        );
+        assert!(unsure.is_empty(), "taken off on a guess: {unsure:?}");
+        let sure = net.sweep(std::slice::from_ref(&segment), &[held], Balancers::All);
+        assert!(
+            !sure.is_empty(),
+            "a deleted balancer's address stays for ever"
+        );
     }
 
     /// A balancer on a subnet no guest of this node is on is not this node's to

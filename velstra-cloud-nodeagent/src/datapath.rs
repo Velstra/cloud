@@ -273,6 +273,12 @@ impl Datapath for TapDatapath {
     /// rules in force are the current ones" is true by construction rather
     /// than by comparison. Where nothing holds them, a port carrying rules is
     /// refused in `program` and never reaches this question.
+    /// A plain tap filters nothing, and the first hop in front of it leaves a
+    /// port without rules alone.
+    fn denies_by_default(&self) -> bool {
+        false
+    }
+
     fn agrees(
         &self,
         port: &str,

@@ -51,6 +51,32 @@ pub enum TypedError {
 
 pub type Result<T> = std::result::Result<T, TypedError>;
 
+/// What a read found: the objects, and what was there and could not be read.
+#[derive(Clone, Debug)]
+pub struct Accounted<S, T> {
+    pub objects: Vec<Resource<S, T>>,
+    /// The names of the objects that were left out, from their keys: the object
+    /// itself is what could not be read.
+    pub unreadable: Vec<String>,
+}
+
+/// One page of a collection.
+#[derive(Clone, Debug)]
+pub struct TypedPage<S, T> {
+    pub found: Accounted<S, T>,
+    /// The last name in the page, readable or not — where the next one starts.
+    /// Not the last *object*: a page of nothing but unreadable ones has to have
+    /// an end to continue from as well.
+    pub last: Option<String>,
+    /// Whether anything follows.
+    pub more: bool,
+}
+
+/// The resource name in a store key.
+fn name_in(key: &str) -> Option<String> {
+    crate::parse_key(key).map(|(_, _, name)| name.to_string())
+}
+
 /// One collection of one resource type, in one cell.
 pub struct TypedStore<S, T> {
     store: std::sync::Arc<dyn Store>,
@@ -190,11 +216,32 @@ where
     /// agent that stops reporting it. It is the lesser of the two, and the log
     /// line names the object so somebody can go and look at it.
     pub async fn list(&self) -> Result<Vec<Resource<S, T>>> {
+        Ok(self.list_accounted().await?.objects)
+    }
+
+    /// [`Self::list`], with the names of what it had to leave out.
+    ///
+    /// For a reader that takes something away when its object is no longer
+    /// there. To it, "not in the list" and "in the store, and I cannot read it"
+    /// are opposite answers, and [`Self::list`] gives them the same shape.
+    pub async fn list_accounted(&self) -> Result<Accounted<S, T>> {
         let entries = self.store.list(&self.prefix()).await?;
-        Ok(entries
-            .into_iter()
-            .filter_map(|e| self.decoded_or_complained(&e.value, e.revision))
-            .collect())
+        Ok(self.account(entries))
+    }
+
+    fn account(&self, entries: Vec<crate::Entry>) -> Accounted<S, T> {
+        let mut objects = Vec::with_capacity(entries.len());
+        let mut unreadable = Vec::new();
+        for entry in entries {
+            match self.decoded_or_complained(&entry.value, entry.revision) {
+                Some(object) => objects.push(object),
+                None => unreadable.extend(name_in(&entry.key)),
+            }
+        }
+        Accounted {
+            objects,
+            unreadable,
+        }
     }
 
     /// Admission must not treat an unreadable holder as free capacity.
@@ -237,11 +284,7 @@ where
     /// name. A token carrying a key could not be honoured by the cache, and one
     /// carrying a name is honoured identically by both — the key is this prefix
     /// plus the name, so the two orderings are the same ordering.
-    pub async fn list_page(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<Resource<S, T>>, bool)> {
+    pub async fn list_page(&self, after: Option<&str>, limit: usize) -> Result<TypedPage<S, T>> {
         let key;
         let after = match after {
             Some(name) => {
@@ -251,14 +294,14 @@ where
             None => None,
         };
         let page = self.store.list_page(&self.prefix(), after, limit).await?;
+        let last = page.entries.last().and_then(|e| name_in(&e.key));
         // Skipped rather than fatal, for the reason `list` gives at length: one
         // object nobody can read must not take a collection down.
-        let objects = page
-            .entries
-            .into_iter()
-            .filter_map(|e| self.decoded_or_complained(&e.value, e.revision))
-            .collect::<Vec<_>>();
-        Ok((objects, page.more))
+        Ok(TypedPage {
+            found: self.account(page.entries),
+            last,
+            more: page.more,
+        })
     }
 
     /// The raw entries of this collection, and the revision they were read at.
@@ -447,7 +490,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::MemoryStore;
+    use crate::{Expect, MemoryStore, Store};
 
     type Instances = TypedStore<InstanceSpec, InstanceStatus>;
 
@@ -472,6 +515,63 @@ mod tests {
             },
             InstanceStatus::default(),
         )
+    }
+
+    async fn garbled(raw: &MemoryStore, id: &str) {
+        let key = crate::key_for(
+            "cell-1",
+            "instances",
+            &format!("projects/p1/instances/{id}"),
+        );
+        raw.put(&key, b"{}".to_vec(), Expect::Absent).await.unwrap();
+    }
+
+    fn named(id: &str) -> Resource<InstanceSpec, InstanceStatus> {
+        let mut object = instance();
+        object.meta.name = ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap();
+        object
+    }
+
+    /// Left out, and accounted for: to whoever takes away what is gone, a list
+    /// that is only shorter says the wrong thing.
+    #[tokio::test]
+    async fn an_object_that_cannot_be_read_is_named_by_the_list_that_leaves_it_out() {
+        let raw = Arc::new(MemoryStore::new());
+        let typed: Instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let writer = velstra_cloud_model::access::Writer::controller("test");
+        typed.create(&named("good"), &writer).await.unwrap();
+        garbled(&raw, "bad").await;
+
+        let found = typed.list_accounted().await.unwrap();
+        assert_eq!(found.objects.len(), 1);
+        assert_eq!(found.unreadable, ["projects/p1/instances/bad"]);
+        assert_eq!(typed.list().await.unwrap().len(), 1);
+    }
+
+    /// A page of nothing but objects nobody can read is a page, and what comes
+    /// after it is still reached.
+    #[tokio::test]
+    async fn a_page_with_nothing_readable_on_it_does_not_end_the_walk() {
+        let raw = Arc::new(MemoryStore::new());
+        let typed: Instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let writer = velstra_cloud_model::access::Writer::controller("test");
+        for id in ["a1", "a2", "a3"] {
+            garbled(&raw, id).await;
+        }
+        typed.create(&named("z"), &writer).await.unwrap();
+
+        let (mut after, mut objects, mut unreadable) = (None::<String>, 0, 0);
+        loop {
+            let page = typed.list_page(after.as_deref(), 2).await.unwrap();
+            objects += page.found.objects.len();
+            unreadable += page.found.unreadable.len();
+            if !page.more {
+                break;
+            }
+            after = page.last;
+            assert!(after.is_some(), "a page with more after it and no end");
+        }
+        assert_eq!((objects, unreadable), (1, 3));
     }
 
     /// An object stored in one cell that claims another is refused, not served.

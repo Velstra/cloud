@@ -26,7 +26,10 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use serde_json::Value;
 
-use crate::host::{HostError, Result};
+use crate::{
+    host::{HostError, Result},
+    listed::Listed,
+};
 
 /// What an agent asks for at a time: the most the API gives in one answer.
 ///
@@ -52,6 +55,7 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Page {
     items: Vec<Value>,
+    unreadable: Vec<String>,
     revision: Option<String>,
     next: Option<String>,
 }
@@ -77,8 +81,17 @@ impl Page {
                 )));
             }
         };
+        let unreadable = match document.get("unreadable") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(names) => serde_json::from_value(names.clone()).map_err(|e| {
+                HostError::failed(format!(
+                    "{kind}: what the answer left out is not names: {e}"
+                ))
+            })?,
+        };
         Ok(Self {
             items,
+            unreadable,
             revision: document.get("revision").map(ToString::to_string),
             next,
         })
@@ -89,7 +102,7 @@ impl Page {
 ///
 /// `fetch` is handed the token to continue from — `None` for the first page —
 /// and answers with the body of one page.
-pub async fn walk<F, Fut>(kind: &str, fetch: F) -> Result<Vec<Value>>
+pub async fn walk<F, Fut>(kind: &str, fetch: F) -> Result<Listed<Value>>
 where
     F: Fn(Option<String>) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
@@ -97,7 +110,7 @@ where
     walk_within(WALK_TIMEOUT, kind, fetch).await
 }
 
-async fn walk_within<F, Fut>(limit: Duration, kind: &str, fetch: F) -> Result<Vec<Value>>
+async fn walk_within<F, Fut>(limit: Duration, kind: &str, fetch: F) -> Result<Listed<Value>>
 where
     F: Fn(Option<String>) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
@@ -121,12 +134,12 @@ where
 }
 
 /// One walk, or `None` when its pages turned out not to be one list.
-async fn once<F, Fut>(kind: &str, fetch: &F) -> Result<Option<Vec<Value>>>
+async fn once<F, Fut>(kind: &str, fetch: &F) -> Result<Option<Listed<Value>>>
 where
     F: Fn(Option<String>) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
 {
-    let mut items = Vec::new();
+    let mut listed = Listed::default();
     let mut names = BTreeSet::new();
     let mut followed = BTreeSet::new();
     let mut started_at = None;
@@ -144,10 +157,11 @@ where
             {
                 return Ok(None);
             }
-            items.push(item);
+            listed.items.push(item);
         }
+        listed.unreadable.extend(page.unreadable);
         let Some(next) = page.next else {
-            return Ok(Some(items));
+            return Ok(Some(listed));
         };
         if !followed.insert(next.clone()) {
             return Err(HostError::failed(format!(
@@ -204,7 +218,7 @@ mod tests {
             })
         }
 
-        async fn walk(self: &Arc<Self>) -> Result<Vec<Value>> {
+        async fn walk(self: &Arc<Self>) -> Result<Listed<Value>> {
             walk("ports", |token| {
                 let me = self.clone();
                 async move {

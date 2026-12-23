@@ -40,6 +40,7 @@ use velstra_cloud_model::{
 use crate::{
     cell::CellReader,
     host::{HostError, Result},
+    listed::Listed,
 };
 
 /// How long to wait for one read. Long enough for a busy API, short enough that
@@ -181,12 +182,12 @@ impl ApiCell {
     }
 
     /// Read every object of a kind that this node has business with.
-    async fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+    async fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Listed<T>> {
         self.list_at(kind, &self.path(kind, false)).await
     }
 
     /// Read a cell-wide collection whole: no project in the path, no filter.
-    async fn list_cell<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+    async fn list_cell<T: DeserializeOwned>(&self, kind: &str) -> Result<Listed<T>> {
         self.list_at(kind, &format!("/api/v1/{kind}")).await
     }
 
@@ -213,10 +214,10 @@ impl ApiCell {
     }
 
     /// A collection, to its last page. See [`crate::pages`].
-    async fn list_at<T: DeserializeOwned>(&self, kind: &str, path: &str) -> Result<Vec<T>> {
+    async fn list_at<T: DeserializeOwned>(&self, kind: &str, path: &str) -> Result<Listed<T>> {
         let join = if path.contains('?') { '&' } else { '?' };
         let first = format!("{path}{join}pageSize={}", crate::pages::PAGE_SIZE);
-        let items = crate::pages::walk(kind, |token| {
+        let answered = crate::pages::walk(kind, |token| {
             let path = match token {
                 // The API's tokens are URL-safe as they come.
                 Some(token) => format!("{first}&pageToken={token}"),
@@ -225,16 +226,32 @@ impl ApiCell {
             async move { self.get(&path).await }
         })
         .await?;
-        items
-            .into_iter()
-            .map(|item| {
-                // Contract shape in, model shape out — the same conversion the
-                // API does on the way out, run backwards. Sharing the code is
-                // what stops the two ends of a contract drifting.
-                serde_json::from_value(velstra_cloud_wire::from_wire(item))
-                    .map_err(|e| HostError::failed(format!("{kind}: {e}")))
-            })
-            .collect()
+        let mut listed = Listed::new(
+            Vec::with_capacity(answered.items.len()),
+            answered.unreadable,
+        );
+        for item in answered.items {
+            let name = crate::pages::name_of(&item);
+            // Contract shape in, model shape out — the same conversion the
+            // API does on the way out, run backwards. Sharing the code is
+            // what stops the two ends of a contract drifting.
+            match (
+                serde_json::from_value(velstra_cloud_wire::from_wire(item)),
+                name,
+            ) {
+                (Ok(object), _) => listed.items.push(object),
+                // One object an older agent does not understand is not a reason
+                // to stop reading the others, and it is not gone either.
+                (Err(error), Some(name)) => {
+                    tracing::error!(kind, name, %error, "left out an object this agent cannot read");
+                    listed.unreadable.push(name);
+                }
+                (Err(error), None) => {
+                    return Err(HostError::failed(format!("{kind}: {error}")));
+                }
+            }
+        }
+        Ok(listed)
     }
 
     /// `/api/v1/[parent/]kind?node=…`, plus `&watch=true` when asking to be
@@ -469,6 +486,10 @@ impl CellReader for ApiCell {
         self.get_one(name).await
     }
 
+    async fn migration(&self, name: &str) -> Result<Option<Migration>> {
+        self.get_one(name).await
+    }
+
     async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
         self.get_one(name).await
     }
@@ -545,16 +566,16 @@ impl CellReader for ApiCell {
             .map_err(|e| HostError::failed(format!("writing {}: {e}", dest.display())))
     }
 
-    async fn instances(&self) -> Result<Vec<Instance>> {
+    async fn instances(&self) -> Result<Listed<Instance>> {
         self.list("instances").await
     }
-    async fn attachments(&self) -> Result<Vec<Attachment>> {
+    async fn attachments(&self) -> Result<Listed<Attachment>> {
         self.list("attachments").await
     }
-    async fn ports(&self) -> Result<Vec<Port>> {
+    async fn ports(&self) -> Result<Listed<Port>> {
         self.list("ports").await
     }
-    async fn migrations(&self) -> Result<Vec<Migration>> {
+    async fn migrations(&self) -> Result<Listed<Migration>> {
         self.list("migrations").await
     }
 
@@ -588,23 +609,25 @@ impl CellReader for ApiCell {
             })
             .collect()
     }
-    async fn security_groups(&self) -> Result<Vec<SecurityGroup>> {
+    async fn security_groups(&self) -> Result<Listed<SecurityGroup>> {
         self.list("security-groups").await
     }
 
-    async fn load_balancers(&self) -> Result<Vec<velstra_cloud_model::loadbalancer::LoadBalancer>> {
+    async fn load_balancers(
+        &self,
+    ) -> Result<Listed<velstra_cloud_model::loadbalancer::LoadBalancer>> {
         self.list("load-balancers").await
     }
-    async fn subnets(&self) -> Result<Vec<Subnet>> {
+    async fn subnets(&self) -> Result<Listed<Subnet>> {
         self.list("subnets").await
     }
-    async fn networks(&self) -> Result<Vec<Network>> {
+    async fn networks(&self) -> Result<Listed<Network>> {
         self.list("networks").await
     }
 
     async fn console_sessions(
         &self,
-    ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
+    ) -> Result<Listed<velstra_cloud_model::resources::ConsoleSession>> {
         self.list("console-sessions").await
     }
 
@@ -616,21 +639,21 @@ impl CellReader for ApiCell {
         self.get_one(name).await
     }
 
-    async fn images(&self) -> Result<Vec<Image>> {
+    async fn images(&self) -> Result<Listed<Image>> {
         self.list("images").await
     }
 
-    async fn captures(&self) -> Result<Vec<velstra_cloud_model::resources::Capture>> {
+    async fn captures(&self) -> Result<Listed<velstra_cloud_model::resources::Capture>> {
         // `list`, like the instances: the API narrows every agent's read to
         // what concerns it, so a capture assigned elsewhere never arrives here.
         self.list("captures").await
     }
 
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>> {
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
         self.list("backup-targets").await
     }
 
-    async fn floating_ips(&self) -> Result<Vec<velstra_cloud_model::resources::FloatingIp>> {
+    async fn floating_ips(&self) -> Result<Listed<velstra_cloud_model::resources::FloatingIp>> {
         // Not narrowed by node, and it cannot be: an address is bound to a
         // port, and which node holds that port is a fact this list is being
         // read to find out. The API's per-agent filter already hands a node
@@ -638,7 +661,7 @@ impl CellReader for ApiCell {
         self.list("floatingips").await
     }
 
-    async fn bgp_peers(&self) -> Result<Vec<velstra_cloud_model::resources::BgpPeer>> {
+    async fn bgp_peers(&self) -> Result<Listed<velstra_cloud_model::resources::BgpPeer>> {
         self.list("bgp-peers").await
     }
 
@@ -647,7 +670,7 @@ impl CellReader for ApiCell {
     /// node would defeat the point of reading it — the Ceph pass decides
     /// whether a step is this node's by computing it over *everybody's*
     /// reports.
-    async fn nodes(&self) -> Result<Vec<velstra_cloud_model::resources::Node>> {
+    async fn nodes(&self) -> Result<Listed<velstra_cloud_model::resources::Node>> {
         self.list_cell("nodes").await
     }
     async fn node(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Node>> {
@@ -659,7 +682,7 @@ impl CellReader for ApiCell {
     ) -> Result<Option<velstra_cloud_model::resources::Instance>> {
         self.get_one(name).await
     }
-    async fn ceph_clusters(&self) -> Result<Vec<velstra_cloud_model::ceph::CephCluster>> {
+    async fn ceph_clusters(&self) -> Result<Listed<velstra_cloud_model::ceph::CephCluster>> {
         self.list_cell("ceph-clusters").await
     }
 
@@ -797,7 +820,7 @@ fn message_of(body: &[u8]) -> Option<String> {
 /// The same client, reading the storage half.
 #[async_trait]
 impl crate::cell::PoolReader for ApiCell {
-    async fn images(&self) -> Result<Vec<Image>> {
+    async fn images(&self) -> Result<Listed<Image>> {
         self.list("images").await
     }
 
@@ -824,16 +847,16 @@ impl crate::cell::PoolReader for ApiCell {
         rx
     }
 
-    async fn volumes(&self) -> Result<Vec<velstra_cloud_model::resources::Volume>> {
+    async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>> {
         self.list("volumes").await
     }
-    async fn snapshots(&self) -> Result<Vec<velstra_cloud_model::resources::Snapshot>> {
+    async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>> {
         self.list("snapshots").await
     }
-    async fn backups(&self) -> Result<Vec<velstra_cloud_model::resources::Backup>> {
+    async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>> {
         self.list("backups").await
     }
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>> {
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
         // Not filtered by pool, and it cannot be: a target belongs to the cell
         // and is named by backups from any pool. It is a short list — one row
         // per place copies are kept — so reading it whole costs nothing that

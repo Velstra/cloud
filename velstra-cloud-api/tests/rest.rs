@@ -5045,6 +5045,18 @@ async fn an_object_this_build_cannot_read_can_still_be_taken_away() {
         "an object that cannot be deserialised was handed to a caller"
     );
 
+    // But whoever reads the list is told that something is missing from it.
+    assert_eq!(
+        listed.body["unreadable"],
+        json!(["projects/p1/instances/broken"])
+    );
+    let elsewhere = h.get("projects/p1/ports").await;
+    assert!(
+        elsewhere.body.get("unreadable").is_none(),
+        "{:?}",
+        elsewhere.body
+    );
+
     // And it can be taken away, which is the part that used to be impossible:
     // the ordinary delete reads first, so the one thing that would have fixed
     // the cell was also the thing that could not be done.

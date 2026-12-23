@@ -483,3 +483,53 @@ async fn only_the_api_saying_so_makes_an_object_absent() {
     let elsewhere = answering(StatusCode::NOT_FOUND, "<html>404</html>").await;
     assert!(elsewhere.instance(name).await.is_err());
 }
+
+/// Objects the API cannot read, one of a kind it answers from the store and one
+/// it answers from its own copy: left out, and named to the agent, with all the
+/// others there — also where they fill whole pages.
+#[tokio::test]
+async fn an_agent_is_told_what_a_list_had_to_leave_out() {
+    use velstra_cloud_model::{resources::Port, security::SecurityGroup};
+    let cell = Cell::new().await;
+    cell.fill(
+        "projects/p1/",
+        "security-groups",
+        0..3,
+        |_, _: &mut SecurityGroup| {},
+    )
+    .await;
+    cell.fill("projects/p1/", "ports", 0..3, |_, o: &mut Port| {
+        o.spec.node = Some(NODE.into())
+    })
+    .await;
+    for kind in ["security-groups", "ports"] {
+        for n in 0..1001 {
+            let name = format!("projects/p1/{kind}/a{n:05}");
+            cell.store
+                .put(
+                    &velstra_cloud_store::key_for("cell-1", kind, &name),
+                    b"{}".to_vec(),
+                    velstra_cloud_store::Expect::Absent,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let node = cell.node();
+    let groups = node.security_groups().await.unwrap();
+    assert_eq!((groups.len(), groups.unreadable.len()), (3, 1001));
+    assert_eq!(
+        groups.unreadable[0],
+        "projects/p1/security-groups/a00000".to_string()
+    );
+    let ports = node.ports().await.unwrap();
+    assert_eq!((ports.len(), ports.unreadable.len()), (3, 1001));
+    // By name it is an error, and never "there is no such port".
+    assert!(node.port("projects/p1/ports/a00000").await.is_err());
+    assert!(
+        node.port("projects/p1/ports/nobody")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

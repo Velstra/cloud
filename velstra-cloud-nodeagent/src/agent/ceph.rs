@@ -98,7 +98,17 @@ impl Agent {
         // with the feature.
         let nodes = if concerns_me {
             match self.cell.nodes().await {
-                Ok(nodes) => nodes,
+                // Which step is whose is worked out from *every* node. With one
+                // missing, two machines work it out differently.
+                Ok(nodes) if !nodes.is_whole() => {
+                    tracing::warn!(
+                        nodes = %nodes.unreadable.join(", "),
+                        "some nodes cannot be read; no Ceph step this pass"
+                    );
+                    pass.failures += 1;
+                    return;
+                }
+                Ok(nodes) => nodes.items,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not read the cell's nodes; no Ceph step this pass");
                     pass.failures += 1;

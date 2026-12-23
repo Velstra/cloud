@@ -22,10 +22,10 @@ pub mod memory;
 pub mod snapshot;
 pub mod typed;
 
-pub use cache::{Cached, Engine, Refused, Source};
+pub use cache::{Cached, Engine, Refused, Source, View};
 pub use etcd::EtcdStore;
 pub use memory::MemoryStore;
-pub use typed::TypedStore;
+pub use typed::{Accounted, TypedPage, TypedStore};
 
 /// How far a watcher may fall behind before the store gives up on it.
 ///

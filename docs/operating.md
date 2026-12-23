@@ -56,6 +56,33 @@ velstra --project p1 explain instances web-1 recovery
 
 [Recovery, external fencing and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
 
+## When a node cannot read the cell
+
+A node agent asks the cell what should be on its machine. While an answer does
+not come, or does not come whole, it changes nothing about what is there: guests
+run on, and their addresses, security-group rules, balancers and public
+addresses stay as they were last known, also when the agent itself is restarted.
+
+That includes what has been taken away since. **A security-group rule you
+removed stays in force on a node for as long as that node cannot read the
+security groups.** So the node says so, from the third failure in a row on:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "CellRead")'
+```
+
+| `CellRead` | Meaning |
+|---|---|
+| absent, or `True` | The node reads everything it asks for. |
+| `False`, `ReadsFailing` | A collection has not answered three times in a row. The message names it and the error. Look at the API and at the way to it. |
+| `False`, `ObjectsUnreadable` | The cell answers, and these objects are in a shape the API or the agent does not understand, as after a restore from a newer version. Upgrade the older side, or delete the object and make it again. |
+
+What is new waits, or starts with less: a new guest whose security groups cannot
+be read starts with nothing allowed in, and gets its rules once they can be; on
+a node that filters its guests' traffic itself it does not start until then. A
+new guest from an image that cannot be looked up waits for the image. The agent's
+log has every failed read, with how often in a row.
+
 ## Choose the right copy
 
 | Copy | Protects | What to verify |

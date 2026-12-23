@@ -40,18 +40,22 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     migration::{Migration, MigrationSpec, MigrationStatus},
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Image, ImageSpec, ImageStatus, Instance,
-        InstanceSpec, InstanceStatus, Network, NetworkSpec, NetworkStatus, Port, PortSpec,
-        PortStatus, Subnet, SubnetSpec, SubnetStatus,
+        InstanceSpec, InstanceStatus, Network, NetworkSpec, NetworkStatus, Observed, Port,
+        PortSpec, PortStatus, Resource, Subnet, SubnetSpec, SubnetStatus,
     },
     security::{SecurityGroup, SecurityGroupSpec, SecurityGroupStatus},
 };
 use velstra_cloud_store::{Store, TypedStore};
 
-use crate::host::{HostError, Result};
+use crate::{
+    host::{HostError, Result},
+    listed::Listed,
+};
 
 /// One pass's worth of the cell, as a **pool** needs to see it.
 ///
@@ -66,15 +70,15 @@ pub trait PoolReader: Send + Sync + 'static {
         rx
     }
 
-    async fn volumes(&self) -> Result<Vec<velstra_cloud_model::resources::Volume>>;
-    async fn snapshots(&self) -> Result<Vec<velstra_cloud_model::resources::Snapshot>>;
+    async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>>;
+    async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>>;
     /// The copies asked for, and the targets they go to.
     ///
     /// Two lists rather than one call per backup: a target is read once per
     /// pass however many copies point at it, and a pool with forty backups
     /// should not make forty reads to learn the same three paths.
-    async fn backups(&self) -> Result<Vec<velstra_cloud_model::resources::Backup>>;
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>>;
+    async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>>;
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>>;
 
     /// The cell's images, for the one thing a storage backend cannot work out
     /// on its own: what an image is called on this machine's disk.
@@ -87,8 +91,8 @@ pub trait PoolReader: Send + Sync + 'static {
     /// The default is empty rather than an error: a pool that provisions
     /// blank volumes, restores and snapshots needs none of this, and a reader
     /// that has not been taught it should not stop those working.
-    async fn images(&self) -> Result<Vec<velstra_cloud_model::resources::Image>> {
-        Ok(Vec::new())
+    async fn images(&self) -> Result<Listed<velstra_cloud_model::resources::Image>> {
+        Ok(Listed::default())
     }
 
     /// This pool's own object, or `None` if nobody registered it.
@@ -170,26 +174,20 @@ impl PoolReader for StorePool {
         rx
     }
 
-    async fn volumes(&self) -> Result<Vec<velstra_cloud_model::resources::Volume>> {
-        self.volumes.list().await.map_err(|e| failed("volumes", e))
+    async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>> {
+        listed("volumes", &self.volumes).await
     }
-    async fn snapshots(&self) -> Result<Vec<velstra_cloud_model::resources::Snapshot>> {
-        self.snapshots
-            .list()
-            .await
-            .map_err(|e| failed("snapshots", e))
+    async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>> {
+        listed("snapshots", &self.snapshots).await
     }
-    async fn backups(&self) -> Result<Vec<velstra_cloud_model::resources::Backup>> {
-        self.backups.list().await.map_err(|e| failed("backups", e))
+    async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>> {
+        listed("backups", &self.backups).await
     }
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>> {
-        self.targets
-            .list()
-            .await
-            .map_err(|e| failed("backup targets", e))
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
+        listed("backup targets", &self.targets).await
     }
-    async fn images(&self) -> Result<Vec<velstra_cloud_model::resources::Image>> {
-        self.images.list().await.map_err(|e| failed("images", e))
+    async fn images(&self) -> Result<Listed<velstra_cloud_model::resources::Image>> {
+        listed("images", &self.images).await
     }
     async fn pool(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Pool>> {
         self.pools
@@ -208,27 +206,22 @@ impl PoolReader for StorePool {
 #[async_trait]
 pub trait CellReader: Send + Sync + 'static {
     /// The instances this node holds or has been given.
-    async fn instances(&self) -> Result<Vec<Instance>>;
-    async fn attachments(&self) -> Result<Vec<Attachment>>;
+    async fn instances(&self) -> Result<Listed<Instance>>;
+    async fn attachments(&self) -> Result<Listed<Attachment>>;
     /// A migration receiver needs the source's boot attachment before ownership moves.
     async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
-        Ok(self
-            .attachments()
-            .await?
-            .into_iter()
-            .find(|a| a.meta.name.to_string() == name))
+        one_of("attachments", self.attachments().await?, name)
     }
 
-    async fn ports(&self) -> Result<Vec<Port>>;
+    async fn ports(&self) -> Result<Listed<Port>>;
     async fn port(&self, name: &str) -> Result<Option<Port>> {
-        Ok(self
-            .ports()
-            .await?
-            .into_iter()
-            .find(|p| p.meta.name.to_string() == name))
+        one_of("ports", self.ports().await?, name)
     }
     /// Migrations with this node at either end.
-    async fn migrations(&self) -> Result<Vec<Migration>>;
+    async fn migrations(&self) -> Result<Listed<Migration>>;
+    async fn migration(&self, name: &str) -> Result<Option<Migration>> {
+        one_of("migrations", self.migrations().await?, name)
+    }
 
     /// Every guest in the cell that has a name and an address, for the
     /// resolver this node runs.
@@ -257,20 +250,18 @@ pub trait CellReader: Send + Sync + 'static {
 
     /// Shared, and read whole: a group is a declaration every node reads and
     /// none of them owns.
-    async fn security_groups(&self) -> Result<Vec<SecurityGroup>>;
+    async fn security_groups(&self) -> Result<Listed<SecurityGroup>>;
 
     /// The cell's load balancers, so a node knows which of its guests' ports
     /// something is sending traffic to — and therefore which are worth
     /// probing. A node that scanned its guests would be doing something nobody
     /// asked for, and slowly.
     ///
-    /// A cell that cannot answer this is a cell with no health checking, not a
-    /// failed pass: the balancer fails open, so an empty answer means every
-    /// member keeps its share exactly as before.
-    async fn load_balancers(&self) -> Result<Vec<velstra_cloud_model::loadbalancer::LoadBalancer>> {
-        Ok(Vec::new())
-    }
-    async fn subnets(&self) -> Result<Vec<Subnet>>;
+    /// Required, because a default could only answer "none".
+    async fn load_balancers(
+        &self,
+    ) -> Result<Listed<velstra_cloud_model::loadbalancer::LoadBalancer>>;
+    async fn subnets(&self) -> Result<Listed<Subnet>>;
 
     /// Consoles somebody has been granted into a guest on this node.
     ///
@@ -280,8 +271,8 @@ pub trait CellReader: Send + Sync + 'static {
     /// every attach, which is the safe answer.
     async fn console_sessions(
         &self,
-    ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
-        Ok(Vec::new())
+    ) -> Result<Listed<velstra_cloud_model::resources::ConsoleSession>> {
+        Ok(Listed::default())
     }
     /// One console session by name, or `None` if there is no such session.
     ///
@@ -292,39 +283,38 @@ pub trait CellReader: Send + Sync + 'static {
         &self,
         name: &str,
     ) -> Result<Option<velstra_cloud_model::resources::ConsoleSession>> {
-        Ok(self
-            .console_sessions()
-            .await?
-            .into_iter()
-            .find(|s| s.meta.name.to_string() == name))
+        one_of("console-sessions", self.console_sessions().await?, name)
     }
-    async fn networks(&self) -> Result<Vec<Network>>;
+    async fn networks(&self) -> Result<Listed<Network>>;
     /// The cell's PCI device classes, by resource id.
     ///
     /// Cell-wide, like the images: the hardware belongs to the cell, and a
     /// class defined per project would be a different name for the same
     /// silicon in every tenancy.
     ///
-    /// A default rather than a required method, so a cell that passes no
-    /// hardware through — which is most of them — needs no extra collection
-    /// and no reader has to grow one to compile.
+    /// A default rather than a required method, so a reader need not grow a
+    /// collection for it — and an error rather than an empty map, because this is
+    /// only asked for a guest that wants hardware. "There is no such class" said
+    /// by a reader that never looked sends somebody to define one that is there.
     async fn device_classes(
         &self,
     ) -> Result<std::collections::BTreeMap<String, velstra_cloud_model::pci::DeviceClassSpec>> {
-        Ok(Default::default())
+        Err(HostError::failed(
+            "this agent has no way to read them from its cell",
+        ))
     }
 
     /// The captures asked for on this node.
     ///
     /// A default method: a cell where nobody has ever made a template out of a
     /// guest needs no extra collection, and no reader has to grow one.
-    async fn captures(&self) -> Result<Vec<velstra_cloud_model::resources::Capture>> {
-        Ok(Vec::new())
+    async fn captures(&self) -> Result<Listed<velstra_cloud_model::resources::Capture>> {
+        Ok(Listed::default())
     }
 
     /// The places copies are kept, so a capture knows where to write.
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>> {
-        Ok(Vec::new())
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
+        Ok(Listed::default())
     }
 
     /// The public addresses in this cell.
@@ -334,16 +324,16 @@ pub trait CellReader: Send + Sync + 'static {
     /// without the address the world is being told to send to. A default
     /// method, like the device classes, so a cell that hands out no public
     /// addresses needs no extra collection and no reader has to grow one.
-    async fn floating_ips(&self) -> Result<Vec<velstra_cloud_model::resources::FloatingIp>> {
-        Ok(Vec::new())
+    async fn floating_ips(&self) -> Result<Listed<velstra_cloud_model::resources::FloatingIp>> {
+        Ok(Listed::default())
     }
     /// The BGP sessions the operator has written, cell-wide.
     ///
     /// A default method like the floating IPs: a cell that announces nothing
     /// needs no extra collection, and an empty list makes the whole pass a
     /// no-op on every machine.
-    async fn bgp_peers(&self) -> Result<Vec<velstra_cloud_model::resources::BgpPeer>> {
-        Ok(Vec::new())
+    async fn bgp_peers(&self) -> Result<Listed<velstra_cloud_model::resources::BgpPeer>> {
+        Ok(Listed::default())
     }
     /// The registered images, which is where an image's *source* lives.
     ///
@@ -352,7 +342,7 @@ pub trait CellReader: Send + Sync + 'static {
     /// Image object. Without this the node could check an image and never
     /// obtain one: `spec.source_url` was carried through the wire, shown in
     /// the console, and read by nothing.
-    async fn images(&self) -> Result<Vec<Image>>;
+    async fn images(&self) -> Result<Listed<Image>>;
 
     /// Every node in the cell, and the Ceph cluster if the cell has one.
     ///
@@ -364,7 +354,7 @@ pub trait CellReader: Send + Sync + 'static {
     ///
     /// A cell with no Ceph cluster answers with an empty list on both, and the
     /// pass does nothing at all.
-    async fn nodes(&self) -> Result<Vec<velstra_cloud_model::resources::Node>>;
+    async fn nodes(&self) -> Result<Listed<velstra_cloud_model::resources::Node>>;
     /// One node by id — this agent's own.
     ///
     /// Beside `nodes()` rather than derived from it, because they are different
@@ -386,7 +376,7 @@ pub trait CellReader: Send + Sync + 'static {
         name: &str,
     ) -> Result<Option<velstra_cloud_model::resources::Instance>>;
 
-    async fn ceph_clusters(&self) -> Result<Vec<velstra_cloud_model::ceph::CephCluster>>;
+    async fn ceph_clusters(&self) -> Result<Listed<velstra_cloud_model::ceph::CephCluster>>;
 
     /// Woken whenever something this node has business with changes.
     ///
@@ -423,6 +413,10 @@ pub struct StoreCell {
         velstra_cloud_model::resources::FloatingIpSpec,
         velstra_cloud_model::resources::FloatingIpStatus,
     >,
+    load_balancers: TypedStore<
+        velstra_cloud_model::loadbalancer::LoadBalancerSpec,
+        velstra_cloud_model::loadbalancer::LoadBalancerStatus,
+    >,
     bgp_peers: TypedStore<
         velstra_cloud_model::resources::BgpPeerSpec,
         velstra_cloud_model::resources::BgpPeerStatus,
@@ -457,6 +451,7 @@ impl StoreCell {
             all_nodes: TypedStore::new(store.clone(), cell, "nodes"),
             floating_ips: TypedStore::new(store.clone(), cell, "floatingips"),
             bgp_peers: TypedStore::new(store.clone(), cell, "bgp-peers"),
+            load_balancers: TypedStore::new(store.clone(), cell, "load-balancers"),
             captures: TypedStore::new(store.clone(), cell, "captures"),
             backup_targets: TypedStore::new(store.clone(), cell, "backup-targets"),
             ceph_clusters: TypedStore::new(store.clone(), cell, "ceph-clusters"),
@@ -467,6 +462,34 @@ impl StoreCell {
             migrations: TypedStore::new(store, cell, "migrations"),
         }
     }
+}
+
+/// A whole collection out of the store, with what could not be read in it.
+async fn listed<S, T>(what: &str, store: &TypedStore<S, T>) -> Result<Listed<Resource<S, T>>>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync,
+    T: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
+{
+    let found = store.list_accounted().await.map_err(|e| failed(what, e))?;
+    Ok(Listed::new(found.objects, found.unreadable))
+}
+
+/// The one object of that name in a list, for a reader that can only list.
+///
+/// An object that is there and could not be read is an error and not `None`:
+/// `None` means there is no such object, and gets treated that way.
+fn one_of<S, T>(
+    what: &str,
+    list: Listed<Resource<S, T>>,
+    name: &str,
+) -> Result<Option<Resource<S, T>>> {
+    if list.unreadable.iter().any(|n| n == name) {
+        return Err(failed(
+            what,
+            format!("{name} is there and could not be read"),
+        ));
+    }
+    Ok(list.into_iter().find(|r| r.meta.name.to_string() == name))
 }
 
 fn failed(what: &str, e: impl std::fmt::Display) -> HostError {
@@ -487,50 +510,52 @@ impl CellReader for StoreCell {
         Ok(crate::dns::names_in(&instances, &ports))
     }
 
-    async fn instances(&self) -> Result<Vec<Instance>> {
-        self.instances
-            .list()
-            .await
-            .map_err(|e| failed("instances", e))
+    async fn instances(&self) -> Result<Listed<Instance>> {
+        listed("instances", &self.instances).await
     }
-    async fn attachments(&self) -> Result<Vec<Attachment>> {
+    async fn attachments(&self) -> Result<Listed<Attachment>> {
+        listed("attachments", &self.attachments).await
+    }
+    async fn ports(&self) -> Result<Listed<Port>> {
+        listed("ports", &self.ports).await
+    }
+    async fn migrations(&self) -> Result<Listed<Migration>> {
+        listed("migrations", &self.migrations).await
+    }
+    async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
         self.attachments
-            .list()
+            .get(name)
             .await
             .map_err(|e| failed("attachments", e))
     }
-    async fn ports(&self) -> Result<Vec<Port>> {
-        self.ports.list().await.map_err(|e| failed("ports", e))
+    async fn port(&self, name: &str) -> Result<Option<Port>> {
+        self.ports.get(name).await.map_err(|e| failed("ports", e))
     }
-    async fn migrations(&self) -> Result<Vec<Migration>> {
+    async fn migration(&self, name: &str) -> Result<Option<Migration>> {
         self.migrations
-            .list()
+            .get(name)
             .await
             .map_err(|e| failed("migrations", e))
     }
-    async fn security_groups(&self) -> Result<Vec<SecurityGroup>> {
-        self.groups
-            .list()
-            .await
-            .map_err(|e| failed("security groups", e))
+    async fn load_balancers(
+        &self,
+    ) -> Result<Listed<velstra_cloud_model::loadbalancer::LoadBalancer>> {
+        listed("load balancers", &self.load_balancers).await
     }
-    async fn subnets(&self) -> Result<Vec<Subnet>> {
-        self.subnets.list().await.map_err(|e| failed("subnets", e))
+    async fn security_groups(&self) -> Result<Listed<SecurityGroup>> {
+        listed("security groups", &self.groups).await
     }
-    async fn networks(&self) -> Result<Vec<Network>> {
-        self.networks
-            .list()
-            .await
-            .map_err(|e| failed("networks", e))
+    async fn subnets(&self) -> Result<Listed<Subnet>> {
+        listed("subnets", &self.subnets).await
+    }
+    async fn networks(&self) -> Result<Listed<Network>> {
+        listed("networks", &self.networks).await
     }
 
     async fn console_sessions(
         &self,
-    ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
-        self.console_sessions
-            .list()
-            .await
-            .map_err(|e| failed("console-sessions", e))
+    ) -> Result<Listed<velstra_cloud_model::resources::ConsoleSession>> {
+        listed("console-sessions", &self.console_sessions).await
     }
     async fn console_session(
         &self,
@@ -541,39 +566,27 @@ impl CellReader for StoreCell {
             .await
             .map_err(|e| failed("console-sessions", e))
     }
-    async fn floating_ips(&self) -> Result<Vec<velstra_cloud_model::resources::FloatingIp>> {
-        self.floating_ips
-            .list()
-            .await
-            .map_err(|e| failed("floating ips", e))
+    async fn floating_ips(&self) -> Result<Listed<velstra_cloud_model::resources::FloatingIp>> {
+        listed("floating ips", &self.floating_ips).await
     }
 
-    async fn bgp_peers(&self) -> Result<Vec<velstra_cloud_model::resources::BgpPeer>> {
-        self.bgp_peers
-            .list()
-            .await
-            .map_err(|e| failed("bgp peers", e))
+    async fn bgp_peers(&self) -> Result<Listed<velstra_cloud_model::resources::BgpPeer>> {
+        listed("bgp peers", &self.bgp_peers).await
     }
 
-    async fn captures(&self) -> Result<Vec<velstra_cloud_model::resources::Capture>> {
-        self.captures
-            .list()
-            .await
-            .map_err(|e| failed("captures", e))
+    async fn captures(&self) -> Result<Listed<velstra_cloud_model::resources::Capture>> {
+        listed("captures", &self.captures).await
     }
 
-    async fn backup_targets(&self) -> Result<Vec<velstra_cloud_model::resources::BackupTarget>> {
-        self.backup_targets
-            .list()
-            .await
-            .map_err(|e| failed("backup targets", e))
+    async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
+        listed("backup targets", &self.backup_targets).await
     }
 
-    async fn images(&self) -> Result<Vec<Image>> {
-        self.images.list().await.map_err(|e| failed("images", e))
+    async fn images(&self) -> Result<Listed<Image>> {
+        listed("images", &self.images).await
     }
-    async fn nodes(&self) -> Result<Vec<velstra_cloud_model::resources::Node>> {
-        self.all_nodes.list().await.map_err(|e| failed("nodes", e))
+    async fn nodes(&self) -> Result<Listed<velstra_cloud_model::resources::Node>> {
+        listed("nodes", &self.all_nodes).await
     }
     async fn node(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Node>> {
         self.all_nodes
@@ -590,11 +603,8 @@ impl CellReader for StoreCell {
             .await
             .map_err(|e| failed("instances", e))
     }
-    async fn ceph_clusters(&self) -> Result<Vec<velstra_cloud_model::ceph::CephCluster>> {
-        self.ceph_clusters
-            .list()
-            .await
-            .map_err(|e| failed("ceph clusters", e))
+    async fn ceph_clusters(&self) -> Result<Listed<velstra_cloud_model::ceph::CephCluster>> {
+        listed("ceph clusters", &self.ceph_clusters).await
     }
 
     async fn wake(&self) -> tokio::sync::mpsc::Receiver<()> {

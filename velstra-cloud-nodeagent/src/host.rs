@@ -521,6 +521,16 @@ pub trait Datapath: Send + Sync + 'static {
         have.rules == want
     }
 
+    /// Whether a port programmed with no rules lets nothing in.
+    ///
+    /// It is what an empty list means — see [`Datapath::program`] — and not
+    /// every datapath is one that filters. Asked before a port is made whose
+    /// rules cannot be worked out at the moment: closed is a safe way to begin,
+    /// and open is not.
+    fn denies_by_default(&self) -> bool {
+        true
+    }
+
     /// Program a port and return its tap device. Idempotent: the fabric takes a
     /// desired map, not a delta, so asking twice is asking once.
     ///

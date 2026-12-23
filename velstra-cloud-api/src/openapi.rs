@@ -324,6 +324,11 @@ fn collection_paths(
                         "items": { "type": "array", "items": { "$ref": format!("#/components/schemas/{schema}") } },
                         "revision": { "type": "string" },
                         "nextPageToken": { "type": "string" },
+                        "unreadable": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Names of objects that exist and could not be read, so they are not in `items`. Absent when there are none.",
+                        },
                     },
                 } } },
             },

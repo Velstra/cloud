@@ -50,7 +50,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use velstra_cloud_model::meta::Revision;
-use velstra_cloud_store::{Engine, Entry, Event, Refused, Source};
+use velstra_cloud_store::{Engine, Entry, Event, Refused, Source, View};
 
 use crate::{
     collection::Collection,
@@ -95,10 +95,10 @@ impl Served {
         }
     }
 
-    /// Every document, and the revision they are current as of — or
+    /// Every document, and as of when — or
     /// `UNAVAILABLE` when this copy has not been able to follow the store for
     /// long enough that answering from it would be answering about the past.
-    pub async fn all(&self) -> ApiResult<(Vec<Arc<Value>>, Revision)> {
+    pub async fn all(&self) -> ApiResult<View<Value>> {
         self.engine.all().await.map_err(refused)
     }
 
