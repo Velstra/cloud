@@ -175,6 +175,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   answers late. After that it is ended and the guest is started again, never two
   at once. A guest that is deleted or stopped has ended before the node goes on,
   also when it arrived by migration.
+- **A volume has its full size before it has its name,** in a directory pool and in
+  Ceph. An agent that ends while it makes one starts it anew.
 - **Creates and changes sent in parallel are no longer refused for each other's
   sake.** Every create and every change is checked against what the cell holds,
   and of several checked at the same moment all but one got 409 `ABORTED`, "the

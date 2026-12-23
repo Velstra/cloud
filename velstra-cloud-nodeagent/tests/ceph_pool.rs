@@ -365,6 +365,30 @@ async fn restoring_an_equal_sized_snapshot_does_not_resize_its_clone() {
     assert!(!argv.contains("resize"), "{argv}");
 }
 
+/// The pool's own numbers are whole GiB, so one that is too small by less than
+/// that would never be grown later.
+#[tokio::test]
+async fn a_volume_has_no_name_before_it_has_its_size() {
+    let cluster = Cluster::new("size-first");
+    cluster.answers("info", r#"{"size":1610612736}"#);
+    let storage = cluster.storage();
+    let from = Origin::Snapshot("projects/p1/volumes/source/snapshots/base");
+    storage
+        .provision("projects/p1/volumes/restored", 2, from, None)
+        .await
+        .unwrap();
+    let argv = cluster.recorded();
+    let line = |verb: &str| {
+        argv.lines()
+            .position(|line| line.split(' ').any(|word| word == verb))
+            .unwrap_or_else(|| panic!("no {verb}:\n{argv}"))
+    };
+    assert!(
+        line("clone") < line("resize") && line("resize") < line("mv"),
+        "{argv}"
+    );
+}
+
 #[tokio::test]
 async fn an_existing_larger_rbd_is_never_shrunk() {
     let cluster = Cluster::new("larger-snapshot");
