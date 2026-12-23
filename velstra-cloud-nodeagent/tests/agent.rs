@@ -989,6 +989,45 @@ async fn an_image_changed_after_its_check_is_not_fetched() {
     assert!(vmm.is_running(I1));
 }
 
+/// Nor is one whose record cannot be read now: it may have been changed.
+#[tokio::test]
+async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
+    use velstra_cloud_model::{
+        access::Writer,
+        resources::{ImageSpec, ImageStatus},
+    };
+    use velstra_cloud_store::Expect;
+
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    let images = velstra_cloud_store::TypedStore::<ImageSpec, ImageStatus>::new(
+        store.clone(),
+        CELL,
+        "images",
+    );
+    // Known from a pass before, which did not fetch it.
+    let mut image = images.get(IMAGE).await.unwrap().unwrap();
+    image.status.verified_digest = image.spec.digest.clone();
+    image.status.verified_source_url = "https://example.invalid/verified".into();
+    images
+        .update(&image, &Writer::controller("image-verifier"))
+        .await
+        .unwrap();
+    agent.resync().await;
+    assert!(vmm.pulled_from(IMAGE).is_none());
+
+    let key = velstra_cloud_store::key_for(CELL, "images", IMAGE);
+    let entry = store.get(&key).await.unwrap().unwrap();
+    store
+        .put(&key, b"{}".to_vec(), Expect::Revision(entry.revision))
+        .await
+        .unwrap();
+    agent.resync().await;
+    assert!(vmm.pulled_from(IMAGE).is_none());
+    let said = read_instance(&store, I1).await;
+    let why = &condition(&said.status.conditions, "HostActions").message;
+    assert!(why.contains("cannot be read"), "{why}");
+}
+
 /// The cached copy of its image is gone and so is the image. The guest has what
 /// was made of it.
 #[tokio::test]
