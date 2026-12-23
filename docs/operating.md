@@ -83,6 +83,24 @@ a node that filters its guests' traffic itself it does not start until then. A
 new guest from an image that cannot be looked up waits for the image. The agent's
 log has every failed read, with how often in a row.
 
+## When a node cannot filter
+
+A node whose guests' traffic it cannot judge starts no guest that needs it to, and
+says so:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "GuestsFiltered")'
+```
+
+| `GuestsFiltered` | Meaning |
+|---|---|
+| absent, or `True` | What guests may do here is in force. |
+| `False`, `NotGuarded` | The table that says what guests get from this node is not in force. No guest starts. Usually `nft` is missing or refuses the table; the message has its answer. |
+| `False`, `NotWritten` | Rules, addresses or bridges could not be written. Guests whose rules are not in force do not start. |
+| `False`, `ModuleMissing` | The kernel has no `nf_conntrack_bridge`. Guests with security-group rules do not start. The module is part of the distribution's kernel package; a container or a cut-down kernel may lack it. |
+
+Guests that run are not stopped. Everything starts by itself once the cause is gone.
+
 ## When an object cannot be read
 
 An object can be stored in a shape the running version does not understand: after
