@@ -12,25 +12,27 @@
 /// Not an `async fn`: the handler has to be in place when this returns, not
 /// when somebody first polls the answer.
 pub fn asked_to_stop() -> impl Future<Output = &'static str> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let terminate = signal(SignalKind::terminate());
-    async move {
-        let terminate = async {
-            match terminate {
-                Ok(mut received) => {
-                    received.recv().await;
-                }
-                // Not a reason to refuse to run: it means only Ctrl-C ends this
-                // process politely, which is what every version before did.
-                Err(error) => {
-                    tracing::warn!(%error, "cannot listen for SIGTERM; a stop will be abrupt");
-                    std::future::pending::<()>().await;
-                }
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    /// When it cannot be listened for, never: that is not a reason to refuse to
+    /// run, it means only the other one ends this process politely.
+    async fn heard(name: &'static str, on: std::io::Result<Signal>) -> &'static str {
+        match on {
+            Ok(mut received) => {
+                received.recv().await;
             }
-        };
+            Err(error) => {
+                tracing::warn!(%error, "cannot listen for {name}; such a stop will be abrupt");
+                std::future::pending::<()>().await;
+            }
+        }
+        name
+    }
+    let terminate = signal(SignalKind::terminate());
+    let interrupt = signal(SignalKind::interrupt());
+    async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            () = terminate => "SIGTERM",
+            name = heard("SIGINT", interrupt) => name,
+            name = heard("SIGTERM", terminate) => name,
         }
     }
 }
