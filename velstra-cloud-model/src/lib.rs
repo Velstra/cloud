@@ -20,6 +20,7 @@ pub mod cpu;
 pub mod enrollment;
 pub mod ha;
 pub mod hierarchy;
+pub mod holdings;
 pub mod idempotency;
 pub mod identity;
 pub mod images;

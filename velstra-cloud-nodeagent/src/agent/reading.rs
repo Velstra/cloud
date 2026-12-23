@@ -199,12 +199,7 @@ impl CellView {
                     unsure.insert(subnet.to_string());
                 }
                 // Any of its project's.
-                _ => unsure.extend(
-                    self.subnets
-                        .keys()
-                        .filter(|s| in_project_of(unread, s))
-                        .cloned(),
-                ),
+                _ => unsure.extend(self.subnets.keys().filter(|s| unread.is_beside(s)).cloned()),
             }
         }
         let unsure = match unsure.is_empty() {
@@ -258,7 +253,7 @@ impl CellView {
                     .find(|m| match m.text("spec/instance") {
                         Told::Is(instance) => instance == guest,
                         Told::Nothing => false,
-                        Told::Unknown => in_project_of(m, guest),
+                        Told::Unknown => m.is_beside(guest),
                     })
                     .map(|m| m.name.clone())
             })
@@ -284,12 +279,12 @@ impl CellView {
             .any(|guest| match guest.texts("spec/ports") {
                 Told::Is(ports) => ports.contains(&port),
                 Told::Nothing => false,
-                Told::Unknown => in_project_of(guest, port),
+                Told::Unknown => guest.is_beside(port),
             });
         used || self
             .unread_migrations
             .values()
-            .any(|migration| in_project_of(migration, port))
+            .any(|migration| migration.is_beside(port))
     }
 
     /// The guests nobody could read that may be this node's.
@@ -317,14 +312,6 @@ impl CellView {
 
 fn names(unread: &[Unread]) -> BTreeSet<String> {
     unread.iter().map(|u| u.name.clone()).collect()
-}
-
-/// Whether both are of one project, or the project cannot be told.
-fn in_project_of(unread: &Unread, name: &str) -> bool {
-    unread.project().is_none_or(|project| {
-        name.strip_prefix(project)
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
 }
 
 fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {

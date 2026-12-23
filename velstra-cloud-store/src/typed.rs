@@ -174,6 +174,14 @@ where
         Ok(Some(self.decode(&entry.value, entry.revision)?))
     }
 
+    /// Whether something is stored under this name, readable or not.
+    ///
+    /// For a reader that acts on an object being *gone*: one that cannot be read
+    /// is not.
+    pub async fn exists(&self, name: &str) -> Result<bool> {
+        Ok(self.store.get(&self.key(name)).await?.is_some())
+    }
+
     /// Take an object away without reading what is in it.
     ///
     /// The ordinary path deserialises first — for the revision, for the

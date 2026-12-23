@@ -210,9 +210,7 @@ pub(super) fn doubted_address<'a>(
         .filter(|fip| match fip.text("spec/port") {
             Told::Is(of) => of == port,
             Told::Nothing => false,
-            Told::Unknown => fip
-                .project()
-                .is_none_or(|p| port.starts_with(&format!("{p}/"))),
+            Told::Unknown => fip.is_beside(port),
         })
         // An address that is not there, or that is translated at the edge, is
         // none the guest holds.

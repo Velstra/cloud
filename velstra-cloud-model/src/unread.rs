@@ -18,6 +18,7 @@
 //! answers for one field at a time — with *I cannot tell* as an answer of its
 //! own, so that a caller cannot take it for "nothing".
 
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 /// What one field of an unreadable object says.
@@ -136,6 +137,24 @@ impl Unread {
             Some(value) => value.as_u64().map_or(Told::Unknown, Told::Is),
             None => Told::Unknown,
         }
+    }
+
+    /// A part of the document that is a type of its own.
+    pub fn part<T: DeserializeOwned>(&self, path: &str) -> Told<T> {
+        match self.at(path) {
+            Some(Value::Null) => Told::Nothing,
+            Some(value) => T::deserialize(value).map_or(Told::Unknown, Told::Is),
+            None => Told::Unknown,
+        }
+    }
+
+    /// Whether both are in one project. True as well when this one does not say
+    /// which it is in.
+    pub fn is_beside(&self, name: &str) -> bool {
+        self.project().is_none_or(|project| {
+            name.strip_prefix(project)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// A list of texts. One entry that is not a text spoils it: the one that
