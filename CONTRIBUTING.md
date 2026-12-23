@@ -85,12 +85,21 @@ name pull request branches `fix/...`, `feat/...`, `chore/...` or `prep/...`.
 
 ## What the code is like
 
-Two things are worth knowing before reading a diff:
+Three things are worth knowing before reading a diff:
 
 **Comments say why, not what.** A comment that restates the line above it is
 noise; one that records the failure a line exists to prevent is the most
 valuable thing in the file. Several of this codebase's rules are written down
 exactly once, in a comment, next to the code that keeps them.
+
+**No answer is not an answer.** A list that failed is not an empty list, an
+object that cannot be read is not one that is gone, and a hypervisor that does
+not reply has not stopped. Taking something away needs a positive statement that
+it is not needed. The rule for unreadable objects is written down in
+`velstra-cloud-model/src/unread.rs`: one counts as present for whatever would
+take away or give out what it may hold, and it blocks only what depends on it.
+A reconciler that decides from a whole collection therefore reads it with
+`list_accounted`, not with `list`.
 
 **Every claim is executed.** The recurring bug in this project is a feature that
 is modelled, unit-tested, and run by nobody — backups that were never written,

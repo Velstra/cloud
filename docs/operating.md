@@ -83,6 +83,30 @@ a node that filters its guests' traffic itself it does not start until then. A
 new guest from an image that cannot be looked up waits for the image. The agent's
 log has every failed read, with how often in a row.
 
+## When an object cannot be read
+
+An object can be stored in a shape the running version does not understand: after
+a restore from a newer version, during an upgrade, or after somebody wrote to the
+store by hand. The alert `object-unreadable` names each one, with its kind and
+project, and the gauge `objects_unreadable` counts them by `type`.
+
+Such an object counts as present. What it holds is not taken away and not given
+to anybody else, and only what depends on it waits:
+
+| Unreadable | What waits |
+|---|---|
+| Instance | Nothing starts, stops or moves it; a running guest runs on. Its node, devices, capacity, anti-affinity group and quota stay taken. A drain with *evacuate* waits for it, and the rollout names it on the machine's row. Move or stop it by hand. |
+| Port, floating IP, load balancer | Its address stays taken. If the address cannot be made out, no new address is given out in its subnet; if the subnet cannot either, in no subnet. A port on a node keeps the rules it has. |
+| Security group | Ports in it keep the rules they have. New guests in it do not start on a node that filters itself. |
+| Subnet | Its network stays on the fabric as it is. |
+| Pool | Open disks keep their limits. New disks from this pool do not open, unless its ceiling can still be made out. |
+| Node | Nothing new is placed there. A rollout that includes it stands still, and a Ceph cluster takes no step. |
+| Volume, or an instance, that does not say its image | No old image version is removed. |
+
+Upgrade the side that is older. If the object is damaged, delete it and make it
+again; a delete works on an object that cannot be read, and frees what it held.
+Check on the node first that nothing of it still runs.
+
 ## Choose the right copy
 
 | Copy | Protects | What to verify |

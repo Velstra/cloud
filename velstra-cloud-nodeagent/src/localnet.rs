@@ -2663,6 +2663,48 @@ mod segment_isolation {
         ]
     }
 
+    fn put_in_force() -> Recorded {
+        Recorded {
+            guarded: two_tenants_ports(),
+            segments: two_tenants(),
+        }
+    }
+
+    /// A held port keeps its segment and its public address, and drags along
+    /// nothing of a neighbour that is judged on its own.
+    #[test]
+    fn a_held_port_keeps_its_own_part_of_the_segment() {
+        let was = put_in_force();
+        let held = |port: &str| was.segments_of(&[was.guarded(port).unwrap().clone()]);
+        let front = held("projects/p1/ports/a");
+        assert_eq!(front.len(), 1);
+        assert_eq!(front[0].taps, ["vtporta"]);
+        assert!(front[0].public.is_empty());
+        let back = held("projects/p2/ports/b");
+        assert_eq!(back, was.segments[1..]);
+        assert!(was.segments_of(&[]).is_empty());
+        assert_eq!(was.guarded("projects/p1/ports/new"), None);
+    }
+
+    /// The next agent finds what this one put in force, and "nobody can say"
+    /// where the file is not one it reads: never "nothing was in force".
+    #[test]
+    fn the_record_is_there_for_the_next_agent_or_it_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("below/in-force.json");
+        let agent = || LocalNet::new("vt").recording_in(file.clone());
+        assert_eq!(agent().recorded(), None);
+        let mut ports = two_tenants_ports();
+        ports.push(crate::nftfilter::Guarded {
+            closed: true,
+            ..guarded("projects/p1/ports/shut", "vtshut", "", &[])
+        });
+        agent().note(&two_tenants(), &ports);
+        assert_eq!(agent().recorded(), Some(put_in_force()));
+        std::fs::write(&file, b"{\"guarded\": [").unwrap();
+        assert_eq!(agent().recorded(), None);
+    }
+
     /// Every segment this node holds is separated, and the one way across —
     /// a routed public address held here — is handed to the firewall.
     #[test]
@@ -2857,6 +2899,34 @@ mod overlapping_ranges {
             ),
             out.segments
         );
+    }
+
+    /// The segment of a port nobody can judge stands, so a newcomer on the same
+    /// range is the one that is refused — even one made earlier.
+    #[test]
+    fn a_newcomer_is_refused_beside_a_segment_that_is_held() {
+        let (ports, subnets) = (both_tenants(2_000, 1_000), both_subnets("10.0.0.0/24"));
+        let ours = laid_out(
+            &BTreeMap::from([(OUR_PORT.to_string(), ports[OUR_PORT].clone())]),
+            &subnets,
+            &[],
+        );
+        let theirs: BTreeMap<String, Port> = ports
+            .into_iter()
+            .filter(|(name, _)| name == THEIR_PORT)
+            .collect();
+        let out = layout_beside(
+            &theirs,
+            &subnets,
+            &logical(),
+            &both_taps(),
+            &[],
+            &[],
+            &BTreeSet::new(),
+            &ours.segments,
+        );
+        assert_eq!(out.segments, ours.segments);
+        assert!(out.refused.contains_key(THEIR_PORT), "{:?}", out.refused);
     }
 
     /// Not the same range, one inside the other: still one route claimed twice.

@@ -44,6 +44,8 @@ In a separate shell, run `etcdctl --endpoints=http://127.0.0.1:23790 endpoint he
 
 ## Recover after host loss
 
+**At most one node may run a guest, and both sides measure the silence from the same heartbeat.** The cell counts from the last heartbeat it has stored in `status.lastHeartbeat`. The node counts from the last heartbeat the cell has accepted, which is that same value. A node that can still report therefore keeps its guests, even if it cannot read anything else, and is not recovered from. A node whose heartbeats are not accepted for `spec.fenceAfterS` stops its guests, for whatever reason they are refused, including an API that answers but has lost its store. Recovery waits for longer than that. A guest that was given to another node in the meantime is stopped on the first one as soon as that node can read it again.
+
 A node may still be running guests after its management path fails. Cordon it and verify external fencing through an independent mechanism. Keep it fenced. Read the node’s last reported heartbeat **after** fencing and use the recovery procedure for that same host and heartbeat:
 
 ```sh
