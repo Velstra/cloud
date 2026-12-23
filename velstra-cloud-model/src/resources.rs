@@ -1640,6 +1640,38 @@ fn zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+impl ImageSpec {
+    /// Whether both say the same about which bytes these are, where they come
+    /// from and what they hold. The rest is what people call them.
+    pub fn names_the_same_bytes_as(&self, other: &Self) -> bool {
+        self.digest == other.digest
+            && self.source_url == other.source_url
+            && self.size_bytes == other.size_bytes
+            && self.format == other.format
+    }
+}
+
+impl ImageStatus {
+    /// Whether the bytes that were verified are the ones `spec` describes now.
+    ///
+    /// Everything it says about them counts, the place they come from too. An
+    /// image verified before the format was written down is not asked for it.
+    pub fn covers(&self, spec: &ImageSpec) -> bool {
+        self.verified_digest == spec.digest
+            && self.verified_source_url == spec.source_url
+            && (spec.size_bytes == 0 || self.verified_size_bytes == spec.size_bytes)
+            && self
+                .verified_format
+                .is_none_or(|format| format == spec.format)
+    }
+
+    /// Whether `spec` was changed after its bytes were verified, and those it
+    /// describes now were not yet.
+    pub fn is_outdated_for(&self, spec: &ImageSpec) -> bool {
+        !self.verified_digest.is_empty() && !self.covers(spec)
+    }
+}
+
 impl Observed for ImageStatus {
     fn observed_generation(&self) -> u64 {
         self.observed_generation

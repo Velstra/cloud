@@ -1440,7 +1440,14 @@ mod tests {
             .pull_image(image, &value, from_url("file:///nonexistent"))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("hashed to"), "{err}");
+        let said = err.to_string();
+        assert!(said.contains("what arrived"), "{said}");
+        // The answer is about the record.
+        let wrong: String = sha2::Sha256::digest(b"something else entirely")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(!said.contains(&wrong), "{said}");
         assert!(
             vmm.observe().await.unwrap().images.is_empty(),
             "a node cached bytes it had not verified"

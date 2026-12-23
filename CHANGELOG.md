@@ -387,7 +387,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   to 4 TiB.
 - **A `file://` image is what a capture wrote**: a file below a backup target
   that is named after its digest. Anything
-  else needs an `http(s)` source.
+  else needs an `http(s)` source. A capture makes such an image, or a cell
+  operator.
+- **What was verified is what is used.** An image whose source, digest, size or
+  format changes is not `Ready` from that write on, and neither a node nor a
+  pool fetches it before it was verified again.
 
   Upgrading: images that were already verified keep their condition, and are
   checked again before a disk is made from them.

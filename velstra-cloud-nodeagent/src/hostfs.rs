@@ -837,9 +837,10 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
                 false
             }
         };
+        // For whoever runs this machine. The refusal is for the image's owner.
+        tracing::warn!(image, actual, "a copy is not what the image says");
         return Err(HostError::failed(format!(
-            "{image} hashed to {}:{actual}, not {expected}. {} and the next fetch starts again.",
-            expected.algorithm.as_str(),
+            "what arrived for {image} is not {expected}. {} and the next fetch starts again.",
             if aside {
                 format!("The copy is kept as {}", rejected.display())
             } else {

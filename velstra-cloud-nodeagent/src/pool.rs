@@ -1882,6 +1882,12 @@ impl PoolAgent {
                     // backend has neither.
                     VolumeSource::Image(image) => {
                         let object = copies.known(image, copies.image(image))?;
+                        if object.is_some_and(|image| image.status.is_outdated_for(&image.spec)) {
+                            return Err(HostError::failed(format!(
+                                "{image} was changed after it was verified, and is used once it \
+                                 is again"
+                            )));
+                        }
                         Origin::Image {
                             name: image,
                             stored: stored.as_deref(),
@@ -3980,6 +3986,45 @@ mod tests {
             roots,
             [std::path::PathBuf::from(cell.target_dir("archive", true))]
         );
+    }
+
+    /// What was verified is what is used, not what the record says since.
+    #[tokio::test]
+    async fn an_image_changed_after_its_check_makes_no_volume() {
+        let (cell, agent) = cell("nvme");
+        let mut image: velstra_cloud_model::resources::Image = Resource::new(
+            Meta::new(
+                ResourceName::parse("images/golden").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        image.spec.digest = "sha256:abc".into();
+        image.spec.source_url = "https://example.invalid/verified".into();
+        image.status.verified_digest = image.spec.digest.clone();
+        image.status.verified_source_url = image.spec.source_url.clone();
+        let mut changed = image.clone();
+        changed.spec.source_url = "https://example.invalid/other".into();
+        for (image, works) in [(changed, false), (image, true)] {
+            let mut copies = agent.copies(&mut Pass::default()).await;
+            copies.images.push(image);
+            let made = agent
+                .perform(
+                    &made_from(VolumeSource::Image("images/golden".into())),
+                    &copies,
+                )
+                .await;
+            assert_eq!(made.is_ok(), works, "{made:?}");
+            let has_it = cell
+                .fake
+                .observe()
+                .await
+                .unwrap()
+                .volumes
+                .contains_key(VOLUME);
+            assert_eq!(has_it, works);
+        }
     }
 
     /// "There is no such backup" would send somebody to look for one that is

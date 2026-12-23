@@ -945,12 +945,16 @@ impl CephPool {
             .await
             .map_err(|e| HostError::failed(format!("hashing {}: {e}", file.display())))?;
         if actual != expected.hex {
+            tracing::warn!(
+                image,
+                actual,
+                "the bytes to import are not what the image says"
+            );
             return Err(HostError::failed(format!(
-                "{} hashes to {}:{actual}, and {image} commits to {expected}. \
+                "{} is not what {image} commits to, which is {expected}. \
                  Refused: publishing it would put the wrong bytes behind a name every future \
                  volume trusts.",
-                file.display(),
-                expected.algorithm.as_str()
+                file.display()
             )));
         }
 

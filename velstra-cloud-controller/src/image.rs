@@ -82,14 +82,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
         object: Option<&Resource<ImageSpec, ImageStatus>>,
     ) -> Result<()> {
         let Some(image) = object else { return Ok(()) };
-        let already_verified = image.status.verified_digest == image.spec.digest
-            && image.status.verified_source_url == image.spec.source_url
-            && (image.spec.size_bytes == 0
-                || image.status.verified_size_bytes == image.spec.size_bytes)
-            && image
-                .status
-                .verified_format
-                .is_none_or(|format| format == image.spec.format);
+        let already_verified = image.status.covers(&image.spec);
         if image.status.observed_generation == image.meta.generation
             && already_verified
             && image.status.verified_format.is_some()
@@ -333,12 +326,8 @@ async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
         Algorithm::Sha512 => lower_hex(&sha512.finalize()),
     };
     if actual != expected.hex {
-        return Err(format!(
-            "{what} does not match {}: computed {}:{}",
-            expected.value(),
-            expected.algorithm.as_str(),
-            actual
-        ));
+        // The answer is about the record, and names the digest that is in it.
+        return Err(format!("{what} does not match {}", expected.value()));
     }
     // After the digest, so this is about the image that was meant.
     check_image(&head, bytes, format)?;

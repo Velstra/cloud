@@ -951,6 +951,44 @@ async fn a_node_is_told_where_a_local_image_may_be() {
     );
 }
 
+/// What was verified is what is fetched, not what the record says since.
+#[tokio::test]
+async fn an_image_changed_after_its_check_is_not_fetched() {
+    use velstra_cloud_model::{
+        access::Writer,
+        resources::{ImageSpec, ImageStatus},
+    };
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    let images = velstra_cloud_store::TypedStore::<ImageSpec, ImageStatus>::new(
+        store.clone(),
+        CELL,
+        "images",
+    );
+    let verify = |source: &'static str| {
+        let images = &images;
+        async move {
+            let mut image = images.get(IMAGE).await.unwrap().unwrap();
+            image.status.verified_digest = image.spec.digest.clone();
+            image.status.verified_source_url = source.into();
+            image.status.verified_size_bytes = image.spec.size_bytes;
+            images
+                .update(&image, &Writer::controller("image-verifier"))
+                .await
+                .unwrap();
+        }
+    };
+    verify("https://example.invalid/verified").await;
+    agent.resync().await;
+    assert!(vmm.pulled_from(IMAGE).is_none());
+    let said = read_instance(&store, I1).await;
+    let why = &condition(&said.status.conditions, "HostActions").message;
+    assert!(why.contains("changed after it was verified"), "{why}");
+
+    verify("file:///var/lib/velstra/images/abc.raw").await;
+    agent.resync().await;
+    assert!(vmm.is_running(I1));
+}
+
 /// The cached copy of its image is gone and so is the image. The guest has what
 /// was made of it.
 #[tokio::test]
