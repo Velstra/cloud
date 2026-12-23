@@ -46,7 +46,7 @@ use crate::{
     cephadm::CephAdmin,
     disk_image,
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
-    guest_units,
+    guest_units::{self, Silences},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, Layout, unslug},
     options::{Options, checked_path, checked_transfer_url},
@@ -65,6 +65,7 @@ pub struct QemuVmm {
     /// per spell, which a value rebuilt every pass would defeat by making
     /// every pass the first one.
     cephadm: CephAdmin,
+    silences: Silences,
 }
 
 impl QemuVmm {
@@ -74,6 +75,7 @@ impl QemuVmm {
         Self {
             layout,
             cephadm: CephAdmin::default(),
+            silences: Silences::default(),
         }
     }
 
@@ -287,7 +289,46 @@ impl QemuVmm {
 
     async fn run_state_at(&self, socket: &Path) -> Option<String> {
         let answer = self.qmp_at(socket, "query-status", json!({})).await.ok()?;
+        self.silences.heard(socket);
         answer.get("status")?.as_str().map(str::to_string)
+    }
+
+    /// Before a guest is started: whether it still has to be. Reconciliation may
+    /// ask for a start from a status observation that raced with QEMU or with
+    /// another pass, so one that is here is left alone, with its sockets: once
+    /// the pathname of a monitor is removed there is no way to reconnect, and
+    /// every later migration stalls without moving a byte.
+    ///
+    /// A VMM that only waits for a guest is ended, and so is one whose monitor
+    /// is missing or silent, because it can be neither managed nor migrated. The
+    /// silent one may only be busy, and is given time.
+    async fn make_way(&self, instance: &str) -> Result<bool> {
+        let vmms = [
+            (self.unit(instance), self.monitor(instance).await),
+            (
+                self.incoming_unit(instance),
+                self.incoming_monitor(instance).await,
+            ),
+        ];
+        let mut idle = Vec::new();
+        let mut silent = Vec::new();
+        for (unit, monitor) in vmms {
+            if guest_units::is_over(self.layout.scope, &unit).await? {
+                self.silences.heard(&monitor);
+                continue;
+            }
+            match self.run_state_at(&monitor).await.as_deref() {
+                Some("inmigrate") => {}
+                Some(_) => return Ok(false),
+                None => silent.push(monitor),
+            }
+            idle.push(unit);
+        }
+        for monitor in silent {
+            self.silences.missed(&monitor, self.layout.patience)?;
+        }
+        guest_units::end(self.layout.scope, &idle).await?;
+        Ok(true)
     }
 
     /// What is listening here for that guest, if anything.
@@ -746,53 +787,8 @@ impl Vmm for QemuVmm {
         std::fs::create_dir_all(&dir)?;
         self.write_cloud_init_seed(request).await?;
 
-        // Reconciliation may ask for a start from a status observation that
-        // raced with QEMU or with another pass. Never unlink the control socket
-        // of a healthy process: QEMU keeps the listening file descriptor, but
-        // once its pathname is removed there is no way to reconnect and every
-        // later migration stalls without moving a byte.
-        let ordinary_unit = self.unit(&request.instance);
-        let incoming_unit = self.incoming_unit(&request.instance);
-        let ordinary_active = hostfs::unit_is_active(self.layout.scope, &ordinary_unit).await;
-        let incoming_active = hostfs::unit_is_active(self.layout.scope, &incoming_unit).await;
-
-        if ordinary_active
-            && self
-                .run_state_at(&self.monitor(&request.instance).await)
-                .await
-                .is_some()
-        {
+        if !self.make_way(&request.instance).await? {
             return Ok(());
-        }
-        if incoming_active {
-            let incoming_monitor = self.incoming_monitor(&request.instance).await;
-            if self
-                .run_state_at(&incoming_monitor)
-                .await
-                .is_some_and(|state| state != "inmigrate")
-            {
-                return Ok(());
-            }
-        }
-
-        for unit in [
-            ordinary_active.then_some(ordinary_unit),
-            incoming_active.then_some(incoming_unit),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            // An active VMM whose monitor is missing or no longer answers
-            // cannot be managed or migrated. Replace it in one bounded,
-            // observable operation so desired-state reconciliation repairs the
-            // fault without an operator having to restart the guest by hand.
-            hostfs::stop_unit(self.layout.scope, &unit).await;
-            if hostfs::unit_is_active(self.layout.scope, &unit).await {
-                return Err(HostError::failed(format!(
-                    "{} is active but its monitor is not answering, and {unit} did not stop",
-                    request.instance,
-                )));
-            }
         }
         // A socket left by a dead VMM would stop the new one binding, and one
         // left by an arrival would be asked in its place.

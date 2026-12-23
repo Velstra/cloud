@@ -168,9 +168,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A Cloud Hypervisor guest is reached by its own machine only.** Its sockets
   and the address of a receiver are where QEMU's are, on the machine that runs
   it. A guest that arrived by migration can be moved on, and is stopped when it
-  is told to. A guest that no longer answers is ended before it is started
-  again. *Upgrading:* guests keep running, and those started before keep their
-  sockets until they are next started.
+  is told to. *Upgrading:* guests keep running, and those started before keep
+  their sockets until they are next started.
+- **A guest whose hypervisor does not answer is given three minutes.** Until then
+  the node reports it as failed and leaves it running, because a busy hypervisor
+  answers late. After that it is ended and the guest is started again, never two
+  at once. A guest that is deleted or stopped has ended before the node goes on,
+  also when it arrived by migration.
 - **Creates and changes sent in parallel are no longer refused for each other's
   sake.** Every create and every change is checked against what the cell holds,
   and of several checked at the same moment all but one got 409 `ABORTED`, "the

@@ -16,6 +16,8 @@ use velstra_cloud_nodeagent::{
 };
 
 const HYPERVISORS: [&str; 2] = ["cloud-hypervisor", "qemu-system-x86_64"];
+/// Instead of minutes. Longer than one question takes to go unanswered.
+const PATIENCE: Duration = Duration::from_secs(20);
 const IMAGE: &str = "projects/p1/images/i";
 
 /// The guest to start, if this machine can start one.
@@ -60,6 +62,7 @@ impl Node {
             },
             scope: Scope::System,
             slice: "velstra-test.slice".into(),
+            patience: PATIENCE,
             ..Layout::default()
         };
         let vmm: Box<dyn Vmm> = match hypervisor {
@@ -115,6 +118,10 @@ impl Node {
         assert!(done.success(), "{args:?} {prefix}");
     }
 
+    async fn pid(&self, prefix: &str) -> Option<u32> {
+        main_pid(Scope::System, &self.unit(prefix)).await
+    }
+
     async fn until(&self, wanted: InstanceState) {
         let started = Instant::now();
         loop {
@@ -135,7 +142,7 @@ impl Node {
     /// Run the guest in the unit and on the socket of one that arrived from
     /// another machine.
     async fn has_it_arrive(&self) {
-        let pid = main_pid(Scope::System, &self.unit("velstra-vm-")).await;
+        let pid = self.pid("velstra-vm-").await;
         let command = std::fs::read(format!("/proc/{}/cmdline", pid.unwrap())).unwrap();
         let args: Vec<OsString> = String::from_utf8(command)
             .unwrap()
@@ -183,6 +190,65 @@ async fn a_deleted_guest_has_ended_however_it_came_here() {
         }
         assert!(!left, "{hypervisor}: deleted, and it still runs");
         assert!(!node.layout.dir(node.instance()).exists());
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// A VMM that is busy, or on a busy machine, answers late. Its guest may be
+/// well, and ending it is for one that says nothing for a long time.
+#[tokio::test]
+async fn a_guest_that_answers_late_is_not_started_again() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for hypervisor in HYPERVISORS {
+        for arrived in [false, true] {
+            let node = Node::with(hypervisor, "quiet-2", &guest).await;
+            let mut prefix = "velstra-vm-";
+            if arrived {
+                node.has_it_arrive().await;
+                prefix = "velstra-in-";
+            }
+            let pid = node.pid(prefix).await;
+            node.systemctl(&["kill", "--signal=STOP"], prefix);
+            node.until(InstanceState::Failed).await;
+            for _ in 0..2 {
+                let why = node.vmm.start(&node.request).await.unwrap_err();
+                assert!(why.to_string().contains("no guest"), "{why}");
+            }
+            assert_eq!(node.pid(prefix).await, pid, "{hypervisor}: ended too soon");
+            node.systemctl(&["kill", "--signal=CONT"], prefix);
+            node.until(InstanceState::Running).await;
+            node.vmm.start(&node.request).await.unwrap();
+            assert_eq!(node.pid(prefix).await, pid, "{hypervisor}: started again");
+            node.vmm.delete(node.instance()).await.unwrap();
+            eprintln!("ok: {hypervisor}, arrived: {arrived}");
+        }
+    }
+}
+
+/// And then it is ended before the next one begins: never two of them.
+#[tokio::test]
+async fn a_guest_that_stays_silent_is_started_again() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for hypervisor in HYPERVISORS {
+        let node = Node::with(hypervisor, "quiet-3", &guest).await;
+        node.has_it_arrive().await;
+        node.systemctl(&["kill", "--signal=STOP"], "velstra-in-");
+        let started = Instant::now();
+        while node.vmm.start(&node.request).await.is_err() {
+            assert!(!node.is_up("velstra-vm-").await, "two VMMs have one disk");
+            assert!(started.elapsed() < PATIENCE * 3, "{hypervisor}: never");
+        }
+        assert!(started.elapsed() >= PATIENCE, "{hypervisor}: too soon");
+        assert!(!node.is_up("velstra-in-").await, "two VMMs have one disk");
+        node.until(InstanceState::Running).await;
+        assert!(node.is_up("velstra-vm-").await);
+        node.vmm.delete(node.instance()).await.unwrap();
         eprintln!("ok: {hypervisor}");
     }
 }

@@ -168,8 +168,26 @@ async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, requ
     assert!(is_up("velstra-in-").await && !is_up("velstra-vm-").await);
 }
 
-/// A start of a guest that has arrived here. While it answers it is left alone,
-/// and when it does not it ends before the next one begins: never two of them.
+fn signal(unit: &str, signal: &str) {
+    let sent = std::process::Command::new("systemctl")
+        .args(["kill", &format!("--signal={signal}")])
+        .arg(format!("{unit}{}.service", unit_slug(GUEST)))
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// What the guest arrived in is no receiver any more, also while it is busy.
+async fn is_no_receiver(vmm: &CloudHypervisorVmm, layout: &Layout) {
+    assert!(!layout.sockets(GUEST).join("receiver.url").exists());
+    signal("velstra-in-", "STOP");
+    until(vmm, "busy", Some(InstanceState::Failed)).await;
+    vmm.tear_down_receiver(GUEST).await.unwrap_err();
+    signal("velstra-in-", "CONT");
+    until(vmm, "no longer busy", Some(InstanceState::Running)).await;
+}
+
+/// A start of a guest that has arrived here. While it answers it is left alone.
 async fn start_again(vmm: &CloudHypervisorVmm, request: &VmRequest) {
     vmm.start(request).await.unwrap();
     assert!(is_up("velstra-in-").await && !is_up("velstra-vm-").await);
@@ -179,17 +197,6 @@ async fn start_again(vmm: &CloudHypervisorVmm, request: &VmRequest) {
         Some(InstanceState::Running),
     )
     .await;
-
-    let frozen = std::process::Command::new("systemctl")
-        .args(["kill", "--signal=STOP"])
-        .arg(format!("velstra-in-{}.service", unit_slug(GUEST)))
-        .status()
-        .unwrap();
-    assert!(frozen.success());
-    vmm.start(request).await.unwrap();
-    assert!(!is_up("velstra-in-").await, "two VMMs have one disk");
-    assert!(is_up("velstra-vm-").await);
-    until(vmm, "started anew", Some(InstanceState::Running)).await;
 }
 
 #[tokio::test]
@@ -247,9 +254,8 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
     until(&ours, "after the other machine looked", running).await;
 
     move_here(&ours, &another, &request).await;
+    is_no_receiver(&ours, &layout).await;
     start_again(&ours, &request).await;
-
-    move_here(&ours, &another, &request).await;
     ours.kill(GUEST).await.unwrap();
     assert!(!is_up("velstra-in-").await, "killed, and it still runs");
     ours.delete(GUEST).await.unwrap();

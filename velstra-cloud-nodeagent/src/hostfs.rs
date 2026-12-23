@@ -146,6 +146,9 @@ pub struct Layout {
     /// ordinary answer and means QEMU's own defaults, which is right on a
     /// machine where Ceph was installed the usual way.
     pub ceph: crate::ceph_access::CephAccess,
+    /// How long a VMM may say nothing before a guest that should run is taken
+    /// out of it and started again. See [`crate::guest_units::Silences`].
+    pub patience: std::time::Duration,
 }
 
 impl Default for Layout {
@@ -166,6 +169,7 @@ impl Default for Layout {
             migration_ports: 4900..4950,
             migration_tls_dir: None,
             ceph: crate::ceph_access::CephAccess::default(),
+            patience: std::time::Duration::from_secs(180),
         }
     }
 }
