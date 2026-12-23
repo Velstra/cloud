@@ -980,7 +980,7 @@ impl Agent {
             // A port the guest arrives on as it left: rules nobody can read
             // are a reason to wait, not to begin without them.
             self.may_wire(cell, &taps, port)?;
-            let rules = cell.rules.rules_for(&stored.spec)?;
+            let rules = self.rules_to_program(cell, port, &stored.spec)?;
             let tap = self
                 .datapath
                 .prepare_incoming(port, &stored.spec, network, &rules)
@@ -988,6 +988,8 @@ impl Agent {
                 .map_err(|e| e.to_string())?;
             taps.insert(port.clone(), tap);
         }
+        self.ensure_first_hop(cell, &taps).await;
+        self.all_filtered(cell, &instance.spec.ports, &taps)?;
 
         // The receiver must describe the same machine as the sender, and the
         // CPU is part of that machine. Read here rather than assumed, so a

@@ -279,6 +279,16 @@ impl Datapath for TapDatapath {
         false
     }
 
+    fn can_close(&self, port: &str) -> Result<()> {
+        if self.filtered_elsewhere {
+            return Ok(());
+        }
+        Err(HostError::failed(format!(
+            "{port} has security-group rules that currently let nobody through, and this datapath \
+             enforces none. Point the node at the fabric, or take the groups off the port."
+        )))
+    }
+
     fn agrees(
         &self,
         port: &str,

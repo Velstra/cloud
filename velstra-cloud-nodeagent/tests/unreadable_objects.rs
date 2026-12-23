@@ -105,7 +105,7 @@ async fn an_unreadable_object_of_one_tenant_does_not_stop_the_others() {
         assert!(now.contains(&judged("10.0.0.7")), "{name}:\n{now}");
         assert!(now.contains("198.51.100.0/24"), "{name}:\n{now}");
         // And the guest it is about has what it had.
-        for own in [judged("10.0.0.5/24"), judged("203.0.113.7")] {
+        for own in [judged("10.0.0.5"), judged("203.0.113.7")] {
             assert!(now.contains(&own), "{name} lost {own}:\n{now}");
         }
         assert!(
@@ -259,7 +259,7 @@ async fn a_table_nobody_recorded_is_left_until_every_port_can_be_judged() {
     assert_eq!(filter(&machine.done()), "");
     cell.overwrite("ports", PORT, good).await;
     agent.resync().await;
-    assert!(filter(&machine.done()).contains(&judged("10.0.0.5/24")));
+    assert!(filter(&machine.done()).contains(&judged("10.0.0.5")));
 }
 
 /// A guest that boots from a volume has no disk of its own on the node, and is

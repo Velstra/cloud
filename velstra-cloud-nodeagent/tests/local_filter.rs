@@ -1,0 +1,304 @@
+//! What a node that is its guests' first hop lets through, judged by packets.
+
+mod common;
+mod wires;
+
+use common::*;
+use velstra_cloud_model::security::{Direction, SecurityRule};
+use wires::{
+    NODE, Refusing, bare_tap, first_hop, first_hop_reading, in_a_namespace, says, site::*,
+};
+
+/// The two ends of the scale, and the proof that this bench can tell an open
+/// port from a shut one.
+#[tokio::test]
+async fn a_port_without_groups_is_open_and_a_rule_lets_in_whom_it_names() {
+    if !in_a_namespace("a_port_without_groups_is_open_and_a_rule_lets_in_whom_it_names") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let _open = site.guest(DB_GUEST, DB, "10.0.0.6", &[]).await;
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    assert!(site.vmm.is_running(WEB_GUEST) && site.vmm.is_running(DB_GUEST));
+    assert!(site.lets_in(FRIEND, "10.0.0.6") && site.lets_in(STRANGER, "10.0.0.6"));
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+    // And nobody said anything about what it may reach.
+    assert!(web.reaches(STRANGER, 80));
+}
+
+#[tokio::test]
+async fn a_rule_from_a_group_with_nobody_in_it_lets_nobody_in() {
+    if !in_a_namespace("a_rule_from_a_group_with_nobody_in_it_lets_nobody_in") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    assert!(site.vmm.is_running(WEB_GUEST));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+    assert!(web.reaches(FRIEND, 80));
+}
+
+/// Outward it is the same question with the other answer to get wrong.
+#[tokio::test]
+async fn a_rule_to_a_group_with_nobody_in_it_lets_nothing_out() {
+    if !in_a_namespace("a_rule_to_a_group_with_nobody_in_it_lets_nothing_out") {
+        return;
+    }
+    let site = Site::new().await;
+    let to_friends = SecurityRule {
+        direction: Direction::Egress,
+        ..from_friends()
+    };
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![to_friends]).await;
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    assert!(!web.reaches(FRIEND, 80));
+    site.elsewhere("friend", FRIEND, &[FRIENDS]).await;
+    site.pass().await;
+    assert!(web.reaches(FRIEND, 80));
+    assert!(!web.reaches(STRANGER, 80));
+    assert!(site.lets_in(STRANGER, "10.0.0.5"));
+}
+
+#[tokio::test]
+async fn a_port_that_names_a_group_that_is_not_there_is_shut() {
+    if !in_a_namespace("a_port_that_names_a_group_that_is_not_there_is_shut") {
+        return;
+    }
+    let site = Site::new().await;
+    let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+    assert!(!web.reaches(FRIEND, 80));
+}
+
+/// The members of a group are let in wherever they run, and nobody else is.
+#[tokio::test]
+async fn the_members_of_a_group_on_other_nodes_are_let_in() {
+    if !in_a_namespace("the_members_of_a_group_on_other_nodes_are_let_in") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.elsewhere("friend", FRIEND, &[FRIENDS]).await;
+    site.pass().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+
+    // One more of them on this node takes nothing away from the others.
+    create_port_in_groups(&site.store, DB, "10.0.0.6", NODE, &[FRIENDS]).await;
+    site.pass().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+}
+
+/// Written with the length of its subnet, a member's address is still one
+/// address.
+#[tokio::test]
+async fn a_member_lets_in_itself_and_not_its_subnet() {
+    if !in_a_namespace("a_member_lets_in_itself_and_not_its_subnet") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.elsewhere("friend", "203.0.113.9/24", &[FRIENDS]).await;
+    site.pass().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+}
+
+#[tokio::test]
+async fn ipv6_is_judged_the_same_way() {
+    if !in_a_namespace("ipv6_is_judged_the_same_way") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "fd00:10::5", &[RULES]).await;
+    let _open = site.guest(DB_GUEST, DB, "fd00:10::6", &[]).await;
+    site.pass().await;
+    assert!(site.vmm.is_running(WEB_GUEST));
+    assert!(site.lets_in(FRIEND6, "fd00:10::6"));
+    assert!(!site.lets_in(FRIEND6, "fd00:10::5"));
+    site.elsewhere("friend", FRIEND6, &[FRIENDS]).await;
+    site.pass().await;
+    assert!(site.lets_in(FRIEND6, "fd00:10::5"));
+    assert!(!site.lets_in(STRANGER6, "fd00:10::5"));
+}
+
+/// `nft` takes a table whole or not at all, and still what one tenant wrote is
+/// that tenant's.
+#[tokio::test]
+async fn a_rule_nft_cannot_read_costs_no_other_port_its_rules() {
+    if !in_a_namespace("a_rule_nft_cannot_read_costs_no_other_port_its_rules") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let odd = "projects/p1/security-groups/odd";
+    create_security_group(&site.store, odd, vec![from_range("203.0.0.0/+8")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    let _db = site.guest(DB_GUEST, DB, "10.0.0.6", &[odd]).await;
+    site.pass().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+    assert!(!site.lets_in(STRANGER, "10.0.0.6"));
+}
+
+/// The same for whatever else `nft` may refuse one day: that port is shut, its
+/// guest is not started, and the others get their rules.
+#[tokio::test]
+async fn a_port_nft_refuses_is_shut_and_the_others_get_their_rules() {
+    if !in_a_namespace("a_port_nft_refuses_is_shut_and_the_others_get_their_rules") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let odd = "projects/p1/security-groups/odd";
+    create_security_group(&site.store, odd, vec![from_range("203.0.112.0/20")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    let _db = site.guest(DB_GUEST, DB, "10.0.0.6", &[odd]).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    {
+        let _nft = Refusing::new("nft", "203.0.112.0/20");
+        agent.resync().await;
+        assert!(site.vmm.is_running(WEB_GUEST));
+        assert!(!site.vmm.is_running(DB_GUEST));
+        assert!(site.lets_in(FRIEND, "10.0.0.5"));
+        assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+        assert!(!site.lets_in(FRIEND, "10.0.0.6"));
+    }
+    agent.resync().await;
+    assert!(site.vmm.is_running(DB_GUEST));
+    assert!(site.lets_in(FRIEND, "10.0.0.6"));
+}
+
+/// A guest waits for its rules, however long they take.
+#[tokio::test]
+async fn a_guest_does_not_start_before_its_rules_are_in_force() {
+    if !in_a_namespace("a_guest_does_not_start_before_its_rules_are_in_force") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    {
+        let _nft = Refusing::new("nft", "velstra-filter");
+        let agent = first_hop(&site.store, &site.vmm);
+        // The second pass finds the wire programmed, and still no rules.
+        for _ in 0..2 {
+            agent.resync().await;
+            assert!(!site.vmm.is_running(WEB_GUEST));
+        }
+        let status = read_instance(&site.store, WEB_GUEST).await.status;
+        let said = condition(&status.conditions, "HostActions");
+        assert!(said.message.contains(WEB), "{}", said.message);
+    }
+    site.pass().await;
+    assert!(site.vmm.is_running(WEB_GUEST));
+    assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+}
+
+/// The rules do not wait for the bridges either.
+#[tokio::test]
+async fn a_failing_bridge_does_not_keep_the_rules_from_being_written() {
+    if !in_a_namespace("a_failing_bridge_does_not_keep_the_rules_from_being_written") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    let _ip = Refusing::new("ip", "addr replace");
+    site.pass().await;
+    let table = says("nft list table inet velstra-filter");
+    assert!(table.contains("203.0.113.9 tcp dport 80"), "{table}");
+}
+
+/// A new agent on a node whose guests are running: what was shut stays shut the
+/// whole time, and what was open and allowed goes on.
+#[tokio::test]
+async fn a_new_agent_opens_nothing_and_cuts_nothing_that_is_allowed() {
+    if !in_a_namespace("a_new_agent_opens_nothing_and_cuts_nothing_that_is_allowed") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    site.elsewhere("friend", FRIEND, &[FRIENDS]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    let mut talk = site.outside.talk_to("10.0.0.5", 80);
+    assert!(talk.goes_on());
+    let vmm = site.vmm.clone();
+    let store = site.store.clone();
+    let passes = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for _ in 0..5 {
+            runtime.block_on(first_hop(&store, &vmm).resync());
+        }
+    });
+    let mut tried = 0;
+    while !passes.is_finished() || tried < 5 {
+        assert!(!site.lets_in(STRANGER, "10.0.0.5"), "attempt {tried}");
+        assert!(talk.goes_on(), "attempt {tried}");
+        tried += 1;
+    }
+    passes.join().unwrap();
+}
+
+/// An agent that starts while nobody can tell it the groups knows nothing about
+/// what its guests may do, and that is not the same as "anything".
+#[tokio::test]
+async fn groups_nobody_can_read_change_nothing_and_start_nobody() {
+    if !in_a_namespace("groups_nobody_can_read_change_nothing_and_start_nobody") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    site.pass().await;
+    let _db = site.guest(DB_GUEST, DB, "10.0.0.6", &[RULES]).await;
+    let cell = ApiShaped::new(site.store.clone(), NODE).without_groups();
+    let agent = first_hop_reading(&site.store, &site.vmm, cell);
+    for _ in 0..2 {
+        agent.resync().await;
+        assert!(site.vmm.is_running(WEB_GUEST));
+        assert!(!site.vmm.is_running(DB_GUEST));
+        assert!(site.lets_in(FRIEND, "10.0.0.5"));
+        assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+    }
+    site.pass().await;
+    assert!(site.vmm.is_running(DB_GUEST));
+}
+
+/// A node that only gives a wire refuses a port with rules, and one whose rules
+/// come to nothing has rules.
+#[tokio::test]
+async fn a_bare_tap_refuses_a_port_that_would_have_to_be_shut() {
+    if !in_a_namespace("a_bare_tap_refuses_a_port_that_would_have_to_be_shut") {
+        return;
+    }
+    let site = Site::new().await;
+    create_security_group(&site.store, FRIENDS, Vec::new()).await;
+    create_security_group(&site.store, RULES, vec![from_friends()]).await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[RULES]).await;
+    let _db = site.guest(DB_GUEST, DB, "10.0.0.6", &[]).await;
+    let agent = bare_tap(&site.store, &site.vmm);
+    for _ in 0..2 {
+        agent.resync().await;
+        assert!(site.vmm.is_running(DB_GUEST));
+        assert!(!site.vmm.is_running(WEB_GUEST));
+    }
+}

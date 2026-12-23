@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     members::Members,
-    network::{format_mac, parse_mac},
+    network::{format_mac, host_address, parse_mac, self_made},
     public::Delivery,
     resources::{FloatingIp, Port, PortSpec},
     security::{
@@ -27,8 +27,8 @@ use velstra_cloud_model::{
     unread::{Told, Unread},
 };
 
-use super::{Agent, known::Reading, reading::CellView};
-use crate::nftfilter::Guarded;
+use super::{Agent, known::Reading, reading::CellView, taps_of};
+use crate::{host::ProgrammedPort, nftfilter::Guarded};
 
 /// The security groups of one pass and who is in them, worked out once.
 #[derive(Clone, Debug, Default)]
@@ -241,13 +241,27 @@ pub(super) fn doubted_address<'a>(
 /// the model gives it (a dual-stack guest gets a second port), plus every routed
 /// public address bound to it: the guest holds those too, so the anti-spoof
 /// table has to let it claim them and the filter has to judge traffic to them.
+/// And on IPv6 the one the guest makes for itself, which is the one it uses where
+/// nothing told it the other.
+///
+/// Each is one address and written the one way this platform writes them. A text
+/// that is none is left out, and a port left with none has nothing it may claim.
 fn held_addresses(name: &str, port: &Port, floating: &[FloatingIp]) -> Vec<String> {
-    let mut addresses: Vec<String> = port.spec.address.iter().cloned().collect();
+    let given = port.spec.address.as_deref().and_then(host_address);
+    let mac = port.spec.mac.as_deref().and_then(parse_mac);
+    let made = given
+        .zip(mac)
+        .and_then(|(given, mac)| self_made(given, &mac));
+    let mut addresses: Vec<String> = given
+        .into_iter()
+        .chain(made.filter(|made| Some(*made) != given))
+        .map(|a| a.to_string())
+        .collect();
     for fip in floating {
         if fip.spec.delivery == Delivery::Routed
             && fip.spec.port == name
-            && let Some(a) = fip.spec.address.as_deref().filter(|a| !a.is_empty())
-            && !addresses.iter().any(|held| held == a)
+            && let Some(a) = fip.spec.address.as_deref().and_then(host_address)
+            && !addresses.contains(&a.to_string())
         {
             addresses.push(a.to_string());
         }
@@ -411,5 +425,93 @@ impl Agent {
                     "{port} gets no wire yet, because nothing could be put in front of it: {why}"
                 )
             })
+    }
+
+    /// What a port is to be programmed with, if the datapath can hold it.
+    pub(super) fn rules_to_program(
+        &self,
+        cell: &CellView,
+        name: &str,
+        spec: &PortSpec,
+    ) -> Result<Vec<ResolvedRule>, String> {
+        let allowed = cell.rules.allowed_for(spec)?;
+        self.can_hold(name, &allowed)?;
+        Ok(allowed.rules)
+    }
+
+    /// Whether the datapath can put this into force at all. Asked where the
+    /// rules of a port come to nothing.
+    fn can_hold(&self, name: &str, allowed: &Allowed) -> Result<(), String> {
+        if allowed.restricted.is_empty() || !allowed.rules.is_empty() {
+            return Ok(());
+        }
+        self.datapath.can_close(name).map_err(|e| e.to_string())
+    }
+
+    /// Whether the datapath holds what this port is allowed.
+    ///
+    /// Asked of the datapath rather than compared here: the fabric holds the
+    /// rules in its own shape and a comparison in this one can never come out
+    /// equal. Rules that cannot be worked out are not rules it disagrees with:
+    /// what it has stays.
+    pub(super) fn in_force(
+        &self,
+        cell: &CellView,
+        name: &str,
+        have: &ProgrammedPort,
+        spec: &PortSpec,
+    ) -> bool {
+        cell.rules.allowed_for(spec).map_or(true, |allowed| {
+            self.can_hold(name, &allowed).is_ok()
+                && self.datapath.agrees(name, have, &allowed.rules)
+        })
+    }
+
+    /// Make the far end of a wire that was just programmed, and answer whether
+    /// what may cross it is in force.
+    ///
+    /// In the same list of actions as the start of its guest. Waiting for the
+    /// next pass means waiting past the whole of a stock image's cloud-init.
+    pub(super) async fn far_end(&self, cell: &CellView, port: &str) -> Result<(), String> {
+        if self.localnet.is_none() {
+            return Ok(());
+        }
+        let now = self.datapath.observe().await.map_err(|e| e.to_string())?;
+        let taps = taps_of(&now);
+        self.ensure_first_hop(cell, &taps).await;
+        self.filtered(cell, port, &taps)
+    }
+
+    /// Whether every one of these ports has its rules in force, or why not.
+    ///
+    /// Asked before a guest starts, which waits for them however long that
+    /// takes.
+    pub(super) fn all_filtered(
+        &self,
+        cell: &CellView,
+        ports: &[String],
+        taps: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        ports
+            .iter()
+            .try_for_each(|port| self.filtered(cell, port, taps))
+    }
+
+    fn filtered(
+        &self,
+        cell: &CellView,
+        name: &str,
+        taps: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let Some(localnet) = &self.localnet else {
+            return Ok(());
+        };
+        let Some(tap) = taps.get(name) else {
+            return Err(format!("{name} is not programmed on this node"));
+        };
+        judge(cell, name, tap)
+            .and_then(|judged| judged.ok_or_else(|| "it is not in the store yet".to_string()))
+            .and_then(|guarded| localnet.enforces(&guarded))
+            .map_err(|why| format!("the rules of {name} are not in force: {why}"))
     }
 }

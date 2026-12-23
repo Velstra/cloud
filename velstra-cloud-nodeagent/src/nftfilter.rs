@@ -404,6 +404,18 @@ pub fn bridge_chain(tap: &str, direction: Direction) -> String {
 }
 
 impl Guarded {
+    /// The same port with nothing let through either way that is not an answer.
+    /// For one whose rules could not be written.
+    pub fn shut(&self) -> Self {
+        Self {
+            allowed: Allowed {
+                rules: Vec::new(),
+                restricted: [Direction::Ingress, Direction::Egress].into(),
+            },
+            ..self.clone()
+        }
+    }
+
     /// Whether anything at all is judged on this port.
     pub fn is_restricted(&self) -> bool {
         !self.allowed.restricted.is_empty()

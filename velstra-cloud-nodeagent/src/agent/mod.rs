@@ -1642,17 +1642,7 @@ impl Agent {
                     .ports
                     .iter()
                     .map(|p| match (programmed.get(p.as_str()), ports.get(p)) {
-                        (Some(have), Some(port)) => {
-                            // Asked of the datapath rather than compared here:
-                            // the fabric holds the rules in its own shape and a
-                            // comparison in this one can never come out equal.
-                            //
-                            // Rules that cannot be worked out are not rules it
-                            // disagrees with: what it has stays.
-                            cell.rules
-                                .rules_for(&port.spec)
-                                .map_or(true, |rules| self.datapath.agrees(p, have, &rules))
-                        }
+                        (Some(have), Some(port)) => self.in_force(cell, p, have, &port.spec),
                         // Carried, but its object has not reached this cell yet:
                         // there is nothing to compare against, and asking for it
                         // to be programmed again would fail for want of the very
@@ -1913,7 +1903,7 @@ impl Agent {
                     match networks.get(&p.spec.network) {
                         Some(network) => {
                             self.may_wire(cell, taps, port)?;
-                            let rules = match cell.rules.rules_for(&p.spec) {
+                            let rules = match self.rules_to_program(cell, port, &p.spec) {
                                 Ok(rules) => rules,
                                 // A port that has never been made begins with
                                 // no allowances, where that means closed. One
@@ -1925,25 +1915,10 @@ impl Agent {
                                 }
                                 Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
                             };
-                            let programmed =
-                                self.datapath.program(port, &p.spec, network, &rules).await;
-                            // The far end, before the guest that will use this
-                            // wire is started — which happens next, in this same
-                            // list of actions. Waiting for the next pass means
-                            // waiting past the whole of a stock image's
-                            // cloud-init.
-                            //
-                            // Counted by the pass that runs this before the
-                            // guests; here the line in the journal is the
-                            // record, because an action arm reports on the
-                            // *port*, and a bridge this node could not make is
-                            // not something the port did wrong.
-                            if programmed.is_ok()
-                                && let Ok(now) = self.datapath.observe().await
-                            {
-                                self.ensure_first_hop(cell, &taps_of(&now)).await;
+                            match self.datapath.program(port, &p.spec, network, &rules).await {
+                                Ok(_) => return self.far_end(cell, port).await,
+                                Err(e) => Err(e),
                             }
-                            programmed.map(|_| ())
                         }
                         None => Err(crate::host::HostError::failed(format!(
                             "{} is on {}, which is not in the store yet",
@@ -1960,6 +1935,7 @@ impl Agent {
             },
             Action::UnprogramPort { port } => self.datapath.unprogram(port).await,
             Action::StartVm { .. } | Action::RestartCrashedVm { .. } => {
+                self.all_filtered(cell, &instance.spec.ports, taps)?;
                 let devices = match self.devices_for(instance, host).await {
                     Ok(devices) => devices,
                     // Said on the instance rather than logged: an operator
