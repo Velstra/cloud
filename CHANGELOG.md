@@ -447,6 +447,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   of its gateway and the balancers of its segment. The machine answers a guest nothing
   else, on any of its addresses and with any datapath. See *What a guest reaches of
   its node* in `docs/rest-contract.md`.
+- **A subnet or a balancer address that no machine can hold is refused:** loopback,
+  multicast, unspecified and broadcast addresses. *Upgrading:* one that is stored
+  already can be read and deleted. Guests on such a subnet do not start on a node that
+  is their first hop.
 - **A MAC, an address and a prefix are read strictly and written one way.** The API
   refuses a port whose `mac` or `address` is not one, and a prefix length that is not
   digits. A member of a group is one address, also when it is written with the length
@@ -463,7 +467,8 @@ send and receive:
   `nf_conntrack_bridge` for that. Without them guests with rules wait, and the node
   says so in its condition `GuestsFiltered` and with the alert `node-cannot-filter`. No
   guest is placed on or moved to a node that would not start it. Each port has its own
-  rules: one whose rules `nft` refuses is shut, and the others get theirs.
+  rules: one whose rules `nft` refuses is shut, and the others get theirs. In the same
+  way a segment that cannot be set up is closed, and the others work.
 - **Both ends are asked.** Between two guests, on one segment as well, and between a
   guest and a balancer, the egress rules of the one and the ingress rules of the other
   have to allow a connection.
@@ -476,7 +481,14 @@ send and receive:
   stay the guest's while it uses them.
 - **A tap whose port does not exist is closed.**
 
-*Upgrading:* upgrade the API first and the nodes after it. The rules above hold for the
+This was tested with packets between network namespaces and in the Nix checks.
+
+*Upgrading:* before you begin, check on every node that is a first hop that `nft` is
+installed and that `modprobe nf_conntrack_bridge` works. After the upgrade a node
+without `nft` takes no guest, and one without the module none with rules: it drops out
+of placement, and its free room out of the capacity of the cell.
+
+Upgrade the API first and the nodes after it. The rules above hold for the
 guests of a node from the first pass of its new agent; until then a running guest stays
 as it is. So look first whether yours depend on something else:
 

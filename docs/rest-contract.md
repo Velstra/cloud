@@ -207,7 +207,8 @@ What a rule means there:
 
 A guest is started only once the rules of its ports are in force; until then
 `HostActions` on the instance says which port it waits for. If `nft` refuses the
-rules of one port, that port is shut and every other port gets its own.
+rules of one port, that port is shut and every other port gets its own. If a segment
+cannot be set up on the node, its ports are shut and every other segment works.
 
 Rules need `nft` and the kernel module `nf_conntrack_bridge`; without the module
 an answer from a neighbour cannot be told from a question. On a node that lacks
@@ -251,6 +252,13 @@ guest on that node, and traffic to it is judged by the target port's ingress
 rules like any other. It arrives from the sender's own address, not translated
 to a gateway. Between two nodes nothing carries a segment at all; that is what
 a fabric is for.
+
+A subnet whose range contains loopback, multicast, unspecified or broadcast
+addresses (`127.0.0.0/8`, `::1`, `224.0.0.0/4`, `ff00::/8`, `0.0.0.0/8`, `::`,
+`255.255.255.255`) is refused with `INVALID_ARGUMENT` at `spec.cidr`, and a balancer
+with such an address at `spec.vip`: no machine can hold one as its own. One that was
+stored before can be read, changed in its other parts and deleted; guests on such a
+subnet do not start on a first-hop node.
 
 Two projects may choose the same range — that is ordinary, and on a fabric
 nothing about it is refused. On a first-hop node it cannot work: each subnet is
@@ -313,13 +321,17 @@ A node that is the first hop also forwards for its guests. It does not forward t
   interface;
 - to a network in `VELSTRA_GUEST_DENY_NETWORKS`.
 
-They may still open connections to a guest. Which networks are open and closed is
-one line in the node agent's log, written again when it changes.
+**Storage, backup targets and nodes that report no console are not on that list of
+machines.** They are closed while they are in a network the node is on that is not the
+one of its default route. Anywhere else, name them in `VELSTRA_GUEST_DENY_NETWORKS`.
+
+What a guest does not reach may still open connections to it. Which networks are open
+and closed is one line in the node agent's log, written again when it changes.
 
 | Setting | Effect |
 |---|---|
 | `VELSTRA_GUEST_DENY_NETWORKS=10.9.0.0/24,fd00:9::/64` | Closes these too. |
-| `VELSTRA_GUEST_ALLOW_NETWORKS=192.0.2.0/24` | Opens a network the node is on. |
+| `VELSTRA_GUEST_ALLOW_NETWORKS=192.0.2.0/24` | Opens a network the node is on. `0.0.0.0/0` (`::/0` for IPv6) opens every network of the node except the machines of the cell listed above. |
 | `VELSTRA_GUEST_API=1` | Opens the API's own address and port, for automation that runs in a guest. |
 
 The machines of the cell come first and are closed whatever these say, except for

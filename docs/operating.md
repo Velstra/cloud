@@ -76,6 +76,7 @@ velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "CellR
 | absent, or `True` | The node reads everything it asks for. |
 | `False`, `ReadsFailing` | A collection has not answered three times in a row. The message names it and the error. Look at the API and at the way to it. |
 | `False`, `ObjectsUnreadable` | The cell answers, and these objects are in a shape the API or the agent does not understand, as after a restore from a newer version. Upgrade the older side, or delete the object and make it again. |
+| `False`, `PortsHeld` | The node reads everything, and a guest on it names a port that does not exist. The port keeps the rules it had; the message names it. Make the port again, or take it off the guest. |
 
 What is new waits, or starts with less: a new guest whose security groups cannot
 be read starts with nothing allowed in, and gets its rules once they can be; on
@@ -96,8 +97,8 @@ velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "Guest
 |---|---|
 | absent, or `True` | What guests may do here is in force. |
 | `False`, `NotGuarded` | The table that says what guests get from this node is not in force. No guest starts, and none is placed here. Usually `nft` is missing or refuses the table; the message has its answer. |
-| `False`, `NotWritten` | Rules, addresses or bridges could not be written. Guests whose rules are not in force do not start, and none is placed here. |
-| `False`, `PortsShut` | `nft` refused the rules of single ports. The message names them; they are shut, and their guests do not start. The node takes guests like any other. |
+| `False`, `NotWritten` | The rules or the translation could not be written, forwarding could not be turned on, or `ip` or `nft` is missing. Guests whose rules are not in force do not start, and none is placed here. |
+| `False`, `PortsShut` | `nft` refused the rules of single ports, or their segment cannot be set up, for example because its gateway is an address no machine can hold. The message names the ports and the reason; they are shut, and their guests do not start. The node takes guests like any other. |
 | `False`, `ModuleMissing` | The kernel has no `nf_conntrack_bridge`. Guests with security-group rules do not start, and none of them is placed here. The module is part of the distribution's kernel package; a container or a cut-down kernel may lack it. |
 
 Guests that run are not stopped. Everything starts by itself once the cause is gone.
