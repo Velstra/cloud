@@ -88,9 +88,10 @@ pub const BRIDGE_TABLE: &str = "velstra-filter-bridge";
 /// One port, its addresses, and what it is allowed.
 ///
 /// Written to a file as well as into the kernel — see
-/// `localnet::LocalNet::recorded` — so a field added here needs a default.
+/// `localnet::LocalNet::recorded` — and none of the fields has a default there.
+/// A record of another version that lacks one is a record this agent cannot
+/// read, and not one that says "no rules".
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct Guarded {
     /// The port's full name, which is what a counter is reported against.
     pub port: String,

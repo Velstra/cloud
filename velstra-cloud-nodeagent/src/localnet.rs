@@ -214,7 +214,6 @@ pub enum Unsure {
 /// And kept in a file, because the agent that has to do it may not be the one
 /// that wrote them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct Recorded {
     pub guarded: Vec<crate::nftfilter::Guarded>,
     pub segments: Vec<Segment>,
@@ -2701,8 +2700,13 @@ mod segment_isolation {
         });
         agent().note(&two_tenants(), &ports);
         assert_eq!(agent().recorded(), Some(put_in_force()));
-        std::fs::write(&file, b"{\"guarded\": [").unwrap();
-        assert_eq!(agent().recorded(), None);
+        // Cut short, or of a version that says it differently.
+        let without_rules = r#"{"guarded": [{"port": "p", "tap": "t", "mac": null,
+            "addresses": ["10.1.0.10"], "closed": false}], "segments": []}"#;
+        for other in ["{\"guarded\": [", "{}", without_rules] {
+            std::fs::write(&file, other).unwrap();
+            assert_eq!(agent().recorded(), None, "{other}");
+        }
     }
 
     /// Every segment this node holds is separated, and the one way across —
