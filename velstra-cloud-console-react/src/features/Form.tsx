@@ -18,7 +18,7 @@ import { call, ApiError } from "@/api/transport";
 import { ALL, basePath, collection, projectOf, type Collection, type Field, type FieldOf } from "@/lib/schema";
 import { bytes, idOf, nameOf, number, type Resource } from "@/lib/model";
 import { useStore } from "@/app/store";
-import { projectNames } from "@/lib/listing";
+import { everyPage, projectNames } from "@/lib/listing";
 import { Pressed } from "@/features/Pressed";
 import { z } from "zod";
 import { check, crossCheck } from "@/lib/checks";
@@ -647,8 +647,8 @@ function RefPicker({ f, value, onChange, disabled, multiple }: {
     setLoadingOptions(true);
     const paths = target.id === "images"
       ? [basePath(target, project), "/api/v1/images"] : [basePath(target, project)];
-    Promise.all(paths.map((path) => call(`list:${target.id}`, "GET", path, { pageSize: 200 })))
-      .then((answers) => { if (current) setOptions(answers.flatMap((a) => a.items ?? []).map((r: Resource) =>
+    Promise.all(paths.map((path) => everyPage(`list:${target.id}`, path)))
+      .then((answers) => { if (current) setOptions(answers.flatMap((a) => a.rows).map((r) =>
         ({ id: idOf(r), name: r.meta.name, spec: r.spec }))); })
       .catch(() => { if (current) setOptionError("Could not load options. Reopen this form to retry."); })
       .finally(() => { if (current) setLoadingOptions(false); });

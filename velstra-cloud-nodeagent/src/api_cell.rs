@@ -194,12 +194,17 @@ impl ApiCell {
     ///
     /// A 404 is an answer, not a failure: an agent starting before its node is
     /// registered is a normal order of events in a level-triggered system.
+    ///
+    /// The **status**, and the API's own word for it: the text of an error
+    /// quotes the path and the start of the body, and a proxy in front of the
+    /// API has pages of its own.
     async fn get_one<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
-        let body = match self.get(&format!("/api/v1/{name}")).await {
-            Ok(body) => body,
-            Err(e) if e.to_string().contains("404") => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let path = format!("/api/v1/{name}");
+        let (status, body) = self.ask(&path).await?;
+        if status == StatusCode::NOT_FOUND && says_not_found(&body) {
+            return Ok(None);
+        }
+        let body = accepted(&path, status, body)?;
         let document: Value = serde_json::from_slice(&body)
             .map_err(|e| HostError::failed(format!("{name}: unreadable answer: {e}")))?;
         serde_json::from_value(velstra_cloud_wire::from_wire(document))
@@ -207,21 +212,26 @@ impl ApiCell {
             .map_err(|e| HostError::failed(format!("{name}: {e}")))
     }
 
+    /// A collection, to its last page. See [`crate::pages`].
     async fn list_at<T: DeserializeOwned>(&self, kind: &str, path: &str) -> Result<Vec<T>> {
-        let body = self.get(path).await?;
-        let document: Value = serde_json::from_slice(&body)
-            .map_err(|e| HostError::failed(format!("{kind}: unreadable answer: {e}")))?;
-        let items = document
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| HostError::failed(format!("{kind}: the answer carried no items")))?;
+        let join = if path.contains('?') { '&' } else { '?' };
+        let first = format!("{path}{join}pageSize={}", crate::pages::PAGE_SIZE);
+        let items = crate::pages::walk(kind, |token| {
+            let path = match token {
+                // The API's tokens are URL-safe as they come.
+                Some(token) => format!("{first}&pageToken={token}"),
+                None => first.clone(),
+            };
+            async move { self.get(&path).await }
+        })
+        .await?;
         items
-            .iter()
+            .into_iter()
             .map(|item| {
                 // Contract shape in, model shape out — the same conversion the
                 // API does on the way out, run backwards. Sharing the code is
                 // what stops the two ends of a contract drifting.
-                serde_json::from_value(velstra_cloud_wire::from_wire(item.clone()))
+                serde_json::from_value(velstra_cloud_wire::from_wire(item))
                     .map_err(|e| HostError::failed(format!("{kind}: {e}")))
             })
             .collect()
@@ -239,7 +249,14 @@ impl ApiCell {
         format!("/api/v1/{parent}{kind}?{}{watch}", self.who)
     }
 
+    /// A body the API answered `200` with, and an error for everything else.
     async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let (status, body) = self.ask(path).await?;
+        accepted(path, status, body)
+    }
+
+    /// One GET: what the API answered, whatever that was.
+    async fn ask(&self, path: &str) -> Result<(StatusCode, Vec<u8>)> {
         let (mut sender, connection) = self.connect_within().await?;
         tokio::spawn(async move {
             let _ = connection.await;
@@ -259,16 +276,7 @@ impl ApiCell {
             })?
             .map_err(|e| HostError::failed(format!("{path}: reading the answer: {e}")))?
             .to_bytes();
-        if status != StatusCode::OK {
-            return Err(HostError::failed(format!(
-                "{path}: the API answered {status}: {}",
-                String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            )));
-        }
-        Ok(body.to_vec())
+        Ok((status, body.to_vec()))
     }
 
     /// [`ApiCell::connect`], bounded. Every caller uses this one; the unbounded
@@ -560,17 +568,25 @@ impl CellReader for ApiCell {
         let body = self.get("/api/v1/directory").await?;
         let answer: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|e| crate::host::HostError::failed(format!("the directory: {e}")))?;
-        let rows: Vec<Row> = serde_json::from_value(answer["items"].clone()).unwrap_or_default();
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                Some(crate::dns::Named {
+        // An answer in another shape is a failed read, and the caller keeps the
+        // names it has. Read as "no rows", it would be a cell without names.
+        let rows: Vec<Row> = serde_json::from_value(answer["items"].clone())
+            .map_err(|e| crate::host::HostError::failed(format!("the directory: {e}")))?;
+        rows.into_iter()
+            .map(|r| {
+                let address = r.address.parse().map_err(|e| {
+                    crate::host::HostError::failed(format!(
+                        "the directory: {} has the address {:?}: {e}",
+                        r.hostname, r.address
+                    ))
+                })?;
+                Ok(crate::dns::Named {
                     hostname: r.hostname,
                     subnet: r.subnet,
-                    address: r.address.parse().ok()?,
+                    address,
                 })
             })
-            .collect())
+            .collect()
     }
     async fn security_groups(&self) -> Result<Vec<SecurityGroup>> {
         self.list("security-groups").await
@@ -590,6 +606,14 @@ impl CellReader for ApiCell {
         &self,
     ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
         self.list("console-sessions").await
+    }
+
+    /// The one session, asked for by name.
+    async fn console_session(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::ConsoleSession>> {
+        self.get_one(name).await
     }
 
     async fn images(&self) -> Result<Vec<Image>> {
@@ -738,6 +762,26 @@ impl crate::sink::StatusSink for ApiCell {
             self.base, self.who
         )
     }
+}
+
+/// The body of a `200`, or what the API said instead.
+fn accepted(path: &str, status: StatusCode, body: Vec<u8>) -> Result<Vec<u8>> {
+    if status == StatusCode::OK {
+        return Ok(body);
+    }
+    Err(HostError::failed(format!(
+        "{path}: the API answered {status}: {}",
+        String::from_utf8_lossy(&body)
+            .chars()
+            .take(200)
+            .collect::<String>()
+    )))
+}
+
+/// Whether this is the API saying there is no such object, rather than
+/// something in front of it saying it knows no such page.
+fn says_not_found(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|answer| answer["error"]["code"] == "NOT_FOUND")
 }
 
 /// The `error.message` an API error body carries, if it is one.

@@ -187,6 +187,14 @@ const RECORDS_ARE_NOT_WRITTEN_HERE: &str = "usage records are readings taken by 
 /// proper is `audit`, which has its own retention.
 const CONSOLE_RECORD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long a console session nobody attached to is kept after its ticket has
+/// expired.
+///
+/// It records no visit: the button was pressed and no console came of it. Long
+/// enough to look at when somebody says "it did not open", and short enough that
+/// a page that asks again and again does not leave a day of them behind.
+const UNUSED_CONSOLE_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
 /// One stored maintenance window as the model's decisions see it.
 fn window_view(
     w: &velstra_cloud_model::resources::MaintenanceWindow,
@@ -415,6 +423,9 @@ impl Filter {
         let Some(who) = &self.assignee else {
             return true;
         };
+        if kind == "console-sessions" {
+            return may_still_open(document, who, Timestamp::now());
+        }
         // Shared: nobody owns one, everybody reads them whole.
         if who_reads::is_shared_collection(kind) {
             return true;
@@ -425,6 +436,23 @@ impl Filter {
         }
         who_reads::concerns_assignee(document, who)
     }
+}
+
+/// Whether an agent has any use for this console session: it is for a guest on
+/// that node, and its ticket can still be spent.
+///
+/// The collection is not a shared one: each session names the one node that can
+/// act on it, and after a minute nobody can. The objects are kept longer as a
+/// record of who opened what, and that record is for people.
+fn may_still_open(document: &Value, who: &Assignee, now: Timestamp) -> bool {
+    let Assignee::Node(node) = who else {
+        return false;
+    };
+    document["spec"]["node"].as_str() == Some(node.as_str())
+        && document["status"]["attached_at"].is_null()
+        && document["spec"]["expires_at"]
+            .as_u64()
+            .is_some_and(|expires| now.0 < expires)
 }
 
 /// What a batch of computed fields needs from *other* collections, read at most
@@ -7370,11 +7398,12 @@ impl Api {
     /// every click on Console leaves one behind for ever, and a cell that has
     /// been running a year holds a collection nothing reads.
     ///
-    /// Kept for a day rather than deleted at expiry, because the object is also
+    /// One that was used is kept for a day, because the object is also
     /// the record of **who opened a console into which guest** — which is what
     /// somebody investigating a machine actually needs, and it is worth more
     /// than the row costs. Anything older than that has been read or never will
-    /// be; the audit trail proper is `audit`.
+    /// be; the audit trail proper is `audit`. One that nobody ever attached to
+    /// records no visit, and goes minutes after its ticket has expired.
     pub async fn sweep_spent_consoles(&self, now: Timestamp) -> ApiResult<usize> {
         let collection = self.collection("console-sessions")?;
         let sessions: Vec<velstra_cloud_model::resources::ConsoleSession> =
@@ -7382,7 +7411,11 @@ impl Api {
         let mut swept = 0;
         for session in sessions {
             let over = now.0.saturating_sub(session.spec.expires_at.0);
-            if over < CONSOLE_RECORD_LIFETIME_MS {
+            let keep = match session.status.attached_at {
+                Some(_) => CONSOLE_RECORD_LIFETIME_MS,
+                None => UNUSED_CONSOLE_LIFETIME_MS,
+            };
+            if over < keep {
                 continue;
             }
             // A delete that loses a race is not a failure of this sweep: the row

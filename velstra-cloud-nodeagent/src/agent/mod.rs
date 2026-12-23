@@ -381,12 +381,9 @@ pub(super) struct CellView<'a> {
     /// `status.members` is the part that matters and it is easy to drop: the
     /// API computes, once and centrally, every address in a group, precisely so
     /// a node does not have to read every port in the cell to expand a rule
-    /// that names another group. Keeping only the spec here threw that away —
-    /// and the fallback (work it out from the ports this node can see) is
-    /// *silently narrower* through the API, which hands a node only its own
-    /// ports. A rule naming a group whose members are on other machines then
-    /// expanded to nothing, and a guest lost traffic its tenant had allowed
-    /// with no error anywhere.
+    /// that names another group. Working it out from the ports this node can
+    /// see is *narrower* through the API, which hands a node only its own
+    /// ports.
     pub groups: &'a BTreeMap<String, SecurityGroup>,
     /// Read once per pass and handed down, for the same reason the groups are:
     /// a port's segment is a fact about the cell, and looking it up again per

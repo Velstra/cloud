@@ -283,6 +283,21 @@ pub trait CellReader: Send + Sync + 'static {
     ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
         Ok(Vec::new())
     }
+    /// One console session by name, or `None` if there is no such session.
+    ///
+    /// What an attach needs, and all it needs: the ticket names its session.
+    /// Looking for it in a list is an answer that depends on how many other
+    /// people have opened a console.
+    async fn console_session(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::ConsoleSession>> {
+        Ok(self
+            .console_sessions()
+            .await?
+            .into_iter()
+            .find(|s| s.meta.name.to_string() == name))
+    }
     async fn networks(&self) -> Result<Vec<Network>>;
     /// The cell's PCI device classes, by resource id.
     ///
@@ -514,6 +529,15 @@ impl CellReader for StoreCell {
     ) -> Result<Vec<velstra_cloud_model::resources::ConsoleSession>> {
         self.console_sessions
             .list()
+            .await
+            .map_err(|e| failed("console-sessions", e))
+    }
+    async fn console_session(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::ConsoleSession>> {
+        self.console_sessions
+            .get(name)
             .await
             .map_err(|e| failed("console-sessions", e))
     }

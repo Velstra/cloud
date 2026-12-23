@@ -5,7 +5,7 @@
 // The session carries effective permissions computed by the API from every
 // binding. A display rung alone cannot represent additive or custom grants.
 
-import { call } from "@/api/transport";
+import { everyPage } from "@/lib/listing";
 import { useStore } from "@/app/store";
 import { SCHEMA, type Collection } from "./schema";
 
@@ -32,9 +32,9 @@ let cached: Record<string, CustomRole> | null = null;
 /** The roles the cell wrote down, by their binding spelling (`roles/x`). */
 export async function loadRoles(): Promise<Record<string, CustomRole>> {
   if (cached) return cached;
-  const a = await call("list:roles", "GET", "/api/v1/roles", { pageSize: 200 });
+  const { rows } = await everyPage("list:roles", "/api/v1/roles");
   const out: Record<string, CustomRole> = {};
-  for (const r of a.items ?? []) out[r.meta.name] = r.spec ?? { grants: [] };
+  for (const r of rows) out[r.meta.name] = (r.spec as CustomRole | undefined) ?? { grants: [] };
   cached = out;
   return out;
 }

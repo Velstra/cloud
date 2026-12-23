@@ -7,7 +7,7 @@
 // view (project console or platform admin) are all chosen here.
 
 import { lazy, Suspense, useEffect, useState } from "react";
-import { call } from "@/api/transport";
+import { everyPage } from "@/lib/listing";
 import { idOf, type Resource } from "@/lib/model";
 import { ALL } from "@/lib/schema";
 import { useStore } from "@/app/store";
@@ -22,8 +22,6 @@ const Palette = lazy(() => loadPalette().then((m) => ({ default: m.Palette })));
 const IDLE_PREFETCH_MS = 1500;
 
 export type Census = Record<string, { total: number; unsettled: Resource[] }>;
-
-const PROJECT_PAGE = 200;
 
 export function Shell({ census, onSweep, children }: {
   census: Census; onSweep: () => void; children: React.ReactNode;
@@ -54,8 +52,8 @@ export function Shell({ census, onSweep, children }: {
   useEffect(routeLinks, []);
   useEffect(() => {
     if (!who?.cellAdmin) return;
-    call("list:projects", "GET", "/api/v1/projects", { pageSize: PROJECT_PAGE })
-      .then((a) => setProjects((a.items ?? []).map((p: Resource) => idOf(p)))).catch(() => {});
+    everyPage("list:projects", "/api/v1/projects")
+      .then(({ rows }) => setProjects(rows.map((p) => idOf(p)))).catch(() => {});
   }, [who]);
   // Escape closes the drawer, like every other overlay.
   useEffect(() => {

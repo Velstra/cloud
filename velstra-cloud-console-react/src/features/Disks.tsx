@@ -18,7 +18,7 @@
 import { cn } from "@/lib/cn";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { call } from "@/api/transport";
+import { everyPage } from "@/lib/listing";
 import { at, basePath, collection, type FieldOf } from "@/lib/schema";
 import { idOf, type Resource } from "@/lib/model";
 
@@ -77,8 +77,8 @@ export function DiskList({ f, value, onChange, disabled }: {
     const target = collection(f.collection);
     if (!target) { setNodes([]); return; }
     // Global scope, no project: `nodes` is the cell's, like this collection.
-    call(`list:${target.id}`, "GET", basePath(target, ""), { pageSize: 200 })
-      .then((a) => setNodes(a.items ?? []))
+    everyPage(`list:${target.id}`, basePath(target, ""))
+      .then(({ rows }) => setNodes(rows))
       // Fails loud, not soft-empty: an empty picker reads as "there are no
       // disks", which is a different and much worse answer than "I could not
       // ask".

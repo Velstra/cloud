@@ -240,6 +240,18 @@ counts elsewhere. Deliberately not zero: zero says "nothing was dropped", and
 the truth there is "nothing was judged". It is the one number that tells a
 firewall apart from a route and from a service that is not listening.
 
+### Pages
+
+**A list is a page, and a page may not be the list.** An answer carries at most
+`pageSize` objects: 100 when nobody says, 1000 at most, whatever is asked for.
+When there are more it carries a `nextPageToken`, to be sent back as
+`pageToken`. A client that needs the whole collection follows the tokens until an
+answer has none, and treats an error on any page as an error for the whole list:
+the pages before it are not a smaller answer, they are a wrong one. Every page
+reports the `revision` of the *first*, so a watch started from it misses nothing
+that happened between two pages. The walk is in name order, so an object that is
+there throughout is in it exactly once, whatever else comes and goes.
+
 ### Narrowing a list by time
 
 Every object carries `meta.createdAt`, so every collection takes the same
@@ -638,6 +650,11 @@ so a second connection presenting it is refused.
 A `console-sessions` object is therefore a record rather than something to
 create by hand: posting to the collection is possible and pointless, because a
 session whose ticket nobody knows opens nothing.
+
+A session somebody attached to is kept for a day. One that was never used is
+removed ten minutes after its ticket has expired: it records no visit. A node
+that lists the collection (`?node=`) is given the sessions for its own guests
+whose ticket can still be spent, and no others.
 
 ### Templates: capture a guest, stamp out copies
 

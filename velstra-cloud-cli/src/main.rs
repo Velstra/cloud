@@ -351,10 +351,14 @@ impl Cellular {
                 url.push_str(&format!("&pageToken={page}"));
             }
             let answer = self.get(&url).await?;
-            if let Some(items) = answer["items"].as_array() {
-                out.extend(items.clone());
-            }
+            let Some(items) = answer["items"].as_array() else {
+                bail!("{base}: the answer carried no items");
+            };
+            out.extend(items.clone());
             match answer["nextPageToken"].as_str() {
+                Some(next) if token.as_deref() == Some(next) => {
+                    bail!("{base}: the list continues where it already was, so it has no end");
+                }
                 Some(next) if !next.is_empty() => token = Some(next.to_string()),
                 _ => return Ok(out),
             }

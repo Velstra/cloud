@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { Disc3 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { call } from "@/api/transport";
+import { everyPage } from "@/lib/listing";
 import { idOf, nameOf, type Resource } from "@/lib/model";
 import { go } from "@/app/router";
 import { useAsk } from "./Ask";
@@ -27,8 +28,8 @@ const ready = (r: Release) =>
   (r.status?.conditions ?? []).some((c) => c.kind === "Ready" && c.status === "True");
 
 async function releases(): Promise<Release[]> {
-  const answer = await call("list:releases", "GET", "/api/v1/releases");
-  return (answer?.items ?? []) as Release[];
+  const { rows } = await everyPage("list:releases", "/api/v1/releases");
+  return rows as unknown as Release[];
 }
 
 /** The release picker inside a question. A ref, because a dialog answers yes

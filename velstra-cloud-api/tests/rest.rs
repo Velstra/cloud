@@ -5225,6 +5225,49 @@ async fn a_spent_console_session_is_kept_for_a_day_and_then_taken_away() {
     assert_eq!(h.get(&session).await.status, StatusCode::NOT_FOUND);
 }
 
+/// A session nobody attached to records no visit. It is not kept for a day, or a
+/// page that asks for a console again and again leaves a day of them behind.
+#[tokio::test]
+async fn a_console_session_nobody_used_is_gone_minutes_after_its_ticket() {
+    use velstra_cloud_model::{
+        console::{ConsoleSessionSpec, ConsoleSessionStatus},
+        meta::Timestamp,
+        resources::ConsoleSession,
+    };
+    const EXPIRED_AT: u64 = 1_000_000_000_000;
+    let h = Harness::new();
+    let sessions: TypedStore<ConsoleSessionSpec, ConsoleSessionStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "console-sessions");
+    for (id, attached_at) in [("used", Some(Timestamp(EXPIRED_AT - 1))), ("unused", None)] {
+        let session = ConsoleSession::new(
+            Meta::new(
+                format!("projects/p1/console-sessions/{id}")
+                    .parse()
+                    .unwrap(),
+                Placement::new("eu-central", "cell-1"),
+            ),
+            ConsoleSessionSpec {
+                expires_at: Timestamp(EXPIRED_AT),
+                ..Default::default()
+            },
+            ConsoleSessionStatus {
+                attached_at,
+                ..Default::default()
+            },
+        );
+        sessions
+            .create(&session, &Writer::controller("test"))
+            .await
+            .unwrap();
+    }
+    let minutes = |n: u64| Timestamp(EXPIRED_AT + n * 60_000);
+    assert_eq!(h.api.sweep_spent_consoles(minutes(5)).await.unwrap(), 0);
+    assert_eq!(h.api.sweep_spent_consoles(minutes(11)).await.unwrap(), 1);
+    let left = sessions.list().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].meta.name.id(), "used");
+}
+
 /// A volume named a pool nothing holds and waited for ever.
 ///
 /// A pool agent watches for volumes naming **its** id. A volume naming

@@ -87,6 +87,7 @@ pub mod lvm_pool;
 pub mod metadata;
 pub mod mtu;
 pub mod nftfilter;
+mod pages;
 pub mod pcidev;
 pub mod pool;
 pub mod qemu;
