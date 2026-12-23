@@ -315,7 +315,7 @@ impl Storage for DirectoryPool {
         Some(std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone()))
     }
 
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(self.volume_path(volume).to_string_lossy().into_owned())
     }
 

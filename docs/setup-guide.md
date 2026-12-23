@@ -31,6 +31,12 @@ Use [Join a node](joining.md) for registration. A remote compute agent uses its 
 | LVM | Volume group, optional thin pool, owning node | The agent reports available capacity |
 | Ceph | Velstra pool ID, RBD pool and image pool, keyring and cluster config | The separate Ceph pool agent reports a healthy backend |
 
+### Volumes on LVM
+
+A volume is one logical volume, named `velstra+` and the volume's name with `+` for each `/`. Volumes with a name from version 0.1.0 (`velstra-projects-p1-volumes-data`) keep it and stay in use. Where such a name fits more than one volume, the pool does nothing with it and says so on the volume. `lvrename` it to the name in that message if it is this volume, or `lvremove` it if nobody needs it.
+
+### Identifiers and shared storage
+
 The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host. [Storage operations](operations.md#ceph-pools-for-the-cell)
 
 ## Change a machine's settings later

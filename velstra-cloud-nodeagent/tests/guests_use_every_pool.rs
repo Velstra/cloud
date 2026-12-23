@@ -176,14 +176,14 @@ async fn one_case(
         let made = pool.provision(volume, 1, image(), None).await;
         made.map_err(failed)?;
     }
-    let at = |volume: &str| pool.at(volume).unwrap();
-    let request = machine.request(instance, Some((root, at(root))));
+    let (at_root, at_data) = (pool.at(root).await.unwrap(), pool.at(data).await.unwrap());
+    let request = machine.request(instance, Some((root, at_root)));
     machine.vmm.start(&request).await.map_err(failed)?;
     let mut read = machine.reads(instance, "vda").await;
     if read.is_ok() {
         read = match machine
             .vmm
-            .open_volume(instance, data, &at(data), false, Default::default())
+            .open_volume(instance, data, &at_data, false, Default::default())
             .await
         {
             Ok(_) => machine.reads(instance, "vdb").await,

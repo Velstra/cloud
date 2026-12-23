@@ -130,6 +130,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has
   none yet still waits for it, and says so in `HostActions`.
+- **A volume on LVM may have a `-` in its name or its project's.** It was made
+  and then never found again, so it stayed `Provisioning`. A logical volume is
+  now named with `+` for each `/`, which reads back for every name. *Upgrading:*
+  volumes that are in use keep the name they have. What the earlier version made
+  for a name with a `-` is not used; the volume names it and says what to do.
 - **An LVM volume can be attached to a running QEMU guest.** It was opened with
   the driver for regular files, which refuses a block device.
 - **A QEMU guest starts from a volume with a short name.** The volume's name

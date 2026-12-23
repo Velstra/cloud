@@ -25,25 +25,21 @@
 //!
 //! ## Names
 //!
-//! LVM's name charset is `[a-zA-Z0-9+_.-]`, which excludes both `/` and the `~`
-//! that [`crate::hostfs::slug`] uses everywhere else — so this backend has its
-//! own spelling, with `/` becoming `-`. That is not reversible on its own
-//! (`a-b` could have been `a/b` or `a-b`), so the mapping is *checked* rather
-//! than inverted: a listing is matched against the volumes the pool was asked
-//! about, and an LV this cell did not make is left alone rather than guessed at.
+//! See [`names`].
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+mod names;
 
-use velstra_cloud_model::meta::ResourceName;
+use std::path::{Path, PathBuf};
+
+use names::{Listing, Lv};
+pub use names::{lv_name, snap_lv_name};
+use velstra_cloud_model::resources::ImageFormat;
 
 use crate::{
-    disk_image::{Disk, convert, convert_image, stop_conversion_to},
+    disk_image::{Disk, check_image, convert, stop_conversion_to},
     file_calls::on_file,
     host::{HostError, Result},
-    pool::{Origin, PoolState, SnapshotInPool, Storage},
+    pool::{Origin, PoolState, Storage},
 };
 
 /// How to reach LVM, and what to make volumes in.
@@ -64,7 +60,7 @@ pub struct LvmConfig {
     /// For taking [`UNFINISHED`] off a volume.
     pub lvchange: String,
     /// Frees the extents of a volume being destroyed. Best effort — see
-    /// [`LvmPool::destroy`].
+    /// [`LvmPool::remove`].
     pub blkdiscard: String,
     /// For writing an image into a fresh volume, and reading one out.
     pub qemu_img: String,
@@ -103,56 +99,8 @@ pub struct LvmPool {
     config: LvmConfig,
 }
 
-/// What `lvs` said about the volumes under one prefix, with their size in GiB.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Listing {
-    finished: BTreeMap<String, u64>,
-    unfinished: BTreeMap<String, u64>,
-}
-
-/// Read `lvs -o lv_name,lv_size,lv_tags`. The last is absent on most rows.
-fn parse_listing(text: &str, prefix: &str) -> Listing {
-    let mut listing = Listing::default();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(size)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix(prefix) else {
-            continue;
-        };
-        let bytes: u64 = size.split('.').next().unwrap_or(size).parse().unwrap_or(0);
-        // Rounded up: a volume asked for as 10 GiB may sit in an extent
-        // slightly larger, and reporting 9 would read as a pool that shrank
-        // what somebody asked for.
-        let gib = bytes.div_ceil(1 << 30);
-        let is_unfinished = parts
-            .next()
-            .is_some_and(|tags| tags.split(',').any(|tag| tag == UNFINISHED));
-        let into = if is_unfinished {
-            &mut listing.unfinished
-        } else {
-            &mut listing.finished
-        };
-        into.insert(rest.replace('-', "/"), gib);
-    }
-    listing
-}
-
-/// A resource name as a logical volume name.
-///
-/// `/` becomes `-`, because LVM's charset has no `/` and no `~`. Prefixed, so
-/// this cell's volumes are distinguishable from whatever else the operator keeps
-/// in the same group — and so a listing can be filtered without guessing.
-pub fn lv_name(resource: &str) -> String {
-    format!("velstra-{}", resource.replace('/', "-"))
-}
-
-/// A snapshot's logical volume name. The same rule, under its own prefix, so a
-/// listing can tell the two apart without parsing resource names back out.
-pub fn snap_lv_name(resource: &str) -> String {
-    format!("velstrasnap-{}", resource.replace('/', "-"))
-}
+/// What a new volume starts as: `None` for a blank one.
+type Content = Option<(PathBuf, ImageFormat)>;
 
 impl LvmPool {
     pub fn new(config: LvmConfig) -> Self {
@@ -196,7 +144,7 @@ impl LvmPool {
     /// zeroes for unwritten blocks, but a thin pool's chunks are also reused,
     /// and `--zero y` is what makes that guarantee hold on reuse rather than
     /// only on a fresh pool.
-    async fn create_lv(&self, lv: &str, gib: u64, tags: &[&str]) -> Result<()> {
+    async fn create_lv(&self, lv: &str, gib: u64) -> Result<()> {
         let mut args: Vec<String> = vec![
             "--yes".into(),
             "--zero".into(),
@@ -206,9 +154,7 @@ impl LvmPool {
             "--name".into(),
             lv.to_string(),
         ];
-        for tag in tags {
-            args.extend(["--addtag".into(), tag.to_string()]);
-        }
+        args.extend(["--addtag".into(), UNFINISHED.into()]);
         match &self.config.thin_pool {
             Some(thin) => {
                 args.extend([
@@ -229,54 +175,141 @@ impl LvmPool {
         self.run(&self.config.lvcreate, &args).await.map(|_| ())
     }
 
-    /// `lvs`, as name/size pairs, for whatever prefix is asked for.
-    ///
-    /// `--units b --nosuffix` so the number is bytes and not a localised
-    /// `4.00g`, which is what a report meant for people looks like and what a
-    /// parser should never be handed.
-    async fn list(&self, prefix: &str) -> Result<Listing> {
-        let out = self
-            .run(
-                &self.config.lvs,
-                &[
-                    "--noheadings".into(),
-                    "--units".into(),
-                    "b".into(),
-                    "--nosuffix".into(),
-                    "-o".into(),
-                    "lv_name,lv_size,lv_tags".into(),
-                    self.config.group.clone(),
-                ],
-            )
-            .await?;
-        Ok(parse_listing(&String::from_utf8_lossy(&out), prefix))
+    /// One report of `lvs` about `what`, without anything meant for people.
+    async fn report(&self, options: &[&str], what: &str) -> Result<String> {
+        let machine = [
+            "--noheadings",
+            "--units",
+            "b",
+            "--nosuffix",
+            "--separator",
+            names::SEPARATOR,
+        ];
+        let args: Vec<String> = machine
+            .iter()
+            .chain(options)
+            .chain([&what])
+            .map(|arg| arg.to_string())
+            .collect();
+        let out = self.run(&self.config.lvs, &args).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    /// Make a volume and fill it, so that it counts only once it is full.
-    async fn create_filled(
-        &self,
-        volume: &str,
-        gib: u64,
-        fill: impl Future<Output = Result<()>>,
-    ) -> Result<()> {
-        let lv = lv_name(volume);
-        self.create_lv(&lv, gib, &[UNFINISHED]).await?;
-        let filled = match fill.await {
-            Ok(()) => self
-                .run(
-                    &self.config.lvchange,
-                    &["--deltag".into(), UNFINISHED.into(), self.device(&lv)],
-                )
-                .await
-                .map(|_| ()),
-            Err(e) => Err(e),
+    async fn list(&self) -> Result<Listing> {
+        Listing::parse(
+            &self
+                .report(&["-o", names::COLUMNS], &self.config.group)
+                .await?,
+        )
+    }
+
+    /// The logical volume of a volume somebody wants to do something with.
+    async fn found(&self, volume: &str) -> Result<Lv> {
+        self.list()
+            .await?
+            .volume(volume)?
+            .filter(|lv| !lv.is_unfinished)
+            .cloned()
+            .ok_or_else(|| HostError::failed(format!("{volume} is not in this pool")))
+    }
+
+    async fn found_snapshot(&self, snapshot: &str) -> Result<Lv> {
+        self.list()
+            .await?
+            .snapshot(snapshot)
+            .cloned()
+            .ok_or_else(|| HostError::failed(format!("{snapshot} is not in this pool")))
+    }
+
+    /// Find what a new volume starts as.
+    async fn content(&self, source: Origin<'_>) -> Result<Content> {
+        let (path, format) = match source {
+            Origin::Blank => {
+                return Ok(None);
+            }
+            // An image is a *name*. It is resolved to the file the node wrote,
+            // under the image's digest.
+            Origin::Image {
+                name,
+                stored,
+                digest,
+                source,
+                format,
+            } => {
+                let Some(dir) = &self.config.images else {
+                    return Err(HostError::failed(format!(
+                        "this LVM pool was not told where images live on this machine, so it \
+                         cannot make a volume from {name}"
+                    )));
+                };
+                let path = crate::pool::image_on_disk(dir, name, stored, digest, source).await?;
+                let image = Disk {
+                    path: &path,
+                    format,
+                };
+                check_image(image).await?;
+                (path, format)
+            }
+            Origin::File(from) => (from.path.to_path_buf(), from.format),
+            Origin::Snapshot(snapshot) => {
+                let lv = self.found_snapshot(snapshot).await?;
+                (PathBuf::from(self.device(&lv.name)), ImageFormat::Raw)
+            }
         };
-        if filled.is_err()
-            && let Err(e) = self.destroy(volume).await
-        {
-            tracing::warn!(volume, error = %e, "an unfinished volume stays until the next attempt");
+        Ok(Some((path, format)))
+    }
+
+    /// Copy the content into a volume, and let it count.
+    async fn fill(&self, volume: &str, content: &Content) -> Result<()> {
+        let device = self.device(&lv_name(volume));
+        if let Some((path, format)) = content {
+            let from = Disk {
+                path,
+                format: *format,
+            };
+            convert(&self.config.qemu_img, from, Disk::raw(Path::new(&device))).await?;
         }
-        filled
+        let args = ["--deltag".to_string(), UNFINISHED.into(), device];
+        self.run(&self.config.lvchange, &args).await.map(|_| ())
+    }
+
+    /// Take a logical volume out of the group.
+    async fn remove(&self, lv: &str) -> Result<()> {
+        let device = self.device(lv);
+        // Discard the extents before handing them back to the group. The
+        // create path zeroes what it hands out, so this is the second half of
+        // the same promise rather than the whole of it — but a discard on an
+        // SSD or a thin pool actually frees the space, and on a group whose
+        // next volume is created by something other than this agent it is the
+        // only thing standing between two tenants.
+        //
+        // Best effort by design: `blkdiscard` is absent on some images and
+        // refused by some devices, and a destroy that failed for want of it
+        // would leak the volume for ever, which is worse. What it cannot do is
+        // make the create path's zeroing optional.
+        if let Err(e) = self
+            .run(&self.config.blkdiscard, &["--force".into(), device.clone()])
+            .await
+        {
+            tracing::debug!(error = %e, device = %device, "discard before remove did not run");
+        }
+        match self
+            .run(&self.config.lvremove, &["--yes".into(), device])
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Already gone is the answer, not a failure: a removal that ran and
+            // whose reply was lost must be safe to ask again, or a delete can
+            // never finish.
+            Err(e) if e.to_string().contains("Failed to find") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// End what is still written to a volume nobody has yet, and remove it.
+    async fn abandon(&self, lv: &str) -> Result<()> {
+        stop_conversion_to(Path::new(&self.device(lv))).await?;
+        self.remove(lv).await
     }
 }
 
@@ -288,13 +321,8 @@ impl LvmPool {
 /// back to the free space, whatever else is in the group. On a group full of
 /// the operating system's own logical volumes, the free half is zero and this
 /// pool's half is zero, so capacity is zero and nothing is placed there.
-fn usable_capacity_gib(
-    free_bytes: u64,
-    volume_gibs: impl Iterator<Item = u64>,
-    snapshot_gibs: impl Iterator<Item = u64>,
-) -> u64 {
-    let mine_bytes: u64 = volume_gibs.chain(snapshot_gibs).map(|gib| gib << 30).sum();
-    (free_bytes + mine_bytes) / (1 << 30)
+fn usable_capacity_gib(free_bytes: u64, taken_bytes: u64) -> u64 {
+    (free_bytes + taken_bytes) >> 30
 }
 
 impl LvmPool {
@@ -332,38 +360,13 @@ impl LvmPool {
 
 #[async_trait::async_trait]
 impl Storage for LvmPool {
-    fn at(&self, volume: &str) -> Option<String> {
-        Some(self.device(&lv_name(volume)))
+    async fn at(&self, volume: &str) -> Option<String> {
+        let lv = self.found(volume).await.ok()?;
+        Some(self.device(&lv.name))
     }
 
     async fn observe(&self) -> Result<PoolState> {
-        let Listing {
-            finished: volumes,
-            unfinished,
-        } = self.list("velstra-").await?;
-        let raw_snapshots = self.list("velstrasnap-").await?.finished;
-
-        let mut snapshots = BTreeMap::new();
-        for (name, gib) in raw_snapshots {
-            // The source is in a snapshot's identity rather than in a field, so
-            // it is read back out of the name — the same rule the object model
-            // applies. A volume that is not a snapshot of a volume is not
-            // attributed to one.
-            let Some(volume) = ResourceName::parse(&name)
-                .ok()
-                .and_then(|n| n.parent())
-                .filter(|parent| parent.collection() == "volumes")
-            else {
-                continue;
-            };
-            snapshots.insert(
-                name,
-                SnapshotInPool {
-                    volume: volume.to_string(),
-                    gib,
-                },
-            );
-        }
+        let listing = self.list().await?;
 
         // What this pool can hold for the cell — **not** the group's total size.
         //
@@ -380,18 +383,13 @@ impl Storage for LvmPool {
         // can subtract an allocation from and be right. On a group full of
         // somebody else's logical volumes that is zero, and the pool says so.
         let free_bytes = self.vg_number("vg_free").await?;
-        let capacity_gib = usable_capacity_gib(
-            free_bytes,
-            // An unfinished one takes its room too, and will be this pool's.
-            volumes.values().chain(unfinished.values()).copied(),
-            snapshots.values().map(|s| s.gib),
-        );
+        let capacity_gib = usable_capacity_gib(free_bytes, listing.bytes_taken());
 
         Ok(PoolState {
-            volumes,
+            volumes: listing.volumes(),
             capacity_gib,
             backend: "lvm".into(),
-            snapshots,
+            snapshots: listing.snapshots(),
         })
     }
 
@@ -417,116 +415,64 @@ impl Storage for LvmPool {
             )));
         }
 
+        // Looked at first, so that nothing is made for a source that is not
+        // there or is refused.
+        let content = self.content(source).await?;
+        let lv = lv_name(volume);
         // One that an earlier life of this agent did not finish is in the way.
         self.clear_unfinished(volume).await?;
-        let device = self.device(&lv_name(volume));
-        let onto = Disk::raw(Path::new(&device));
-
-        // Cloning **is** creating it, never a step afterwards: a volume that
-        // exists blank for one pass is one a guest can be started from, and
-        // that guest finds an empty disk. There is no atomic "create from" for
-        // a logical volume, so it is marked until it is full.
-        match source {
-            Origin::Blank => self.create_lv(&lv_name(volume), gib, &[]).await,
-            // An image is a *name*, and this used to treat it as a path —
-            // opening `projects/p1/images/…` as a file, which is nothing on
-            // any machine. It is resolved to the file the node wrote, under
-            // the image's digest.
-            Origin::Image {
-                name,
-                stored,
-                digest,
-                source,
-                format,
-            } => {
-                let Some(dir) = &self.config.images else {
-                    return Err(HostError::failed(format!(
-                        "this LVM pool was not told where images live on this machine, so it \
-                         cannot make a volume from {name}"
-                    )));
-                };
-                let from = crate::pool::image_on_disk(dir, name, stored, digest, source).await?;
-                let image = Disk {
-                    path: &from,
-                    format,
-                };
-                let fill = convert_image(&self.config.qemu_img, image, onto);
-                self.create_filled(volume, gib, fill).await
-            }
-            Origin::File(from) => {
-                let fill = convert(&self.config.qemu_img, from, onto);
-                self.create_filled(volume, gib, fill).await
-            }
-            Origin::Snapshot(snapshot) => {
-                let from = PathBuf::from(self.device(&snap_lv_name(snapshot)));
-                let fill = convert(&self.config.qemu_img, Disk::raw(&from), onto);
-                self.create_filled(volume, gib, fill).await
-            }
+        if self.list().await?.volume(volume)?.is_some() {
+            return Err(HostError::failed(format!(
+                "{volume} is in this pool already"
+            )));
         }
+        self.create_lv(&lv, gib).await?;
+        // Copying **is** part of creating it, never a step afterwards: a volume
+        // that exists blank for one pass is one a guest can be started from,
+        // and that guest finds an empty disk. There is no atomic "create from"
+        // for a logical volume, so it is marked until it is full.
+        let made = self.fill(volume, &content).await;
+        if made.is_err()
+            && let Err(e) = self.abandon(&lv).await
+        {
+            tracing::warn!(volume, error = %e, "an unfinished volume stays until the next attempt");
+        }
+        made
     }
 
     async fn clear_unfinished(&self, volume: &str) -> Result<()> {
-        // By the name it has in the group, because that is what is there: two
-        // names that differ in a `-` and a `/` are one volume.
-        let listed = lv_name(volume)["velstra-".len()..].replace('-', "/");
-        if !self
-            .list("velstra-")
-            .await?
-            .unfinished
-            .contains_key(&listed)
-        {
-            return Ok(());
+        match self.list().await?.volume(volume)? {
+            Some(lv) if lv.is_unfinished => self.abandon(&lv.name).await,
+            _ => Ok(()),
         }
-        stop_conversion_to(Path::new(&self.device(&lv_name(volume)))).await?;
-        self.destroy(volume).await
     }
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()> {
-        self.run(
-            &self.config.lvextend,
-            &[
-                "--size".into(),
-                format!("{to_gib}G"),
-                self.device(&lv_name(volume)),
-            ],
-        )
-        .await
-        .map(|_| ())
+        let lv = self.found(volume).await?;
+        let args = [
+            "--size".to_string(),
+            format!("{to_gib}G"),
+            self.device(&lv.name),
+        ];
+        self.run(&self.config.lvextend, &args).await.map(|_| ())
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {
-        let device = self.device(&lv_name(volume));
-        // Discard the extents before handing them back to the group. The
-        // create path zeroes what it hands out, so this is the second half of
-        // the same promise rather than the whole of it — but a discard on an
-        // SSD or a thin pool actually frees the space, and on a group whose
-        // next volume is created by something other than this agent it is the
-        // only thing standing between two tenants.
-        //
-        // Best effort by design: `blkdiscard` is absent on some images and
-        // refused by some devices, and a destroy that failed for want of it
-        // would leak the volume for ever, which is worse. What it cannot do is
-        // make the create path's zeroing optional.
-        if let Err(e) = self
-            .run(&self.config.blkdiscard, &["--force".into(), device.clone()])
-            .await
-        {
-            tracing::debug!(error = %e, device = %device, "discard before remove did not run");
+        let listing = self.list().await?;
+        let Some(lv) = listing.volume(volume)? else {
+            return Ok(());
+        };
+        // `lvremove` takes the snapshots of a thick volume along.
+        if self.config.thin_pool.is_none() && listing.has_snapshots(&lv.name) {
+            return Err(HostError::failed(format!(
+                "there are still snapshots of {volume}, and they would go with it"
+            )));
         }
-        match self
-            .run(&self.config.lvremove, &["--yes".into(), device])
-            .await
-        {
-            Ok(_) => Ok(()),
-            // Already gone is the answer, not a failure: a destroy that ran and
-            // whose reply was lost must be safe to ask again, or a delete can
-            // never finish.
-            Err(e) if e.to_string().contains("Failed to find") => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.remove(&lv.name).await
     }
 
     async fn take_snapshot(&self, snapshot: &str, volume: &str) -> Result<()> {
+        let source = self.found(volume).await?;
         let mut args: Vec<String> = vec![
             "--yes".into(),
             "--snapshot".into(),
@@ -535,23 +481,23 @@ impl Storage for LvmPool {
         ];
         // A thick snapshot needs its own space up front, and one that fills is
         // dropped by the kernel — so it is asked for at the size of its source
-        // rather than at some fraction somebody guessed. A thin snapshot needs
-        // no size at all and costs nothing until something is written.
+        // rather than at some fraction somebody guessed. What was in that space
+        // before is never read: a snapshot shows its source until a block of its
+        // own is written. A thin snapshot needs no size at all and costs nothing
+        // until something is written.
         if self.config.thin_pool.is_none() {
-            let sizes = self.list("velstra-").await?.finished;
-            let gib = sizes.get(volume).copied().unwrap_or(1);
-            args.extend(["--size".into(), format!("{gib}G")]);
+            args.extend(["--size".into(), format!("{}b", source.bytes)]);
         }
-        args.push(self.device(&lv_name(volume)));
+        args.push(self.device(&source.name));
         self.run(&self.config.lvcreate, &args).await.map(|_| ())
     }
 
     async fn destroy_snapshot(&self, snapshot: &str) -> Result<()> {
-        let device = self.device(&snap_lv_name(snapshot));
-        match self
-            .run(&self.config.lvremove, &["--yes".into(), device])
-            .await
-        {
+        let Some(lv) = self.list().await?.snapshot(snapshot).cloned() else {
+            return Ok(());
+        };
+        let args = ["--yes".to_string(), self.device(&lv.name)];
+        match self.run(&self.config.lvremove, &args).await {
             Ok(_) => Ok(()),
             Err(e) if e.to_string().contains("Failed to find") => Ok(()),
             Err(e) => Err(e),
@@ -559,15 +505,15 @@ impl Storage for LvmPool {
     }
 
     async fn copy_out(&self, volume: &str, path: &str) -> Result<u64> {
-        self.copy_device_out(self.device(&lv_name(volume)), path)
-            .await
+        let lv = self.found(volume).await?;
+        self.copy_device_out(self.device(&lv.name), path).await
     }
 
     /// From the snapshot's own device. A backup copies a moment, not a device
     /// a guest is still writing to.
     async fn copy_out_snapshot(&self, snapshot: &str, path: &str) -> Result<u64> {
-        self.copy_device_out(self.device(&snap_lv_name(snapshot)), path)
-            .await
+        let lv = self.found_snapshot(snapshot).await?;
+        self.copy_device_out(self.device(&lv.name), path).await
     }
 }
 
@@ -619,72 +565,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_resource_name_becomes_a_name_lvm_will_take() {
-        // LVM's charset is `[a-zA-Z0-9+_.-]`: no `/`, and — unlike every other
-        // spelling in this codebase — no `~` either.
-        let lv = lv_name("projects/p1/volumes/data");
-        assert_eq!(lv, "velstra-projects-p1-volumes-data");
-        assert!(
-            lv.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "+_.-".contains(c)),
-            "{lv} holds something lvm will refuse"
-        );
-    }
-
-    #[test]
-    fn a_snapshot_is_told_apart_from_a_volume_by_its_prefix() {
-        // Not by parsing: `velstra-projects-p1-volumes-data-nightly` could be a
-        // volume called `…/data-nightly`. The prefix is what makes a listing
-        // readable without guessing, which is why there are two.
-        assert!(lv_name("projects/p1/volumes/data").starts_with("velstra-"));
-        assert!(
-            snap_lv_name("projects/p1/volumes/data/snapshots/nightly").starts_with("velstrasnap-")
-        );
-        assert!(!snap_lv_name("x").starts_with("velstra-"));
-    }
-
-    #[test]
-    fn a_volume_that_is_not_full_yet_is_told_apart() {
-        let listing = parse_listing(
-            "  velstra-projects-p1-volumes-a 10737418240\n  \
-             velstra-projects-p1-volumes-b 10737418241 velstra.unfinished\n  \
-             velstra-projects-p1-volumes-c 1073741824 other,velstra.unfinished\n  \
-             velstra-projects-p1-volumes-d 1073741824 velstra.unfinished-not\n  \
-             root 1073741824\n",
-            "velstra-",
-        );
-        let names = |of: &BTreeMap<String, u64>| of.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(
-            names(&listing.finished),
-            ["projects/p1/volumes/a", "projects/p1/volumes/d"]
-        );
-        assert_eq!(
-            names(&listing.unfinished),
-            ["projects/p1/volumes/b", "projects/p1/volumes/c"]
-        );
-        assert_eq!(listing.unfinished["projects/p1/volumes/b"], 11);
-    }
-
-    #[test]
     fn capacity_is_free_space_plus_what_this_pool_already_holds() {
         // A 475 GiB group with the machine's own root, home and swap filling it
         // and one 10 GiB velstra volume: free extents are 0, so what this pool
         // can hold is exactly the 10 GiB it already has. Reporting 475 was the
         // bug — the scheduler promised room every extent of which was the OS's.
-        let cap = usable_capacity_gib(0, [10].into_iter(), std::iter::empty());
-        assert_eq!(cap, 10);
-
+        const GIB: u64 = 1 << 30;
+        assert_eq!(usable_capacity_gib(0, 10 * GIB), 10);
         // A dedicated group with room to spare: free plus mine.
-        let free = 100u64 << 30;
-        assert_eq!(
-            usable_capacity_gib(free, [20, 5].into_iter(), [2].into_iter()),
-            127
-        );
-
+        assert_eq!(usable_capacity_gib(100 * GIB, 27 * GIB), 127);
         // A group full of foreign volumes and none of ours holds nothing for us.
-        assert_eq!(
-            usable_capacity_gib(0, std::iter::empty(), std::iter::empty()),
-            0
-        );
+        assert_eq!(usable_capacity_gib(0, 0), 0);
     }
 }

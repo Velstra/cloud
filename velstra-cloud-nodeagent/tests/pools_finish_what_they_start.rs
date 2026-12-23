@@ -72,7 +72,7 @@ async fn an_lvm_volume_counts_only_once_it_is_full() {
     let seen = pool.observe().await.unwrap();
     assert_eq!(seen.volumes.get(&volume), Some(&1));
     let mut start = [0u8; 7];
-    let device = std::fs::File::open(pool.at(&volume).unwrap()).unwrap();
+    let device = std::fs::File::open(pool.at(&volume).await.unwrap()).unwrap();
     std::os::unix::fs::FileExt::read_exact_at(&device, &mut start, 0).unwrap();
     assert_eq!(&start, b"VELSTRA");
     drop(device);

@@ -395,7 +395,7 @@ pub trait Storage: Send + Sync {
     /// because deriving it means every backend agreeing on a layout none of them
     /// share — which is precisely the mistake that left attaching a disk broken:
     /// the node built `…/instances/<guest>/<volume>`, a path nothing ever writes.
-    fn at(&self, volume: &str) -> Option<String>;
+    async fn at(&self, volume: &str) -> Option<String>;
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()>;
     async fn destroy(&self, volume: &str) -> Result<()>;
@@ -804,6 +804,8 @@ impl PoolAgent {
 
         let here = seen.of(&name);
 
+        let mut next = stored.clone();
+        let mut trouble = None;
         // Before it is reported as released, or its space is never given back.
         if stored.meta.is_deleting()
             && !here.exists
@@ -811,11 +813,8 @@ impl PoolAgent {
         {
             tracing::warn!(volume = %name, error = %e, "what is left of this volume could not be removed");
             pass.failures += 1;
-            return;
+            trouble = Some(e.to_string());
         }
-
-        let mut next = stored.clone();
-        let mut trouble = None;
         for action in reconcile_volume(stored, here) {
             match self.perform(&action, copies).await {
                 Ok(()) => pass.actions += 1,
@@ -845,8 +844,12 @@ impl PoolAgent {
         // exist: a path to a volume that is not provisioned yet is a promise
         // this pool cannot keep, and a node acting on it fails in the confusing
         // way rather than waiting in the obvious one.
-        next.status.at = after.exists.then(|| self.storage.at(&name)).flatten();
+        next.status.at = match after.exists {
+            true => self.storage.at(&name).await,
+            false => None,
+        };
         next.status.observed_generation = stored.meta.generation;
+        let is_gone = !after.exists && trouble.is_none();
         set_condition(
             &mut next.status.conditions,
             match trouble {
@@ -868,11 +871,7 @@ impl PoolAgent {
         // disagree the first time a volume failed to provision.
         set_condition(
             &mut next.status.conditions,
-            release_condition(
-                !after.exists,
-                stored.meta.is_deleting(),
-                stored.meta.generation,
-            ),
+            release_condition(is_gone, stored.meta.is_deleting(), stored.meta.generation),
         );
         reporting::report(
             &self.volumes,
@@ -2297,7 +2296,7 @@ impl FakePool {
 
 #[async_trait::async_trait]
 impl Storage for FakePool {
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(format!("/fake/{}", crate::hostfs::slug(volume)))
     }
 
@@ -2386,6 +2385,10 @@ impl Storage for FakePool {
             }
         }
         Ok(())
+    }
+
+    async fn clear_unfinished(&self, volume: &str) -> Result<()> {
+        self.fault("clear_unfinished", volume)
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {
@@ -3184,6 +3187,37 @@ mod tests {
             .expect("it says whether it has let go");
         assert_eq!(still.status, ConditionStatus::False);
         assert_eq!(still.reason, "Destroying");
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_left_something_behind_is_not_reported_as_released() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.fail("provision", VOLUME, "the array is busy");
+        agent.resync().await;
+        agent.resync().await;
+        let mut going = cell.reload().await;
+        going.meta.deleted_at = Some(Timestamp::now());
+        cell.volumes
+            .update(&going, &Writer::controller("test"))
+            .await
+            .unwrap();
+
+        let say = async |kind: &str| {
+            let volume = cell.reload().await;
+            let said = volume.status.conditions.iter().find(|c| c.kind == kind);
+            said.cloned().expect("it says so")
+        };
+        let why = "nobody can say whose it is";
+        cell.fake.fail("clear_unfinished", VOLUME, why);
+        agent.resync().await;
+        assert_eq!(say("Released").await.status, ConditionStatus::False);
+        assert!(say("Ready").await.message.contains(why));
+
+        cell.fake.heal("clear_unfinished", VOLUME);
+        agent.resync().await;
+        assert_eq!(say("Released").await.status, ConditionStatus::True);
     }
 
     #[tokio::test]

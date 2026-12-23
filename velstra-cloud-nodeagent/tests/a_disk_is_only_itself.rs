@@ -244,7 +244,7 @@ async fn a_copy_of_a_guests_disk_is_what_the_guest_wrote() {
         pool.provision(&volume, 1, Origin::Blank, None)
             .await
             .unwrap();
-        let place = pool.at(&volume).unwrap();
+        let place = pool.at(&volume).await.unwrap();
         write_as_a_guest(&written, &place);
 
         let backup = cell.dir.path().join(format!("{kind}.backup"));
@@ -259,7 +259,7 @@ async fn a_copy_of_a_guests_disk_is_what_the_guest_wrote() {
         pool.provision(&clone, 1, Origin::Snapshot(&snapshot), None)
             .await
             .unwrap();
-        copies.push(("clone", cell.read(&pool.at(&clone).unwrap())));
+        copies.push(("clone", cell.read(&pool.at(&clone).await.unwrap())));
 
         for (what, bytes) in copies {
             if bytes != wrote {
@@ -310,7 +310,7 @@ async fn an_image_recorded_as_raw_is_its_bytes() {
             wrong.push(format!("{kind}: {why}"));
             continue;
         }
-        let bytes = cell.read(&pool.at(&volume).unwrap());
+        let bytes = cell.read(&pool.at(&volume).await.unwrap());
         if !bytes.starts_with(&expected) {
             let from_there = has(&bytes, ELSEWHERE);
             wrong.push(format!("{kind}, from the other file: {from_there}"));

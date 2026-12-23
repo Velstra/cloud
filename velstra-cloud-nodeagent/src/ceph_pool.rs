@@ -479,7 +479,7 @@ impl Storage for CephPool {
 
     /// `rbd:<pool>/<image>`, which is what QEMU's rbd driver takes — not a
     /// path: nothing on this machine's filesystem is the volume.
-    fn at(&self, volume: &str) -> Option<String> {
+    async fn at(&self, volume: &str) -> Option<String> {
         Some(format!("rbd:{}/{}", self.config.pool, rbd_name(volume)))
     }
 

@@ -132,10 +132,11 @@ chmod +x guest/root/init
 
 export VELSTRA_TEST_GUEST=$PWD/guest VELSTRA_TEST_VG=velstratest VELSTRA_TEST_CEPH=vtvol,vtimg
 cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
-  --test pools_finish_what_they_start --test a_disk_is_only_itself -- --nocapture
+  --test pools_finish_what_they_start --test a_disk_is_only_itself \
+  --test lvm_volumes -- --nocapture
 ```
 
-The first of the three prints one `ok:` line for each case, and 14 of them are a
+`guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a
 pass: QEMU and Cloud Hypervisor, raw and qcow2, on local storage, a directory
 and LVM, and QEMU on Ceph. A line that begins with `skipped` is not one. Once for
 each QEMU a release supports; `PATH` decides which. Remove the volume group, the
