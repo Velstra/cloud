@@ -167,6 +167,21 @@ async fn bounded<T>(what: &str, call: impl std::future::Future<Output = Result<T
     }
 }
 
+/// The same for a call that changes nothing. Whether it was made is then nobody's
+/// question, and "the change may have been made" would send its caller looking.
+async fn unchanging<T>(
+    what: &str,
+    call: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    bounded(what, call).await.map_err(|error| match error {
+        StoreError::Unavailable { why, .. } => StoreError::Unavailable {
+            may_be_done: false,
+            why,
+        },
+        other => other,
+    })
+}
+
 impl EtcdStore {
     /// Connect and learn where the store currently is.
     ///
@@ -223,7 +238,7 @@ impl EtcdStore {
 #[async_trait]
 impl Store for EtcdStore {
     async fn get(&self, key: &str) -> Result<Option<Entry>> {
-        bounded("get", async {
+        unchanging("get", async {
             let response = self
                 .members
                 .repeatable(|client| async move { client.kv_client().get(key, None).await })
@@ -239,7 +254,7 @@ impl Store for EtcdStore {
     }
 
     async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
-        bounded("list", async {
+        unchanging("list", async {
             // etcd answers a range in one message and a message has a size ceiling,
             // so a collection large enough to reach it has to be read in pages.
             // Every page after the first is pinned to the revision the first was
@@ -293,7 +308,7 @@ impl Store for EtcdStore {
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
-        bounded("list", async {
+        unchanging("list", async {
             // One range request, bounded by the caller's limit — the point of the
             // whole exercise. `list` above loops because it must return everything;
             // here the ceiling is the answer, so there is nothing to loop over.
@@ -608,7 +623,7 @@ impl Store for EtcdStore {
     }
 
     async fn compact(&self, keep: Revision) -> Result<()> {
-        bounded("compaction", async {
+        unchanging("compaction", async {
             let compacted = self
                 .members
                 .repeatable(|client| async move {
@@ -628,7 +643,7 @@ impl Store for EtcdStore {
     }
 
     async fn revision(&self) -> Result<Revision> {
-        bounded("revision read", async {
+        unchanging("revision read", async {
             // An empty transaction is the cheapest thing that returns a header and
             // nothing else. It compares nothing and writes nothing, so it does not
             // move the revision it reports.
@@ -711,4 +726,24 @@ fn key_string(bytes: &[u8]) -> Result<String> {
 
 fn backend(e: etcd_client::Error) -> StoreError {
     StoreError::Backend(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_change_can_have_been_made() {
+        let lost = || async {
+            Err::<(), _>(StoreError::Unavailable {
+                may_be_done: true,
+                why: "the member stopped answering".into(),
+            })
+        };
+        let of_a_write = bounded("write", lost()).await.unwrap_err();
+        assert!(of_a_write.to_string().contains("may have been made"));
+        let of_a_read = unchanging("get", lost()).await.unwrap_err();
+        assert!(!of_a_read.to_string().contains("may have been made"));
+        assert!(of_a_read.to_string().contains("stopped answering"));
+    }
 }

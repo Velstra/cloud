@@ -25,6 +25,9 @@ keys() {
   remote "$leader" "$1 etcdctl --endpoints=$2 get '' --from-key --keys-only --limit=1 -w json" | jq -r '.count // 0'
 }
 
+# Set while etcd has its new address and the services do not know it yet.
+unpublished=
+
 echo "== preflight =="
 preflight "$leader"
 
@@ -66,6 +69,9 @@ else
     set +e
     trap '' HUP INT TERM PIPE
     rm -f "$settings"
+    if [[ -n "$unpublished" ]]; then
+      echo "etcd on $leader serves over mutual TLS now, but the control plane may not be pointed at it yet, and then its API is down: run this script again" >&2
+    fi
     if [[ -n "$changing" ]]; then
       echo "putting the previous etcd configuration back" >&2
       remote "$leader" "if ${root}test -e $saved; then ${root}mv $saved /etc/default/etcd; else ${root}rm -f /etc/default/etcd; fi; ${root}systemctl restart etcd; for i in \$(seq 1 15); do $plainctl etcdctl --command-timeout=1s --endpoints=$plain member update $member --peer-urls='$old_peer' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1" >&2 ||
@@ -90,12 +96,13 @@ else
   after=$(keys "$etcdctl" "$endpoint")
   # The services are still running, so the store may have grown meanwhile.
   (( after > 0 || before == 0 )) || { echo "the store held $before keys and holds none now" >&2; exit 1; }
-  changing=
+  changing='' unpublished=yes
   echo "etcd keeps its $after keys"
 fi
 
 echo "== point the control plane at it =="
 publish_store "$leader" "$endpoint" "$leader=$peer"
+unpublished=
 
 echo "== verify =="
 remote "$leader" "$etcdctl etcdctl --endpoints=$endpoint endpoint health"
