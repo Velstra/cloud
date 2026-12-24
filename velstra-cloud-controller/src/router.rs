@@ -31,7 +31,12 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Result,
+    numbers::{NOT_ITS_OWN, Numbers},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "router";
 
@@ -127,10 +132,14 @@ impl RouterController {
                 "no networks, so there is nothing to route between; add at least two".into(),
             ));
         }
+        let numbers = Numbers::read(&self.networks).await?;
         let mut vnis = Vec::new();
         let mut missing = Vec::new();
         for name in networks {
             match self.networks.get(name).await? {
+                Some(network) if numbers.belongs_to(&network).is_some() => {
+                    return Ok(Err(format!("{name} cannot be routed: {NOT_ITS_OWN}")));
+                }
                 Some(network) => vnis.push(network.spec.vni),
                 None => missing.push(name.clone()),
             }
@@ -444,6 +453,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vnis, Ok(vec![5001, 5002]));
+    }
+
+    /// The number would route the other network's traffic.
+    #[tokio::test]
+    async fn a_network_with_anothers_number_is_not_routed() {
+        let (raw, _routers, nets) = stores();
+        for (id, vni) in [("n1", 5001), ("n2", 5002), ("n3", 5001)] {
+            add_network(&nets, id, vni).await;
+        }
+        let c = RouterController::new(raw, CELL, nets, None);
+        let both = ["projects/p1/networks/n2", "projects/p1/networks/n3"];
+        let why = c.vnis_for(&router(&both)).await.unwrap().unwrap_err();
+        assert!(why.contains("projects/p1/networks/n3"), "{why}");
+        assert!(!why.contains("networks/n1"), "{why}");
     }
 
     /// A network named twice is one network routed once. Fabric would see a

@@ -2528,10 +2528,11 @@ const PORT_FIELDS: &[Field] = &[
         },
         required: false,
         advanced: true,
-        help: "",
+        help: "Left empty the platform makes one. Chosen, it has to be free on this \
+               network. It stays for as long as the port is there.",
         when_empty: "",
         derived: false,
-        at_creation: false,
+        at_creation: true,
     },
     Field {
         key: "rateLimitMbit",
@@ -2547,7 +2548,7 @@ const PORT_FIELDS: &[Field] = &[
         required: false,
         advanced: true,
         help: "Zero is unlimited. Multi-tenancy without a ceiling is one noisy \
-               neighbour away from an incident.",
+               neighbour away from an incident. Only a cell operator may set it.",
         when_empty: "",
         derived: false,
         at_creation: false,
@@ -2869,7 +2870,8 @@ const IMAGE_FIELDS: &[Field] = &[
         advanced: true,
         help: "An image is never replaced, only superseded. Deprecating one stops a family \
                choosing it while everything pinned to it keeps working; retiring it refuses \
-               anything new. Neither touches a running instance.",
+               anything new. Neither touches a running instance. Only a cell operator may \
+               say so.",
         when_empty: "",
         derived: false,
         at_creation: false,
@@ -2885,7 +2887,7 @@ const IMAGE_FIELDS: &[Field] = &[
         required: false,
         advanced: true,
         help: "Named in the refusal a tenant reads, so they are told where to go rather than \
-               only that the door is shut.",
+               only that the door is shut. Only a cell operator may set it.",
         when_empty: "",
         derived: false,
         at_creation: false,
@@ -2901,8 +2903,8 @@ const IMAGE_FIELDS: &[Field] = &[
         // The one control on this page that gives something away, so it sits
         // behind the disclosure rather than beside the size.
         advanced: true,
-        help: "Projects that may boot from this image besides this one, or `*` \
-               for every project in the cell. A one-way grant: whoever receives \
+        help: "Projects that may boot from this image besides this one, or, from a \
+               cell operator, `*` for every project in the cell. A one-way grant: whoever receives \
                it can boot and cannot edit, retire or delete.",
         when_empty: "this project only",
         derived: false,

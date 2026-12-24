@@ -148,7 +148,7 @@ async fn a_tenant_reads_the_refusals_about_their_own_objects_and_nobody_elses() 
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -230,7 +230,7 @@ async fn a_tenant_cannot_read_another_tenants_object() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -261,7 +261,7 @@ async fn a_tenant_cannot_write_or_delete_in_another_project() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -271,7 +271,7 @@ async fn a_tenant_cannot_write_or_delete_in_another_project() {
         .create(
             "projects/p1",
             "networks",
-            &json!({"id": "n2", "spec": {"vni": 5002, "mtu": 1500}}),
+            &json!({"id": "n2", "spec": {"mtu": 1500}}),
             &who(BOB),
         )
         .await;
@@ -311,7 +311,7 @@ async fn a_viewer_may_look_and_not_touch() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -355,7 +355,7 @@ async fn an_editor_cannot_grant_themselves_more() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -519,7 +519,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "hers", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "hers", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -527,7 +527,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p2",
         "networks",
-        &json!({"id": "his", "spec": {"vni": 5002, "mtu": 1500}}),
+        &json!({"id": "his", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -563,7 +563,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "another", "spec": {"vni": 5003, "mtu": 1500}}),
+        &json!({"id": "another", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -627,7 +627,7 @@ async fn a_tenant_does_not_see_another_tenants_operations() {
         api.create(
             &format!("projects/{project}"),
             "networks",
-            &json!({"id": id, "spec": {"vni": 5001, "mtu": 1500}}),
+            &json!({"id": id, "spec": {"mtu": 1500}}),
             &who(admin),
         )
         .await
@@ -918,7 +918,7 @@ async fn a_tenant_cannot_patch_a_reference_into_another_project() {
     api.create(
         "projects/p2",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -1193,7 +1193,7 @@ async fn a_refusal_is_recorded_with_who_what_and_the_same_sentence() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -1333,7 +1333,7 @@ async fn listing_a_collection_does_not_fill_the_audit_with_what_was_filtered() {
         api.create(
             "projects/p1",
             "networks",
-            &json!({"id": format!("n{i}"), "spec": {"vni": 5000 + i, "mtu": 1500}}),
+            &json!({"id": format!("n{i}"), "spec": {"mtu": 1500}}),
             &who(ADA),
         )
         .await
@@ -2300,7 +2300,7 @@ async fn a_role_granted_on_a_folder_reaches_the_projects_under_it() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({ "id": "durch-den-ordner", "spec": { "vni": 5001, "mtu": 1500 }}),
+        &json!({ "id": "durch-den-ordner", "spec": { "mtu": 1500 }}),
         &who("ada"),
     )
     .await
@@ -2325,7 +2325,7 @@ async fn a_role_reaches_all_the_way_down_a_chain() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({ "id": "von-ganz-oben", "spec": { "vni": 5002, "mtu": 1500 }}),
+        &json!({ "id": "von-ganz-oben", "spec": { "mtu": 1500 }}),
         &who("ada"),
     )
     .await
@@ -2337,7 +2337,7 @@ async fn a_role_reaches_all_the_way_down_a_chain() {
         .create(
             "projects/p1",
             "networks",
-            &json!({ "id": "nur-gucken", "spec": { "vni": 5003, "mtu": 1500 }}),
+            &json!({ "id": "nur-gucken", "spec": { "mtu": 1500 }}),
             &who("bob"),
         )
         .await;

@@ -478,7 +478,7 @@ async fn grpc_list_operations_shows_a_tenant_only_their_own() {
         api.create(
             &format!("projects/{project}"),
             "networks",
-            &json!({"id": format!("n-{admin}"), "spec": {"vni": 5001, "mtu": 1500}}),
+            &json!({"id": format!("n-{admin}"), "spec": {"mtu": 1500}}),
             &Identity::new(admin),
         )
         .await
@@ -520,6 +520,80 @@ async fn grpc_list_operations_shows_a_tenant_only_their_own() {
         names.iter().all(|n| !n.contains("/p2/")),
         "gRPC handed a tenant another tenant's operations: {names:?}"
     );
+}
+
+/// A tenant sends a port back over gRPC as it was read, with one change to it.
+/// The message has a place for everything, also for what is the cell's.
+#[tokio::test]
+async fn a_tenant_changes_a_port_over_grpc_and_only_what_is_theirs() {
+    use velstra_cloud_api::Identity;
+    use velstra_cloud_proto::v1::{GetRequest, UpdatePortRequest, networking_server::Networking};
+
+    const PORT: &str = "projects/p1/ports/web-0";
+    let verifier = Arc::new(StaticTokenVerifier::new([(
+        TOKEN.to_string(),
+        Identity::new("ada"),
+    )]));
+    let api = Api::new(
+        Arc::new(MemoryStore::new()),
+        "eu-central",
+        "cell-1",
+        verifier,
+    )
+    .with_cell_admins(vec!["operator".into()]);
+    let operator = Identity::new("operator");
+    let hers = json!([{"role": "admin", "members": ["ada"]}]);
+    for (parent, kind, body) in [
+        (
+            "",
+            "projects",
+            json!({"id": "p1", "spec": {"bindings": hers}}),
+        ),
+        ("projects/p1", "networks", json!({"id": "n1", "spec": {}})),
+        (
+            "projects/p1",
+            "ports",
+            json!({"id": "web-0", "spec": {
+                "network": "projects/p1/networks/n1", "node": "hv-1", "rate_limit_mbit": 100
+            }}),
+        ),
+    ] {
+        api.create(parent, kind, &body, &operator).await.unwrap();
+    }
+    let grpc = Service::new(api);
+    let name = PORT.to_string();
+    let mut port = grpc
+        .get_port(signed(GetRequest { name }))
+        .await
+        .unwrap()
+        .into_inner();
+    // The status is the agent's, and is not sent back.
+    port.status = None;
+    let update = |port: &v1::Port| {
+        signed(UpdatePortRequest {
+            port: Some(port.clone()),
+            ..Default::default()
+        })
+    };
+    let group = "projects/p1/security-groups/web".to_string();
+    port.spec.as_mut().unwrap().security_groups = vec![group.clone()];
+    let changed = grpc.update_port(update(&port)).await.unwrap().into_inner();
+    assert_eq!(changed.spec.unwrap().security_groups, [group]);
+
+    for (field, change) in [
+        (
+            "node",
+            (|spec| spec.node = Some("hv-1".into())) as fn(&mut v1::PortSpec),
+        ),
+        ("rateLimitMbit", |spec| spec.rate_limit_mbit = Some(1000)),
+        ("rateLimitMbit", |spec| spec.rate_limit_mbit = None),
+    ] {
+        let mut port = port.clone();
+        change(port.spec.as_mut().unwrap());
+        let refused = grpc.update_port(update(&port)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{field}");
+        assert!(refused.message().contains(field), "{}", refused.message());
+    }
 }
 
 /// A mask keeps a gRPC update from writing what it did not come to change.

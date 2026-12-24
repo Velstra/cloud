@@ -826,11 +826,11 @@
             "x-at-creation": true
           },
           "replacement": {
-            "description": "The name of a `images` object. Named in the refusal a tenant reads, so they are told where to go rather than only that the door is shut.",
+            "description": "The name of a `images` object. Named in the refusal a tenant reads, so they are told where to go rather than only that the door is shut. Only a cell operator may set it.",
             "type": "string"
           },
           "sharedWith": {
-            "description": "Projects that may boot from this image besides this one, or `*` for every project in the cell. A one-way grant: whoever receives it can boot and cannot edit, retire or delete.",
+            "description": "Projects that may boot from this image besides this one, or, from a cell operator, `*` for every project in the cell. A one-way grant: whoever receives it can boot and cannot edit, retire or delete.",
             "items": {
               "type": "string"
             },
@@ -851,7 +851,7 @@
             "type": "string"
           },
           "state": {
-            "description": "An image is never replaced, only superseded. Deprecating one stops a family choosing it while everything pinned to it keeps working; retiring it refuses anything new. Neither touches a running instance.",
+            "description": "An image is never replaced, only superseded. Deprecating one stops a family choosing it while everything pinned to it keeps working; retiring it refuses anything new. Neither touches a running instance. Only a cell operator may say so.",
             "enum": [
               "Active",
               "Deprecated",
@@ -1638,15 +1638,17 @@
             "type": "string"
           },
           "mac": {
+            "description": "Left empty the platform makes one. Chosen, it has to be free on this network. It stays for as long as the port is there. Settable at creation only.",
             "format": "mac",
-            "type": "string"
+            "type": "string",
+            "x-at-creation": true
           },
           "network": {
             "description": "The name of a `networks` object.",
             "type": "string"
           },
           "rateLimitMbit": {
-            "description": "Zero is unlimited. Multi-tenancy without a ceiling is one noisy neighbour away from an incident.",
+            "description": "Zero is unlimited. Multi-tenancy without a ceiling is one noisy neighbour away from an incident. Only a cell operator may set it.",
             "maximum": 400000,
             "minimum": 0,
             "type": "integer",

@@ -58,7 +58,7 @@ async fn plumbing(api: &Api, project: &str, admin: &str) {
     api.create(
         &parent,
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(admin),
     )
     .await

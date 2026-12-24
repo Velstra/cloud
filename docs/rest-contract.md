@@ -192,7 +192,7 @@ PATCH /api/v1/projects/p1/images/sha256-golden  {"spec": {"sharedWith": ["*"]}}
 ```
 
 `*` is every project in the cell — how a provider publishes one golden image
-instead of copying it into every tenant.
+instead of copying it into every tenant. Only a cell operator may say it.
 
 The grant is **one-way and read-only**. A project it is shared with can read
 the image and boot from it; it cannot edit, deprecate, retire or delete it.
@@ -679,7 +679,7 @@ which it checks every port's address — so two families means two networks, two
 subnets and two ports on one guest:
 
 ```
-POST /api/v1/projects/p1/networks   { "id": "v6",  "spec": { "vni": 5006, "mtu": 1500 } }
+POST /api/v1/projects/p1/networks   { "id": "v6",  "spec": { "mtu": 1500 } }
 POST /api/v1/projects/p1/subnets    { "id": "v6",  "spec": { "network": "projects/p1/networks/v6",
                                                              "cidr": "fd00:19:136::/64",
                                                              "gateway": "fd00:19:136::1" } }
@@ -1079,6 +1079,47 @@ Changing bindings needs `admin` — kept apart from everything else so an editor
 cannot grant themselves more than they were given. A role name that does not
 parse reads as `viewer`: a typo lands on the least, not the most.
 
+### Who writes a field
+
+A role says what a member may do with an object. Which of its fields are the
+project's is a second question, and it has the same answer for every role: for
+each kind there is a list of the fields a project writes, and every other field
+is the cell's. A new field is the cell's until it is put on that list
+(`velstra-cloud-api/src/core/fields.rs`). A cell operator may write them all.
+
+What is judged is the **value a document would leave behind**, on REST and on
+gRPC, for a create, a change and a whole object sent back. So clearing a field is
+a change like any other, and a field that comes back as it was read is none.
+
+| Fields | |
+|---|---|
+| projects: `parent`, `cell`, `quota`, `policy`; folders: `parent` | the cell's |
+| networks: `vni`, `external`, `announce` | the cell's |
+| ports: `rateLimitMbit` | the cell's |
+| attachments: `at`, `limits` | the cell's; they follow from the volume and its pool |
+| images: `state`, `replacement`, `sourceInstance`, and `*` in `sharedWith` | the cell's |
+| snapshots: `pool`, `scheduleUid`; backups: `pool`, `schedule` | the cell's |
+| instances, attachments, ports, captures: `node` | the cell's, and not shown to a project; naming it is refused whatever it says |
+| volumes: `pool`, `encryptionKey`, `source…`; attachments: `volume`, `instance`; ports: `network`, `subnet`, `mac`; backups and captures: what they are of; images: `digest`, `signature`; instances: `bootVolume` | said once, when the object is made |
+
+`volumes.limits` is what a volume asks for and is the project's. The ceiling is on
+the pool, and the lower of the two is in force.
+
+Three rules hold for a cell operator too:
+
+* **The number of a network is its own and does not change.** Two networks with
+  one number are one segment on the fabric. Leave `vni` out and the cell gives one
+  out; a number that is taken is refused.
+* **A MAC address is free on its network**, is no gateway's, and stays for as long
+  as the port is there.
+* **A disk that is opened is one of the same project**: `volumes` of an instance,
+  both ends of an attachment, and the guest of a capture. Copies (`source…` of a
+  volume, backups and schedules) keep to it as well, except for an operator, who
+  may bring one back somewhere else.
+
+On an external network the prefixes are given to the cell from above, so `cidr` and
+`gateway` of a subnet there are an operator's to say.
+
 ### Withdrawing an image
 
 An image is content-addressed and immutable, so one is never replaced — a newer
@@ -1092,6 +1133,7 @@ replacement on every list, so `spec.state` says where it is in its life:
 | `Deprecated` | still boots; no longer chosen by family, so new guests land on the newer image while everything pinned to the digest keeps working |
 | `Obsolete` | refused for anything new; guests already built from it are untouched |
 
+Both are said by a cell operator, also about the image of a project.
 `spec.replacement` names what to use instead, and it is read out in the
 refusal:
 

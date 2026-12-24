@@ -25,7 +25,7 @@
 //! inconvenience, it is data. So this controller marks its own work with
 //! [`MINTED_FOR`] and touches nothing else, for ever.
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
@@ -75,6 +75,9 @@ impl DiskController {
 /// would be a machine that boots from the wrong one. Nothing relies on the
 /// order today — the agent picks the boot disk out by name — and the day
 /// something does, the answer is already here.
+///
+/// Of its own project, as the API has it: a disk of another one is not opened,
+/// whoever stored its name here.
 fn boot_first(instance: &Instance) -> Vec<String> {
     let mut all = Vec::with_capacity(instance.spec.volumes.len() + 1);
     if !instance.spec.boot_volume.is_empty() {
@@ -85,6 +88,15 @@ fn boot_first(instance: &Instance) -> Vec<String> {
             all.push(volume.clone());
         }
     }
+    let project = instance.meta.name.project().unwrap_or_default();
+    let its = format!("projects/{project}/volumes/");
+    all.retain(|volume| {
+        let is_its = volume.starts_with(&its);
+        if !is_its {
+            warn!(instance = %instance.meta.name, %volume, "a disk of another project is not opened");
+        }
+        is_its
+    });
     all
 }
 
@@ -424,6 +436,17 @@ pub mod tests {
             "projects/p1/attachments/db-data",
             "the name is derived, so two passes racing cannot make two attachments"
         );
+    }
+
+    #[tokio::test]
+    async fn a_disk_of_another_project_is_not_opened() {
+        let (disk, attachments, instances) = cell().await;
+        let asked = ["projects/p2/volumes/theirs", "projects/p1/volumes/data"];
+        let object = guest(&instances, &asked, Some("nodes/n1")).await;
+        disk.reconcile(GUEST, Some(&object)).await.unwrap();
+        let made = attachments.list().await.unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].spec.volume, "projects/p1/volumes/data");
     }
 
     #[tokio::test]

@@ -40,7 +40,12 @@ impl Store for Racing {
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
-        self.inner.list(prefix).await
+        let found = self.inner.list(prefix).await;
+        // An answer travels as well: by the time it is here it may be old.
+        if !self.distance.is_zero() {
+            tokio::time::sleep(self.distance).await;
+        }
+        found
     }
     async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
         self.inner.list_at(prefix).await
@@ -258,6 +263,40 @@ async fn a_guest_admitted_at_the_second_try_has_one_port() {
     }
     assert_eq!(store.list("/cell-1/instances/").await.unwrap().len(), 10);
     assert_eq!(store.list("/cell-1/ports/").await.unwrap().len(), 10);
+}
+
+/// The first guests of many projects at once: each brings a network with it, and
+/// every network has a number of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn networks_made_at_once_have_a_number_each() {
+    let store = Racing::far_away();
+    let servers = servers(store.clone());
+    let projects = at_once(
+        &servers,
+        "",
+        "projects",
+        8,
+        |i| json!({"id": format!("p{i}")}),
+    )
+    .await;
+    let who = Identity::new("ops");
+    let guests = projects.into_iter().enumerate().map(|(i, project)| {
+        let (server, who, project) = (&servers[i % 2], &who, project.unwrap());
+        async move {
+            let guest = json!({"id": "web", "spec": {"vcpus": 1, "memory_mib": 512}});
+            server.create(&project, "instances", &guest, who).await
+        }
+    });
+    for guest in futures::future::join_all(guests).await {
+        assert!(guest.is_ok(), "{:?}", guest.err());
+    }
+    let networks = store.list("/cell-1/networks/").await.unwrap();
+    let numbers: std::collections::BTreeSet<u64> = networks
+        .iter()
+        .map(|entry| serde_json::from_slice::<serde_json::Value>(&entry.value).unwrap())
+        .map(|network| network["spec"]["vni"].as_u64().unwrap())
+        .collect();
+    assert_eq!((networks.len(), numbers.len()), (8, 8), "{numbers:?}");
 }
 
 /// Somebody else's change to the object is still the sender's to look at.
