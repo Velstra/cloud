@@ -834,11 +834,14 @@ pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
 /// A name is kept only when it is a digest. `host.fetching` is a set of
 /// digests; a name that is not one is not a fetch, whatever it is — which is a
 /// rule rather than a list of suffixes that will be one short again.
-pub fn arriving(incoming_dir: &Path) -> BTreeSet<String> {
-    let entries = std::fs::read_dir(incoming_dir).into_iter().flatten();
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
+pub async fn arriving(incoming_dir: &Path) -> BTreeSet<String> {
+    let names = on_file_within(incoming_dir, LOOK_TAKES, |dir| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
+        Ok(names.collect::<Vec<_>>())
+    });
+    let names = names.await.unwrap_or_default().into_iter();
+    names
         .map(|name| arriving_as(&name).unwrap_or(&name).to_string())
         .filter(|name| stored_is_a_digest(name))
         .collect()

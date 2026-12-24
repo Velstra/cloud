@@ -568,13 +568,6 @@ impl CloudHypervisorVmm {
         taken
     }
 
-    /// Wait for a VMM to bind the API socket it was told to.
-    ///
-    /// Takes the path rather than the instance, because an arriving guest's VMM
-    /// binds a different one — waiting for the wrong socket here would mean
-    /// handing `ch-remote` a receiver that is not listening yet.
-    ///
-    /// **Untested:** needs a live Cloud Hypervisor.
     /// `ch-remote` is back before the VMM has bound the port, and until it has,
     /// a receiver looks like one that has failed.
     async fn await_receiver(&self, instance: &str, url: &str) -> Result<()> {
@@ -600,6 +593,13 @@ impl CloudHypervisorVmm {
         )))
     }
 
+    /// Wait for a VMM to bind the API socket it was told to.
+    ///
+    /// Takes the path rather than the instance, because an arriving guest's VMM
+    /// binds a different one — waiting for the wrong socket here would mean
+    /// handing `ch-remote` a receiver that is not listening yet.
+    ///
+    /// **Untested:** needs a live Cloud Hypervisor.
     async fn await_socket(&self, socket: &Path) -> Result<()> {
         let deadline = std::time::Instant::now() + SOCKET_TIMEOUT;
         while std::time::Instant::now() < deadline {
@@ -650,7 +650,7 @@ impl Vmm for CloudHypervisorVmm {
         host.pci_devices = crate::pcidev::observe(&Default::default());
         host.installed = crate::installed::observe();
 
-        for digest in hostfs::read_dir_names(&self.layout.image_dir)? {
+        for digest in hostfs::dir_names(&self.layout.image_dir).await? {
             // A file is only ever moved in here after its bytes hashed to this
             // name, so presence is verification. There is no marker file to
             // trust, and none to go stale.
@@ -660,7 +660,7 @@ impl Vmm for CloudHypervisorVmm {
         // What is on its way in. The incoming directory holds a copy that has
         // not been verified and moved across yet — which is what a fetch in
         // progress *is*, so there is nothing to record and nothing to go stale.
-        for name in hostfs::arriving(&self.layout.incoming_dir) {
+        for name in hostfs::arriving(&self.layout.incoming_dir).await {
             if !host.images.contains(&name) {
                 host.fetching.insert(name);
             }
@@ -1068,7 +1068,9 @@ impl Vmm for CloudHypervisorVmm {
         let dir = self.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
         self.layout.make_sockets_dir(&request.instance)?;
-        if !self.disk(&request.instance).exists() {
+        // One that boots from a volume has no file here, and its receiver opens
+        // the volume by the place the sender did.
+        if request.boot_disk.is_none() && !self.disk(&request.instance).exists() {
             // The guest resumes into its own root disk, by the path its saved
             // configuration names. A receiver without one takes delivery of a
             // guest that cannot run.

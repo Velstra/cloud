@@ -179,7 +179,7 @@ async fn a_download_that_is_dropped_leaves_nothing() {
     // It is on its way, and is no image.
     let name = ABC.replace(':', "-");
     assert_eq!(
-        crate::hostfs::arriving(&layout.incoming_dir),
+        crate::hostfs::arriving(&layout.incoming_dir).await,
         [name.clone()].into()
     );
     assert!(!layout.image_dir.join(&name).exists());

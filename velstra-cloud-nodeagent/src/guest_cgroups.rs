@@ -159,7 +159,7 @@ mod tests {
             .args(["--", "sh", "-c", "trap '' TERM; while :; do sleep 1; done"])
             .status();
         if !started.is_ok_and(|status| status.success()) {
-            println!("skipped: no systemd for this user");
+            println!("skipping: no systemd for this user");
             return;
         }
         let units = GuestCgroups::new(scope, slice);

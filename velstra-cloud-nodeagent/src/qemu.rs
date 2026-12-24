@@ -540,14 +540,14 @@ impl Vmm for QemuVmm {
     async fn observe(&self) -> Result<HostState> {
         let mut host = HostState::default();
 
-        for digest in hostfs::read_dir_names(&self.layout.image_dir)? {
+        for digest in hostfs::dir_names(&self.layout.image_dir).await? {
             host.images.insert(unslug(&digest));
         }
 
         // What is on its way in. The incoming directory holds a copy that has
         // not been verified and moved across yet — which is what a fetch in
         // progress *is*, so there is nothing to record and nothing to go stale.
-        for name in hostfs::arriving(&self.layout.incoming_dir) {
+        for name in hostfs::arriving(&self.layout.incoming_dir).await {
             if !host.images.contains(&name) {
                 host.fetching.insert(name);
             }
