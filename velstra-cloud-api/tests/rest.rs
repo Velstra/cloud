@@ -2411,6 +2411,133 @@ async fn a_migration_that_cannot_work_is_refused_before_it_costs_anything() {
     );
 }
 
+/// Before a node is emptied, the answer says who will move and where to.
+#[tokio::test]
+async fn a_node_that_is_emptied_says_who_will_move() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    who_moves_off_node_a(&h, &name).await;
+}
+
+/// And a guest that was moved before is no exception. The finished migration is
+/// still there.
+#[tokio::test]
+async fn a_guest_that_was_moved_before_is_among_those_that_will_move() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    let mut finished = Resource::new(
+        Meta::new(
+            ResourceName::parse("projects/p1/migrations/m1").unwrap(),
+            Placement::new("eu-central", "cell-1"),
+        ),
+        velstra_cloud_model::migration::MigrationSpec {
+            instance: name.clone(),
+            from_node: "node-b".into(),
+            to_node: "node-a".into(),
+            ..Default::default()
+        },
+        velstra_cloud_model::migration::MigrationStatus::default(),
+    );
+    finished.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    let migrations: TypedStore<
+        velstra_cloud_model::migration::MigrationSpec,
+        velstra_cloud_model::migration::MigrationStatus,
+    > = TypedStore::new(h.store.clone(), "cell-1", "migrations");
+    let who = velstra_cloud_model::access::Writer::controller("test");
+    migrations.create(&finished, &who).await.unwrap();
+    who_moves_off_node_a(&h, &name).await;
+}
+
+async fn who_moves_off_node_a(h: &Harness, name: &str) {
+    let emptied = h
+        .patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))
+        .await;
+    assert_eq!(emptied.status, StatusCode::OK, "{:?}", emptied.body);
+    let answer = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(
+        answer["willMove"],
+        json!([{ "instance": name, "to": "node-b" }]),
+        "{answer}"
+    );
+    assert_eq!(answer["cannotMove"], json!([]));
+}
+
+/// Room a guest on its way will take is not offered to another one, and every
+/// answer about room says so.
+#[tokio::test]
+async fn room_that_is_spoken_for_is_offered_to_nobody_else() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    let fits = h.get("nodes:explainCapacity").await.body["largestFit"].clone();
+    assert_eq!(fits["memoryMib"], json!(16384));
+
+    // Another project's guest, fourteen of node-b's sixteen gibibytes large.
+    let migrations: TypedStore<
+        velstra_cloud_model::migration::MigrationSpec,
+        velstra_cloud_model::migration::MigrationStatus,
+    > = TypedStore::new(h.store.clone(), "cell-1", "migrations");
+    let large = h
+        .instance(
+            "p2",
+            "large",
+            json!({ "vcpus": 2, "memoryMib": 14336, "node": "node-c" }),
+        )
+        .await;
+    let migration = Resource::new(
+        Meta::new(
+            ResourceName::parse("projects/p2/migrations/m1").unwrap(),
+            Placement::new("eu-central", "cell-1"),
+        ),
+        velstra_cloud_model::migration::MigrationSpec {
+            instance: large,
+            from_node: "node-c".into(),
+            to_node: "node-b".into(),
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    migrations
+        .create(
+            &migration,
+            &velstra_cloud_model::access::Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+
+    let answer = h.get(&format!("{name}:explainMigration")).await;
+    let to = answer.body["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["node"] == json!("node-b"))
+        .cloned()
+        .unwrap();
+    assert_eq!(to["why"], json!("DestinationTooSmall"), "{to}");
+    assert!(to["detail"].as_str().unwrap().contains("2048 MiB"), "{to}");
+
+    let refused = h
+        .post(
+            "projects/p1/migrations",
+            json!({ "id": "m1", "spec": { "instance": name, "toNode": "node-b" }}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.field(), "spec.toNode");
+    assert!(refused.body.to_string().contains("2048 MiB"));
+
+    let big = h
+        .instance("p1", "big", json!({ "vcpus": 2, "memoryMib": 16000 }))
+        .await;
+    let placed = h.get(&format!("{big}:explainPlacement")).await.body;
+    assert_eq!(placed["placed"], json!(null), "{placed}");
+    let fits = h.get("nodes:explainCapacity").await.body["largestFit"].clone();
+    // node-a carries four gibibytes of guest, whether it has said so or not.
+    assert_eq!(fits["memoryMib"], json!(12288));
+}
+
 /// The `Moved` condition as a client sees it, or nothing.
 fn moved(document: &Value) -> Option<Value> {
     document["status"]["conditions"]

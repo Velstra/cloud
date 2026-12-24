@@ -101,7 +101,7 @@ both when it is run as root on a machine that has them; a cluster is given as
 
 No check covers QEMU on LVM or Ceph, so this is run by hand. It takes a machine,
 or a privileged container with its own systemd, that has `/dev/kvm`, QEMU,
-Cloud Hypervisor on the `PATH`, LVM with `dm_snapshot`, and a Ceph client. All of
+Cloud Hypervisor with `ch-remote` and `openssl` on the `PATH`, LVM with `dm_snapshot`, and a Ceph client. All of
 it as root, on storage that holds nothing else:
 
 ```sh
@@ -133,7 +133,8 @@ chmod +x guest/root/init
 export VELSTRA_TEST_GUEST=$PWD/guest VELSTRA_TEST_VG=velstratest VELSTRA_TEST_CEPH=vtvol,vtimg
 cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
   --test pools_finish_what_they_start --test a_disk_is_only_itself \
-  --test lvm_volumes -- --nocapture
+  --test lvm_volumes --test guests_that_do_not_answer \
+  --test cloud_hypervisor_sockets -- --nocapture
 ```
 
 `guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a

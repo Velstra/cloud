@@ -311,6 +311,37 @@ impl DirectoryPool {
         })
         .await
     }
+
+    /// A volume made from a disk. It has its size before it has its name: what
+    /// the pool reports is whole GiB, so one that is too small by less than that
+    /// would not be grown later.
+    async fn restore(&self, from: Disk<'_>, to: &Path, gib: u64) -> Result<()> {
+        self.atomically(to, |partial| async move {
+            convert(&self.qemu_img, from, Disk::qcow2(&partial)).await?;
+            self.grow_file(&partial, gib).await
+        })
+        .await
+    }
+
+    async fn grow_file(&self, path: &Path, to_gib: u64) -> Result<()> {
+        // Never smaller, and checked here as well as in the model: `qemu-img
+        // resize` will happily shrink a qcow2 with `--shrink`, and without it it
+        // refuses — but a backend that relied on the caller for that would be
+        // one `--shrink` away from destroying a filesystem.
+        let now = self.virtual_bytes(path).await?;
+        if to_gib.saturating_mul(GIB) <= now {
+            return Ok(());
+        }
+        self.run(&[
+            "resize",
+            "-f",
+            "qcow2",
+            &path.to_string_lossy(),
+            &format!("{to_gib}G"),
+        ])
+        .await
+        .map(|_| ())
+    }
 }
 
 #[async_trait::async_trait]
@@ -433,10 +464,10 @@ impl Storage for DirectoryPool {
                     format,
                 };
                 self.atomically(&path, |partial| async move {
-                    convert_image(&self.qemu_img, image, Disk::qcow2(&partial)).await
+                    convert_image(&self.qemu_img, image, Disk::qcow2(&partial)).await?;
+                    self.grow_file(&partial, gib).await
                 })
-                .await?;
-                self.grow(volume, gib).await
+                .await
             }
             Origin::Snapshot(snapshot) => {
                 let from = self.snapshot_path(snapshot);
@@ -450,8 +481,7 @@ impl Storage for DirectoryPool {
                 // snapshot it hangs off is deleted — which the platform allows,
                 // because a snapshot's own guard is about volumes it was taken
                 // *from*, not volumes made from it.
-                self.copy_as_qcow2(Disk::qcow2(&from), &path).await?;
-                self.grow(volume, gib).await
+                self.restore(Disk::qcow2(&from), &path, gib).await
             }
             // A restore. The same convert as a snapshot, from a file that is
             // not in this pool at all — which is the whole point of a backup,
@@ -465,31 +495,13 @@ impl Storage for DirectoryPool {
                         from.path.display()
                     )));
                 }
-                self.copy_as_qcow2(from, &path).await?;
-                self.grow(volume, gib).await
+                self.restore(from, &path, gib).await
             }
         }
     }
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()> {
-        let path = self.volume_path(volume);
-        // Never smaller, and checked here as well as in the model: `qemu-img
-        // resize` will happily shrink a qcow2 with `--shrink`, and without it it
-        // refuses — but a backend that relied on the caller for that would be
-        // one `--shrink` away from destroying a filesystem.
-        let now = self.virtual_bytes(&path).await?;
-        if to_gib.saturating_mul(GIB) <= now {
-            return Ok(());
-        }
-        self.run(&[
-            "resize",
-            "-f",
-            "qcow2",
-            &path.to_string_lossy(),
-            &format!("{to_gib}G"),
-        ])
-        .await
-        .map(|_| ())
+        self.grow_file(&self.volume_path(volume), to_gib).await
     }
 
     async fn clear_unfinished(&self, volume: &str) -> Result<()> {
@@ -590,5 +602,42 @@ mod tests {
             .to_string();
         assert!(why.contains("did not finish"), "{why}");
         assert!(pool.observe().await.unwrap().volumes.is_empty());
+    }
+
+    /// The pool's own numbers are whole GiB, so one that is too small by less
+    /// than that would never be grown later.
+    #[tokio::test]
+    async fn a_volume_has_no_name_before_it_has_its_size() {
+        if std::process::Command::new("qemu-img")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: needs qemu-img");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cannot_grow = dir.path().join("qemu-img");
+        crate::fake::write_script(
+            &cannot_grow,
+            "#!/bin/sh\n[ \"$1\" = resize ] && exit 1\nexec qemu-img \"$@\"\n",
+        );
+        let raw = dir.path().join("one-and-a-half");
+        std::fs::File::create(&raw)
+            .unwrap()
+            .set_len(3 << 29)
+            .unwrap();
+        let mut pool = DirectoryPool::new(dir.path().join("pool"), dir.path());
+        std::fs::create_dir_all(&pool.dir).unwrap();
+        pool.qemu_img = cannot_grow.display().to_string();
+        let volume = "projects/p1/volumes/v1";
+        let from = || Origin::File(Disk::raw(&raw));
+        pool.provision(volume, 2, from(), None).await.unwrap_err();
+        assert!(pool.observe().await.unwrap().volumes.is_empty());
+
+        pool.qemu_img = "qemu-img".into();
+        pool.provision(volume, 2, from(), None).await.unwrap();
+        let path = pool.volume_path(volume);
+        assert_eq!(pool.virtual_bytes(&path).await.unwrap(), 2 * GIB);
     }
 }

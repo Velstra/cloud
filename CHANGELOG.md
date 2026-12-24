@@ -149,6 +149,29 @@ is. A tag makes that revision a real one instead of `dirty`.
   image or a backup that is not a whole number of GiB kept the size of that when
   the request was the next whole GiB. *Upgrading:* a volume that was made so gets
   its full size when it is next grown.
+- **Emptying a node sends no guest to a machine that is out of service.** One in an
+  open maintenance window, one that is not ready, one that has gone quiet and one
+  that is being emptied itself are left out, as in placement. `:explainMaintenance`
+  names the reason for each. *Upgrading:* nothing to do. If no other machine is
+  left, the guests stay until one is.
+- **A guest that was moved before is moved again when its node is emptied.** The
+  finished migration kept it where it was. The next one gets a name of its own,
+  `<guest>-off-<node>-2`. *Upgrading:* a node that is still marked for emptying
+  gives up the guests that stayed on it.
+- **A node's memory is given out once.** Every guest of a node that is being
+  emptied is counted where it is sent, so they spread over the machines that have
+  room, the largest first, and what fits nowhere stays until something does. A
+  guest on its way, and one that was placed a moment ago, count for placement, for
+  a migration and for `:explainCapacity` too. A node that is to receive a running
+  guest and has not the memory says so in the migration's `HostActions` condition
+  and waits. *Upgrading:* nothing to do. A migration that never finished holds its
+  room at the destination until it is deleted.
+- **`:explainMaintenance` knows which nodes hold an image.** It took an image's
+  name for its digest and said of every guest without a boot volume that no node
+  had its image. The log line about a guest that stays on a node being emptied now
+  points there.
+- **A maintenance window can be declared while another one cannot be read.** The
+  API answered 500 to every new window until that one was gone.
 - **A guest that starts or stops does not cut its neighbours off from their
   gateway.** On a node that is its guests' first hop a bridge now has a MAC of its
   own. It used to have the lowest one of its guests' wires, and when that changed
@@ -174,6 +197,18 @@ is. A tag makes that revision a real one instead of `dirty`.
   until they are next started. After going back to an earlier version, that
   version does not find the sockets of guests started since, and restarts these
   guests.
+- **A Cloud Hypervisor guest is reached by its own machine only.** Its sockets
+  and the address of a receiver are where QEMU's are, on the machine that runs
+  it. A guest that arrived by migration can be moved on, and is stopped when it
+  is told to. *Upgrading:* guests keep running, and those started before keep
+  their sockets until they are next started.
+- **A guest whose hypervisor does not answer is given three minutes.** Until then
+  the node reports it as failed and leaves it running, because a busy hypervisor
+  answers late. After that it is ended and the guest is started again, never two
+  at once. A guest that is deleted or stopped has ended before the node goes on,
+  also when it arrived by migration.
+- **A volume has its full size before it has its name,** in a directory pool and in
+  Ceph. An agent that ends while it makes one starts it anew.
 - **Creates and changes sent in parallel are no longer refused for each other's
   sake.** Every create and every change is checked against what the cell holds,
   and of several checked at the same moment all but one got 409 `ABORTED`, "the

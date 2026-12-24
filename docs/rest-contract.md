@@ -2227,6 +2227,14 @@ create runs, so the two can never disagree. `why` is a stable token
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 
+Room that is spoken for is not free. A guest counts on the node that holds it, on
+the node it was just given to, and, while it is being moved, on the node it is going
+to as well. Placement, a migration, an evacuation and `:explainCapacity` all count
+that way. The node that is to receive a running guest looks once more before it
+listens for it, and says in the migration's `HostActions` condition when it has not
+the memory. It goes on by itself once there is enough. A `Reboot` move is checked
+when it is created and not again.
+
 **`?mode=`** picks which move is being asked about — `Live` (the default, and
 what a console's picker opens on), `PostCopy` or `Reboot` — and the answer echoes
 it back, because it is only true of one of them. The modes refuse different
@@ -2380,10 +2388,21 @@ else, because the migration machinery already knows when moving a guest is
 safe, and a second path that also moved guests would be a second set of rules
 about that. The emptiest destination wins by free memory: first-fit would move
 every guest to the same machine, which is how emptying one node fills another.
+What one guest is given is gone for the next, the largest guest is given its place
+first, and one that fits nowhere stays until something does. Several nodes can be
+emptied at once.
+A node that placement would pass over is no destination either: one in an open
+maintenance window, one that is not ready, one that has not reported for a while,
+and one that is being emptied itself. A migration you create yourself may still
+name a node in a window.
+
+The migrations are named `<guest>-off-<node>`, and with a number from the second time
+on: `<guest>-off-<node>-2`. A finished migration is kept as a record until somebody
+deletes it, and it keeps no guest from being moved again.
 
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that
-machine — and `:explainMigration` says which node refused for what. Turning
+machine — and `:explainMaintenance` says which node refused for what. Turning
 `evacuate` off stops further moves; it does not bring anything back, because a
 transfer that has started is a thing to see through rather than a state to
 unwind.
@@ -2872,7 +2891,8 @@ Four windows are refused at the moment they are declared, because all four are
 knowable then and the alternative is finding out at three in the morning: a
 length of zero, a length past `20160` minutes, a window whose end is already
 past, and one that overlaps another window on the same node. A start time in the
-past is *accepted* — work that has already begun is a true thing to declare.
+past is *accepted* — work that has already begun is a true thing to declare. A
+stored window that cannot be read counts here as far as it can be made out.
 
 A node in an open window is rejected by placement like any other unsuitable
 node, with the reason on the instance:

@@ -8,12 +8,75 @@
 use std::collections::BTreeMap;
 
 use velstra_cloud_model::{
+    migration::is_open,
     resources::{Capacity, Instance},
+    room::node_of,
     unread::{Told, Unread},
 };
 
-use super::reading::CellView;
+use super::{Agent, reading::CellView};
 use crate::host::HostState;
+
+/// What these guests take of this machine, and the ones nobody could read.
+pub(super) fn taken(
+    cell: &CellView,
+    node: &str,
+    host: &HostState,
+    guests: &[&Instance],
+) -> Capacity {
+    let unread = of_the_unread(cell, node, host);
+    let here = guests.iter().filter(|guest| !guest.meta.is_deleting());
+    here.fold(unread, |room, guest| Capacity {
+        vcpus: room.vcpus + guest.spec.vcpus,
+        memory_mib: room.memory_mib + guest.spec.memory_mib,
+        disk_gib: room.disk_gib + guest.spec.root_disk_gib,
+        ..room
+    })
+}
+
+impl Agent {
+    /// Whether this machine has the memory for a guest that wants to come here, and if
+    /// not, what is missing.
+    ///
+    /// Whoever asked for the move has counted already, by what this node reported and
+    /// by what it knew was on its way. Two that ask in the same moment know nothing
+    /// of each other. This node sees both.
+    pub(super) async fn has_memory_for(
+        &self,
+        guest: &Instance,
+        host: &HostState,
+        cell: &CellView,
+    ) -> Result<(), String> {
+        let node = self.config.node.as_str();
+        let capacity = self.vmm.capacity().await.map_err(|e| {
+            format!("{node} cannot say how much memory it has, so it takes no guest: {e}")
+        })?;
+        let arriving = |name: &str| {
+            let mut moves = cell.migrations.iter().filter(|m| is_open(m));
+            moves.any(|m| m.spec.instance == name && m.spec.to_node == node)
+        };
+        let is_coming = |name: &str| {
+            host.receivers.contains_key(name) || (host.vms.contains_key(name) && arriving(name))
+        };
+        // Each guest that is this node's, each it is listening for, and each that is
+        // here already and still has to be handed over.
+        let promised: Vec<&Instance> = cell
+            .instances
+            .iter()
+            .filter(|other| other.meta.name != guest.meta.name)
+            .filter(|other| node_of(other) == Some(node) || is_coming(&other.meta.name.to_string()))
+            .collect();
+        let taken = taken(cell, node, host, &promised).memory_mib;
+        let left = capacity.memory_mib.saturating_sub(taken);
+        if left >= guest.spec.memory_mib {
+            return Ok(());
+        }
+        Err(format!(
+            "{node} has {left} MiB of memory left, and {} needs {} MiB",
+            guest.meta.name, guest.spec.memory_mib
+        ))
+    }
+}
 
 /// The guests nobody could read that are on this machine: they say so, or they
 /// do not say where they are and run here.
@@ -29,7 +92,7 @@ fn unread_here<'a>(
 }
 
 /// What the guests nobody could read take of this machine.
-pub(super) fn of_the_unread(cell: &CellView, node: &str, host: &HostState) -> Capacity {
+fn of_the_unread(cell: &CellView, node: &str, host: &HostState) -> Capacity {
     unread_here(cell, node, host).fold(Capacity::default(), |room, guest| {
         let running = host.vms.get(&guest.name).and_then(|vm| vm.size.as_ref());
         let said = |path: &str| match guest.number(path) {
