@@ -79,7 +79,7 @@ velstra get nodes node-a --json | jq '.status.lastHeartbeat'
 velstra --project p1 explain instances web-1 recovery
 ```
 
-Only then may a cell operator record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding. A recovery can take some minutes after the confirmation: the controller looks at lost nodes in its regular round, every 300 seconds unless `--resync-interval` says otherwise, and a guest that was being moved can need a second round.
+Only then may a cell operator record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding. It begins as soon as the confirmation is there and the node has been silent for `spec.fenceAfterS` and 60 seconds more. A guest that was being moved waits for its migration as well.
 
 **If you cannot switch the machine off from afar, do not confirm anything.** Its guests stay down, or run on where nobody sees them, until somebody has been at the machine or its power supply. Nothing else in the cell waits for that.
 
