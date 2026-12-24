@@ -1113,7 +1113,8 @@ mod tests {
         for name in [before, later] {
             assert!(cache.get(name).await.is_none(), "{name}");
             assert!(typed.get(name).await.unwrap().is_none(), "{name}");
-            assert!(!typed.exists(name).await.unwrap(), "{name}");
+            // Not served, and not gone either.
+            assert!(typed.exists(name).await.unwrap(), "{name}");
         }
         let found = typed.list_accounted().await.unwrap();
         assert_eq!((found.objects.len(), found.unreadable.len()), (1, 0));

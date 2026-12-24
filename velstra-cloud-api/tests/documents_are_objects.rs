@@ -5,17 +5,23 @@
 //! Every rule about who may set what asks for a field by its name. So a place
 //! that has fields and was sent something else is refused before any of them.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicIsize, Ordering},
+};
 
+use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tower::ServiceExt;
-use velstra_cloud_api::{Api, Identity, StaticTokenVerifier};
-use velstra_cloud_store::{MemoryStore, Store};
+use velstra_cloud_api::{Api, Identity, StaticTokenVerifier, error::Code};
+use velstra_cloud_model::meta::Revision;
+use velstra_cloud_store::{Admission, Entry, Event, Expect, MemoryStore, Page, Result, Store};
 
 const OPERATOR: &str = "ops";
 const TENANT: &str = "ada";
@@ -356,5 +362,90 @@ async fn a_document_that_was_read_can_be_sent_back() {
             .ask(OPERATOR, "PATCH", path, json!({ "spec": spec }))
             .await;
         assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+    }
+}
+
+/// A store in which something is made just after it was asked for.
+struct Late {
+    inner: MemoryStore,
+    /// How often `LATE` is still not there.
+    unseen: AtomicIsize,
+}
+
+const LATE: &str = "projects/p1/security-groups/web";
+
+#[async_trait]
+impl Store for Late {
+    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+        if key.ends_with(LATE) && self.unseen.fetch_sub(1, Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
+        self.inner.list_at(prefix).await
+    }
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
+        self.inner.list_page(prefix, after, limit).await
+    }
+    async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision> {
+        self.inner.put(key, value, expect).await
+    }
+    async fn put_admitted(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        expect: Expect,
+        admission: &Admission,
+    ) -> Result<Revision> {
+        self.inner.put_admitted(key, value, expect, admission).await
+    }
+    async fn delete(&self, key: &str, expect: Expect) -> Result<Revision> {
+        self.inner.delete(key, expect).await
+    }
+    fn watch(&self, prefix: &str, from: Option<Revision>) -> mpsc::Receiver<Event> {
+        self.inner.watch(prefix, from)
+    }
+    async fn revision(&self) -> Result<Revision> {
+        self.inner.revision().await
+    }
+}
+
+/// What is judged is the document that is written, whatever was there when the
+/// request came in.
+#[tokio::test]
+async fn an_object_made_meanwhile_is_changed_by_the_same_rule() {
+    let store = Arc::new(Late {
+        inner: MemoryStore::new(),
+        unseen: AtomicIsize::new(0),
+    });
+    let who = Identity::new(OPERATOR);
+    let known = [(OPERATOR.to_string(), who.clone())];
+    let verifier = Arc::new(StaticTokenVerifier::new(known));
+    let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+        .with_cell_admins(vec![OPERATOR.to_string()]);
+    let project = json!({ "id": "p1", "spec": {} });
+    api.create("", "projects", &project, &who).await.unwrap();
+    let group = json!({ "id": "web", "spec": { "rules": [] } });
+    api.create("projects/p1", "security-groups", &group, &who)
+        .await
+        .unwrap();
+
+    let name = LATE.parse().unwrap();
+    let rule = json!(["ingress", "tcp", { "from": 443, "to": 443 }, { "cidr": "0.0.0.0/0" }]);
+    let change = json!({ "spec": { "rules": [rule] } });
+    // Not there for the first question, for the first two, and so on.
+    for unseen in 0..4 {
+        store.unseen.store(unseen, Ordering::SeqCst);
+        let answer = api.patch(&name, &change, None, &who).await;
+        let refused = answer.err().map(|e| (e.code, e.message));
+        let code = refused.as_ref().map(|(code, _)| *code);
+        assert!(
+            matches!(code, Some(Code::InvalidArgument | Code::NotFound)),
+            "unseen {unseen} times: {refused:?}"
+        );
     }
 }

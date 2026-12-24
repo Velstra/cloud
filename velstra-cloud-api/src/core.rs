@@ -6127,7 +6127,9 @@ impl Api {
                 Some(WatchEvent::Put(document))
             }
             Event::Delete { key, revision } => {
-                let (_, _, name) = velstra_cloud_store::parse_key(&key)?;
+                let (_, kind, name) = velstra_cloud_store::parse_key(&key)?;
+                // One that was never served does not go either.
+                velstra_cloud_model::place::check(kind, name).ok()?;
                 if !parent.is_empty() && !name.starts_with(&format!("{parent}/")) {
                     return None;
                 }

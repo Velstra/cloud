@@ -17,11 +17,11 @@ use tonic::Request as Call;
 use tower::ServiceExt;
 use velstra_cloud_api::{
     Api, Identity, StaticTokenVerifier,
-    core::COLLECTIONS,
+    core::{COLLECTIONS, Filter, WatchEvent},
     grpc::Service,
     sessions::{IdentityStore, StoreTokenVerifier},
 };
-use velstra_cloud_model::meta::Placement;
+use velstra_cloud_model::{identity::AgentKind, meta::Placement, place::CellName};
 use velstra_cloud_proto::v1::{self, admin_server::Admin};
 use velstra_cloud_store::{Expect, MemoryStore, Store, key_for};
 
@@ -391,7 +391,8 @@ async fn nobody_sends_what_the_platform_writes() {
     assert_eq!(stored["spec"]["instance"], GUEST);
 }
 
-/// An operator who has read a record of the audit may remove it, and only they.
+/// An operator of the cell may remove a record of the audit, and only they. That
+/// they did is a record too.
 #[tokio::test]
 async fn an_operator_clears_away_an_audit_record() {
     let cell = Cell::new().await;
@@ -399,11 +400,87 @@ async fn an_operator_clears_away_an_audit_record() {
     let (status, _) = cell.ask(EDITOR, "DELETE", "nodes/hv-1", Value::Null).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (_, listed) = cell.ask(OPERATOR, "GET", "audit", Value::Null).await;
-    let record = listed["items"][0]["meta"]["name"].as_str().unwrap();
-    let (status, said) = cell.ask(EDITOR, "DELETE", record, Value::Null).await;
+    let about = |r: &&Value| r["spec"]["target"] == "nodes/hv-1" && r["spec"]["subject"] == EDITOR;
+    let record = listed["items"].as_array().unwrap().iter().find(about);
+    let record = record.unwrap()["meta"]["name"].as_str().unwrap();
+    for role in ["viewer", "operator", "editor", "admin"] {
+        cell.binds(role, EDITOR).await;
+        let (status, said) = cell.ask(EDITOR, "DELETE", record, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}: {said}");
+    }
+    let node = CellName::of("nodes", &"nodes/hv-1".parse().unwrap()).unwrap();
+    let identity = cell.api.identity();
+    let token = identity
+        .mint_agent_credential_for(&node, AgentKind::Node, None, "test")
+        .await
+        .unwrap();
+    // It is one, so what is refused below is what it asks for.
+    let (status, said) = cell.ask(&token, "GET", "nodes/hv-1", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let (status, said) = cell.ask(&token, "DELETE", record, Value::Null).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+
     let (status, said) = cell.ask(OPERATOR, "DELETE", record, Value::Null).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{said}");
+    let (_, listed) = cell.ask(OPERATOR, "GET", "audit", Value::Null).await;
+    let says_so = |r: &Value| {
+        let spec = &r["spec"];
+        spec["target"] == record && spec["verb"] == "delete" && spec["subject"] == OPERATOR
+    };
+    let listed = listed["items"].as_array().unwrap();
+    assert!(listed.iter().any(says_so), "{listed:#?}");
+    assert!(!listed.iter().any(|r| r["meta"]["name"] == record));
+}
+
+/// A console session is a record of a visit, and nobody can take it away. It goes
+/// by itself, so its project does not wait for it.
+#[tokio::test]
+async fn a_console_session_does_not_hold_its_project() {
+    let cell = Cell::new().await;
+    cell.runs(GUEST).await;
+    let (status, grant) = cell
+        .ask(EDITOR, "POST", &format!("{GUEST}:console"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    // In a project with nothing else in it.
+    cell.made("projects", "p3", json!({})).await;
+    let session = grant["session"].as_str().unwrap();
+    let moved = session.replace("projects/p1/", "projects/p3/");
+    cell.planted(session, &moved).await;
+    let (status, said) = cell
+        .ask(OPERATOR, "DELETE", "projects/p3", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{said}");
+}
+
+/// Nor is one that was never served said to be gone.
+#[tokio::test]
+async fn a_watch_does_not_name_an_object_in_the_wrong_place() {
+    use futures::StreamExt;
+    let cell = Cell::new().await;
+    let who = Identity::new(OPERATOR);
+    let watched = cell
+        .api
+        .watch_for("", "nodes", None, Filter::none(), &who)
+        .await
+        .unwrap();
+    let mut events = Box::pin(watched);
+    let there = "projects/p1/nodes/hv-1";
+    cell.planted("nodes/hv-1", there).await;
+    let key = key_for("cell-1", "nodes", there);
+    let entry = cell.store.get(&key).await.unwrap().unwrap();
+    let expect = Expect::Revision(entry.revision);
+    cell.store.delete(&key, expect).await.unwrap();
+    cell.made("nodes", "hv-2", json!({})).await;
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), events.next());
+        let event = next.await.expect("the watch said nothing");
+        match event.expect("the watch ended") {
+            WatchEvent::Delete { name, .. } => panic!("{name} is gone"),
+            WatchEvent::Put(node) if node.to_string().contains("hv-2") => break,
+            _ => {}
+        }
+    }
 }
 
 /// The stream asks again: a ticket says who was allowed when it was made.

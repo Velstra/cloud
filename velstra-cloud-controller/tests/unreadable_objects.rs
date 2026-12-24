@@ -414,3 +414,33 @@ async fn an_image_stays_while_a_guest_that_may_be_built_from_it_cannot_be_read()
         "and the new image is out all the same"
     );
 }
+
+/// Not served is not gone, and neither is what was made for it.
+#[tokio::test]
+async fn the_wire_of_a_guest_out_of_its_place_is_not_deleted() {
+    let cell = Cell::new();
+    a_guest_with_its_own_port(&cell).await;
+    let elsewhere = "folders/f/instances/running";
+    let ports = cell.of::<PortSpec, PortStatus>("ports");
+    let mut port = cell.port().await.unwrap();
+    port.meta.labels.insert(MINTED_FOR.into(), elsewhere.into());
+    let writer = Writer::controller("test");
+    ports.update(&port, &writer).await.unwrap();
+    let controller = cell.port_controller();
+
+    let key = velstra_cloud_store::key_for(CELL, "instances", elsewhere);
+    let absent = velstra_cloud_store::Expect::Absent;
+    cell.0.put(&key, b"{}".to_vec(), absent).await.unwrap();
+    let port = cell.port().await.unwrap();
+    controller.reconcile(PORT, Some(&port)).await.unwrap();
+    let is_kept = |port: Option<Port>| port.is_some_and(|p| !p.meta.is_deleting());
+    assert!(is_kept(cell.port().await), "the port was deleted");
+
+    // With nothing stored there it is.
+    let there = cell.0.get(&key).await.unwrap().unwrap().revision;
+    let there = velstra_cloud_store::Expect::Revision(there);
+    cell.0.delete(&key, there).await.unwrap();
+    let port = cell.port().await.unwrap();
+    controller.reconcile(PORT, Some(&port)).await.unwrap();
+    assert!(!is_kept(cell.port().await));
+}

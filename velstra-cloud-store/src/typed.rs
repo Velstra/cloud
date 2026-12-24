@@ -200,12 +200,13 @@ where
         Ok(Some(self.decode(&entry.value, entry.revision)?))
     }
 
-    /// Whether something is stored under this name, readable or not.
+    /// Whether something is stored under this name, readable or not, and in its
+    /// place or not.
     ///
-    /// For a reader that acts on an object being *gone*: one that cannot be read
+    /// For a reader that acts on an object being *gone*: one that is not served
     /// is not.
     pub async fn exists(&self, name: &str) -> Result<bool> {
-        Ok(self.has_place_for(name) && self.store.get(&self.key(name)).await?.is_some())
+        Ok(self.store.get(&self.key(name)).await?.is_some())
     }
 
     /// Take an object away without reading what is in it.
