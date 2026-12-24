@@ -33,7 +33,12 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Error, Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Error, Related, Result,
+    numbers::{NOT_ITS_OWN, Numbers},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "network";
 
@@ -249,6 +254,11 @@ impl Reconciler for NetworkController {
                 if !network.meta.has_finalizer(FABRIC_RELEASE_FINALIZER) {
                     return Ok(());
                 }
+                // The fabric's network of that number is not this one, so
+                // there is nothing of it to take away.
+                if self.is_another_ones_number(network).await? {
+                    return self.let_go(network).await;
+                }
                 let mut client = match velstra_cloud_fabric::connect(&endpoint).await {
                     Ok(client) => client,
                     Err(error) => {
@@ -275,14 +285,15 @@ impl Reconciler for NetworkController {
                     warn!(network = %name, %error, "waiting to release Fabric network");
                     return Ok(());
                 }
-                let mut next = network.clone();
-                next.meta.remove_finalizer(FABRIC_RELEASE_FINALIZER);
-                self.networks
-                    .update(&next, &Writer::controller(WHO))
-                    .await?;
-                return Ok(());
+                return self.let_go(network).await;
             }
             FinalizerStep::Wait => {}
+        }
+
+        if self.is_another_ones_number(network).await? {
+            return self
+                .say(network, ConditionStatus::False, "NumberTaken", NOT_ITS_OWN)
+                .await;
         }
 
         let subnet = match self.subnet_for(name).await? {
@@ -457,6 +468,26 @@ impl Reconciler for NetworkController {
 }
 
 impl NetworkController {
+    /// See [`crate::numbers`].
+    async fn is_another_ones_number(&self, network: &Network) -> Result<bool> {
+        let whose = Numbers::read(&self.networks).await?.belongs_to(network);
+        if let Some(whose) = &whose {
+            let vni = network.spec.vni;
+            warn!(network = %network.meta.name, vni, %whose, "the number is another network's");
+        }
+        Ok(whose.is_some())
+    }
+
+    /// Nothing of a network that is being deleted is on the fabric any more.
+    async fn let_go(&self, network: &Network) -> Result<()> {
+        let mut next = network.clone();
+        next.meta.remove_finalizer(FABRIC_RELEASE_FINALIZER);
+        self.networks
+            .update(&next, &Writer::controller(WHO))
+            .await?;
+        Ok(())
+    }
+
     /// Record what happened on the network itself, and write only when it
     /// changed — a settled object must cost nothing.
     async fn say(
@@ -723,5 +754,52 @@ mod tests {
             "{}",
             said.message
         );
+    }
+
+    /// Two networks with one number, whoever stored the second: the fabric is
+    /// told about the first only, and keeps it when the second goes.
+    ///
+    /// Nothing answers at the fabric's address here, so what is said and what is
+    /// let go of was decided before anybody asked there.
+    #[tokio::test]
+    async fn a_network_with_anothers_number_is_not_mirrored_and_takes_nothing_away() {
+        const FIRST: &str = "projects/p1/networks/first";
+        const SECOND: &str = "projects/p2/networks/second";
+        let (raw, networks, subnets) = stores();
+        let writer = Writer::controller("network");
+        for (since, name) in [FIRST, SECOND].into_iter().enumerate() {
+            let spec = NetworkSpec {
+                vni: 5001,
+                ..Default::default()
+            };
+            let mut network = Resource::new(meta(name), spec, NetworkStatus::default());
+            network.meta.created_at = velstra_cloud_model::meta::Timestamp(since as u64);
+            network.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
+            networks.create(&network, &writer).await.unwrap();
+        }
+        let fabric = Some("http://127.0.0.1:1".to_string());
+        let c = NetworkController::new(raw, CELL, subnets, fabric);
+        let read = |name: &'static str| {
+            let networks = &networks;
+            async move { networks.get(name).await.unwrap() }
+        };
+        for name in [FIRST, SECOND] {
+            c.reconcile(name, read(name).await.as_ref()).await.unwrap();
+        }
+        let first = read(FIRST).await.unwrap();
+        assert!(condition(&first.status.conditions, MIRRORED).is_none());
+        let mut second = read(SECOND).await.unwrap();
+        let said = condition(&second.status.conditions, MIRRORED).unwrap();
+        assert_eq!(said.status, ConditionStatus::False);
+        assert_eq!(said.reason, "NumberTaken");
+        assert!(!said.message.contains(FIRST), "{}", said.message);
+
+        second.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+        networks.update(&second, &writer).await.unwrap();
+        c.reconcile(SECOND, read(SECOND).await.as_ref())
+            .await
+            .unwrap();
+        let second = read(SECOND).await.unwrap();
+        assert!(!second.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
     }
 }

@@ -4860,7 +4860,7 @@ async fn a_list_is_narrowed_by_label_and_an_empty_selector_narrows_nothing() {
                 "projects/p1/networks",
                 json!({ "meta": { "name": format!("projects/p1/networks/{id}"),
                                   "labels": { "env": env } },
-                        "spec": { "vni": 5000 + id.len(), "mtu": 1500 } }),
+                        "spec": { "mtu": 1500 } }),
             )
             .await;
         assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);

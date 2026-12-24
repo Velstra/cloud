@@ -48,7 +48,13 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, address::beside_unread, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Result,
+    address::beside_unread,
+    numbers::{NOT_ITS_OWN, Numbers},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "load-balancer";
 
@@ -517,6 +523,13 @@ impl Reconciler for LoadBalancerController {
                 )
                 .await;
         };
+        let numbers = Numbers::read(&self.networks).await?;
+        if numbers.belongs_to(&network).is_some() {
+            let why = format!("{} cannot be served: {NOT_ITS_OWN}", lb.spec.network);
+            return self
+                .settle(lb, ConditionStatus::False, "NumberTaken", &why, None)
+                .await;
+        }
 
         let mut client = match velstra_cloud_fabric::connect(&endpoint).await {
             Ok(client) => client,
@@ -983,6 +996,36 @@ mod tests {
             .expect("an empty load balancer said nothing");
         assert_eq!(said.reason, "Incomplete");
         assert!(said.message.contains("listener"), "{}", said.message);
+    }
+
+    /// The number would put the address on the other network. Nothing answers at
+    /// the fabric's address here: this is said before anybody asks there.
+    #[tokio::test]
+    async fn a_network_with_anothers_number_is_not_served() {
+        let f = Fixture::new();
+        f.subnet("10.20.0.0/24").await;
+        for (since, id) in ["n0", "n1"].into_iter().enumerate() {
+            let spec = NetworkSpec {
+                vni: 5001,
+                ..Default::default()
+            };
+            let name = meta(&format!("projects/p1/networks/{id}"));
+            let mut network = Resource::new(name, spec, NetworkStatus::default());
+            network.meta.created_at = velstra_cloud_model::meta::Timestamp(since as u64);
+            TypedStore::new(f.raw.clone(), CELL, "networks")
+                .create(&network, &Writer::controller(WHO))
+                .await
+                .unwrap();
+        }
+        f.balancer(Some("10.20.0.50")).await;
+        let mut c = f.controller();
+        c.fabric = Some(Arc::from("http://127.0.0.1:1"));
+        for _ in 0..3 {
+            c.reconcile(LB, Some(&f.current().await)).await.unwrap();
+        }
+        let after = f.current().await;
+        let said = condition(&after.status.conditions, READY).unwrap();
+        assert_eq!(said.reason, "NumberTaken", "{}", said.message);
     }
 
     /// Deleting with no fabric releases the guard rather than pinning the

@@ -149,6 +149,25 @@ is. A tag makes that revision a real one instead of `dirty`.
   `meta.labels` and a reported `status` have to be objects, and so does every
   part of a spec that has fields, inside a list too. Anything else is refused
   with the place it sits, on a create and on a change.
+- **Every field of an object in a project has a writer.** What a project writes is
+  on a list for each kind, and everything else is written by the cell: quota,
+  policy, folder and home cell of a project, number, `external` and `announce` of a
+  network, the ceiling of a port, place and limits of an attached disk, state,
+  replacement and origin of an image, the pool of a copy. The value is judged, so
+  clearing a field is a change, and sending one back as it was read is none. The
+  table is in `docs/rest-contract.md`, *Who writes a field*. *Upgrading:* leave
+  `vni` out when a member of a project makes a network.
+- **A network has a number of its own and keeps it.** One that is taken is refused,
+  for an operator too, and two networks made at the same time get two. A network
+  that is stored with the number of an older one is not put on the fabric, says so
+  in `Mirrored` with the reason `NumberTaken`, and takes nothing away when it is
+  deleted. *Upgrading:* make such a network again without a `vni`.
+- A MAC address chosen for a port has to be free on its network and stays with the
+  port.
+- A guest opens disks of its own project, and a capture is of a guest of its own
+  project.
+- Hardware added to a guest, and a size by hand, need the project's leave also
+  when the guest is there already.
 - **A guest that has its root disk starts without its image.** The node fetched
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has

@@ -124,13 +124,22 @@ pub trait Collection: Send + Sync {
     /// grown.
     fn empty_spec(&self) -> Value;
 
+    /// Every field a spec of this kind has, also those that are left out while
+    /// they are empty.
+    fn spec_fields(&self) -> &'static [&'static str];
+
     /// Check that a complete spec really is one, naming the field if it is not.
     ///
     /// Separate from `create` because everything a create does before writing —
     /// counting quota, above all — has to read the spec as its real type, and
     /// whichever of those touches it first would otherwise be the one to report
     /// the failure, in its own words and without the field.
-    fn check_spec(&self, spec: &Value) -> ApiResult<()>;
+    fn check_spec(&self, spec: &Value) -> ApiResult<()> {
+        self.settled(spec).map(|_| ())
+    }
+
+    /// A complete spec as it would be stored, with everything it leaves out.
+    fn settled(&self, spec: &Value) -> ApiResult<Value>;
 
     /// Refuse a field this platform has never heard of.
     ///
@@ -480,9 +489,13 @@ where
         serde_json::to_value(S::default()).expect("a spec always serialises")
     }
 
-    fn check_spec(&self, spec: &Value) -> ApiResult<()> {
+    fn spec_fields(&self) -> &'static [&'static str] {
+        crate::field_names::of::<S>()
+    }
+
+    fn settled(&self, spec: &Value) -> ApiResult<Value> {
         match serde_json::from_value::<S>(spec.clone()) {
-            Ok(_) => Ok(()),
+            Ok(spec) => Ok(serde_json::to_value(spec).expect("a spec always serialises")),
             Err(e) => Err(blame::<S>(spec, &self.empty_spec(), e)),
         }
     }
@@ -826,7 +839,7 @@ fn unknown_within(sent: &Value, echoed: Option<&Value>) -> Option<String> {
 }
 
 /// Whether a value carries no intention: absent, empty, or zero.
-fn is_nothing(value: &Value) -> bool {
+pub(crate) fn is_nothing(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => s.is_empty(),

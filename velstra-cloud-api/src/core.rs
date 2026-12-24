@@ -53,9 +53,11 @@ use crate::{
 };
 
 mod consoles;
+mod fields;
 mod half_done;
 mod maintenance;
 mod places;
+mod segments;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
@@ -2071,6 +2073,39 @@ impl Api {
         .at("spec.devices"))
     }
 
+    /// The same for a guest that is there. One it has already stays, also after
+    /// the leave was taken back.
+    async fn refuse_hardware_added_without_leave(
+        &self,
+        name: &ResourceName,
+        spec: &Value,
+        who: &Identity,
+    ) -> ApiResult<()> {
+        let Some(asked) = spec.get("devices").filter(|devices| !devices.is_null()) else {
+            return Ok(());
+        };
+        let stored: Instance = self.typed(name).await?;
+        if *asked == json!(stored.spec.devices) {
+            return Ok(());
+        }
+        let project = governing_project(name);
+        self.refuse_a_device_this_project_was_not_given(spec, project.as_deref(), who)
+            .await
+    }
+
+    /// Whether this change gives a guest other numbers than it has.
+    async fn is_another_size(&self, name: &ResourceName, spec: &Value) -> ApiResult<bool> {
+        let sizes = ["vcpus", "memory_mib", "root_disk_gib"];
+        if sizes.iter().all(|size| spec.get(size).is_none()) {
+            return Ok(false);
+        }
+        let stored: Instance = self.typed(name).await?;
+        let stored = json!(stored.spec);
+        Ok(sizes
+            .iter()
+            .any(|size| spec.get(size).is_some_and(|asked| *asked != stored[*size])))
+    }
+
     /// Whether this caller may claim an address the world can reach.
     async fn refuse_a_public_address_this_project_was_not_given(
         &self,
@@ -3469,6 +3504,7 @@ impl Api {
             collection.check_shape(&collection.empty_spec(), sent)?;
             collection.check_known(sent)?;
         }
+        self.judge_the_fields_of_a_new_one(kind, &spec, who)?;
         // Before the references are judged, because `families/debian-13` is not
         // a resource anybody could be authorised on — it is a request that the
         // platform pick one. Judged raw, it parsed as a two-segment name of a
@@ -3510,6 +3546,7 @@ impl Api {
         // reason and learns nothing about whether it is there.
         self.authorize_references(who, kind, &spec, home.as_deref())
             .await?;
+        self.refuse_what_is_not_beside_it(kind, &spec, home.as_deref(), who)?;
         self.require_schedule_source(&name, &spec).await?;
         check_rules(kind, &spec, Document::Whole)?;
         if kind == "bgp-peers" {
@@ -3560,20 +3597,6 @@ impl Api {
             self.refuse_a_pool_this_cell_does_not_have(project, &spec)
                 .await?;
         }
-        if matches!(kind, "instances" | "attachments")
-            && spec
-                .get("node")
-                .and_then(Value::as_str)
-                .is_some_and(|n| !n.is_empty())
-            && !self.is_operator(who)
-        {
-            // The same rule the patch enforces, at birth: see there.
-            return Err(ApiError::forbidden(
-                "which machine runs a guest is the cell's decision — a tenant does not see \
-                 hosts and cannot pin to one",
-            )
-            .at("spec.node"));
-        }
         if kind == "attachments" {
             self.refuse_an_attachment_to_something_that_is_not_there(&spec)
                 .await?;
@@ -3619,10 +3642,19 @@ impl Api {
             self.settle_capture(&mut spec).await?;
         }
         if kind == "networks" {
+            admission = admission.and(self.numbers_of_networks().await?);
             self.settle_network(&mut spec).await?;
+        }
+        if kind == "ports" {
+            self.refuse_a_mac_that_is_not_free(&spec).await?;
+        }
+        if kind == "subnets" {
+            self.refuse_a_prefix_of_the_cell(&name, &spec, who).await?;
         }
         if kind == "images" {
             refuse_a_local_source_from_a_tenant(body.get("spec"), None, self.is_operator(who))?;
+            self.refuse_to_share_with_everybody(&name, &spec, who)
+                .await?;
             self.settle_published_image(who, body.get("spec"), &mut spec)
                 .await?;
         }
@@ -3742,9 +3774,6 @@ impl Api {
         if kind == "floatingips" {
             self.refuse_an_address_that_reaches_nothing(&name, &spec)
                 .await?;
-        }
-        if kind == "networks" {
-            refuse_an_external_network_from_a_tenant(&spec, who, self.is_operator(who))?;
         }
         if kind == "maintenance-windows" {
             self.refuse_a_window_that_would_do_nothing(&name, &spec)
@@ -5059,39 +5088,27 @@ impl Api {
         // Every rule below asks for a field by its name, so first of all the
         // document has the shape in which a field has one.
         refuse_unwritable(body)?;
+        if let Some(sent) = body.get("spec") {
+            self.refuse_a_machine(name.collection(), sent, who)?;
+        }
         if let Some(sent) = body.get("spec")
             && let Some(stored) = collection.get(&name.to_string()).await?
         {
             collection.check_shape(&stored["spec"], sent)?;
         }
-        // A project's quota is the cell operator's to set, and a project admin
-        // may not raise their own. It lives in `spec.quota` only because a
-        // project is where a quota applies — changing it is a change to the cell,
-        // not to the project, and a tenant who could lift their own limit would
-        // make the limit advice rather than a bound. Checked after `authorize`,
-        // so a caller who may not touch the project at all is refused in the same
-        // words as for any other field and learns nothing extra.
-        if body.get("spec").and_then(|s| s.get("quota")).is_some() && !self.is_operator(who) {
-            return Err(ApiError::forbidden(
-                "a project's quota is set by a cell operator; a project admin may not change it",
-            ));
+        // A field nobody has is a change that will not happen, and answering
+        // `200` to one is agreeing to something that will not be done.
+        if let Some(sent) = body.get("spec") {
+            collection.check_known(sent)?;
         }
-        // The same rule about a stronger thing. Without it every check that
-        // consults the policy is decorative: a project admin who could write
-        // `policy.hostBridges` could grant themselves the machine's own wire,
-        // and one who could write `policy.floatingIps` could grant themselves
-        // the cell's address space — by editing the object that says they may
-        // not.
-        if body.get("spec").and_then(|s| s.get("policy")).is_some() && !self.is_operator(who) {
-            return Err(ApiError::forbidden(
-                "what a project may reach for is set by a cell operator; a project admin works \
-                 within it and may not widen it. Host bridges, hardware passthrough and public \
-                 addresses are the cell's to grant.",
-            )
-            .at("spec.policy"));
-        }
+        // After `authorize`, so a caller who may not touch the object at all
+        // learns nothing extra.
+        let spec = match body.get("spec").cloned() {
+            Some(spec) => Some(self.judge_the_fields_of_a_change(name, spec, who).await?),
+            None => None,
+        };
         let mut patch = Patch {
-            spec: body.get("spec").cloned(),
+            spec,
             labels: body.get("meta").and_then(|m| m.get("labels")).cloned(),
             status: None,
         };
@@ -5118,6 +5135,8 @@ impl Api {
                 governing_project(name).as_deref(),
             )
             .await?;
+            let home = governing_project(name);
+            self.refuse_what_is_not_beside_it(name.collection(), spec, home.as_deref(), who)?;
             self.require_schedule_source(name, spec).await?;
             if name.collection() == "backup-schedules"
                 && (spec.get("volume").is_some() || spec.get("target").is_some())
@@ -5195,6 +5214,7 @@ impl Api {
                     }
                 };
                 self.judge_image_signature(spec, digest.as_deref())?;
+                self.refuse_to_share_with_everybody(name, spec, who).await?;
                 self.refuse_a_replacement_that_is_not_an_image(spec).await?;
             }
             if name.collection() == "instances" {
@@ -5203,8 +5223,12 @@ impl Api {
                 // flavor gets that flavor's numbers, and a patch that types a
                 // size takes the name off — a guest labelled m1-small with
                 // somebody else's numbers inside would be a label, not a size.
-                if spec.get("flavor").is_some() {
-                    self.settle_flavor(spec).await?;
+                let picks_one = spec
+                    .get("flavor")
+                    .and_then(Value::as_str)
+                    .is_some_and(|flavor| !flavor.is_empty());
+                self.settle_flavor(spec).await?;
+                if picks_one {
                     // The flavor's disk is a number this patch now carries, and
                     // it goes through the same door a typed one does. Before
                     // this the shrink check ran first and saw no disk in the
@@ -5230,10 +5254,7 @@ impl Api {
                             )
                             .at("spec.flavor")
                         })?;
-                } else if spec.get("vcpus").is_some()
-                    || spec.get("memory_mib").is_some()
-                    || spec.get("root_disk_gib").is_some()
-                {
+                } else if self.is_another_size(name, spec).await? {
                     self.refuse_a_hand_sized_guest_without_leave(
                         spec,
                         governing_project(name).as_deref(),
@@ -5244,19 +5265,9 @@ impl Api {
                     self.refuse_a_smaller_disk(name, spec, who).await?;
                 }
             }
-            // Pinning a guest to a machine names a host, and hosts are not part
-            // of a project's view — a tenant cannot list them and does not see
-            // where their guest runs. A pin they wrote would be a name they
-            // guessed, honoured silently by the scheduler.
-            if matches!(name.collection(), "instances" | "attachments")
-                && spec.get("node").is_some()
-                && !self.is_operator(who)
-            {
-                return Err(ApiError::forbidden(
-                    "which machine runs a guest is the cell's decision — a tenant does not \
-                     see hosts and cannot pin to one",
-                )
-                .at("spec.node"));
+            if name.collection() == "instances" {
+                self.refuse_hardware_added_without_leave(name, spec, who)
+                    .await?;
             }
             // The same rule on the way in as on creation: a port handed to a
             // second guest by an edit is the same silent failure as one handed
@@ -5323,6 +5334,12 @@ impl Api {
                 self.refuse_an_address_that_reaches_nothing(name, &merged)
                     .await?;
             }
+            if name.collection() == "ports" {
+                self.refuse_another_mac(name, spec).await?;
+            }
+            if name.collection() == "subnets" {
+                self.refuse_a_prefix_of_the_cell(name, spec, who).await?;
+            }
             // Every network patch, not only one that touches `external`. The
             // narrower condition was a gap the moment a second operator-only
             // field arrived: a patch setting `host_bridge` alone walked past the
@@ -5330,7 +5347,7 @@ impl Api {
             // fields it guards has to be edited every time one is added, and the
             // edit is the part that gets forgotten.
             if name.collection() == "networks" {
-                refuse_an_external_network_from_a_tenant(spec, who, self.is_operator(who))?;
+                self.refuse_another_number(name, spec).await?;
                 self.refuse_a_bridge_this_project_was_not_given(
                     spec,
                     governing_project(name).as_deref(),
@@ -5348,10 +5365,6 @@ impl Api {
                 self.refuse_a_window_that_would_do_nothing(name, &merged)
                     .await?;
             }
-            // Before anything reads the change: a field nobody has is a change
-            // that will not happen, and answering `200` to one is agreeing to
-            // something that will not be done.
-            collection.check_known(spec)?;
             if name.collection() == "image-sources" {
                 // A partial edit must be judged as the source it would leave
                 // behind. Create checks this trust boundary, but a patch used
@@ -8951,6 +8964,31 @@ impl Api {
         self.make_marked(Some(owner), name, kind, spec).await
     }
 
+    /// The network a project gets with its first guest, against the numbers it
+    /// was given one of.
+    async fn make_the_default_network(
+        &self,
+        name: &str,
+        spec: Value,
+        numbers: velstra_cloud_store::Admission,
+    ) -> ApiResult<u64> {
+        let sent = spec["vni"].as_u64().unwrap_or_default();
+        let meta = Meta::new(ResourceName::parse(name)?, self.inner.placement.clone());
+        let meta = serde_json::to_value(meta).expect("meta always serialises");
+        let networks = self.collection("networks")?;
+        match networks.create_admitted(meta, spec, numbers).await {
+            Ok(_) => Ok(sent),
+            // Another guest of this project came first, and its network serves.
+            Err(e) if e.code == Code::AlreadyExists => {
+                let first = networks.get(name).await?;
+                Ok(first
+                    .and_then(|n| n["spec"]["vni"].as_u64())
+                    .unwrap_or(sent))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn make_marked(
         &self,
         owner: Option<&ResourceName>,
@@ -9066,9 +9104,11 @@ impl Api {
             .is_none()
         {
             let mut net = json!({ "mtu": 1450, "vni": 0 });
+            let numbers = self.numbers_of_networks().await?;
             self.settle_network(&mut net).await?;
-            let vni = net["vni"].as_u64().unwrap_or(5000);
-            self.make(&network, "networks", net).await?;
+            let vni = self
+                .make_the_default_network(&network, net, numbers)
+                .await?;
             // A range that is this project's and nobody else's. Derived from the
             // VNI rather than counted, so two cells restoring from a backup do
             // not hand out the same /24 to different tenants.
@@ -9573,27 +9613,14 @@ impl Api {
     }
 
     async fn settle_network(&self, spec: &mut Value) -> ApiResult<()> {
-        const FIRST_VNI: u32 = 5000;
         if spec.get("mtu").and_then(Value::as_u64).unwrap_or(0) == 0 {
             // 1450, not 1500: a VXLAN header is 50 bytes, and a tenant network
             // handed the wire's own MTU black-holes every large packet in a way
             // that looks like an application bug for a week.
             spec["mtu"] = json!(1450);
         }
-        if spec.get("vni").and_then(Value::as_u64).unwrap_or(0) != 0 {
-            return Ok(());
-        }
-        let taken: std::collections::BTreeSet<u32> = self
-            .typed_list::<velstra_cloud_model::resources::NetworkSpec,
-                          velstra_cloud_model::resources::NetworkStatus>("", "networks")
-            .await?
-            .iter()
-            .map(|n| n.spec.vni)
-            .collect();
-        let vni = (FIRST_VNI..)
-            .find(|v| !taken.contains(v))
-            .unwrap_or(FIRST_VNI);
-        spec["vni"] = json!(vni);
+        let asked = spec.get("vni").and_then(Value::as_u64).unwrap_or(0);
+        spec["vni"] = json!(self.number_for_a_network(asked).await?);
         Ok(())
     }
 
@@ -11323,33 +11350,6 @@ fn refuse_a_local_source_from_a_tenant(
          Give an http:// or https:// source, or make an image of a guest with a capture.",
     )
     .at("spec.source_url"))
-}
-
-fn refuse_an_external_network_from_a_tenant(
-    spec: &Value,
-    who: &Identity,
-    is_operator: bool,
-) -> ApiResult<()> {
-    let _ = who;
-    if spec.get("external").and_then(Value::as_bool) == Some(true) && !is_operator {
-        return Err(ApiError::forbidden(
-            "only a cell operator may mark a network external. What the flag means is that the \
-             prefixes on its subnets are real — routed to this cell by whoever is above it — and \
-             that is not a claim a tenant can make about their own range.",
-        )
-        .at("spec.external"));
-    }
-    // `host_bridge` is deliberately **not** here, and it used to be. It was
-    // "cell operator or nobody", which is the right answer for a cell with one
-    // tenant and useless for a provider: the question is not whether a tenant
-    // may use host bridges, it is which wire this customer bought. So it moved
-    // to the project's policy, where the cell answers it per project — see
-    // `refuse_a_bridge_this_project_was_not_given`.
-    //
-    // `external` stays here because it does not decompose the same way: what it
-    // claims is that a prefix is routed to this cell by whoever is above it,
-    // which is a fact about the world and not a thing to hand out per customer.
-    Ok(())
 }
 
 /// A ratio that would promise a cell's worth of processor out of one machine.
