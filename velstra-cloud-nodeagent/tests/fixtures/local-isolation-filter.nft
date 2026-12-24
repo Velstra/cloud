@@ -12,8 +12,12 @@ table inet velstra-filter {
     type filter hook forward priority filter; policy accept;
     iifname "vbr*" oifname "vbr*" jump cross-segment
     ct state established,related counter accept
+    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
     ip daddr 10.2.0.10 jump vtportb-in
     ip daddr 203.0.113.10 jump vtportb-in
+  }
+  chain input {
+    type filter hook input priority filter; policy accept;
   }
   chain cross-segment {
     iifname "vbrfront5ddb" oifname "vbrfront5ddb" return
@@ -23,8 +27,8 @@ table inet velstra-filter {
     counter drop
   }
   chain vtportb-in {
-    meta l4proto { icmp, ipv6-icmp } counter accept
-    udp dport 5353 counter accept
+    meta l4proto { icmp, ipv6-icmp } counter return
+    udp dport 5353 counter return
     counter drop
   }
 }

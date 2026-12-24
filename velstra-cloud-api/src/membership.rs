@@ -26,7 +26,11 @@ impl Membership {
                 continue;
             };
             let groups = spec["security_groups"].as_array().into_iter().flatten();
-            found.add(address, groups.filter_map(Value::as_str));
+            found.add(
+                address,
+                spec["mac"].as_str(),
+                groups.filter_map(Value::as_str),
+            );
         }
         for port in unreadable {
             found.add_unread(port);

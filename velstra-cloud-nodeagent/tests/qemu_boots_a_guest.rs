@@ -31,9 +31,17 @@ fn image() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
+/// Whether QEMU can open it, which is more than that it is there.
+fn opens(device: &str) -> bool {
+    let opened = std::fs::File::options().read(true).write(true).open(device);
+    if let Err(e) = &opened {
+        eprintln!("skipping: {device}: {e}");
+    }
+    opened.is_ok()
+}
+
 fn can_run() -> Option<PathBuf> {
-    if !PathBuf::from("/dev/kvm").exists() {
-        eprintln!("skipping: no /dev/kvm");
+    if !opens("/dev/kvm") {
         return None;
     }
     if which("qemu-system-x86_64").is_none() {
@@ -44,8 +52,8 @@ fn can_run() -> Option<PathBuf> {
         eprintln!("skipping: no systemd-run");
         return None;
     }
-    if !PathBuf::from("/dev/vhost-vsock").exists() {
-        eprintln!("skipping: no /dev/vhost-vsock (load vhost_vsock)");
+    // Made by the module vhost_vsock.
+    if !opens("/dev/vhost-vsock") {
         return None;
     }
     let Some(image) = image() else {
@@ -61,6 +69,24 @@ fn which(program: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(program))
             .find(|candidate| candidate.is_file())
     })
+}
+
+const UNIT: &str = "velstra-vm-projects_p1_instances_boot-1.service";
+
+/// How QEMU ended and what it said. `systemd-run` has answered before QEMU opens its
+/// devices, and a unit that has ended is not there to be asked, so the journal is.
+fn said_of_the_unit() -> String {
+    let journal = std::process::Command::new("journalctl")
+        .args(["--no-pager", "--output=cat", "--lines=10"])
+        .arg(format!("--user-unit={UNIT}"))
+        .output();
+    match journal {
+        Ok(out) => {
+            let (said, trouble) = (&out.stdout, &out.stderr);
+            String::from_utf8_lossy(&[&said[..], &trouble[..]].concat()).into_owned()
+        }
+        Err(e) => format!("the journal cannot be read: {e}"),
+    }
 }
 
 #[tokio::test]
@@ -86,25 +112,20 @@ async fn a_stock_cloud_image_boots_and_says_so() {
     // twenty-six-minute-old guest from a test that failed in one.
     struct TidyUp {
         dir: PathBuf,
-        unit: String,
     }
     impl Drop for TidyUp {
         fn drop(&mut self) {
             let _ = std::process::Command::new("systemctl")
-                .args(["--user", "kill", "--signal=SIGKILL", &self.unit])
+                .args(["--user", "kill", "--signal=SIGKILL", UNIT])
                 .status();
             let _ = std::process::Command::new("systemctl")
-                .args(["--user", "reset-failed", &self.unit])
+                .args(["--user", "reset-failed", UNIT])
                 .status();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
     let _tidy = TidyUp {
         dir: run_dir.clone(),
-        unit: format!(
-            "velstra-vm-{}.service",
-            "projects/p1/instances/boot-1".replace('/', "_")
-        ),
     };
 
     let layout = Layout {
@@ -129,14 +150,7 @@ async fn a_stock_cloud_image_boots_and_says_so() {
     // all. The reset belongs here and not at the end, because the end is
     // exactly what does not run when a test is interrupted.
     let _ = tokio::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "stop",
-            &format!(
-                "velstra-vm-{}.service",
-                "projects/p1/instances/boot-1".replace('/', "_")
-            ),
-        ])
+        .args(["--user", "stop", UNIT])
         .output()
         .await;
 
@@ -230,7 +244,11 @@ async fn a_stock_cloud_image_boots_and_says_so() {
             break;
         }
     }
-    assert!(running, "the VMM never reported the guest as running");
+    assert!(
+        running,
+        "the VMM never reported the guest as running. What became of it:\n{}",
+        said_of_the_unit()
+    );
 
     // …and the guest is really *in* there, which the run state alone does not
     // say: a QEMU that booted nothing is every bit as "running" as one that

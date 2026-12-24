@@ -185,17 +185,70 @@ this existed such a cell had one choice: no rules, or no guests — the tap
 datapath refused a port carrying rules rather than accepting them and filtering
 nothing.
 
-The rules mean the same thing they mean on the fabric:
+What a rule means there:
 
 - A port with **no** rules is unfiltered.
-- A port with **any** rule is default-deny in both directions, and that rule is
-  the whole of what is allowed. Anything else would mean adding a rule could
-  silently widen a port.
+- A port is default-deny **in each direction somebody wrote a rule for**, and the
+  rules for that direction are the whole of what is allowed in it. A direction
+  without a rule stays open, so a port with only inbound rules can still reach
+  out. Adding a rule never widens a port.
+- That holds for a rule that currently admits nobody as well: "from the group
+  `web`" closes the port to everybody while `web` has no members.
+- A port that names a group that **does not exist** is default-deny in both
+  directions: what that group would have restricted is not known.
 - The **answer** to something already allowed comes back without a second rule
   in the other direction.
 - A port number in a rule always names the service being reached: ingress 443
   is somebody connecting to the guest's 443, egress 443 is the guest
   connecting to somebody's 443.
+- **Both ends are asked.** Between two guests of one node, neighbours on one
+  segment included, the egress rules of the one and the ingress rules of the
+  other have to allow a connection.
+
+A guest is started only once the rules of its ports are in force; until then
+`HostActions` on the instance says which port it waits for. If `nft` refuses the
+rules of one port, that port is shut and every other port gets its own. If a segment
+cannot be set up on the node, its ports are shut and every other segment works. A
+segment that works already goes on as it is when it cannot be set up again: its guests
+keep their gateway and are judged by their current rules, and only what is new on it
+waits, such as another port or another gateway. Until then DHCP hands out the gateway
+that is there. If the node cannot even see whether the segment works, the ports that
+had their rules go on as well, and the others are shut.
+
+Rules need `nft` and the kernel module `nf_conntrack_bridge`; without the module
+an answer from a neighbour cannot be told from a question. On a node that lacks
+either, guests with rules do not start, those that run keep running and exchange
+nothing with their neighbours, and the node has the condition
+`GuestsFiltered=False` with the reason `ModuleMissing`, `NotWritten` or
+`NotGuarded`. No guest it would not start is placed on it or moved to it; the
+refusal is `CannotFilter`, or `DestinationCannotFilter` for a move. With the reason
+`PortsShut` only the ports in the message are shut, with `SegmentsHeld` none is and the
+segments in the message work as before. With both the node takes guests as before.
+
+**Who is in a group takes effect with a delay.** A node learns of a member that
+joined or left with its next full pass, every 30 seconds by default, so allow up
+to a minute. Until then an address that left the group is still let in. To cut
+somebody off at once, change the rule.
+
+**A guest sends from its own addresses only**, with rules or without: from the
+MAC and the address of its port, from a routed public address it holds, and on an
+IPv6 `/64` from the address it makes out of the node's advertisement and its MAC
+(EUI-64). Virtual IPs, bridged containers and virtual MACs are dropped. There is no
+setting that allows them yet. A port that has no address may ask for one over DHCP
+and nothing more. On a network with a `hostBridge` only the MAC is bound, because
+the addresses there are not this platform's.
+
+On an IPv6 `/64` a guest may also choose addresses for itself, as most systems do
+for the connections they open (privacy addresses): any address of the segment that
+no port, gateway, balancer or rule known to the node names and no other guest is
+using, up to 64 at a time. Such an address, a link-local one included, is the
+guest's until it has not sent from it for an hour, also when the node writes its
+rules again or its agent is restarted. It is free again after a restart of the
+machine or once the guest has left it, and one first used while the rules are being
+written may have to be used again before it counts. The guest's egress rules hold for
+them. A rule that
+admits a group does not, and new connections that are routed to such an address are
+dropped, so publish the port's own address.
 
 Independently of any rule, such a node keeps the networks it carries apart:
 traffic routed from one subnet's bridge to another's is dropped, connections
@@ -204,6 +257,13 @@ guest on that node, and traffic to it is judged by the target port's ingress
 rules like any other. It arrives from the sender's own address, not translated
 to a gateway. Between two nodes nothing carries a segment at all; that is what
 a fabric is for.
+
+A subnet whose range contains loopback, multicast, unspecified or broadcast
+addresses (`127.0.0.0/8`, `::1`, `224.0.0.0/4`, `ff00::/8`, `0.0.0.0/8`, `::`,
+`255.255.255.255`) is refused with `INVALID_ARGUMENT` at `spec.cidr`, and a balancer
+with such an address at `spec.vip`: no machine can hold one as its own. One that was
+stored before can be read, changed in its other parts and deleted; guests on such a
+subnet do not start on a first-hop node.
 
 Two projects may choose the same range — that is ordinary, and on a fabric
 nothing about it is refused. On a first-hop node it cannot work: each subnet is
@@ -239,6 +299,63 @@ Absent means **nothing is judging this port** — no rules, or a datapath that
 counts elsewhere. Deliberately not zero: zero says "nothing was dropped", and
 the truth there is "nothing was judged". It is the one number that tells a
 firewall apart from a route and from a service that is not listening.
+
+### What a guest reaches of its node
+
+Every node keeps its guests from the node itself, whatever its datapath, in an
+nftables table of its own (`velstra-host`). What the operator's own tables accept
+does not open it. A guest gets:
+
+- DHCP, and the metadata service and port 53 on `169.254.169.254`;
+- IPv6 neighbour discovery and router solicitation;
+- where the node is the first hop, a ping of its own gateway address, and the
+  balancers on its own segment.
+
+Nothing else on the machine answers a guest, on any of its addresses, IPv6
+link-local ones included. **A guest on a network with a `hostBridge` is on the
+machine's own wire.** The node itself can be reached there, as by any other machine
+on that wire. That is what an operator grants a project with such a network.
+
+A node that is the first hop also forwards for its guests. It does not forward them
+
+- to another segment on the same machine;
+- to the machines of the cell: the API and the store as the node was given them,
+  and every node that has reported where its console answers;
+- to a network the node itself is on, except the one its default route leads
+  through. For IPv6 with a link-local gateway that is every prefix on that
+  interface;
+- to a network in `VELSTRA_GUEST_DENY_NETWORKS`.
+
+**Storage, backup targets and nodes that report no console are not on that list of
+machines.** They are closed while they are in a network the node is on that is not the
+one of its default route. Anywhere else, name them in `VELSTRA_GUEST_DENY_NETWORKS`.
+
+What a guest does not reach may still open connections to it. Which networks are open
+and closed is one line in the node agent's log, written again when it changes.
+
+| Setting | Effect |
+|---|---|
+| `VELSTRA_GUEST_DENY_NETWORKS=10.9.0.0/24,fd00:9::/64` | Closes these too. |
+| `VELSTRA_GUEST_ALLOW_NETWORKS=192.0.2.0/24` | Opens a network the node is on. `0.0.0.0/0` (`::/0` for IPv6) opens every network of the node except the machines of the cell listed above. |
+| `VELSTRA_GUEST_API=1` | Opens the API's own address and port, for automation that runs in a guest. |
+
+The machines of the cell come first and are closed whatever these say, except for
+what `VELSTRA_GUEST_API` opens. Then the networks in the two lists decide, and only
+then those the node found by itself: a denied `10.0.0.0/8` closes every network of the
+node inside it. Within the lists the closest range decides, and of two equal ones the
+denied one.
+
+**All of this holds for a guest from the first pass of the agent that knows it**, every
+30 seconds by default. A guest starts after its rules are written. One that is running
+already, after an upgrade for example, and a bridge that is new stay as they are until
+that pass.
+
+**A guest reaches what is on the network of the default route**: a NAS, a printer or
+the management page of a switch there. In a home cell with one network that is
+usually what is wanted. Anywhere else, name what guests must not reach. And
+**another machine sees the node's address as the source of a guest's traffic**,
+because the node translates it. Whatever trusts a node by its address, such as an NFS
+export, trusts that node's guests; keep it on a network they are not forwarded to.
 
 ### Pages
 
@@ -1538,8 +1655,10 @@ list of rules, and a rule is one allowance:
 
 Four things a client may rely on:
 
-- **Ingress is denied, egress is allowed, replies are always allowed.** Rules
-  only add allowances. There is no deny rule and no ordering, so two groups on
+- **Rules only add allowances, and replies are always allowed.** What holds where
+  nobody wrote a rule depends on the cell: see [A firewall on a cell with no
+  fabric](#a-firewall-on-a-cell-with-no-fabric), and below for a fabric cell.
+  There is no deny rule and no ordering, so two groups on
   one port cannot contradict each other and "which rule won" is not a question.
 - **`remote` is either a `cidr` or a `group`.** A group remote — "anything in
   `web` may reach me" — is resolved to the addresses its members hold *at the
@@ -1548,9 +1667,9 @@ Four things a client may rely on:
   `web`, not whatever `web` itself admits.
 - **A group with no members admits nothing**, which is emphatically not the same
   as admitting everything.
-- **Naming a group that does not exist is not an error.** Rules only add
-  allowances, so a missing group is strictly fewer of them — the safe direction
-  — and the port keeps working rather than a typo costing a guest its network.
+- **Naming a group that does not exist is not refused on write,** because a group
+  may be created after the port that names it. It allows nothing, and the node
+  that noticed says so in its log.
 
 On a fabric cell, the guest tap uses separate defaults for each interface
 direction: guest-originated traffic passes by default, while unsolicited
@@ -1574,7 +1693,9 @@ route merely because it names the same tap.
 
 A rule whose port range is set on a protocol that has no ports, or that runs
 backwards, or whose `cidr` is not a prefix, is refused on write with the index
-of the offending rule in the error's `field`.
+of the offending rule in the error's `field`. The length of a prefix is digits
+and nothing else: `10.0.0.0/+8` is refused. So is a port whose `address` is not
+an address or whose `mac` is not six bytes in hexadecimal.
 
 ## Storage
 
@@ -1858,7 +1979,9 @@ so a client the member's rules deny would have reached it through the VIP. The
 balancer is the last thing that still knows the client, and it asks the
 member's ingress rules itself before handing over a connection: a member whose
 rules do not admit the client is skipped, exactly as one that refuses the
-connection is. On a fabric cell the fabric enforces the port's group wherever
+connection is. A guest on the same node needs an egress rule for the balancer's
+address and port, if it has egress rules at all. A connection that is already open
+stays open when a rule goes away. On a fabric cell the fabric enforces the port's group wherever
 the packet arrives, and this does not apply.
 
 ## Long-running operations
@@ -2087,7 +2210,7 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`DestinationLacksImage`) and
+`DestinationLacksImage`, `DestinationCannotFilter`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 

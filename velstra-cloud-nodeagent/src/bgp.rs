@@ -38,7 +38,7 @@ pub struct BgpDesired {
     /// thing BGP tolerates and an operator debugging it at three in the
     /// morning does not. The name is unique in the cell, so its hash is.
     pub router_id: String,
-    /// Prefixes announced on every session: the external subnets, verbatim.
+    /// Prefixes announced on every session: the external subnets.
     pub networks_v4: Vec<String>,
     pub networks_v6: Vec<String>,
     /// Host routes for the floating addresses this cell answers for —
@@ -157,10 +157,15 @@ pub fn desired_for(
         if !external.contains(&s.spec.network) || s.spec.cidr.is_empty() {
             continue;
         }
-        if s.spec.cidr.contains(':') {
-            desired.networks_v6.push(s.spec.cidr.clone());
+        // Read and written again, as everything that ends up in the daemon's
+        // file: one line there is one word of ours.
+        let Ok(cidr) = velstra_cloud_model::network::Cidr::parse(&s.spec.cidr) else {
+            continue;
+        };
+        if cidr.address.is_ipv6() {
+            desired.networks_v6.push(cidr.range());
         } else {
-            desired.networks_v4.push(s.spec.cidr.clone());
+            desired.networks_v4.push(cidr.range());
         }
     }
     let gateways: Vec<String> = nodes
@@ -220,10 +225,11 @@ pub fn desired_for(
         if !mine {
             continue;
         }
+        let host = velstra_cloud_model::network::Cidr::host(parsed).range();
         if parsed.is_ipv6() {
-            desired.hosts_v6.push(format!("{address}/128"));
+            desired.hosts_v6.push(host);
         } else {
-            desired.hosts_v4.push(format!("{address}/32"));
+            desired.hosts_v4.push(host);
         }
     }
     desired.sessions.sort_by(|a, b| a.peer.cmp(&b.peer));
@@ -644,6 +650,31 @@ mod what_the_cell_announces {
             vec!["203.0.113.7/32"],
             "an address this node does not deliver was announced"
         );
+    }
+
+    /// The file is lines, and one prefix is one of them.
+    #[test]
+    fn what_is_announced_is_an_address_and_never_a_text() {
+        const PORT: &str = "projects/p1/ports/x";
+        let desired = desired_for(
+            "gw-1",
+            &[peer("bgp-peers/edge", "gw-1")],
+            &[network("networks/public", true)],
+            &[
+                subnet("subnets/public-v4", "networks/public", " 203.0.113.9/24"),
+                subnet("subnets/b", "networks/public", "198.51.100.0/24\n!"),
+            ],
+            &[
+                floating("projects/p1/floatingips/a", "2001:DB8::7", PORT),
+                floating("projects/p1/floatingips/b", "203.0.113.7\n!", PORT),
+            ],
+            &[port_on(PORT, "gw-1")],
+            &[],
+            false,
+        );
+        assert_eq!(desired.networks_v4, vec!["203.0.113.0/24"]);
+        assert_eq!(desired.hosts_v6, vec!["2001:db8::7/128"]);
+        assert!(desired.hosts_v4.is_empty());
     }
 
     #[test]

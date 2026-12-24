@@ -51,6 +51,7 @@ const TEXTS: &[&str] = &[
     "spec/network",
     "spec/subnet",
     "spec/address",
+    "spec/mac",
     "spec/vip",
     "spec/delivery",
     "spec/volume",

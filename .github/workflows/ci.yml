@@ -198,6 +198,25 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      # The firewall of a first-hop node, judged by packets between network
+      # namespaces. As root, because the runner's user may not make one; without
+      # it these tests skip in the step above.
+      - name: a guest's rules, with real nftables
+        run: |
+          sudo apt-get install -y nftables
+          for suite in local_filter guest_isolation; do
+            # cargo also names the package's own programs, which the test needs.
+            bin=$(cargo test -p velstra-cloud-nodeagent --test "$suite" --locked \
+              --no-run --message-format=json | jq -r --arg suite "$suite" \
+              'select(.reason == "compiler-artifact" and .target.name == $suite
+                and (.target.kind | index("test"))) | .executable // empty')
+            if [ ! -x "$bin" ]; then
+              echo "::error::no single test binary for $suite: $bin"
+              exit 1
+            fi
+            sudo env VELSTRA_NETNS_REQUIRED=1 "$bin"
+          done
+
   console:
     name: browser suite
     runs-on: ubuntu-24.04
@@ -255,13 +274,15 @@ jobs:
       - name: Let this user open KVM and VSOCK
         run: |
           set -euo pipefail
-          sudo modprobe vhost_vsock
-          test -c /dev/vhost-vsock
-          sudo chmod 0666 /dev/vhost-vsock
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          # A rule for both devices, and no chmod: udev sets the mode of a device
+          # when it handles its event, which can be after a chmod that followed
+          # modprobe.
+          printf 'KERNEL=="%s", GROUP="kvm", MODE="0666", OPTIONS+="static_node=%s"\n' \
+            kvm kvm vhost-vsock vhost-vsock \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          sudo modprobe vhost_vsock
+          sudo udevadm trigger --name-match=kvm --name-match=vhost-vsock
           # `trigger` queues the event and returns; `settle` waits for the queue
           # to drain. Without it the check below races the rule it just
           # installed — and that race is not theoretical: it lost once, printed
@@ -270,7 +291,10 @@ jobs:
           sudo udevadm settle --timeout=30 || true
           # Belt and braces, because settle waits for udev and not for the node
           # to have been relabelled by the time this shell looks at it.
-          for _ in $(seq 20); do [ -w /dev/kvm ] && break; sleep 0.5; done
+          for _ in $(seq 20); do
+            if [ -w /dev/kvm ] && [ -w /dev/vhost-vsock ]; then break; fi
+            sleep 0.5
+          done
           # Absent and unwritable are different problems and want different
           # answers, and saying "not writable" for a device that is not there
           # sends somebody to read about permissions for an hour.
@@ -289,7 +313,12 @@ jobs:
             ls -l /dev/kvm
             exit 1
           fi
-          ls -l /dev/kvm
+          if [ ! -w /dev/vhost-vsock ]; then
+            echo "::error::this user cannot open /dev/vhost-vsock, and QEMU gives every guest one"
+            ls -l /dev/vhost-vsock || true
+            exit 1
+          fi
+          ls -l /dev/kvm /dev/vhost-vsock
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

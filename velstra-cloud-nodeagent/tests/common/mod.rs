@@ -840,15 +840,23 @@ pub struct ApiShaped {
         velstra_cloud_model::security::SecurityGroupStatus,
     >,
     node: String,
+    groups_unreadable: bool,
 }
 
 impl ApiShaped {
+    /// The same with every list of security groups failing.
+    pub fn without_groups(mut self) -> Self {
+        self.groups_unreadable = true;
+        self
+    }
+
     pub fn new(store: Arc<dyn Store>, node: &str) -> Self {
         Self {
             inner: velstra_cloud_nodeagent::StoreCell::new(store.clone(), CELL, node),
             ports: ports(&store),
             groups: TypedStore::new(store.clone(), CELL, "security-groups"),
             node: node.to_string(),
+            groups_unreadable: false,
         }
     }
 
@@ -899,16 +907,20 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
     ) -> velstra_cloud_nodeagent::HostResult<
         velstra_cloud_nodeagent::Listed<velstra_cloud_model::security::SecurityGroup>,
     > {
-        let specs: std::collections::BTreeMap<String, PortSpec> = self
-            .all_ports()
-            .await
-            .into_iter()
-            .map(|p| (p.meta.name.to_string(), p.spec))
-            .collect();
+        if self.groups_unreadable {
+            return Err(velstra_cloud_nodeagent::HostError::failed("no answer"));
+        }
+        let mut members = velstra_cloud_model::members::Members::default();
+        for port in self.all_ports().await {
+            if let Some(address) = port.spec.address.as_deref() {
+                let groups = port.spec.security_groups.iter().map(String::as_str);
+                members.add(address, port.spec.mac.as_deref(), groups);
+            }
+        }
         let mut groups = self.groups.list().await.unwrap_or_default();
         for group in &mut groups {
-            group.status.members =
-                velstra_cloud_model::security::members_in(&group.meta.name.to_string(), &specs);
+            let of = members.of(&group.meta.name.to_string());
+            group.status.members = of.unwrap_or_default().to_vec();
         }
         Ok(groups.into())
     }

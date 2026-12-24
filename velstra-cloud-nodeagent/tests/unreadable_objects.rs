@@ -105,11 +105,11 @@ async fn an_unreadable_object_of_one_tenant_does_not_stop_the_others() {
         assert!(now.contains(&judged("10.0.0.7")), "{name}:\n{now}");
         assert!(now.contains("198.51.100.0/24"), "{name}:\n{now}");
         // And the guest it is about has what it had.
-        for own in [judged("10.0.0.5/24"), judged("203.0.113.7")] {
+        for own in [judged("10.0.0.5"), judged("203.0.113.7")] {
             assert!(now.contains(&own), "{name} lost {own}:\n{now}");
         }
         assert!(
-            now.contains("    tcp dport 443 counter accept"),
+            now.contains("    tcp dport 443 counter return"),
             "{name}:\n{now}"
         );
         assert!(done.contains("ip saddr 10.0.0.0/24"), "{name}:\n{done}");
@@ -244,6 +244,36 @@ async fn a_wire_nothing_was_ever_put_in_front_of_is_closed() {
     assert!(claims.contains("claim-") && shut >= 3, "{claims}");
 }
 
+/// Nobody has a say in what crosses the wire of a port that is not there. While a
+/// guest names the port it may only be on its way here, and keeps what it had.
+#[tokio::test]
+async fn a_wire_whose_port_is_gone_is_closed_unless_a_guest_names_it() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("gone");
+    let agent = first_hop_agent(&cell, &machine);
+    settle(&agent).await;
+    cell.add_second_guest().await;
+    settle(&agent).await;
+    machine.done();
+    for port in [PORT, OTHER_PORT] {
+        ports(&cell.store).delete_unreadable(port).await.unwrap();
+    }
+    let guests = instances(&cell.store);
+    guests.delete_unreadable(OTHER).await.unwrap();
+    first_hop_agent(&cell, &machine).resync().await;
+    let done = machine.done();
+    let claims = table(&done, "bridge velstra-antispoof");
+    assert!(claims.contains("chain closed"), "{claims}");
+    assert_eq!(claims.matches("oifname").count(), 1, "{claims}");
+    assert!(claims.contains("ip saddr 10.0.0.5"), "{claims}");
+    assert!(filter(&done).contains(&judged("10.0.0.5")));
+    // And that it does is said, on the node.
+    let said = node_condition(&cell).await.expect("it is said on the node");
+    assert_eq!(said.reason, "PortsHeld");
+    assert!(said.message.contains(PORT), "{said:?}");
+    assert!(!said.message.contains(OTHER_PORT), "{said:?}");
+}
+
 /// The first pass after an upgrade: there is a table, and nobody has written
 /// down what is in it.
 #[tokio::test]
@@ -259,7 +289,7 @@ async fn a_table_nobody_recorded_is_left_until_every_port_can_be_judged() {
     assert_eq!(filter(&machine.done()), "");
     cell.overwrite("ports", PORT, good).await;
     agent.resync().await;
-    assert!(filter(&machine.done()).contains(&judged("10.0.0.5/24")));
+    assert!(filter(&machine.done()).contains(&judged("10.0.0.5")));
 }
 
 /// A guest that boots from a volume has no disk of its own on the node, and is

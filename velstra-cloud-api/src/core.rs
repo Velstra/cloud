@@ -11508,6 +11508,14 @@ fn check_subnet(spec: &Value, document: Document) -> ApiResult<()> {
         ))
         .at("spec.cidr"));
     }
+    // The gateway has to be inside the range, so this is about both.
+    if let Some(what) = range.no_hosts_address() {
+        return Err(ApiError::invalid(format!(
+            "{cidr} has {what}, which no machine can hold as its own: no node could be the \
+             gateway of this segment"
+        ))
+        .at("spec.cidr"));
+    }
     if gateway.is_empty() {
         return Ok(());
     }
@@ -11576,7 +11584,16 @@ fn check_network(spec: &Value, document: Document) -> ApiResult<()> {
 /// refuses it, the filter widens. It is refused here instead — and *not*
 /// normalised down to its host part, because a value that quietly means
 /// something other than what was typed is the failure this exists to prevent.
+///
+/// **And a MAC is six bytes.** A node starts no guest whose port says anything
+/// else. Better said here, to whoever is writing it.
 fn check_port(spec: &Value, document: Document) -> ApiResult<()> {
+    let mac = spec.get("mac").and_then(Value::as_str);
+    if mac.is_some_and(|m| velstra_cloud_model::network::parse_mac(m).is_none()) {
+        return Err(
+            ApiError::invalid("a MAC address is six bytes, like 52:54:00:12:34:56").at("spec.mac"),
+        );
+    }
     let address = spec
         .get("address")
         .and_then(Value::as_str)
@@ -11598,6 +11615,21 @@ fn check_port(spec: &Value, document: Document) -> ApiResult<()> {
     .at("spec.address"))
 }
 
+/// Refuse a balancer address no node could answer on.
+fn check_vip(spec: &Value) -> ApiResult<()> {
+    use velstra_cloud_model::network::{Cidr, host_address};
+
+    let vip = spec.get("vip").and_then(Value::as_str).unwrap_or_default();
+    match host_address(vip).and_then(|address| Cidr::host(address).no_hosts_address()) {
+        None => Ok(()),
+        Some(what) => Err(ApiError::invalid(format!(
+            "{vip} is one of {what}, which no machine can hold as its own: no node could answer \
+             on it"
+        ))
+        .at("spec.vip")),
+    }
+}
+
 fn check_rules(kind: &str, spec: &Value, document: Document) -> ApiResult<()> {
     if kind == "device-classes" {
         return check_device_class(spec, document);
@@ -11607,6 +11639,7 @@ fn check_rules(kind: &str, spec: &Value, document: Document) -> ApiResult<()> {
     }
     if kind == "load-balancers" {
         check_listeners(spec)?;
+        check_vip(spec)?;
         // A change carrying only one of the two lists cannot be judged from
         // itself; `refuse_draining_that_is_not_a_member` reads the other half
         // off the stored object for that case.
