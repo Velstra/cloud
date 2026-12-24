@@ -867,6 +867,10 @@ impl Vmm for CloudHypervisorVmm {
         self.cgroups.alive()
     }
 
+    fn guests_out_of_reach(&self) -> Vec<String> {
+        self.cgroups.out_of_reach()
+    }
+
     fn pull_the_plug(&self, instance: &str) -> Result<()> {
         self.cgroups.kill(instance)
     }

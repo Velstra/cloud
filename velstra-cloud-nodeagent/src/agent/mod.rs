@@ -1567,7 +1567,11 @@ impl Agent {
         // Before anything is done or said: whether this node was away for so long
         // that its guests may be another one's by now.
         let own = self.own_node().await;
-        self.returned.compare(&host, &self.vmm.guests_alive());
+        self.returned.compare(
+            &host,
+            &self.vmm.guests_alive(),
+            &self.vmm.guests_out_of_reach(),
+        );
         self.returned.begin(&host);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
         let baseline = self.baseline_of(own);

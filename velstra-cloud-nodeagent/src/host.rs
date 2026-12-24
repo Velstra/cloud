@@ -362,6 +362,10 @@ pub trait Vmm: Send + Sync + 'static {
     /// not. From the kernel, and without waiting for anything.
     fn guests_alive(&self) -> Vec<String>;
 
+    /// Those of them that [`Self::pull_the_plug`] could not end, because this
+    /// kernel does not offer it.
+    fn guests_out_of_reach(&self) -> Vec<String>;
+
     /// Kill whatever process this guest has here, without asking it and without
     /// waiting for the end or for anything else. What it leaves behind is for
     /// [`Self::kill`].

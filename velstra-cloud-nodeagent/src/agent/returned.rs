@@ -57,11 +57,50 @@ pub(super) struct Returned {
     /// The guests that ran here when this pass looked, for what is said about
     /// them. Nothing until the first one has.
     running: Mutex<Option<BTreeSet<String>>>,
-    /// Those of them that were not found where they would be ended at the
-    /// deadline, and since the pass before.
-    unfound: Mutex<(BTreeSet<String>, BTreeSet<String>)>,
+    /// Those of them that would not be ended at the deadline, and since the pass
+    /// before.
+    endless: Mutex<(BTreeSet<Endless>, BTreeSet<Endless>)>,
     /// And those that something here was waiting for, or taking in.
     arriving: Mutex<BTreeSet<String>>,
+}
+
+/// A guest that would run on after the deadline, and why.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Endless {
+    NotFound(String),
+    OutOfReach(String),
+}
+
+/// In one sentence for each reason, with the guests it is about.
+fn why_not_ended(guests: &BTreeSet<Endless>) -> Option<(&'static str, String)> {
+    let (mut unfound, mut out_of_reach) = (BTreeSet::new(), BTreeSet::new());
+    for guest in guests {
+        match guest {
+            Endless::NotFound(name) => unfound.insert(name.clone()),
+            Endless::OutOfReach(name) => out_of_reach.insert(name.clone()),
+        };
+    }
+    let mut why = Vec::new();
+    if !out_of_reach.is_empty() {
+        why.push(format!(
+            "the kernel of this node cannot end a control group at once (there is no \
+             cgroup.kill, which Linux has from 5.14 on), so these guests would not be ended at \
+             the fencing deadline: {}",
+            listing(&out_of_reach)
+        ));
+    }
+    if !unfound.is_empty() {
+        why.push(format!(
+            "these guests run and are not found among the control groups of this node's guests, \
+             so they would not be ended at the fencing deadline: {}",
+            listing(&unfound)
+        ));
+    }
+    let reason = match out_of_reach.is_empty() {
+        true => "NotFound",
+        false => "CannotBeKilled",
+    };
+    (!why.is_empty()).then(|| (reason, why.join("; ")))
 }
 
 impl Returned {
@@ -71,7 +110,7 @@ impl Returned {
             remembered: Remembered::open(file, cell, node),
             started: Mutex::new(Moment::now()),
             running: Mutex::default(),
-            unfound: Mutex::default(),
+            endless: Mutex::default(),
             arriving: Mutex::default(),
         }
     }
@@ -158,22 +197,22 @@ impl Returned {
     /// Hold the guests that run here against those the deadline would find, both
     /// as they are now. One that ends in between looks like one that is not found,
     /// so it takes two passes.
-    pub fn compare(&self, host: &HostState, found: &[String]) {
+    pub fn compare(&self, host: &HostState, found: &[String], out_of_reach: &[String]) {
         let running = host.vms.iter();
         let running = running.filter(|(_, vm)| vm.state == InstanceState::Running);
-        let now: BTreeSet<String> = running
-            .map(|(name, _)| name.clone())
-            .filter(|name| !found.contains(name))
+        let now: BTreeSet<Endless> = running
+            .filter_map(|(name, _)| {
+                if out_of_reach.contains(name) {
+                    return Some(Endless::OutOfReach(name.clone()));
+                }
+                (!found.contains(name)).then(|| Endless::NotFound(name.clone()))
+            })
             .collect();
-        let mut unfound = self.unfound.lock().expect("the sets are never poisoned");
-        let twice = unfound.0.intersection(&now).cloned().collect();
-        *unfound = (now, twice);
-        if !unfound.1.is_empty() {
-            tracing::error!(
-                guests = %listing(&unfound.1),
-                "these guests run and are not found among the control groups of this node's \
-                 guests; they would not be ended at the fencing deadline"
-            );
+        let mut endless = self.endless.lock().expect("the sets are never poisoned");
+        let twice = endless.0.intersection(&now).cloned().collect();
+        *endless = (now, twice);
+        if let Some((_, why)) = why_not_ended(&endless.1) {
+            tracing::error!("{why}");
         }
     }
 
@@ -500,24 +539,16 @@ impl Returned {
     /// Put on the node whether it would find its guests at the deadline, once it
     /// did not.
     pub fn say_whether_they_can_be_ended(&self, node: &mut Node) {
-        let unfound = self.unfound.lock().expect("the sets are never poisoned");
+        let endless = self.endless.lock().expect("the sets are never poisoned");
         let was_said = condition(&node.status.conditions, ha::GUESTS_CAN_BE_ENDED).is_some();
-        let (status, reason, message) = match unfound.1.is_empty() {
-            true if !was_said => return,
-            true => (
+        let (status, reason, message) = match why_not_ended(&endless.1) {
+            None if !was_said => return,
+            None => (
                 ConditionStatus::True,
                 "Found",
-                "every guest that runs here is found".to_string(),
+                "every guest that runs here is found, and can be ended".to_string(),
             ),
-            false => (
-                ConditionStatus::False,
-                "NotFound",
-                format!(
-                    "these guests run and are not found among the control groups of this node's \
-                     guests, so they would not be ended at the fencing deadline: {}",
-                    listing(&unfound.1)
-                ),
-            ),
+            Some((reason, why)) => (ConditionStatus::False, reason, why),
         };
         let at = node.meta.generation;
         let said = Condition::new(ha::GUESTS_CAN_BE_ENDED, status, reason, &message, at);

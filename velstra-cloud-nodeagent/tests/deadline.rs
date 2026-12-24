@@ -273,6 +273,15 @@ async fn a_node_that_would_not_find_its_guests_at_the_deadline_says_so() {
     cell.vmm.hide_guests(false);
     agent.resync().await;
     assert_eq!(said().await.unwrap().status, ConditionStatus::True);
+
+    // Found, and the kernel offers nothing to end it with.
+    cell.vmm.has_an_old_kernel(true);
+    agent.resync().await;
+    agent.resync().await;
+    let why = said().await.unwrap();
+    assert_eq!(why.status, ConditionStatus::False);
+    assert_eq!(why.reason, "CannotBeKilled");
+    assert!(why.message.contains(GUEST), "{}", why.message);
 }
 
 /// However many of them there are.

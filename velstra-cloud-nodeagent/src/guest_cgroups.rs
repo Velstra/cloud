@@ -15,6 +15,9 @@ use crate::{
 
 const CGROUPS: &str = "/sys/fs/cgroup";
 
+/// Written to, it ends every process of a group at once.
+const KILL: &str = "cgroup.kill";
+
 /// The units a guest's hypervisor runs in: started here, or arrived here.
 pub const PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
 
@@ -33,13 +36,24 @@ impl GuestCgroups {
 
     /// Every guest that has a process here.
     pub fn alive(&self) -> Vec<String> {
+        self.guests(|_| true)
+    }
+
+    /// Those of them that [`Self::kill`] can do nothing about: kernels before 5.14
+    /// have no such file, and others may have been built without. So the file is
+    /// asked for, and not the version.
+    pub fn out_of_reach(&self) -> Vec<String> {
+        self.guests(|unit| !unit.join(KILL).exists())
+    }
+
+    fn guests(&self, which: impl Fn(&Path) -> bool) -> Vec<String> {
         let Ok(units) = std::fs::read_dir(&self.slice) else {
             // Made with the first guest and removed with the last.
             return Vec::new();
         };
         let mut guests: Vec<String> = units
             .flatten()
-            .filter(|unit| has_processes(&unit.path()))
+            .filter(|unit| has_processes(&unit.path()) && which(&unit.path()))
             .filter_map(|unit| guest_of(&unit.file_name().to_string_lossy()))
             .collect();
         guests.sort();
@@ -51,7 +65,7 @@ impl GuestCgroups {
     pub fn kill(&self, instance: &str) -> Result<()> {
         for prefix in PREFIXES {
             let unit = format!("{prefix}{}.service", unit_slug(instance));
-            match std::fs::write(self.slice.join(unit).join("cgroup.kill"), "1") {
+            match std::fs::write(self.slice.join(unit).join(KILL), "1") {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(HostError::failed(format!("killing {instance}: {e}"))),
@@ -137,6 +151,16 @@ mod tests {
         unit("velstra-send-projects_p_instances_c.service", 1);
         let [a, b] = ["projects/p/instances/a", "projects/p/instances/b"];
         assert_eq!(units.alive(), [a, b]);
+
+        assert!(units.out_of_reach().is_empty());
+        let old = "projects/p/instances/old";
+        unit("velstra-vm-projects_p_instances_old.service", 1);
+        let its = dir
+            .path()
+            .join("velstra-vm-projects_p_instances_old.service");
+        std::fs::remove_file(its.join("cgroup.kill")).unwrap();
+        assert_eq!(units.alive(), [a, b, old]);
+        assert_eq!(units.out_of_reach(), [old]);
 
         units.kill(b).unwrap();
         let killed = |name: &str| std::fs::read(dir.path().join(name).join("cgroup.kill")).unwrap();

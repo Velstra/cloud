@@ -123,6 +123,7 @@ struct Machine {
     stuck_disks: BTreeSet<String>,
     /// The kernel shows none of the guests, as from a wrong slice.
     hidden: bool,
+    old_kernel: bool,
     /// Reading the whole machine takes this long.
     observing_takes: std::time::Duration,
     observing_fails: bool,
@@ -732,6 +733,11 @@ impl FakeVmm {
         }
     }
 
+    /// The kernel has no way to kill a guest at once.
+    pub fn has_an_old_kernel(&self, has: bool) {
+        self.machine.lock().unwrap().old_kernel = has;
+    }
+
     /// The guests run where nobody looks for them at the deadline.
     pub fn hide_guests(&self, are: bool) {
         self.machine.lock().unwrap().hidden = are;
@@ -1145,6 +1151,14 @@ impl Vmm for FakeVmm {
             tokio::time::sleep(hangs).await;
         }
         self.pull_the_plug(instance)
+    }
+
+    fn guests_out_of_reach(&self) -> Vec<String> {
+        let has_an_old_kernel = self.machine.lock().unwrap().old_kernel;
+        match has_an_old_kernel {
+            true => self.guests_alive(),
+            false => Vec::new(),
+        }
     }
 
     fn guests_alive(&self) -> Vec<String> {
