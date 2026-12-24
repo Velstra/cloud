@@ -1140,9 +1140,8 @@ impl Vmm for CloudHypervisorVmm {
         // and had the same defect QEMU's did, for the same reason: a hypervisor
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
-        let _ = (instance, volume);
         old_errors::hear(at).await?;
-        let body = add_disk_body(at, read_only, limits)?.to_string();
+        let body = add_disk_body(volume, at, read_only, limits)?.to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
             .await?;
@@ -1331,14 +1330,19 @@ impl Vmm for CloudHypervisorVmm {
 
 /// What `vm.add-disk` is sent for a volume at `at`.
 ///
+/// The id is ours, because `vm.remove-device` takes nothing else. Without one
+/// Cloud Hypervisor makes up its own.
+///
 /// The format is always stated. Cloud Hypervisor refuses a disk without one
 /// since v54, and before that it read the disk to find out.
 fn add_disk_body(
+    volume: &str,
     at: &str,
     read_only: bool,
     limits: velstra_cloud_model::throttle::Limits,
 ) -> Result<serde_json::Value> {
     let mut disk = serde_json::json!({
+        "id": hostfs::slug(volume),
         "path": checked_path(Path::new(at))?,
         "readonly": read_only,
         // The API spells the same two formats with a capital, and answers 400
@@ -1738,12 +1742,6 @@ fn parse_response(raw: &[u8]) -> Result<String> {
     Ok(body.to_string())
 }
 
-/// The volumes a guest has open, out of `vm.info`.
-///
-/// Cloud Hypervisor reports its disks under `config.disks`, each with the path
-/// it was given. The volume is read back from that path rather than from an id,
-/// because this backend has no node-names: the path *is* the identity, and it is
-/// the one the pool published.
 /// Cloud Hypervisor's `rate_limiter_config`, from what the attachment says.
 ///
 /// A token bucket per second: `size` is the budget and `refill_time` the
@@ -1785,44 +1783,55 @@ fn rate_limiter(limits: velstra_cloud_model::throttle::Limits) -> Option<serde_j
 
 /// The disks of a guest that are not in its own directory, out of `vm.info`.
 ///
-/// Where each one is, and not what it was opened as: that is not in the answer.
+/// Each with the volume it was opened as, where its id names one.
 /// `None` where the answer does not say what the guest is made of.
 fn open_disks(body: &str, own: &Path) -> Option<Vec<OpenDisk>> {
     let info: serde_json::Value = serde_json::from_str(body).ok()?;
     let disks = info["config"].as_object()?.get("disks");
     let disks = disks.and_then(|d| d.as_array()).into_iter().flatten();
     let elsewhere = disks
-        .filter_map(|disk| disk["path"].as_str())
-        .filter(|path| !Path::new(path).starts_with(own))
-        .map(|path| OpenDisk {
-            volume: None,
+        .filter_map(|disk| Some((disk["path"].as_str()?, disk["id"].as_str())))
+        .filter(|(path, _)| !Path::new(path).starts_with(own))
+        .map(|(path, id)| OpenDisk {
+            volume: id.and_then(volume_of),
             place: path.to_string(),
         });
     Some(elsewhere.collect())
 }
 
-/// The volumes of a guest by the names of their files, out of the same answer.
+/// The volumes a guest has open, out of `vm.info`, each with where it is.
+///
+/// By the id each disk was given, which is the volume's name. The path is not:
+/// a pool names its files, logical volumes and images each in its own way.
+///
+/// A disk leaves `config.disks` as soon as it is told to go, and `device_tree`
+/// once the guest has let it go and the file is closed. Until then it is open,
+/// and nobody else may have it.
 fn open_volumes(body: &str) -> Vec<(String, String)> {
     let Ok(info) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let Some(disks) = info
-        .get("config")
-        .and_then(|c| c.get("disks"))
-        .and_then(|d| d.as_array())
-    else {
-        return Vec::new();
-    };
-    disks
-        .iter()
-        .filter_map(|d| {
-            let path = d.get("path").and_then(|v| v.as_str())?;
-            let stem = std::path::Path::new(path).file_stem()?.to_str()?;
-            let volume = hostfs::unslug(stem);
-            let parsed = velstra_cloud_model::meta::ResourceName::parse(&volume).ok()?;
-            (parsed.collection() == "volumes").then(|| (volume, path.to_string()))
+    let disks = info["config"]["disks"].as_array().into_iter().flatten();
+    let configured: Vec<(String, String)> = disks
+        .filter_map(|disk| {
+            let volume = volume_of(disk["id"].as_str()?)?;
+            Some((volume, disk["path"].as_str()?.to_string()))
         })
-        .collect()
+        .collect();
+    let leaving = info["device_tree"]
+        .as_object()
+        .into_iter()
+        .flat_map(|tree| tree.keys())
+        .filter_map(|id| Some((volume_of(id)?, id.clone())))
+        .filter(|(volume, _)| configured.iter().all(|(name, _)| name != volume))
+        .collect::<Vec<_>>();
+    [configured, leaving].concat()
+}
+
+/// The volume a disk's id names. A guest's own disk has an id that names none.
+fn volume_of(id: &str) -> Option<String> {
+    let name = velstra_cloud_model::meta::ResourceName::parse(&hostfs::unslug(id)).ok()?;
+    (name.collection() == "volumes").then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -1849,6 +1858,50 @@ mod tests {
             local_roots: &[],
             fetching: Box::leak(Box::default()),
         }
+    }
+
+    /// Whatever the pool calls it, the id says which volume it is. A guest's
+    /// own disk and its seed have none that names one.
+    #[test]
+    fn a_volume_is_known_by_its_id() {
+        let info = serde_json::json!({ "config": { "disks": [
+            { "id": "_disk0", "path": "/var/lib/velstra/instances/i1/disk.raw" },
+            { "id": "projects~p1~volumes~root.qcow2",
+              "path": "/dev/vg0/velstra+projects+p1+volumes+root.qcow2" },
+            { "id": "projects~p1~volumes~data",
+              "path": "/srv/pool/projects~p1~volumes~data.qcow2" },
+            { "path": "/srv/pool/projects~p1~volumes~other.qcow2" },
+        ]}});
+        let open = super::open_volumes(&info.to_string());
+        let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["projects/p1/volumes/root.qcow2", "projects/p1/volumes/data"]
+        );
+    }
+
+    /// What v54.2 answers after `vm.remove-device`, while the guest has not let
+    /// the disk go: the file is still open.
+    #[test]
+    fn a_volume_is_open_until_the_guest_has_let_it_go() {
+        let info = serde_json::json!({
+            "config": { "disks": [
+                { "id": "projects~p1~volumes~root", "path": "/dev/vg0/root" },
+            ]},
+            "device_tree": {
+                "_virtio-pci-projects~p1~volumes~root": {},
+                "projects~p1~volumes~root": {},
+                "_virtio-pci-projects~p1~volumes~data": {},
+                "projects~p1~volumes~data": {},
+                "_net1": {},
+            },
+        });
+        let open = super::open_volumes(&info.to_string());
+        let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["projects/p1/volumes/root", "projects/p1/volumes/data"]
+        );
     }
 
     /// A response is framed by its own length, not by the socket closing.
@@ -2027,14 +2080,18 @@ mod tests {
         let body = serde_json::json!({ "config": { "disks": [
             { "path": "/run/guests/projects~p1~instances~i1/root.raw" },
             { "path": "/run/guests/projects~p1~instances~i11/root.raw" },
-            { "path": "/dev/vg/velstra+projects+p1+volumes+a" },
+            { "id": "projects~p1~volumes~b", "path": "/dev/vg/velstra+projects+p1+volumes+a" },
             { "path": null, "vhost_user": true },
         ] } });
         let open = open_disks(&body.to_string(), own).unwrap();
-        assert!(open.iter().all(|disk| disk.volume.is_none()));
-        let places: Vec<&str> = open.iter().map(|disk| disk.place.as_str()).collect();
+        let disk = |volume: Option<&str>, place: &str| OpenDisk {
+            volume: volume.map(str::to_string),
+            place: place.to_string(),
+        };
         let others = "/run/guests/projects~p1~instances~i11/root.raw";
-        assert_eq!(places, [others, "/dev/vg/velstra+projects+p1+volumes+a"]);
+        let opened_as = Some("projects/p1/volumes/b");
+        let at = "/dev/vg/velstra+projects+p1+volumes+a";
+        assert_eq!(open, [disk(None, others), disk(opened_as, at)]);
         // One without a disk of another place, and answers that say nothing of any.
         assert_eq!(open_disks(r#"{"config":{}}"#, own), Some(Vec::new()));
         for silent in ["", "{}", r#"{"config":null}"#] {
@@ -2118,7 +2175,7 @@ mod tests {
         assert!(said > 0, "nothing was let through, so nothing was compared");
         for at in ["relative", "/a/../b", "/a\nb", "rbd:pool/image"] {
             assert!(
-                add_disk_body(at, false, Default::default()).is_err(),
+                add_disk_body("projects/p1/volumes/data", at, false, Default::default()).is_err(),
                 "{at:?}"
             );
         }
@@ -2672,10 +2729,12 @@ mod tests {
     #[test]
     fn a_plugged_disk_always_says_what_format_it_is() {
         let limits = velstra_cloud_model::throttle::Limits::default();
-        let device = add_disk_body("/dev/vg0/velstra-data", false, limits).unwrap();
+        let volume = "projects/p1/volumes/data";
+        let device = add_disk_body(volume, "/dev/vg0/velstra-data", false, limits).unwrap();
+        assert_eq!(device["id"], "projects~p1~volumes~data");
         assert_eq!(device["image_type"], "Raw");
         assert_eq!(device["readonly"], false);
-        let file = add_disk_body("/srv/pool/data.qcow2", true, limits).unwrap();
+        let file = add_disk_body(volume, "/srv/pool/data.qcow2", true, limits).unwrap();
         assert_eq!(file["image_type"], "Qcow2");
         assert_eq!(file["path"], "/srv/pool/data.qcow2");
     }

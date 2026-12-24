@@ -142,6 +142,31 @@ impl Machine {
         }
     }
 
+    /// Take a volume from the running guest, and wait until its process has let
+    /// go of it. The one it boots from stays.
+    async fn gives_back(&self, instance: &str, volume: &str, stays: &str) -> Result<(), String> {
+        let has = async || self.vmm.observe().await.unwrap().volumes;
+        let before = has().await;
+        if !before.contains_key(volume) || !before.contains_key(stays) {
+            return Err(format!("it has {volume} and {stays}, and says {before:?}"));
+        }
+        let closed = self.vmm.close_volume(instance, volume).await;
+        closed.map_err(|e| format!("detaching: {e}"))?;
+        let started = Instant::now();
+        let mut held = String::new();
+        while started.elapsed() < patience() {
+            let after = has().await;
+            let let_go = self.vmm.cleanup_detached_volume(instance, volume).await;
+            if let Err(why) = let_go {
+                held = why.to_string();
+            } else if after.contains_key(stays) && !after.contains_key(volume) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(format!("{volume} is still held: {held}"))
+    }
+
     /// Wait for the guest to say it reads the mark on this disk.
     async fn reads(&self, instance: &str, disk: &str) -> Result<(), String> {
         let wanted = format!("DISK {disk} VELSTRA");
@@ -166,8 +191,8 @@ fn patience() -> Duration {
     Duration::from_secs(told.and_then(|secs| secs.parse().ok()).unwrap_or(20))
 }
 
-/// Boot from the image, attach a second volume made from it, detach nothing:
-/// the guest goes away with both.
+/// Boot from the image, attach a second volume made from it and take it away
+/// again while the guest goes on with the first.
 async fn one_case(
     machine: &Machine,
     pool: Option<&dyn Storage>,
@@ -226,10 +251,18 @@ async fn one_case(
     if read.is_ok() {
         read = machine.has_open(instance, &[data, root]).await;
     }
-    machine.vmm.delete(instance).await.map_err(failed)?;
-    for volume in [root, data] {
-        pool.destroy(volume).await.map_err(failed)?;
+    if read.is_ok() {
+        read = machine.gives_back(instance, data, root).await;
     }
+    // While the guest runs: LVM and Ceph refuse a volume that is still open.
+    if read.is_ok() {
+        read = pool.destroy(data).await.map_err(failed);
+    }
+    machine.vmm.delete(instance).await.map_err(failed)?;
+    if read.is_err() {
+        let _ = pool.destroy(data).await;
+    }
+    pool.destroy(root).await.map_err(failed)?;
     read
 }
 
