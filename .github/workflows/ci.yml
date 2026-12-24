@@ -423,6 +423,18 @@ jobs:
           fi
           echo "$booted guests booted."
 
+      # Needs the user manager from above as well, and skips itself without one.
+      - name: Kill a real unit that ignores being asked
+        run: |
+          set -euo pipefail
+          test=guest_cgroups::tests::a_real_unit_that_ignores_being_asked_is_gone_at_once
+          cargo test -p velstra-cloud-nodeagent --locked --lib "$test" \
+            -- --exact --nocapture 2>&1 | tee /tmp/kill.log
+          if grep -q 'skipping:' /tmp/kill.log || ! grep -q '1 passed' /tmp/kill.log; then
+            echo "::error::$test did not run"
+            exit 1
+          fi
+
   # The Nix checks, split by what they cost.
   #
   # None of these had ever run on a runner, and the reason was one line: the
