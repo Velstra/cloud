@@ -4,21 +4,23 @@
 writer.py NAME SECONDS OUT
 
 Creates and patches, each from several threads, against the API on this
-machine's loopback. A patch that got no clear answer is looked up afterwards:
-it may have been made, and the audit has to know.
+machine's loopback. A patch that was not acknowledged is looked up afterwards:
+it may have been made, and the audit has to know, also when the answer says that
+it was not. Exits 1 if one of its threads ended before its time.
 """
 import http.client
 import json
 import sys
 import threading
 import time
+import traceback
 
 NAME, SECONDS, OUT = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 HEADERS = {"Authorization": "Bearer outage-check", "Content-Type": "application/json"}
 GROUPS = "projects/p/security-groups"
 DONE = (200, 201, 202)
 END = time.time() + SECONDS
-log, uncertain, lock = [], [], threading.Lock()
+log, uncertain, died, lock = [], [], [], threading.Lock()
 
 
 def call(method, path, body=None):
@@ -42,7 +44,7 @@ def write(kind, who, method, path, body):
     with lock:
         log.append({**entry, "status": status, "said": said})
     time.sleep(0.02)
-    return status
+    return status, said
 
 
 def creates(thread):
@@ -60,7 +62,7 @@ def the_object(who):
         if call("GET", f"{GROUPS}/{who}")[0] == 200:
             return
         time.sleep(0.05)
-    sys.exit(f"setup of {who} failed")
+    raise RuntimeError(f"setup of {who} failed")
 
 
 def patches(thread):
@@ -76,23 +78,36 @@ def patches(thread):
             "remote": {"cidr": "0.0.0.0/0"},
         }
         path = f"{GROUPS}/{who}"
-        if write("patch", who, "PATCH", path, {"spec": {"rules": [rule]}}) in (*DONE, 409):
+        status, said = write("patch", who, "PATCH", path, {"spec": {"rules": [rule]}})
+        if status in DONE:
             continue
         while (answer := call("GET", path))[0] != 200:
             if answer[0] == 404:
-                sys.exit(f"{who} is gone")
+                raise RuntimeError(f"{who} is gone")
             time.sleep(0.2)
         rules = json.loads(answer[1])["spec"]["rules"]
         made = bool(rules) and rules[0]["ports"]["from"] == n
         with lock:
-            uncertain.append({"who": who, "made": made})
+            uncertain.append({"who": who, "made": made, "status": status, "said": said})
 
 
-threads = [threading.Thread(target=creates, args=(t,)) for t in range(4)]
-threads += [threading.Thread(target=patches, args=(t,)) for t in range(3)]
+def watched(work, thread):
+    """A thread that ends on an error takes its writes with it, and what is left
+    looks like a quiet round."""
+    try:
+        work(thread)
+    except BaseException as error:
+        traceback.print_exc()
+        with lock:
+            died.append(f"{work.__name__} {thread} ended early: {error!r}")
+
+
+threads = [threading.Thread(target=watched, args=(creates, t)) for t in range(4)]
+threads += [threading.Thread(target=watched, args=(patches, t)) for t in range(3)]
 for thread in threads:
     thread.start()
 for thread in threads:
     thread.join()
 with open(OUT, "w") as out:
-    json.dump({"log": log, "uncertain": uncertain}, out)
+    json.dump({"api": NAME, "log": log, "uncertain": uncertain, "died": died}, out)
+sys.exit(1 if died else 0)

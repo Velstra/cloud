@@ -118,6 +118,10 @@ jobs:
       - name: rustfmt
         run: cargo +nightly fmt --all -- --check
 
+      # The nightly `store-outage` job is only worth its answer if it can say no.
+      - name: the outage audit finds what it is there to find
+        run: python3 -B ci/store-outage/audit_test.py
+
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

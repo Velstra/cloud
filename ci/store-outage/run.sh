@@ -107,9 +107,33 @@ back() { # HOW MEMBER
   esac
 }
 
+look() { # FROM MEMBER
+  # Any answer means that the member is in reach, and only curl's own "could not
+  # connect" and "timed out" that it is not. Anything else is a fault of the look.
+  local at reached=true status=0
+  at=$(date +%s.%N)
+  docker exec "$name-$1" curl -s -m 2 -o /dev/null "http://$net.1$2:2379/health" || status=$?
+  case $status in
+    0) ;;
+    7 | 28) reached=false ;;
+    *) echo "the look at e$2 from $1 failed: $status" >&2; return 1 ;;
+  esac
+  echo "{\"from\":\"$1\",\"member\":\"$2\",\"at\":$at,\"reached\":$reached}" >>"$work/looks"
+}
+
+look_for() { # SECONDS
+  local end=$((SECONDS + $1)) i m
+  while [ "$SECONDS" -lt "$end" ]; do
+    for i in 1 2; do for m in 1 2 3; do look "a$i" "$m"; done; done
+    sleep 5
+  done
+}
+
 round() { # HOW WHO
-  local was victim i cut healed writers=()
+  local was is victim i cut healed wrong=0 writers=()
   up
+  # What an earlier round left must not be taken for this one's.
+  for i in looks round.json 1.json 2.json; do : >"$work/$i"; done
   was=$(leader)
   victim=$was
   [ "$2" = leader ] || victim=$((was % 3 + 1))
@@ -120,16 +144,23 @@ round() { # HOW WHO
   sleep "$before_cut_s"
   cut=$(date +%s.%N)
   cut_off "$1" "$victim"
-  sleep "$cut_s"
-  echo "member e$victim was cut off; the leader was e$was and is e$(leader "$victim")"
+  look_for "$cut_s"
+  is=$(leader "$victim")
   healed=$(date +%s.%N)
   back "$1" "$victim"
-  for i in "${writers[@]}"; do wait "$i"; done
-  docker exec "$name-a1" python3 /check/audit.py "$1, $2" "$cut" "$healed" \
-    /work/1.json /work/2.json
+  for i in "${writers[@]}"; do wait "$i" || wrong=1; done
+  look a1 "$victim"
+  cat >"$work/round.json" <<END
+{"round": "$1, $2", "who": "$2", "cut": $cut, "healed": $healed, "victim": "$victim",
+ "leader_was": "$was", "leader_is": "$is", "apis": ["a1", "a2"],
+ "looks": [$(paste -sd, "$work/looks")]}
+END
+  docker exec "$name-a1" python3 /check/audit.py /work/round.json /work/1.json /work/2.json ||
+    wrong=1
   for i in 1 2; do
-    if docker logs "$name-a$i" 2>&1 | grep -A3 panicked; then return 1; fi
+    if docker logs "$name-a$i" 2>&1 | grep -A3 panicked; then wrong=1; fi
   done
+  return "$wrong"
 }
 
 image=$name:latest

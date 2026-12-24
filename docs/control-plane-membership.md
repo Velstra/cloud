@@ -83,8 +83,10 @@ itself does not know while it elects a leader. A member that goes silent without
 closing its connections is left after 1.5 seconds.
 
 `ci/store-outage/run.sh` repeats that test with three etcd members and two APIs
-in containers. It fails if a write is lost or made twice, if one that meets the
-outage takes more than 15 seconds, or any other more than 25.
+in containers. It fails if a write is lost or made twice, if an answer is not
+true, if one API does not go on writing before, during and after the cut, if a
+write that meets the outage takes more than 15 seconds, or any other more than
+35. It also fails if the member was in reach during the cut.
 
 Without a majority every request answers `503`, and so does `/readyz`.
 
