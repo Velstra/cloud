@@ -32,13 +32,18 @@ use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, condition, set_condition},
     reconcile::{FinalizerStep, finalizer_step},
     resources::{
-        FABRIC_RELEASE_FINALIZER, FloatingIp, FloatingIpSpec, FloatingIpStatus, Port, PortSpec,
-        PortStatus, SubnetSpec, SubnetStatus,
+        FABRIC_RELEASE_FINALIZER, FloatingIp, FloatingIpSpec, FloatingIpStatus, NodeSpec,
+        NodeStatus, Port, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
     },
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, address::beside_unread, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Result,
+    address::{NOT_ALLOWED, beside_unread, not_for_a_project},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "floating-ip";
 
@@ -58,6 +63,8 @@ pub struct FloatingIpController {
     /// Read, never written: a load balancer's VIP comes out of the same range,
     /// and a floating IP must never be given one.
     balancers: TypedStore<LoadBalancerSpec, LoadBalancerStatus>,
+    /// Read, never written: none of their addresses is anybody's public one.
+    nodes: TypedStore<NodeSpec, NodeStatus>,
     fabric: Option<Arc<str>>,
 }
 
@@ -73,6 +80,7 @@ impl FloatingIpController {
     ) -> Self {
         Self {
             floating,
+            nodes: TypedStore::new(store.clone(), cell, "nodes"),
             say: StatusWriter::new(store, cell, "floatingips", WHO),
             subnets,
             ports,
@@ -339,6 +347,35 @@ impl FloatingIpController {
         })
     }
 
+    /// Take the address out of the fabric while the object stays.
+    async fn withdraw(&self, fip: &FloatingIp) -> std::result::Result<(), String> {
+        if fip.spec.delivery != velstra_cloud_model::public::Delivery::Routed {
+            return self.release(fip).await;
+        }
+        let (Some(endpoint), false) = (&self.fabric, fip.status.associated.is_empty()) else {
+            return Ok(());
+        };
+        let port = self.ports.get(&fip.spec.port).await;
+        let Some(port) = port.map_err(|e| e.to_string())? else {
+            // The fabric took it away with the port.
+            return Ok(());
+        };
+        let mut client = velstra_cloud_fabric::connect(endpoint)
+            .await
+            .map_err(|e| e.to_string())?;
+        let target = self.target(&mut client, &port).await;
+        let Ok((port_id, _)) = target.map_err(|e| e.message().to_string())? else {
+            return Ok(());
+        };
+        let bound = pb::UnbindPortAddressRequest {
+            port_id,
+            subnet_id: fip.spec.subnet.clone(),
+            addr: fip.status.associated.clone(),
+        };
+        let gone = client.unbind_port_address(bound).await;
+        gone.map(drop).map_err(|e| e.message().to_string())
+    }
+
     /// Hand the address back to the fabric, association first.
     ///
     /// The fabric refuses to release one that is still associated, and it is
@@ -468,6 +505,20 @@ impl Reconciler for FloatingIpController {
         let Some(address) = fip.spec.address.clone() else {
             return Ok(());
         };
+        let subnet = self.subnets.get(&fip.spec.subnet).await?;
+        let nodes = self.nodes.list_accounted().await?.objects;
+        if let Some(why) = not_for_a_project(&address, (&fip.spec.subnet, subnet.as_ref()), &nodes)
+        {
+            // What was programmed before is taken back.
+            if let Err(why) = self.withdraw(fip).await {
+                warn!(floating_ip = %name, error = %why, "cannot take back the address yet");
+                return Ok(());
+            }
+            let nothing = Some((String::new(), String::new()));
+            return self
+                .settle(fip, ConditionStatus::False, NOT_ALLOWED, &why, nothing)
+                .await;
+        }
         let Some(endpoint) = self.fabric.clone() else {
             // No fabric, no data path — but not no answer. Returning here
             // without a word left the object at `observedGeneration: 0` with no

@@ -84,7 +84,10 @@ fn promised(
 /// goes anywhere when the destination cannot be told. When the guest cannot be
 /// told, neither can its size, and the node it goes to looks for itself before it
 /// takes one.
-fn arriving(nodes: &[Node], migrations: Read<'_, Migration>) -> BTreeMap<String, BTreeSet<String>> {
+pub(crate) fn arriving(
+    nodes: &[Node],
+    migrations: Read<'_, Migration>,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut arriving: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for migration in migrations.objects.iter().filter(|m| is_open(m)) {
         let to = migration.spec.to_node.clone();

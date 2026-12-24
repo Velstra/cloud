@@ -1407,7 +1407,8 @@ fn collect(dir: &Path) -> Result<Option<Machine>> {
         if m.pool_backend == "ceph" {
             println!("\nAn existing cluster, or one this machine will deploy. For an existing");
             println!("one, give the config file and the user it should connect as — without");
-            println!("them this agent reaches only a cluster it deployed itself.");
+            println!("them this agent reaches only a cluster it deployed itself.\n");
+            println!("{}\n", crate::wizard::CEPH_NETWORKS);
             m.ceph_conf = prompt("ceph.conf path, for an external cluster []: ")?
                 .trim()
                 .to_string();

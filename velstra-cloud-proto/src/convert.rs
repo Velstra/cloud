@@ -449,6 +449,8 @@ impl From<&resources::NodeStatus> for v1::NodeStatus {
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
             local_migration_targets: s.local_migration_targets.clone(),
+            host_networks: s.host_networks.iter().map(Into::into).collect(),
+            reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
             last_heartbeat: millis(s.last_heartbeat),
             images: s.images.clone(),
@@ -456,6 +458,24 @@ impl From<&resources::NodeStatus> for v1::NodeStatus {
             ceph: s.ceph.as_ref().map(Into::into),
             cpu: s.cpu.as_ref().map(Into::into),
             pci_devices: s.pci_devices.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&resources::HostNetwork> for v1::HostNetwork {
+    fn from(n: &resources::HostNetwork) -> Self {
+        Self {
+            interface: n.interface.clone(),
+            range: n.range.clone(),
+        }
+    }
+}
+
+impl From<&v1::HostNetwork> for resources::HostNetwork {
+    fn from(n: &v1::HostNetwork) -> Self {
+        Self {
+            interface: n.interface.clone(),
+            range: n.range.clone(),
         }
     }
 }
@@ -975,6 +995,8 @@ impl From<&v1::NodeStatus> for resources::NodeStatus {
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
             local_migration_targets: s.local_migration_targets.clone(),
+            host_networks: s.host_networks.iter().map(Into::into).collect(),
+            reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
             last_heartbeat: timestamp(s.last_heartbeat),
             images: s.images.clone(),
@@ -1956,6 +1978,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // The same token placement uses, because it is the same fact about the
         // same node: a console that explains one can explain the other.
         Refusal::SubnetOverlapsOnNode { .. } => "SubnetOverlapsOnNode",
+        Refusal::SubnetOverlapsNodeNetwork { .. } => "SubnetOverlapsNodeNetwork",
     };
     v1::Destination {
         node: node.to_string(),
@@ -2102,6 +2125,15 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
                 format!(
                     "this node is its guests' first hop and already carries a network \
                      overlapping {range} ({subnet})"
+                ),
+            ),
+            // Not which network of the node: that is on the node, for whoever
+            // may read it.
+            Rejected::SubnetOverlapsNodeNetwork { subnet, range } => (
+                "SubnetOverlapsNodeNetwork",
+                format!(
+                    "this node is its guests' first hop and uses a network overlapping {range} \
+                     itself ({subnet})"
                 ),
             ),
         };

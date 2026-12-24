@@ -63,6 +63,13 @@ struct Args {
     /// the variable. Without any, every signature is refused at admission.
     #[arg(long, env = "VELSTRA_IMAGE_SIGNING_KEYS", value_delimiter = ',')]
     image_signing_key: Vec<String>,
+    /// Ranges no guest of this cell may have, separated by commas: a management
+    /// network, or a company's networks behind the router.
+    ///
+    /// A subnet that overlaps one is refused. Set the same on every machine of the
+    /// cell: its node agent looks for itself before it sets a network up.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
     /// Whose certificates to believe when a node serves its guest console over
     /// TLS.
     ///
@@ -316,9 +323,13 @@ async fn main() -> anyhow::Result<()> {
         let fingerprints: Vec<String> = signing_keys.iter().map(|k| k.fingerprint()).collect();
         tracing::info!(keys = ?fingerprints, "image signatures verify under these keys");
     }
+    let reserved =
+        velstra_cloud_model::network::networks("--reserved-network", &args.reserved_network)
+            .map_err(anyhow::Error::msg)?;
     let mut api = velstra_cloud_api::Api::new(store, &args.region, &args.cell, verifier)
         .with_cell_admins(args.cell_admin.clone())
-        .with_image_signing_keys(signing_keys);
+        .with_image_signing_keys(signing_keys)
+        .with_reserved_networks(reserved);
     // What to tell a joining machine. Read once: the certificate is the one
     // this process serves, so a token minted an hour from now carries the same
     // bytes a joiner will be shown on the wire.

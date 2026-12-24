@@ -285,10 +285,10 @@ fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, Stri
     let Some(port) = cell.ports.get(name).or(cell.arriving_ports.get(name)) else {
         return Ok(None);
     };
-    if !cell.floating.is_known() {
+    if !cell.knows_floating() {
         return Err("this cell's public addresses cannot be read".to_string());
     }
-    if let Some(address) = doubted_address(cell.floating.unseen.values(), name) {
+    if let Some(address) = cell.doubted_address_of(name) {
         return Err(format!(
             "{address} may be its public address and cannot be read"
         ));
@@ -375,6 +375,21 @@ impl Agent {
         let recorded = self.localnet.as_ref().and_then(|l| l.recorded());
         let mut judged = Judged::default();
         for (name, tap) in taps {
+            // It has what it had, and nobody else waits for it.
+            if let Some(port) = cell.ports.get(name).or(cell.arriving_ports.get(name))
+                && let Err(why) = cell.is_out_of_place(name, port)
+            {
+                let before = recorded.as_ref().and_then(|r| r.guarded(name));
+                judged.held.push(match before {
+                    Some(before) => Guarded {
+                        tap: tap.clone(),
+                        ..before.clone()
+                    },
+                    None => Guarded::closed(name, tap),
+                });
+                judged.why.insert(name.clone(), why);
+                continue;
+            }
             match judge(cell, name, tap) {
                 Ok(Some(guarded)) => judged.guarded.push(guarded),
                 Ok(None) => {
@@ -432,6 +447,9 @@ impl Agent {
         taps: &BTreeMap<String, String>,
         port: &str,
     ) -> Result<(), String> {
+        if let Some(asked) = cell.ports.get(port).or(cell.arriving_ports.get(port)) {
+            cell.is_out_of_place(port, asked)?;
+        }
         if self.localnet.is_none() {
             return Ok(());
         }

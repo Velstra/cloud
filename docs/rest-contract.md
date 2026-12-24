@@ -310,6 +310,94 @@ and `:explainMigration`, a migration and an evacuation refuse it the same way.
   "detail": "this node is its guests' first hop and already carries a network overlapping 10.0.0.0/24 (projects/p2/subnets/s)" } ]
 ```
 
+A guest that is being moved counts on both nodes until the move is over, and two
+guests of one evacuation do not bring the same range to one node. The node that is to
+receive a guest looks once more before it listens for it, and says in the migration's
+`HostActions` condition when the range is taken.
+
+The same holds for the networks a first-hop node is on itself: the subnets of its
+addresses, and what its main routing table reaches without a router. Its default route
+does not count, nor does a network behind a router. Two things are kept free there
+nevertheless:
+
+- **Every address the node itself has to reach**: the API, the store, the other nodes
+  as far as they report where they are reached (`status.consoleEndpoint` and
+  `status.reachedAt`, which has the address for migrations and the one the fabric's
+  tunnels use), the fabric controller, the machines of
+  `VELSTRA_DISK_TRANSFER_CONFIG`, its resolvers, and the monitors in its `ceph.conf`.
+  Names are resolved again with every pass, and one that does not resolve leads where it
+  led last;
+- **Every range in `VELSTRA_RESERVED_NETWORKS`**, which no guest of the cell may have.
+
+A node reports all of them in `status.hostNetworks`, without the segments of its guests.
+What it only keeps free has no interface:
+
+```json
+"hostNetworks": [ { "interface": "", "range": "198.51.100.7/32" },
+                  { "interface": "eth0", "range": "192.0.2.0/24" } ]
+```
+
+- A new segment that overlaps one of them is not set up. The port has `Ready=False`
+  with reason `AddressRangeOnNode`, or `AddressRangeReserved` for a reserved range. A
+  cell operator reads in its message what is in the way. Everybody else reads that the
+  node uses the range itself and that another one is needed.
+- A segment that has guests when the node gets such an address or route stays as it is,
+  and its ports report the same reason. It is looked at again with every pass of the
+  agent. Once its last guest has left the node, or after a restart of the machine, it is
+  a new one. So it is when its bridge was deleted or its guests' taps were taken off it
+  by hand, even if they run.
+- While a node cannot read its own networks it sets up no new segment, and those ports
+  report `NodeNetworksUnknown`. What runs goes on.
+- Placement, a migration and an evacuation pass over such a node with
+  `SubnetOverlapsNodeNetwork`.
+- A subnet that overlaps a network of such a node can be created. When it is read it has
+  the condition `RangeIsFree=False` with reason `NodeNetwork`, which says how many
+  nodes that is, and not which. A node that cannot be read is not counted, and neither is
+  one that only needs a single address in that range.
+- A subnet that overlaps a reserved range is refused with `INVALID_ARGUMENT` at
+  `spec.cidr`. One from before the range was reserved keeps it and has
+  `RangeIsFree=False` with reason `Reserved`. The first network of a project, which is
+  made with its first guest, gets a range beside the reserved ones.
+
+**On a fabric** the same is asked about the address of each guest instead of its subnet:
+a port whose address the node has to reach itself, or that is in a reserved range, is not
+programmed there, and the instance says so. Such a node reports in `status.hostNetworks`
+only what it keeps free.
+
+**Every address a project asks for is judged the same way**, on either datapath: that of a
+port, the `spec.vip` of a balancer, and a public one.
+
+- One that is chosen (`spec.address`, `spec.vip`) is taken when its subnet can be read,
+  has it in its range, and nobody else has it, in this project or in another that uses
+  the subnet. Without a subnet, or with one that does not exist, it is refused. A port,
+  balancer or translated public address that chooses none may be made before its subnet.
+- An address by which a node is reached or that nodes have to reach is refused with
+  `FAILED_PRECONDITION`.
+- A balancer in a public range needs `policy.floatingIps`, like any public address.
+- A subnet gets another `spec.cidr` when every address given out in it is in the new range,
+  and when that range overlaps no network a first-hop node is on that the old one did
+  not. Otherwise it is refused with `FAILED_PRECONDITION` at `spec.cidr`. A node whose
+  segment is given a range with something it has to reach keeps the one the segment has,
+  and the ports there report `AddressRangeOnNode`. Subnets of an `external` network are not held to this.
+- A port that a node holds does not get an address on a network that node is on itself.
+- **A member of a balancer has the address of a guest.** One whose address is not in its
+  subnet, or is one that no guest may have, is refused at `spec.members`, and so is a port
+  on a network with a `hostBridge`. A node and the controller look again on every pass and
+  leave such a member out, and the others go on. On a node a member is of the project of
+  its balancer, whatever is stored, and it is asked and served only through the bridge or the wire of its guest, and never through a network of the
+  node.
+- `169.254.169.254` and `169.254.1.1` belong to every node, and no subnet may contain them.
+- A node looks once more before it carries one. It takes no address that is its own, one
+  of its routers or one it has to reach, none outside the subnet that is named, and
+  announces only addresses of a network that is `external`. What it turns away is in its
+  log, with the reason. One that an earlier version set up is taken away.
+- A balancer whose subnet does not have its address, or whose address is that of a
+  machine, has `Ready=False` with reason `AddressNotAllowed`. A public address has
+  `Allocated=False` with the same reason. A fabric is not given either.
+
+A network with a `hostBridge` is the machines' own network, and none of this applies to
+its subnets. A port there can be no member of a balancer.
+
 What each port turned away is reported on the port:
 
 ```json
@@ -1146,7 +1234,8 @@ it names. It says so in `status.conditions`:
 ```
 
 Change the field, or delete the object. What was on a node or on the fabric before
-stays there until then.
+stays there until then, except that a node which balances itself leads to members of the
+balancer's own project only.
 
 ### Withdrawing an image
 
@@ -1949,7 +2038,9 @@ What a client may rely on:
   not resolve yet (no such port, not placed, not programmed) holds the whole
   pool back with `Ready=False` reason `MembersNotReady` naming it; the fabric
   is never programmed with part of a pool, because a pool serving three of its
-  four members looks balanced and silently leaves one out.
+  four members looks balanced and silently leaves one out. A member whose address is
+  not one a guest may have is different, because waiting does not help: it is left out,
+  and the condition names the port. When none is left, the reason is `MembersNotAllowed`.
 - **`draining` names members being taken out of service.** They take no new
   connections and keep the ones they have until the clients finish — which is
   the difference between draining a member and removing it, because removing it
@@ -2323,7 +2414,8 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`DestinationLacksImage`, `DestinationCannotFilter`) and
+`DestinationLacksImage`, `DestinationCannotFilter`, `SubnetOverlapsOnNode`,
+`SubnetOverlapsNodeNetwork`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 
