@@ -334,6 +334,14 @@ impl IdentityStore {
             tracing::warn!(user = username, "sign-in refused: account has no password");
             return Err(rejected());
         };
+        if !credential.spec.is_for(&user.meta) {
+            let _ = verify_password(password, DUMMY_HASH);
+            tracing::warn!(
+                user = username,
+                "sign-in refused: the password was set for an earlier account of this name"
+            );
+            return Err(rejected());
+        }
         if !verify_password(password, &credential.spec.password_hash) {
             tracing::info!(user = username, "sign-in refused: wrong password");
             return Err(rejected());
@@ -350,6 +358,7 @@ impl IdentityStore {
                 subject: username.to_string(),
                 expires_at: Timestamp(now.0 + SESSION_LIFETIME_MS),
                 issued_at: now,
+                user_uid: user.meta.uid.clone(),
             },
             status: SessionStatus::default(),
         };
@@ -528,6 +537,9 @@ impl IdentityStore {
     /// operator who loses it mints another rather than reading the first back,
     /// and a store somebody walks off with holds no usable credential.
     pub async fn mint_service_credential(&self, user: &str, purpose: &str) -> ApiResult<String> {
+        let Some(account) = self.user(user).await? else {
+            return Err(ApiError::not_found(format!("users/{user}")));
+        };
         let token = new_node_token();
         let credential = velstra_cloud_model::identity::ServiceCredential {
             meta: Meta::new(
@@ -538,6 +550,7 @@ impl IdentityStore {
                 user: user.to_string(),
                 purpose: purpose.to_string(),
                 issued_at: Self::now(),
+                user_uid: account.meta.uid,
             },
             status: Default::default(),
         };
@@ -613,14 +626,15 @@ impl IdentityStore {
         else {
             return Err(refused());
         };
-        let user = credential.spec.user;
-        let Some(account) = self.user(&user).await? else {
+        let user = &credential.spec.user;
+        let Some(account) = self.user(user).await? else {
             return Err(refused());
         };
-        if account.spec.disabled || !account.spec.service {
+        if !credential.spec.is_for(&account.meta) || account.spec.disabled || !account.spec.service
+        {
             return Err(refused());
         }
-        let mut identity = Identity::new(&user);
+        let mut identity = Identity::new(user);
         if account.spec.cell_admin {
             identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
         }
@@ -778,15 +792,9 @@ impl IdentityStore {
         keep: Option<&str>,
     ) -> ApiResult<()> {
         check_password_strength(password).map_err(ApiError::invalid)?;
-        if self
-            .users
-            .get(&stored("users", username))
-            .await
-            .map_err(store_error)?
-            .is_none()
-        {
+        let Some(user) = self.user(username).await? else {
             return Err(ApiError::not_found(format!("users/{username}")));
-        }
+        };
         let hash = hash_password(password)
             .map_err(|_| ApiError::new(Code::Internal, "the password could not be hashed"))?;
         let now = Self::now();
@@ -799,6 +807,7 @@ impl IdentityStore {
             Some(mut credential) => {
                 credential.spec.password_hash = hash;
                 credential.spec.updated_at = now;
+                credential.spec.user_uid = user.meta.uid;
                 credential.meta.generation += 1;
                 self.credentials
                     .update(
@@ -814,6 +823,7 @@ impl IdentityStore {
                     spec: CredentialSpec {
                         password_hash: hash,
                         updated_at: now,
+                        user_uid: user.meta.uid,
                     },
                     status: CredentialStatus::default(),
                 };
@@ -840,14 +850,21 @@ impl IdentityStore {
         Ok(())
     }
 
-    /// Remove a user's credential and sessions. Called when the user is deleted.
+    /// Remove a user's password, sessions and tokens. Called when the user is deleted.
     ///
-    /// Both are tried, whatever becomes of the other.
+    /// Each is tried, whatever becomes of the others.
     pub async fn forget(&self, user: &CellName) -> ApiResult<()> {
         let username = user.id();
         let password = self.forget_password(username).await;
+        let tokens = self.forget_tokens(username).await;
         self.revoke_all(username).await?;
-        password
+        password.and(tokens)
+    }
+
+    async fn forget_tokens(&self, username: &str) -> ApiResult<()> {
+        let theirs = self.service_credentials_for(username).await?;
+        take_all_away(&self.service_credentials, theirs.iter().map(|c| &c.meta)).await?;
+        Ok(())
     }
 
     async fn forget_password(&self, username: &str) -> ApiResult<()> {
@@ -924,7 +941,7 @@ impl IdentityStore {
             .get(&stored("users", &session.spec.subject))
             .await
             .map_err(store_error)?;
-        if !session_is_live(&session.spec, user.as_ref().map(|u| &u.spec), Self::now()) {
+        if !session_is_live(&session.spec, user.as_ref(), Self::now()) {
             // Sweep it on the way past. An expired session that stays in the
             // store is answered correctly every time and still grows without
             // bound, and the cheapest place to notice one is where it is read.
@@ -1001,7 +1018,7 @@ impl IdentityStore {
             .await
             .ok()
             .flatten();
-        session_is_live(&session.spec, user.as_ref().map(|u| &u.spec), Self::now())
+        session_is_live(&session.spec, user.as_ref(), Self::now())
     }
 
     /// Confirm a user's current password.
@@ -1017,7 +1034,9 @@ impl IdentityStore {
             .get(&stored("credentials", username))
             .await
             .map_err(store_error)?;
-        Ok(match credential {
+        let user = self.user(username).await?;
+        let theirs = credential.filter(|c| user.is_some_and(|u| c.spec.is_for(&u.meta)));
+        Ok(match theirs {
             Some(credential) => verify_password(password, &credential.spec.password_hash),
             None => {
                 let _ = verify_password(password, DUMMY_HASH);

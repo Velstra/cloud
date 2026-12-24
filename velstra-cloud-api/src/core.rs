@@ -56,6 +56,7 @@ mod consoles;
 mod fields;
 mod half_done;
 mod maintenance;
+mod offboarding;
 mod places;
 mod references;
 mod segments;
@@ -4100,91 +4101,6 @@ impl Api {
         }
     }
 
-    /// Take a deleted account out of every project's and folder's bindings.
-    ///
-    /// A binding names a subject as a plain string, so nothing in the
-    /// reference machinery noticed that a user was still named by one — the
-    /// delete guard looks at reference *fields*, and `members` is not one for
-    /// a project. So offboarding by deletion left every grant in place, and
-    /// the next account created with that id, on a system where ids are often
-    /// a person's name, inherited the whole of it.
-    ///
-    /// Best effort and loud: the account is going either way, and refusing the
-    /// delete because one project could not be written would leave the
-    /// operator with half an offboarding and no way to finish it.
-    async fn unbind_everywhere(&self, user: &CellName) {
-        let subject = user.id();
-        for kind in ["projects", "folders"] {
-            let Ok(objects) = self
-                .typed_list::<serde_json::Value, serde_json::Value>("", kind)
-                .await
-            else {
-                tracing::error!(
-                    kind,
-                    subject,
-                    "could not read {kind} to unbind a deleted account"
-                );
-                continue;
-            };
-            for object in objects {
-                let name = object.meta.name.to_string();
-                let Some(bindings) = object.spec.get("bindings").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut left: Vec<Value> = Vec::new();
-                let mut changed = false;
-                for binding in bindings {
-                    let members: Vec<Value> = binding
-                        .get("members")
-                        .and_then(Value::as_array)
-                        .map(|m| {
-                            m.iter()
-                                .filter(|x| x.as_str() != Some(subject))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if members.len()
-                        != binding
-                            .get("members")
-                            .and_then(Value::as_array)
-                            .map_or(0, |m| m.len())
-                    {
-                        changed = true;
-                    }
-                    // A binding nobody is left in is a binding with no meaning;
-                    // keeping it would leave an empty grant for somebody to
-                    // wonder about later.
-                    if members.is_empty() {
-                        continue;
-                    }
-                    let mut next = binding.clone();
-                    if let Some(map) = next.as_object_mut() {
-                        map.insert("members".into(), Value::Array(members));
-                    }
-                    left.push(next);
-                }
-                if !changed {
-                    continue;
-                }
-                let patch = crate::collection::Patch {
-                    spec: Some(serde_json::json!({ "bindings": left })),
-                    labels: None,
-                    status: None,
-                };
-                let Ok(collection) = self.collection(kind) else {
-                    continue;
-                };
-                match collection.patch(&name, &patch, None).await {
-                    Ok(_) => tracing::info!(%name, subject, "unbound a deleted account"),
-                    Err(e) => {
-                        tracing::error!(%name, subject, "could not unbind a deleted account: {}", e.message)
-                    }
-                }
-            }
-        }
-    }
-
     /// Issue a fresh agent credential for a machine that already exists.
     ///
     /// A credential is minted once, at registration, and only its digest is
@@ -5682,31 +5598,28 @@ impl Api {
         let collection = self.collection(name.collection())?;
         let deleted = match collection.delete(&name.to_string(), expect).await {
             // Gone already, and perhaps by a delete that could not take the
-            // password and the sessions with it. This one does.
+            // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
-                self.inner.identity.forget(&user).await?;
+                self.offboard(&user).await?;
                 return Err(e);
             }
             deleted => deleted?,
         };
         let mut left = None;
-        // A deleted user's password and live sessions go with them. Leaving
-        // either behind would mean the account is gone from every listing and
-        // still opens the door: the credential outlives its user, and a token
-        // issued before the deletion keeps authenticating until it expires.
+        // A deleted user's password, sessions, tokens and roles go with them. The
+        // name can be given again, and whoever gets it has none of these.
         //
         // After the delete, not before: an object that could not be deleted —
         // because something still names it, or because the revision moved — must
         // not have had its credential destroyed on the way to finding out.
         if let Some(user) = CellName::of("users", name) {
-            self.unbind_everywhere(&user).await;
-            if let Err(e) = self.inner.identity.forget(&user).await {
+            if let Err(e) = self.offboard(&user).await {
                 tracing::error!(
                     user = user.id(),
-                    "deleted the user but could not remove their credential or sessions: {e}"
+                    "deleted the user but could not remove everything of theirs: {e}"
                 );
-                left = Some(half_done::still_signed_in(e, name));
+                left = Some(e);
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
