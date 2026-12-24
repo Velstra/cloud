@@ -62,6 +62,7 @@ async fn cell() -> Api {
         let mut image = images.get(&format!("images/{id}")).await.unwrap().unwrap();
         image.status.observed_generation = image.meta.generation;
         image.status.verified_digest = image.spec.digest.clone();
+        image.status.verified_format = Some(image.spec.format);
         image.status.verified_source_url = image.spec.source_url.clone();
         velstra_cloud_model::meta::set_condition(
             &mut image.status.conditions,

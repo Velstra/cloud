@@ -85,7 +85,6 @@ impl<V: Verify> Reconciler for ImageController<V> {
         let already_verified = image.status.covers(&image.spec);
         if image.status.observed_generation == image.meta.generation
             && already_verified
-            && image.status.verified_format.is_some()
             && image.status.conditions.iter().any(|c| c.kind == READY)
         {
             return Ok(());
@@ -94,10 +93,6 @@ impl<V: Verify> Reconciler for ImageController<V> {
         let mut next = image.clone();
         next.status.observed_generation = image.meta.generation;
         let (status, reason, message) = if already_verified {
-            // For one verified before the format was written down. Its bytes are
-            // not read again: the place they came from may be long gone, and a
-            // node holds its own copy against the format before it uses it.
-            next.status.verified_format = Some(image.spec.format);
             (
                 ConditionStatus::True,
                 "Verified",
@@ -540,19 +535,6 @@ mod tests {
             .unwrap();
         let image = pass(&store, Err("it is a qcow2".into())).await;
         assert!(!is_ready(&image), "{:?}", image.status);
-    }
-
-    /// Verified by a release that did not write the format down, and maybe from
-    /// a mirror that has moved on since.
-    #[tokio::test]
-    async fn an_image_verified_before_stays_ready_and_gets_its_format() {
-        let mut old = image();
-        old.status.verified_digest = old.spec.digest.clone();
-        old.status.verified_source_url = old.spec.source_url.clone();
-        old.status.verified_size_bytes = 12;
-        let image = pass(&stored(&old).await, Err("it was read again".into())).await;
-        assert!(is_ready(&image));
-        assert_eq!(image.status.verified_format, Some(ImageFormat::Qcow2));
     }
 
     /// A finished capture on a target, and the image the platform makes of it.

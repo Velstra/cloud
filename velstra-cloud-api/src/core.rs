@@ -5425,8 +5425,7 @@ impl Api {
         let Ok(spec) = serde_json::from_value::<ImageSpec>(merged) else {
             return Ok(None);
         };
-        let is_checked = stored.status.verified_format.is_some() && stored.status.covers(&spec);
-        if is_checked || stored.spec.names_the_same_bytes_as(&spec) {
+        if stored.status.covers(&spec) || stored.spec.names_the_same_bytes_as(&spec) {
             return Ok(None);
         }
         let mut conditions = stored.status.conditions.clone();

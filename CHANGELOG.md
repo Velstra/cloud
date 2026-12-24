@@ -13,6 +13,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ## [Unreleased]
 
+**Coming from 0.1.0, stop and start every guest once.** Images are verified again by
+themselves. LVM volumes and backups of 0.1.0 are not taken over.
+
 ### Changed
 
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
@@ -35,8 +38,7 @@ is. A tag makes that revision a real one instead of `dirty`.
   Other volumes of the pool go on. A pool agent turns zeroing on in a thin pool
   that has it off. Volumes that exist are left as they are. *Upgrading:* the
   machine of an LVM pool needs `blkdiscard` (`util-linux`).
-- A backup records its format in `status.format`. An older one is what the pool
-  that made it writes.
+- A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
   a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
@@ -139,9 +141,7 @@ is. A tag makes that revision a real one instead of `dirty`.
   none yet still waits for it, and says so in `HostActions`.
 - **A volume on LVM may have a `-` in its name or its project's.** It was made
   and then never found again, so it stayed `Provisioning`. A logical volume is
-  now named with `+` for each `/`, which reads back for every name. *Upgrading:*
-  volumes that are in use keep the name they have. What the earlier version made
-  for a name with a `-` is not used; the volume names it and says what to do.
+  now named with `+` for each `/`, which reads back for every name.
 - **A pool in an LVM thin pool makes volumes.** `lvcreate` refused an option that
   only a new thin pool takes. The node image brings LVM's tools for its pool
   agent.
@@ -443,18 +443,6 @@ is. A tag makes that revision a real one instead of `dirty`.
   format changes is not `Ready` from that write on, and neither a node nor a
   pool fetches it before it was verified again.
 
-  Upgrading: images that were already verified keep their condition, and are
-  checked again before a disk is made from them.
-  `velstra-cloud-poolagent --check-images /var/lib/velstra/images`, started with
-  the agent's own `--api` or `--store`, holds the cached ones against their
-  records, names those that would be refused, and changes nothing. The likeliest
-  finding is a qcow2 that is recorded as raw, the default: correct
-  `spec.format`, and the image is verified again. An image already in a Ceph
-  pool is imported once more when it is next used, so the pool agent's machine
-  needs its bytes again: a cached copy, or a source that still answers. The old
-  copy is set aside while volumes still need it. A backup from before
-  `status.format` whose pool is gone needs `--unrecorded-backups` to say what it
-  is.
   `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
   are always opened as raw, whatever they are called.
 - **The options of both hypervisors are written in one place.** Names, paths

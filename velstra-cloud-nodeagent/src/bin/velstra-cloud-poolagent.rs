@@ -11,19 +11,13 @@
 //! Tying storage to whichever hypervisor happened to be asked is how a volume
 //! becomes unreachable the moment that node is drained.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, ValueEnum};
 use velstra_cloud_nodeagent::{
     api_cell::ApiCell,
-    cell::{PoolReader, StorePool},
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
-    disk_image::{Recorded, check_cached},
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
@@ -152,23 +146,10 @@ struct Args {
     #[arg(long)]
     digest: Option<String>,
 
-    /// Hold the images in this directory against the cell's records, say what
-    /// was found, and exit. Changes nothing.
-    ///
-    /// The records come from `--api` or `--store`, as for the agent itself.
-    /// Without one of them the formats are named and nothing is compared.
-    #[arg(long, value_name = "DIR")]
-    check_images: Option<PathBuf>,
-
     /// What the file is — the image's own `spec.format`. A file that turns out
     /// to be something else is refused.
     #[arg(long, value_enum, default_value_t = Format::Raw)]
     format: Format,
-
-    /// The format of a backup that does not say, when the pool that made it is
-    /// gone and cannot say either. Without it such a backup is not restored.
-    #[arg(long, value_enum)]
-    unrecorded_backups: Option<Format>,
 
     /// What the fake backend claims to hold. Ignored by every real one, which
     /// measures the filesystem instead.
@@ -225,10 +206,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-
-    if let Some(dir) = &args.check_images {
-        return check_images(&args, dir).await;
-    }
 
     // Publishing an image is a one-shot act, not a loop, so it happens here and
     // exits rather than being a mode the agent runs in.
@@ -313,7 +290,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = PoolConfig::new(&args.pool, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
-    config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
     let agent = match &args.api {
         Some(url) => {
             let token = api_token(&args)?;
@@ -373,55 +349,6 @@ fn api_token(args: &Args) -> Result<String, String> {
         )
     })?;
     Ok(token.trim().to_string())
-}
-
-/// The images the cell has a record of, if this was told how to ask.
-async fn recorded_images(args: &Args) -> Result<Vec<Recorded>, Box<dyn std::error::Error>> {
-    let images = match &args.api {
-        Some(url) => {
-            PoolReader::images(&ApiCell::for_pool(url, &api_token(args)?, &args.pool)?).await?
-        }
-        None if args.store != "memory" => {
-            let store = open_store(&args.store).await?;
-            StorePool::new(store, &args.cell).images().await?
-        }
-        None => Default::default(),
-    };
-    if !images.is_whole() {
-        println!(
-            "{} cannot be read, so nothing is compared with it",
-            velstra_cloud_model::unread::names(&images.unreadable)
-        );
-    }
-    Ok(images
-        .into_iter()
-        .filter_map(|image| {
-            Some(Recorded {
-                stored: velstra_cloud_model::images::stored_name(&image.spec.digest)?,
-                name: image.meta.name.to_string(),
-                format: image.spec.format,
-            })
-        })
-        .collect())
-}
-
-async fn check_images(args: &Args, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let records = recorded_images(args).await?;
-    if records.is_empty() {
-        println!("no image records to compare with: give --api or --store as for the agent");
-    }
-    let found = check_cached(dir, &records)?;
-    for image in &found {
-        println!("{}", image.said);
-    }
-    println!(
-        "Only this directory was read. Images already imported into Ceph are imported once more \
-         when they are next used, and other machines have caches of their own."
-    );
-    match found.iter().filter(|image| !image.is_usable).count() {
-        0 => Ok(()),
-        n => Err(format!("{n} of the images in {} would be refused", dir.display()).into()),
-    }
 }
 
 async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {

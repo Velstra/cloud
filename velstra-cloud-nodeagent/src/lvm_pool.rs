@@ -234,7 +234,7 @@ impl LvmPool {
     async fn found(&self, volume: &str) -> Result<Lv> {
         self.list()
             .await?
-            .volume(volume)?
+            .volume(volume)
             .filter(|lv| !lv.is_unfinished)
             .cloned()
             .ok_or_else(|| HostError::failed(format!("{volume} is not in this pool")))
@@ -569,7 +569,7 @@ impl Storage for LvmPool {
             // One that an earlier life of this agent did not finish is in the
             // way.
             self.clear_unfinished(volume).await?;
-            if self.list().await?.volume(volume)?.is_some() {
+            if self.list().await?.volume(volume).is_some() {
                 return Err(HostError::failed(format!(
                     "{volume} is in this pool already"
                 )));
@@ -602,7 +602,7 @@ impl Storage for LvmPool {
 
     async fn clear_unfinished(&self, volume: &str) -> Result<()> {
         self.abandon_growth(volume).await?;
-        match self.list().await?.volume(volume)? {
+        match self.list().await?.volume(volume) {
             Some(lv) if lv.is_unfinished => self.abandon(volume, &lv.name).await,
             _ => Ok(()),
         }
@@ -655,7 +655,7 @@ impl Storage for LvmPool {
     async fn destroy(&self, volume: &str) -> Result<()> {
         self.abandon_growth(volume).await?;
         let listing = self.list().await?;
-        let Some(lv) = listing.volume(volume)? else {
+        let Some(lv) = listing.volume(volume) else {
             return Ok(());
         };
         // `lvremove` takes the snapshots of a thick volume along.

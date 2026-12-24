@@ -2091,6 +2091,7 @@ async fn running_guest(h: &Harness) -> String {
         .unwrap();
     verified.status.observed_generation = verified.meta.generation;
     verified.status.verified_digest = verified.spec.digest.clone();
+    verified.status.verified_format = Some(verified.spec.format);
     verified.status.verified_source_url = verified.spec.source_url.clone();
     velstra_cloud_model::meta::set_condition(
         &mut verified.status.conditions,
