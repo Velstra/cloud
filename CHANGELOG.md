@@ -31,6 +31,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- **The NixOS images and modules are based on NixOS 26.11**, with QEMU 11.1.2. Debian
+  nodes keep the QEMU of their distribution. Cloud Hypervisor stays at v54.2.
 - **A live move is refused when the other hypervisor cannot take the guest over.** A
   QEMU guest needs a node that has its machine type. A Cloud Hypervisor guest goes to
   the same release or at most two releases ahead, never back. The reason names both

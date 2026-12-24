@@ -42,8 +42,9 @@ let
 
   kernel = pkgs.linuxPackages.kernel;
   modules = pkgs.makeModulesClosure {
-    inherit kernel;
-    firmware = [ ];
+    # An output of their own since NixOS 26.11.
+    kernel = lib.getOutput "modules" kernel;
+    firmware = pkgs.emptyDirectory;
     rootModules = [
       "virtio_pci"
       "virtio_blk"

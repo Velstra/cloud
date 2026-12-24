@@ -80,7 +80,6 @@ the `guests` job of [CI](../.github/workflows/ci.yml).
 ```sh
 cargo test -p velstra-cloud-nodeagent --locked \
   --test qemu_boots_a_guest --test cloud_hypervisor_boots_a_guest -- --nocapture
-nix flake check --no-build
 ```
 
 Two checks hold the disks and the packaged hypervisors together:
