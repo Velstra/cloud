@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use velstra_cloud_model::{
     meta::ResourceName,
-    network::{mac_for, parse_mac},
+    network::{gateway_mac_for, mac_for, parse_mac},
     resources::{Network, Port},
     unread::{Told, Unread},
 };
@@ -115,13 +115,20 @@ impl Api {
             return Err(ApiError::invalid(why).at("spec.mac"));
         }
         let taken = |why: String| ApiError::new(Code::FailedPrecondition, why).at("spec.mac");
-        let subnets = self.collection("subnets")?.list_accounted().await?;
-        let names = subnets.documents.iter().filter_map(name_of);
-        let unread = subnets.unreadable.iter().map(|s| s.name.clone());
-        let is_the_gateways = |name: String| parse_mac(&mac_for(&name)) == Some(mac);
-        if names.chain(unread).any(is_the_gateways) {
-            let why = format!("{} is the gateway's on a network", of("mac"));
-            return Err(taken(why));
+        // What answers for a subnet on a node, and for a router in the fabric.
+        for kind in ["subnets", "routers"] {
+            let gateway = match kind {
+                "routers" => gateway_mac_for,
+                _ => mac_for,
+            };
+            let found = self.collection(kind)?.list_accounted().await?;
+            let names = found.documents.iter().filter_map(name_of);
+            let unread = found.unreadable.iter().map(|s| s.name.clone());
+            let is_the_gateways = |name: String| parse_mac(&gateway(&name)) == Some(mac);
+            if names.chain(unread).any(is_the_gateways) {
+                let why = format!("{} is the gateway's on a network", of("mac"));
+                return Err(taken(why));
+            }
         }
         let ports = self.collection("ports")?.list_accounted().await?;
         let is_it = |said: &str| parse_mac(said) == Some(mac);

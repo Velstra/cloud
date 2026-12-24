@@ -8971,14 +8971,20 @@ impl Api {
         name: &str,
         spec: Value,
         numbers: velstra_cloud_store::Admission,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<u64> {
+        let sent = spec["vni"].as_u64().unwrap_or_default();
         let meta = Meta::new(ResourceName::parse(name)?, self.inner.placement.clone());
         let meta = serde_json::to_value(meta).expect("meta always serialises");
         let networks = self.collection("networks")?;
         match networks.create_admitted(meta, spec, numbers).await {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(sent),
             // Another guest of this project came first, and its network serves.
-            Err(e) if e.code == Code::AlreadyExists => Ok(()),
+            Err(e) if e.code == Code::AlreadyExists => {
+                let first = networks.get(name).await?;
+                Ok(first
+                    .and_then(|n| n["spec"]["vni"].as_u64())
+                    .unwrap_or(sent))
+            }
             Err(e) => Err(e),
         }
     }
@@ -9100,8 +9106,8 @@ impl Api {
             let mut net = json!({ "mtu": 1450, "vni": 0 });
             let numbers = self.numbers_of_networks().await?;
             self.settle_network(&mut net).await?;
-            let vni = net["vni"].as_u64().unwrap_or(5000);
-            self.make_the_default_network(&network, net, numbers)
+            let vni = self
+                .make_the_default_network(&network, net, numbers)
                 .await?;
             // A range that is this project's and nobody else's. Derived from the
             // VNI rather than counted, so two cells restoring from a backup do

@@ -311,6 +311,7 @@ fn blank(kind: &str) -> (Value, Value) {
         "volumes" => of::<VolumeSpec, VolumeStatus>(),
         "attachments" => of::<AttachmentSpec, AttachmentStatus>(),
         "networks" => of::<NetworkSpec, NetworkStatus>(),
+        "routers" => of::<RouterSpec, RouterStatus>(),
         "subnets" => of::<SubnetSpec, SubnetStatus>(),
         "ports" => of::<PortSpec, PortStatus>(),
         "snapshots" => of::<SnapshotSpec, SnapshotStatus>(),
@@ -640,11 +641,15 @@ async fn a_mac_address_is_chosen_once_and_free() {
     )
     .await;
     let gateway = velstra_cloud_model::network::mac_for("projects/p1/subnets/s");
+    let router = "projects/p1/routers/r";
+    cell.has(router, json!({ "networks": [NET] })).await;
+    let routers = velstra_cloud_model::network::gateway_mac_for(router);
     let port = |mac: &str| json!({ "network": NET, "mac": mac });
     for (mac, code) in [
         // The other port's, spelled in another way.
         ("02-00-00-00-00-01", Code::FailedPrecondition),
         (gateway.as_str(), Code::FailedPrecondition),
+        (routers.as_str(), Code::FailedPrecondition),
         ("ff:ff:ff:ff:ff:ff", Code::InvalidArgument),
         ("00:00:00:00:00:00", Code::InvalidArgument),
     ] {
