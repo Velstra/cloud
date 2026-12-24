@@ -1054,6 +1054,72 @@ pub async fn vm_units(scope: Scope, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// What one process does on a TCP port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortUse {
+    pub listening: bool,
+    pub connected: bool,
+}
+
+/// Read from `/proc`, for a hypervisor that answers no questions while it
+/// waits for a guest or takes one in.
+///
+/// Of this process only. A port is given out again once its guest has arrived,
+/// and the next receiver's socket says nothing about that guest.
+pub fn port_use(pid: u32, port: u16) -> PortUse {
+    let mut own = BTreeSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(target) = std::fs::read_link(entry.path())
+            && let Some(inode) = target
+                .to_str()
+                .and_then(|t| t.strip_prefix("socket:["))
+                .and_then(|t| t.strip_suffix(']'))
+        {
+            own.insert(inode.to_string());
+        }
+    }
+    let mut found = PortUse::default();
+    for table in ["tcp", "tcp6"] {
+        let table = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap_or_default();
+        let one = port_use_in(&table, port, &own);
+        found.listening |= one.listening;
+        found.connected |= one.connected;
+    }
+    found
+}
+
+fn port_use_in(table: &str, port: u16, own: &BTreeSet<String>) -> PortUse {
+    // The kernel's numbers: include/net/tcp_states.h.
+    const ESTABLISHED: &str = "01";
+    const CLOSE_WAIT: &str = "08";
+    const LISTEN: &str = "0A";
+    let mut found = PortUse::default();
+    for line in table.lines().skip(1) {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let (Some(local), Some(state), Some(inode)) =
+            (columns.get(1), columns.get(3), columns.get(9))
+        else {
+            continue;
+        };
+        let here = local
+            .rsplit(':')
+            .next()
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+        if here != Some(port) || !own.contains(*inode) {
+            continue;
+        }
+        found.listening |= *state == LISTEN;
+        // Also when the source has closed its end: what it sent last is still
+        // to be read.
+        found.connected |= matches!(*state, ESTABLISHED | CLOSE_WAIT);
+    }
+    found
+}
+
 /// **Untested:** needs systemd. A unit that is already gone is the state that
 /// was wanted, so this reports nothing rather than failing.
 pub async fn stop_unit(scope: Scope, unit: &str) {
@@ -1466,6 +1532,48 @@ mod tests {
         assert!(slug(name).contains('~'));
     }
     use super::*;
+
+    #[test]
+    fn a_ports_sockets_are_read_out_of_the_kernels_table() {
+        let row = |n: u8, local: &str, state: &str, inode: &str| {
+            format!(
+                "   {n}: 0100007F:{local} 0200007F:D431 {state} 00000000:00000000 \
+                 00:00000000 00000000     0        0 {inode} 1 0000 100 0 0 10 0\n"
+            )
+        };
+        let table = [
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n".to_string(),
+            row(0, "1324", "0A", "11"),
+            row(1, "1324", "01", "12"),
+            row(2, "1325", "0A", "13"),
+            row(3, "1326", "0A", "99"),
+        ]
+        .concat();
+        let own = ["11", "12", "13"].map(String::from).into();
+        let on = |port| {
+            let found = port_use_in(&table, port, &own);
+            (found.listening, found.connected)
+        };
+        assert_eq!(on(4900), (true, true));
+        assert_eq!(on(4901), (true, false));
+        assert_eq!(on(4902), (false, false), "another process listens there");
+        assert_eq!(on(4903), (false, false));
+    }
+
+    #[test]
+    fn a_process_is_found_listening_and_connected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        let waiting = port_use(me, port);
+        assert!(waiting.listening && !waiting.connected, "{waiting:?}");
+
+        let _caller = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        drop(listener);
+        let receiving = port_use(me, port);
+        assert!(!receiving.listening && receiving.connected, "{receiving:?}");
+    }
 
     #[test]
     fn a_name_survives_the_trip_through_the_filesystem() {

@@ -31,6 +31,10 @@ pub enum HostError {
     /// the object. It is written for them, not for a log parser.
     #[error("{0}")]
     Failed(String),
+    /// Something that is there did not answer in time. Kept apart where silence
+    /// means more than a refusal does.
+    #[error("{0}")]
+    NoAnswer(String),
     /// Nothing is wrong, and it is not there yet: something was begun that ends by
     /// itself. Asking again later is how to go on.
     #[error("{0}")]
@@ -97,6 +101,9 @@ pub struct Receiver {
     /// move, and zero from a VMM that will not say — a backend that cannot
     /// count reports nothing rather than an invention.
     pub received_mib: u64,
+    /// How far it has got. A receiver whose transfer failed is of no more use
+    /// and must not go on being offered to the source.
+    pub phase: velstra_cloud_model::handover::ReceiverPhase,
 }
 
 /// What one guest's disks have moved since it started.
@@ -195,6 +202,23 @@ pub struct HostState {
     /// Asynchronous transfer failures reported by the running VMM. These do
     /// not mean the source guest failed or that ownership may be released.
     pub migration_failures: BTreeMap<String, String>,
+    /// Guests with a hypervisor process here that gave no answer, or that could
+    /// not be asked. Whatever else is said about them is a guess: nothing that
+    /// another node depends on may be concluded from it.
+    pub unanswered: BTreeSet<String>,
+    /// Guests that still run in the process they arrived in. One that was moved
+    /// here and is not among them has been started from its disk since.
+    pub arrived: BTreeSet<String>,
+}
+
+impl HostState {
+    /// Whether this guest's hypervisor has said that it is running it.
+    pub fn runs(&self, instance: &str) -> bool {
+        !self.unanswered.contains(instance)
+            && self.vms.get(instance).is_some_and(|vm| {
+                vm.state == velstra_cloud_model::resources::InstanceState::Running
+            })
+    }
 }
 
 /// What a guest needs to exist. Assembled by the agent from the instance's
@@ -425,6 +449,13 @@ pub trait Vmm: Send + Sync + 'static {
 
     async fn delete(&self, instance: &str) -> Result<()>;
 
+    /// Whether any hypervisor process of this guest exists here, whatever it is
+    /// doing and whether or not it answers.
+    ///
+    /// The other node starts the guest because this says no, so it is asked of
+    /// whatever supervises the process and never concluded from a socket.
+    async fn holds_process(&self, instance: &str) -> Result<bool>;
+
     /// Open a volume for a guest and return the device the guest sees.
     /// Plug a volume into a running guest.
     ///
@@ -484,6 +515,9 @@ pub trait Vmm: Send + Sync + 'static {
     /// guest — on both backends the receiver *becomes* the guest's VMM the
     /// moment the transfer lands, so "tear down the receiver" and "kill the
     /// guest that just arrived" are one command apart.
+    ///
+    /// So it ends one only on a positive sign that no guest is in it or on its
+    /// way into it. Without one it is left alone, and that is an error.
     async fn tear_down_receiver(&self, instance: &str) -> Result<()>;
 
     /// Begin sending, and return once the transfer is under way — not once it
@@ -497,6 +531,11 @@ pub trait Vmm: Send + Sync + 'static {
 
     /// Abandon a transfer and keep the guest. Only ever safe under pre-copy,
     /// which is why the model refuses to call it under any other mode.
+    ///
+    /// Once the guest is stopped here for the switch this must do nothing. The
+    /// destination may have everything by then and be running it, and a source
+    /// that is cancelled resumes its own copy. Whoever asked finds out from
+    /// `observe` which way it ended.
     async fn cancel_send(&self, instance: &str) -> Result<()>;
 }
 

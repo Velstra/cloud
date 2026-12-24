@@ -19,6 +19,7 @@ use std::{
 
 use async_trait::async_trait;
 use velstra_cloud_model::{
+    handover::ReceiverPhase,
     meta::Timestamp,
     migration::MigrationMode,
     resources::{Capacity, InstanceState, NetworkSpec, PortSpec},
@@ -82,6 +83,22 @@ fn ordinary_cpu() -> velstra_cloud_model::cpu::NodeCpu {
 
 #[derive(Default)]
 struct Machine {
+    /// Guests that run on the destination while this end has not heard of it:
+    /// paused here, and not to be resumed.
+    landed: BTreeSet<String>,
+    /// Guests that run in the process they arrived in.
+    arrived: BTreeSet<String>,
+    /// Hypervisors that are there and answer nothing.
+    silent: BTreeSet<String>,
+    /// Guests that arrive in the moment their receiver is closed, in a
+    /// hypervisor that then says nothing.
+    arriving_unheard: BTreeSet<String>,
+    /// Receivers whose setting up ended halfway: a process, and no URL.
+    half_made: BTreeSet<String>,
+    /// How often each guest was really booted here.
+    boots: BTreeMap<String, usize>,
+    /// Guests whose transfer goes on although it was cancelled.
+    unstoppable: BTreeSet<String>,
     /// What other machines can reach this one at. Part of every URL it hands
     /// out, so a test reading a published URL can see which node it points at.
     id: String,
@@ -134,6 +151,9 @@ struct Machine {
     /// Instances whose transfer is to stay in flight until a test says
     /// otherwise, so the agent can be asked what it does *during* a move.
     stalled: BTreeSet<String>,
+    /// Every transfer from this machine stays in flight until a test lands it.
+    /// See [`FakeVmm::drive_transfers`].
+    driven: bool,
     /// How often each thing was asked for, per target. A test that wants to
     /// know an action did not happen twice asks here.
     counts: BTreeMap<(Fault, String), usize>,
@@ -159,6 +179,9 @@ struct Machine {
 #[derive(Clone, Default)]
 pub struct FakeNetwork {
     wires: Arc<Mutex<BTreeMap<String, Weak<Mutex<Machine>>>>>,
+    /// Every machine on it, so that a receiver that goes away can be noticed by
+    /// whoever was sending to it.
+    hosts: Arc<Mutex<Vec<Weak<Mutex<Machine>>>>>,
 }
 
 impl FakeNetwork {
@@ -174,6 +197,10 @@ impl FakeNetwork {
             m.id = id.to_string();
             m.network = self.clone();
         }
+        self.hosts
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&vmm.machine));
         vmm
     }
 
@@ -186,6 +213,28 @@ impl FakeNetwork {
 
     fn hang_up(&self, url: &str) {
         self.wires.lock().unwrap().remove(url);
+    }
+
+    /// Whoever was sending to `url` finds the connection closed, and keeps the
+    /// guest it has.
+    fn break_off(&self, instance: &str, url: &str) {
+        for machine in self.hosts.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            let mut m = machine.lock().unwrap();
+            if m.sending.get(instance).is_some_and(|to| to == url) {
+                m.sending.remove(instance);
+            }
+        }
+    }
+
+    /// The guest's new hypervisor ended before the source had heard from it. The
+    /// source finds the connection closed and resumes the copy it has.
+    fn break_off_landed(&self, instance: &str) {
+        for machine in self.hosts.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            let mut m = machine.lock().unwrap();
+            if m.landed.remove(instance) {
+                m.sending.remove(instance);
+            }
+        }
     }
 
     fn dial(&self, url: &str) -> Option<Arc<Mutex<Machine>>> {
@@ -569,18 +618,139 @@ impl FakeVmm {
 
     /// Let a stalled transfer land.
     pub fn finish_transfer(&self, instance: &str) -> Result<()> {
-        let (url, guest) = {
-            let mut m = self.machine.lock().unwrap();
-            m.stalled.remove(instance);
-            let Some(url) = m.sending.get(instance).cloned() else {
-                return Err(HostError::failed(format!("no transfer of {instance} here")));
-            };
-            let Some(guest) = m.vms.get(instance).cloned() else {
-                return Err(HostError::failed(format!("no guest {instance} here")));
-            };
-            (url, guest)
-        };
+        self.machine.lock().unwrap().stalled.remove(instance);
+        let (url, guest) = self.in_flight(instance)?;
         self.hand_over(instance, &url, guest)
+    }
+
+    /// Hold every transfer from this machine open, so that a test takes it
+    /// through its last moments one at a time: [`Self::land`], then either
+    /// [`Self::acknowledge`] or [`Self::lose_acknowledgement`].
+    pub fn drive_transfers(&self) {
+        self.machine.lock().unwrap().driven = true;
+    }
+
+    /// The guest resumes on the destination. The source has not heard of it:
+    /// its copy is paused, and its hypervisor is still in the transfer.
+    pub fn land(&self, instance: &str) -> Result<()> {
+        let (url, guest) = self.in_flight(instance)?;
+        self.resume_far_away(instance, &url, &guest)?;
+        self.machine
+            .lock()
+            .unwrap()
+            .landed
+            .insert(instance.to_string());
+        Ok(())
+    }
+
+    /// The source hears that the guest runs on the destination, and its
+    /// hypervisor ends.
+    pub fn acknowledge(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.vms.remove(instance);
+        m.open_disks.remove(instance);
+        m.sending.remove(instance);
+        m.landed.remove(instance);
+    }
+
+    /// The source never hears that the guest runs on the destination. Its
+    /// hypervisor takes the silence for a failed transfer and resumes the copy
+    /// it has, which is what both real ones do.
+    pub fn lose_acknowledgement(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.sending.remove(instance);
+        m.landed.remove(instance);
+    }
+
+    /// The hypervisor process of this guest ends without a word, whatever it was
+    /// doing. The other end of a transfer sees its connection close: a source
+    /// keeps the guest, a receiver that got only part of one is of no more use.
+    pub fn kill_hypervisor(&self, instance: &str) {
+        let (sending_to, listening) = {
+            let mut m = self.machine.lock().unwrap();
+            m.vms.remove(instance);
+            m.open_disks.remove(instance);
+            m.landed.remove(instance);
+            m.silent.remove(instance);
+            (
+                m.sending.remove(instance),
+                m.receivers.remove(instance).map(|r| r.url),
+            )
+        };
+        if let Some(url) = sending_to
+            && let Some(far) = self.far_end(&url)
+        {
+            far.lock().unwrap().break_reception(instance);
+        }
+        if let Some(url) = listening {
+            let network = self.machine.lock().unwrap().network.clone();
+            network.hang_up(&url);
+            network.break_off(instance, &url);
+        } else {
+            let network = self.machine.lock().unwrap().network.clone();
+            network.break_off_landed(instance);
+        }
+    }
+
+    /// This guest's hypervisor goes on with what it is doing and answers
+    /// nothing, until [`Self::hear`].
+    pub fn silence(&self, instance: &str) {
+        self.machine
+            .lock()
+            .unwrap()
+            .silent
+            .insert(instance.to_string());
+    }
+
+    /// How often this guest was booted here. Asking for it and being refused
+    /// does not count.
+    pub fn boots(&self, instance: &str) -> usize {
+        let m = self.machine.lock().unwrap();
+        m.boots.get(instance).copied().unwrap_or_default()
+    }
+
+    pub fn hear(&self, instance: &str) {
+        self.machine.lock().unwrap().silent.remove(instance);
+    }
+
+    /// The next receiver for this guest comes up halfway: its process is there,
+    /// it does not listen, and whoever was setting it up has gone.
+    pub fn half_make_the_receiver(&self, instance: &str) {
+        self.machine
+            .lock()
+            .unwrap()
+            .half_made
+            .insert(instance.to_string());
+    }
+
+    /// The guest arrives here in the moment its receiver is being closed: after
+    /// anybody has looked, and in a hypervisor that does not answer yet.
+    pub fn arrive_while_it_is_closed(&self, instance: &str) {
+        self.machine
+            .lock()
+            .unwrap()
+            .arriving_unheard
+            .insert(instance.to_string());
+    }
+
+    /// Cancelling is answered with success and changes nothing.
+    pub fn cancel_in_vain(&self, instance: &str) {
+        self.machine
+            .lock()
+            .unwrap()
+            .unstoppable
+            .insert(instance.to_string());
+    }
+
+    fn in_flight(&self, instance: &str) -> Result<(String, VmObservation)> {
+        let m = self.machine.lock().unwrap();
+        let Some(url) = m.sending.get(instance).cloned() else {
+            return Err(HostError::failed(format!("no transfer of {instance} here")));
+        };
+        let Some(guest) = m.vms.get(instance).cloned() else {
+            return Err(HostError::failed(format!("no guest {instance} here")));
+        };
+        Ok((url, guest))
     }
 
     /// Move the guest to whatever is listening at `url`, then let go of it
@@ -588,47 +758,61 @@ impl FakeVmm {
     /// a guest that exists on neither machine for an instant is an outage, and
     /// one that exists on both is worse.
     fn hand_over(&self, instance: &str, url: &str, guest: VmObservation) -> Result<()> {
+        self.resume_far_away(instance, url, &guest)?;
+        self.acknowledge(instance);
+        Ok(())
+    }
+
+    fn resume_far_away(&self, instance: &str, url: &str, guest: &VmObservation) -> Result<()> {
         let far = self
             .far_end(url)
             .ok_or_else(|| HostError::failed(format!("nothing is listening at {url}")))?;
-        {
-            let mut d = far.lock().unwrap();
-            if d.receivers.remove(instance).is_none() {
-                return Err(HostError::failed(format!(
-                    "{url} is not waiting for {instance}"
-                )));
-            }
-            let pid = {
-                d.next_pid += 1;
-                d.next_pid
-            };
-            // The guest keeps the uptime it had. It is the same guest: a
-            // migration a tenant can see in their own `uptime` is a migration
-            // that was not live.
-            d.vms.insert(
-                instance.to_string(),
-                VmObservation {
-                    size: None,
-                    console_tail: String::new(),
-                    console_bytes: 0,
-                    devices: Vec::new(),
-                    state: InstanceState::Running,
-                    pid: Some(pid),
-                    started_at: guest.started_at,
-                },
-            );
-            d.network.hang_up(url);
+        let mut d = far.lock().unwrap();
+        if d.receivers.remove(instance).is_none() {
+            return Err(HostError::failed(format!(
+                "{url} is not waiting for {instance}"
+            )));
         }
-        let mut m = self.machine.lock().unwrap();
-        m.vms.remove(instance);
-        m.open_disks.remove(instance);
-        m.sending.remove(instance);
+        let pid = {
+            d.next_pid += 1;
+            d.next_pid
+        };
+        // The guest keeps the uptime it had. It is the same guest: a
+        // migration a tenant can see in their own `uptime` is a migration
+        // that was not live.
+        d.vms.insert(
+            instance.to_string(),
+            VmObservation {
+                size: None,
+                console_tail: String::new(),
+                console_bytes: 0,
+                devices: Vec::new(),
+                state: InstanceState::Running,
+                pid: Some(pid),
+                started_at: guest.started_at,
+            },
+        );
+        d.arrived.insert(instance.to_string());
+        d.network.hang_up(url);
         Ok(())
     }
 
     fn far_end(&self, url: &str) -> Option<Arc<Mutex<Machine>>> {
         let network = self.machine.lock().unwrap().network.clone();
         network.dial(url)
+    }
+}
+
+impl Machine {
+    /// The source hung up before the guest was here. The receiver is still a
+    /// process and will never take anything again, which is what both real ones
+    /// come to.
+    fn break_reception(&mut self, instance: &str) {
+        if let Some(receiver) = self.receivers.get_mut(instance) {
+            receiver.phase = ReceiverPhase::Failed;
+            let url = receiver.url.clone();
+            self.network.hang_up(&url);
+        }
     }
 }
 
@@ -660,10 +844,32 @@ impl Vmm for FakeVmm {
 
     async fn observe(&self) -> Result<HostState> {
         let m = self.machine.lock().unwrap();
+        // What the real ones show of a process that does not answer: a guest
+        // that looks broken, no receiver, no transfer, and that it is there.
+        let mut vms = m.vms.clone();
+        let mut receivers = m.receivers.clone();
+        let mut unanswered = BTreeSet::new();
+        for name in &m.silent {
+            let there = receivers.remove(name).is_some() || vms.contains_key(name);
+            if there {
+                unanswered.insert(name.clone());
+            }
+            if let Some(vm) = vms.get_mut(name) {
+                vm.state = InstanceState::Failed;
+                vm.pid = None;
+            }
+        }
         Ok(HostState {
+            arrived: m
+                .arrived
+                .iter()
+                .filter(|name| m.vms.contains_key(*name))
+                .cloned()
+                .collect(),
+            unanswered,
             // A fake machine was installed no way at all, and says so.
             installed: Default::default(),
-            vms: m.vms.clone(),
+            vms,
             disks: m.disks.clone(),
             disk_gib: m.disk_gib.clone(),
             images: m.images.clone(),
@@ -690,8 +896,13 @@ impl Vmm for FakeVmm {
                 open.map(|(guest, disks)| (guest.clone(), disks.clone()))
                     .collect()
             },
-            receivers: m.receivers.clone(),
-            sending: m.sending.keys().cloned().collect(),
+            receivers,
+            sending: m
+                .sending
+                .keys()
+                .filter(|name| !m.silent.contains(*name))
+                .cloned()
+                .collect(),
             migration_failures: BTreeMap::new(),
             devices: m.devices.clone(),
             ceph: m.ceph.clone(),
@@ -789,8 +1000,14 @@ impl Vmm for FakeVmm {
             .map(|v| v.state == InstanceState::Running)
             .unwrap_or(false)
         {
-            return Err(HostError::failed("already running"));
+            return Err(if m.silent.contains(&request.instance) {
+                HostError::NoAnswer("its hypervisor is here and does not answer".into())
+            } else {
+                HostError::failed("already running")
+            });
         }
+        m.arrived.remove(&request.instance);
+        *m.boots.entry(request.instance.clone()).or_default() += 1;
         m.next_pid += 1;
         let pid = m.next_pid;
         m.vms.insert(
@@ -832,8 +1049,27 @@ impl Vmm for FakeVmm {
             vm.state = InstanceState::Stopped;
             vm.pid = None;
         }
+        m.silent.remove(instance);
+        let to = m.sending.remove(instance);
+        let landed = m.landed.remove(instance);
+        let listening = m.receivers.remove(instance).map(|r| r.url);
         m.killed.push(instance.to_string());
+        let network = m.network.clone();
+        drop(m);
+        if let Some(far) = to.filter(|_| !landed).and_then(|url| network.dial(&url)) {
+            far.lock().unwrap().break_reception(instance);
+        }
+        if let Some(url) = listening {
+            network.hang_up(&url);
+            network.break_off(instance, &url);
+        }
         Ok(())
+    }
+
+    async fn holds_process(&self, instance: &str) -> Result<bool> {
+        let m = self.machine.lock().unwrap();
+        Ok(m.receivers.contains_key(instance)
+            || m.vms.get(instance).is_some_and(|vm| vm.pid.is_some()))
     }
 
     async fn delete(&self, instance: &str) -> Result<()> {
@@ -907,7 +1143,11 @@ impl Vmm for FakeVmm {
         if request.boot_disk.is_none() && !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
-        if m.vms.contains_key(&request.instance) {
+        // One that was ended leaves its directory behind and nothing that runs.
+        if m.vms
+            .get(&request.instance)
+            .is_some_and(|vm| vm.pid.is_some())
+        {
             return Err(HostError::failed(
                 "this node already has that guest; receiving it would be the second copy",
             ));
@@ -919,17 +1159,58 @@ impl Vmm for FakeVmm {
             Receiver {
                 url: url.clone(),
                 received_mib: 0,
+                phase: ReceiverPhase::Waiting,
             },
         );
+        if m.half_made.remove(&request.instance) {
+            if let Some(receiver) = m.receivers.get_mut(&request.instance) {
+                receiver.phase = ReceiverPhase::Failed;
+            }
+            return Err(HostError::failed("the receiver never began to listen"));
+        }
         m.network.listen(&url, &self.machine);
         Ok(url)
     }
 
     async fn tear_down_receiver(&self, instance: &str) -> Result<()> {
-        let mut m = self.machine.lock().unwrap();
-        check(&mut m, Fault::TearDownReceiver, instance)?;
-        if let Some(receiver) = m.receivers.remove(instance) {
-            m.network.hang_up(&receiver.url);
+        let ended = {
+            let mut m = self.machine.lock().unwrap();
+            check(&mut m, Fault::TearDownReceiver, instance)?;
+            if m.arriving_unheard.remove(instance) {
+                m.receivers.remove(instance);
+                m.next_pid += 1;
+                let arrived = VmObservation {
+                    size: None,
+                    console_tail: String::new(),
+                    console_bytes: 0,
+                    devices: Vec::new(),
+                    state: InstanceState::Running,
+                    pid: Some(m.next_pid),
+                    started_at: None,
+                };
+                m.vms.insert(instance.to_string(), arrived);
+                m.arrived.insert(instance.to_string());
+                m.silent.insert(instance.to_string());
+                return Ok(());
+            }
+            if m.silent.contains(instance) && m.receivers.contains_key(instance) {
+                return Err(HostError::NoAnswer(
+                    "the receiver does not say whether a guest is in it".into(),
+                ));
+            }
+            if m.receivers
+                .get(instance)
+                .is_some_and(|r| r.phase == ReceiverPhase::Receiving)
+            {
+                return Err(HostError::failed("a guest is on its way in"));
+            }
+            m.receivers
+                .remove(instance)
+                .map(|receiver| (m.network.clone(), receiver.url))
+        };
+        if let Some((network, url)) = ended {
+            network.hang_up(&url);
+            network.break_off(instance, &url);
         }
         // Note what this does *not* do: a guest that has arrived is in `vms`
         // and is left alone. The receiver became the guest's VMM the moment the
@@ -966,7 +1247,7 @@ impl Vmm for FakeVmm {
                     .get(&(Fault::Send, transfer.instance.clone()))
                     .cloned(),
                 guest,
-                m.stalled.contains(&transfer.instance),
+                m.driven || m.stalled.contains(&transfer.instance),
             )
         };
 
@@ -976,15 +1257,30 @@ impl Vmm for FakeVmm {
             let mut d = far.lock().unwrap();
             if let Some(receiver) = d.receivers.get_mut(&transfer.instance) {
                 receiver.received_mib += PROGRESS_MIB;
+                receiver.phase = ReceiverPhase::Receiving;
             }
         }
 
         if let Some(why) = fault {
             // The guest is untouched and still running here. That is pre-copy's
             // whole point, and the thing this fake exists to let a test assert.
+            if let Some(far) = self.far_end(&transfer.url) {
+                far.lock().unwrap().break_reception(&transfer.instance);
+            }
             let mut m = self.machine.lock().unwrap();
             m.sending.remove(&transfer.instance);
             return Err(HostError::failed(why));
+        }
+        if stall && self.far_end(&transfer.url).is_none() {
+            self.machine
+                .lock()
+                .unwrap()
+                .sending
+                .remove(&transfer.instance);
+            return Err(HostError::failed(format!(
+                "nothing is listening at {}",
+                transfer.url
+            )));
         }
         if stall {
             // Under way and not finished. The agent must be able to tell.
@@ -1003,8 +1299,19 @@ impl Vmm for FakeVmm {
     async fn cancel_send(&self, instance: &str) -> Result<()> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::CancelSend, instance)?;
-        m.sending.remove(instance);
+        if m.landed.contains(instance) {
+            // Too late, and it must not resume here.
+            return Ok(());
+        }
+        if m.unstoppable.contains(instance) || m.silent.contains(instance) {
+            return Ok(());
+        }
+        let to = m.sending.remove(instance);
         m.stalled.remove(instance);
+        drop(m);
+        if let Some(far) = to.and_then(|url| self.far_end(&url)) {
+            far.lock().unwrap().break_reception(instance);
+        }
         // The guest stays. Cancelling a pre-copy transfer costs the memory that
         // was copied and nothing else.
         Ok(())

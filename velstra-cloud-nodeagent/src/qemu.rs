@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use velstra_cloud_model::{
+    handover::ReceiverPhase,
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
 };
@@ -378,12 +379,21 @@ impl QemuVmm {
         let incoming = hostfs::url_in(
             &hostfs::unit_command(self.layout.scope, &self.incoming_unit(instance)).await?,
         )?;
+        let progress = self
+            .qmp_at(
+                &self.incoming_monitor(instance).await,
+                "query-migrate",
+                json!({}),
+            )
+            .await
+            .ok();
         Some(Receiver {
             url: self.published_url(&incoming)?,
             // The destination's `query-migrate` carries the counters only once
             // pages start arriving, and often not at all; it reports what it
             // has and nothing when it has nothing.
-            received_mib: self.received_mib(instance).await,
+            received_mib: progress.as_ref().map(transferred_mib).unwrap_or(0),
+            phase: receiver_phase(progress.as_ref()),
         })
     }
 
@@ -454,14 +464,6 @@ impl QemuVmm {
             .await
             .ok()?;
         Some(disk_traffic_of(&answer))
-    }
-
-    /// **Untested:** needs a live QEMU.
-    async fn received_mib(&self, instance: &str) -> u64 {
-        match self.qmp(instance, "query-migrate", json!({})).await {
-            Ok(answer) => transferred_mib(&answer),
-            Err(_) => 0,
-        }
     }
 
     /// What `-incoming` says, turned into what a source can send to.
@@ -616,6 +618,9 @@ impl Vmm for QemuVmm {
                 } else {
                     hostfs::unit_failure(self.layout.scope, &self.unit(&instance)).await
                 };
+                if ordinary_active || incoming_active {
+                    host.unanswered.insert(instance.clone());
+                }
                 if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance.clone());
                 }
@@ -654,7 +659,11 @@ impl Vmm for QemuVmm {
                 // The socket is there and nobody is behind it: the VMM died and
                 // left it, or it runs and does not answer. A failure, not a stop —
                 // the two want different things done about them.
+                //
+                // One that may be alive is nothing anybody may give a guest up
+                // for, nor release a volume of.
                 if !self.has_ended(&instance).await {
+                    host.unanswered.insert(instance.clone());
                     host.silent_on_disks.insert(instance.clone());
                 }
                 host.vms.insert(
@@ -684,8 +693,15 @@ impl Vmm for QemuVmm {
                 // Waiting for a guest, not holding one. Reporting a VM here
                 // would tell the control plane the instance has arrived while
                 // the source still has it.
-                if let Some(receiver) = self.observe_receiver(&instance).await {
-                    host.receivers.insert(instance, receiver);
+                match self.observe_receiver(&instance).await {
+                    Some(receiver) => {
+                        host.receivers.insert(instance, receiver);
+                    }
+                    // It answered a moment ago and does not now. That is no
+                    // guest, and no sign that there is none.
+                    None => {
+                        host.unanswered.insert(instance);
+                    }
                 }
                 continue;
             }
@@ -722,6 +738,9 @@ impl Vmm for QemuVmm {
                 host.open_disks.insert(instance.clone(), open);
             }
 
+            if self.live(&instance).await.0 == self.incoming_unit(&instance) {
+                host.arrived.insert(instance.clone());
+            }
             host.vms.insert(
                 instance.clone(),
                 VmObservation {
@@ -763,9 +782,14 @@ impl Vmm for QemuVmm {
                     continue;
                 };
                 let instance = hostfs::from_unit_slug(slugged);
-                if host.vms.contains_key(&instance) || host.receivers.contains_key(&instance) {
+                if host.vms.contains_key(&instance)
+                    || host.receivers.contains_key(&instance)
+                    || host.unanswered.contains(&instance)
+                {
                     continue;
                 }
+                // Nobody has asked it anything.
+                host.unanswered.insert(instance.clone());
                 host.silent_on_disks.insert(instance.clone());
                 host.vms.insert(
                     instance.clone(),
@@ -884,6 +908,15 @@ impl Vmm for QemuVmm {
         // one mean something.
         self.layout.forget_sockets(instance);
         Ok(())
+    }
+
+    async fn holds_process(&self, instance: &str) -> Result<bool> {
+        for unit in self.units(instance) {
+            if !guest_units::is_over(self.layout.scope, &unit).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn delete(&self, instance: &str) -> Result<()> {
@@ -1052,11 +1085,35 @@ impl Vmm for QemuVmm {
         // migration killing what it just moved.
         // Asked of the incoming VMM by name: on one machine the outgoing one is
         // still answering, and it is not the one that may be stopped.
-        let monitor = self.incoming_monitor(instance).await;
-        if self.run_state_at(&monitor).await.as_deref() == Some("inmigrate") {
-            hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
+        let unit = self.incoming_unit(instance);
+        if !guest_units::is_over(self.layout.scope, &unit).await? {
+            let monitor = self.incoming_monitor(instance).await;
+            match self.run_state_at(&monitor).await.as_deref() {
+                Some("inmigrate") => {
+                    let progress = self.qmp_at(&monitor, "query-migrate", json!({})).await.ok();
+                    if receiver_phase(progress.as_ref()) == ReceiverPhase::Receiving {
+                        return Err(HostError::failed(format!(
+                            "{instance} is on its way in; its receiver is not ended now"
+                        )));
+                    }
+                }
+                Some(_) => return Ok(()),
+                None => {
+                    return Err(HostError::NoAnswer(format!(
+                        "the receiver of {instance} does not say whether a guest is in it, so it \
+                         is not ended"
+                    )));
+                }
+            }
+            hostfs::stop_unit(self.layout.scope, &unit).await;
+            if !guest_units::is_over(self.layout.scope, &unit).await? {
+                return Err(HostError::failed(format!("{unit} did not stop")));
+            }
             let _ = std::fs::remove_file(&monitor);
         }
+        // Only where this machine makes them: one in the guest's directory may be
+        // another machine's, and in use.
+        let _ = std::fs::remove_file(self.layout.socket(instance, INCOMING_MONITOR));
         let _ = std::fs::remove_file(self.migrate_socket(instance));
         Ok(())
     }
@@ -1125,7 +1182,18 @@ impl Vmm for QemuVmm {
     /// **Untested:** needs a live QEMU. Under pre-copy the guest never stopped
     /// running here, so cancelling costs the memory that was copied and nothing
     /// else.
+    ///
+    /// That is asked first and not assumed. QEMU also accepts a cancel in the
+    /// last phase, with the guest stopped and everything sent, and resumes it.
+    /// What remains is the time between this question and the command.
     async fn cancel_send(&self, instance: &str) -> Result<()> {
+        let status = self.qmp(instance, "query-status", json!({})).await?;
+        let status = status.get("status").and_then(Value::as_str);
+        if matches!(status, Some("finish-migrate" | "postmigrate")) {
+            tracing::info!(%instance, ?status,
+                "not cancelling: the guest is stopped here and may already run on the destination");
+            return Ok(());
+        }
         self.qmp(instance, "migrate_cancel", json!({}))
             .await
             .map(|_| ())
@@ -1729,6 +1797,21 @@ fn still_going(status: &str) -> bool {
     )
 }
 
+/// How far an incoming transfer has got, from the destination's
+/// `query-migrate`. No answer reads as a guest on its way in: that is the
+/// reading under which nobody ends this process.
+fn receiver_phase(answer: Option<&Value>) -> ReceiverPhase {
+    let Some(answer) = answer else {
+        return ReceiverPhase::Receiving;
+    };
+    match answer.get("status").and_then(Value::as_str) {
+        // An empty answer until somebody connects.
+        None | Some("none" | "setup") => ReceiverPhase::Waiting,
+        Some("failed" | "cancelled" | "cancelling") => ReceiverPhase::Failed,
+        Some(_) => ReceiverPhase::Receiving,
+    }
+}
+
 fn migration_failure(answer: &Value) -> Option<String> {
     (answer.get("status").and_then(Value::as_str) == Some("failed")).then(|| {
         format!(
@@ -1773,6 +1856,22 @@ fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receiver_says_how_far_it_has_got() {
+        let phase = |answer| receiver_phase(Some(&answer));
+        assert_eq!(phase(json!({})), ReceiverPhase::Waiting);
+        assert_eq!(phase(json!({"status": "setup"})), ReceiverPhase::Waiting);
+        assert_eq!(phase(json!({"status": "active"})), ReceiverPhase::Receiving);
+        assert_eq!(phase(json!({"status": "device"})), ReceiverPhase::Receiving);
+        assert_eq!(
+            phase(json!({"status": "completed"})),
+            ReceiverPhase::Receiving,
+            "everything has arrived and the guest does not run yet"
+        );
+        assert_eq!(phase(json!({"status": "failed"})), ReceiverPhase::Failed);
+        assert_eq!(receiver_phase(None), ReceiverPhase::Receiving);
+    }
     use crate::host::Nic;
 
     #[test]
