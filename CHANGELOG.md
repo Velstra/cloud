@@ -468,6 +468,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
+- A Cloud Hypervisor guest can be moved live between two node agents on one machine.
+  Its memory is copied and does not have to be shared.
 - **A volume can be taken from a running Cloud Hypervisor guest.** It counts as open
   until the guest has let it go and the file is closed, on every kind of pool.
 - **A guest that has its root disk starts without its image.** The node fetched

@@ -1518,11 +1518,10 @@ fn send_args(
         .set("timeout_strategy", "cancel")
         .set("connections", transfer.connections)
         .set("memory_mode", memory_mode);
-    if local {
-        // The flag the tool wants for a unix-socket transfer, and it has to be
-        // said: without it the URL is taken as a network destination.
-        settings = settings.set("local", "on");
-    }
+    // Not `local=on` over a unix socket. That hands the memory over as files,
+    // which only a guest with shared memory has. Without it the memory is
+    // copied, like between two machines.
+    //
     // TLS is only available over TCP, and over TCP it is not optional: what is
     // being sent is a guest's whole memory.
     if !local {
@@ -2570,7 +2569,9 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            !local.iter().any(|a| a.starts_with("tls_dir=")),
+            !local
+                .iter()
+                .any(|a| a.starts_with("tls_dir=") || a.starts_with("local=")),
             "{local:?}"
         );
         let local =
