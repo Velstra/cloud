@@ -1,0 +1,237 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+use super::*;
+
+/// A server on this machine that gives everybody the same answer.
+struct Server {
+    at: SocketAddr,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Server {
+    async fn answering(answer: impl Into<Vec<u8>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (count, answer) = (asked.clone(), answer.into());
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 2048];
+                let _ = client.read(&mut request).await;
+                let _ = client.write_all(&answer).await;
+            }
+        });
+        Self { at, asked }
+    }
+
+    async fn with(body: &str) -> Self {
+        let length = body.len();
+        Self::answering(format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+        ))
+        .await
+    }
+
+    async fn redirecting(to: &str) -> Self {
+        Self::answering(format!(
+            "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\n\r\n"
+        ))
+        .await
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/image", self.at)
+    }
+
+    fn named(&self, name: &str) -> InternalServer {
+        format!("{name}:{}", self.at.port()).parse().unwrap()
+    }
+
+    fn was_asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// Every name is at `ip`.
+fn at(ip: &str, internal: Vec<InternalServer>) -> Fetcher {
+    let ip = ip.parse().unwrap();
+    Fetcher::with_resolver(internal, move |_, port| {
+        Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) })
+    })
+}
+
+async fn read(fetcher: &Fetcher, url: &str, most: u64) -> Result<Vec<u8>, Failed> {
+    let mut pieces = Box::pin(fetcher.open(url, most).await?);
+    let mut all = Vec::new();
+    while let Some(piece) = pieces.next().await {
+        all.extend_from_slice(&piece?);
+    }
+    Ok(all)
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_public_is_not_asked() {
+    let server = Server::with("abc").await;
+    let port = server.at.port();
+    for ip in ["127.0.0.1", "::ffff:127.0.0.1", "::ffff:7f00:1"] {
+        let failed = read(&at(ip, vec![]), &format!("http://images.test:{port}/"), 10).await;
+        assert_eq!(failed.unwrap_err().why, Why::NotFetched, "{ip}");
+    }
+    for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "2130706433"] {
+        let url = format!("http://{host}:{port}/");
+        let failed = read(&Fetcher::new(vec![]), &url, 10).await;
+        assert_eq!(failed.unwrap_err().why, Why::NotFetched, "{host}");
+    }
+    assert_eq!(server.was_asked(), 0);
+}
+
+/// One public address among them does not vouch for the rest.
+#[tokio::test]
+async fn every_address_of_a_name_counts() {
+    let server = Server::with("abc").await;
+    let port = server.at.port();
+    let fetcher = Fetcher::with_resolver(vec![], |_, port| {
+        let ips = ["1.1.1.1", "127.0.0.1"].map(|ip| ip.parse().unwrap());
+        Box::pin(async move { Ok(ips.map(|ip| SocketAddr::new(ip, port)).to_vec()) })
+    });
+    let failed = read(&fetcher, &format!("http://images.test:{port}/"), 10).await;
+    assert_eq!(failed.unwrap_err().why, Why::NotFetched);
+    assert_eq!(server.was_asked(), 0);
+}
+
+#[tokio::test]
+async fn a_server_the_operator_allows_is_asked() {
+    let server = Server::with("abc").await;
+    let fetcher = at("127.0.0.1", vec![server.named("images.internal")]);
+    let url = format!("http://images.internal:{}/", server.at.port());
+    assert_eq!(read(&fetcher, &url, 3).await.unwrap(), b"abc");
+    // The same machine under another name.
+    let url = format!("http://other.internal:{}/", server.at.port());
+    assert!(read(&fetcher, &url, 3).await.is_err());
+    assert_eq!(server.was_asked(), 1);
+}
+
+#[tokio::test]
+async fn a_redirect_is_judged_like_the_url_itself() {
+    let inside = Server::with("abc").await;
+    let first = Server::redirecting(&inside.url()).await;
+    let fetcher = Fetcher::new(vec![first.named("127.0.0.1")]);
+    let failed = read(&fetcher, &first.url(), 10).await.unwrap_err();
+    assert_eq!(failed.why, Why::NotFetched);
+    assert_eq!((first.was_asked(), inside.was_asked()), (1, 0));
+
+    let both = vec![first.named("127.0.0.1"), inside.named("127.0.0.1")];
+    let read = read(&Fetcher::new(both), &first.url(), 10).await;
+    assert_eq!(read.unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn redirects_come_to_an_end() {
+    let server = Server::redirecting("/image").await;
+    let fetcher = Fetcher::new(vec![server.named("127.0.0.1")]);
+    let failed = read(&fetcher, &server.url(), 10).await.unwrap_err();
+    assert_eq!(failed.why, Why::NotFetched);
+    assert_eq!(server.was_asked(), MOST_REDIRECTS + 1);
+}
+
+#[test]
+fn https_does_not_go_on_as_http() {
+    let from = |url: &str| Url::parse(url).unwrap();
+    let https = from("https://images.test/a");
+    assert!(next(&https, "http://images.test/a").is_err());
+    assert!(next(&https, "file:///etc/hostname").is_err());
+    for to in ["/b", "//other.test/b", "https://other.test/b"] {
+        assert_eq!(next(&https, to).unwrap().scheme(), "https", "{to}");
+    }
+    let http = from("http://images.test/a");
+    assert!(next(&http, "https://images.test/a").is_ok());
+}
+
+#[tokio::test]
+async fn other_schemes_are_not_opened() {
+    for url in ["file:///etc/hostname", "ftp://images.test/a", "images", ""] {
+        let failed = read(&Fetcher::new(vec![]), url, 10).await.unwrap_err();
+        assert_eq!(failed.why, Why::NotAUrl, "{url:?}");
+    }
+}
+
+#[tokio::test]
+async fn more_than_allowed_is_an_error() {
+    // Announced, and not.
+    let announced = Server::with("abcdef").await;
+    let endless = Server::answering("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcdef").await;
+    for server in [announced, endless] {
+        let fetcher = Fetcher::new(vec![server.named("127.0.0.1")]);
+        let failed = read(&fetcher, &server.url(), 5).await.unwrap_err();
+        assert_eq!(failed.why, Why::TooLarge(5));
+        assert_eq!(read(&fetcher, &server.url(), 6).await.unwrap(), b"abcdef");
+    }
+}
+
+/// Whoever wrote the URL learns the same from all of these.
+#[tokio::test]
+async fn what_a_server_does_is_not_told() {
+    let missing = Server::answering("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").await;
+    let short = Server::answering("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc").await;
+    let other = Server::answering("SSH-2.0-OpenSSH_10.0\r\n").await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = closed.local_addr().unwrap();
+    let mut internal = [&missing, &short, &other]
+        .map(|s| s.named("127.0.0.1"))
+        .to_vec();
+    internal.push(format!("127.0.0.1:{}", closed.port()).parse().unwrap());
+    let fetcher = Fetcher::new(internal);
+
+    let nowhere = Fetcher::with_resolver(vec![], |_, _| {
+        Box::pin(async { Err(io::Error::other("no such name")) })
+    });
+    let mut said = Vec::new();
+    for url in [
+        missing.url(),
+        short.url(),
+        other.url(),
+        format!("http://{closed}/"),
+    ] {
+        let failed = read(&fetcher, &url, 100).await.unwrap_err();
+        assert!(!failed.detail().is_empty());
+        said.push(failed.to_string());
+    }
+    let refused = read(&Fetcher::new(vec![]), &missing.url(), 100).await;
+    said.push(refused.unwrap_err().to_string());
+    let unknown = read(&nowhere, "http://images.test/", 100).await;
+    said.push(unknown.unwrap_err().to_string());
+    for one in &said {
+        assert_eq!(one, &said[0]);
+        assert!(!one.contains("127.0.0.1") && !one.contains("404"), "{one}");
+    }
+}
+
+/// The environment is of a process, so this one is another.
+#[tokio::test]
+async fn no_proxy_is_taken_from_the_environment() {
+    const INSIDE: &str = "VELSTRA_FETCH_TEST_URL";
+    if let Ok(url) = std::env::var(INSIDE) {
+        let port = Url::parse(&url).unwrap().port().unwrap();
+        let server = format!("127.0.0.1:{port}").parse().unwrap();
+        let read = read(&Fetcher::new(vec![server]), &url, 10).await;
+        assert_eq!(read.unwrap(), b"server");
+        return;
+    }
+    let server = Server::with("server").await;
+    let proxy = Server::with("proxy").await;
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "tests::no_proxy_is_taken_from_the_environment"]);
+    for name in ["http_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"] {
+        child.env(name, format!("http://{}", proxy.at));
+    }
+    let done = child.env(INSIDE, server.url()).output().await.unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!((server.was_asked(), proxy.was_asked()), (1, 0));
+}

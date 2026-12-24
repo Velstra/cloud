@@ -2676,6 +2676,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "velstra-cloud-fetch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "reqwest",
+ "thiserror 2.0.21",
+ "tokio",
+ "velstra-cloud-model",
+]
+
+[[package]]
 name = "velstra-cloud-model"
 version = "0.1.0"
 dependencies = [
