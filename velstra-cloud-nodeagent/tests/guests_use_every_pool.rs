@@ -22,10 +22,11 @@ use std::{
 
 use velstra_cloud_model::{
     hypervisor::{self, GuestHypervisor},
+    migration::MigrationMode,
     resources::ImageFormat,
 };
 use velstra_cloud_nodeagent::{
-    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
+    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, Transfer, VmRequest, Vmm,
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
     hostfs,
@@ -400,4 +401,104 @@ async fn runs_with(machine: &Machine, stored: &str, given: Option<String>) -> Gu
     }
     machine.vmm.delete(instance).await.unwrap();
     seen.expect("it runs and says under what")
+}
+
+/// From one VMM to another next to it, over a unix socket. The platform moves a
+/// guest only to another node; this is the same transfer without needing one.
+/// With a disk of its own, and booted from a volume with a second one attached:
+/// that one can still be taken away where the guest arrived.
+#[tokio::test]
+async fn a_guest_moves_to_another_vmm() {
+    let Some(guest) = std::env::var_os("VELSTRA_TEST_GUEST").map(PathBuf::from) else {
+        eprintln!("skipped: no VELSTRA_TEST_GUEST");
+        return;
+    };
+    // The other one cannot: its guest's vsock address is taken until it is gone.
+    if !is_wanted("cloud-hypervisor") {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("vl")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("images/incoming")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pool")).unwrap();
+    let stored = publish(&dir.path().join("images"), ImageFormat::Raw);
+    let machine = Machine::new("cloud-hypervisor", dir.path(), &guest);
+    let instance = "projects/p1/instances/moves-1";
+
+    let digest = stored.replace('-', ":");
+    let made = machine
+        .vmm
+        .create_disk(instance, 1, &digest, ImageFormat::Raw)
+        .await;
+    made.unwrap();
+    let request = machine.request(instance, None);
+    let own_disk = moves(&machine, &request, &[]).await;
+    machine.vmm.delete(instance).await.unwrap();
+
+    let pool = DirectoryPool::new(dir.path().join("pool"), dir.path().join("images"));
+    let (root, data) = ("projects/p1/volumes/root", "projects/p1/volumes/data");
+    for volume in [root, data] {
+        let image = Origin::Image {
+            name: "projects/p1/images/raw",
+            stored: Some(&stored),
+            digest: None,
+            source: None,
+            format: ImageFormat::Raw,
+        };
+        pool.provision(volume, 1, image, None).await.unwrap();
+    }
+    let at_root = pool.at(root).await.unwrap();
+    let at_data = pool.at(data).await.unwrap();
+    let request = machine.request(instance, Some((root, at_root)));
+    let mut volumes = moves(&machine, &request, &[(data, &at_data)]).await;
+    if volumes.is_ok() {
+        volumes = machine.gives_back(instance, data, root).await;
+    }
+    machine.vmm.delete(instance).await.unwrap();
+    assert_eq!((own_disk, volumes), (Ok(()), Ok(())));
+}
+
+/// Start it, attach these, move it, and see it go on in another process.
+async fn moves(
+    machine: &Machine,
+    request: &VmRequest,
+    attached: &[(&str, &str)],
+) -> Result<(), String> {
+    let (vmm, instance) = (&machine.vmm, request.instance.as_str());
+    let failed = |e: velstra_cloud_nodeagent::host::HostError| e.to_string();
+    vmm.start(request).await.map_err(failed)?;
+    machine.reads(instance, "vda").await?;
+    for (volume, at) in attached {
+        let opened = vmm.open_volume(instance, volume, at, false, Default::default());
+        opened.await.map_err(failed)?;
+        machine.reads(instance, "vdb").await?;
+    }
+    let runs_as = async || {
+        let host = vmm.observe().await.unwrap();
+        host.vms.get(instance).and_then(|vm| vm.pid)
+    };
+    let before = runs_as().await.ok_or("it runs without a process")?;
+    let url = vmm.prepare_receiver(request, MigrationMode::Live).await;
+    let transfer = Transfer {
+        instance: instance.to_string(),
+        url: url.map_err(failed)?,
+        mode: MigrationMode::Live,
+        downtime_ms: 300,
+        timeout_s: 60,
+        connections: 1,
+    };
+    assert!(transfer.url.starts_with("unix:"), "{}", transfer.url);
+    vmm.send(&transfer).await.map_err(failed)?;
+    let started = Instant::now();
+    while runs_as().await.is_none_or(|pid| pid == before) {
+        if started.elapsed() > patience() {
+            let vms = vmm.observe().await.unwrap().vms;
+            return Err(format!("it never arrived: {:?}", vms.get(instance)));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The console begins anew where it arrives.
+    machine.reads(instance, "vda").await
 }

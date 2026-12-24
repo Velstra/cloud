@@ -831,13 +831,19 @@ impl Vmm for CloudHypervisorVmm {
                 // kept the source from ever saying it had let go.
                 //
                 // The stale file goes with it, so the next pass does not have to
-                // work this out again. Only from where this machine makes them:
-                // one beside the disk may be another machine's, and is not
-                // believed without a unit anyway. A guest that was moved into a
-                // new VMM on this machine goes on answering beside it.
+                // work this out again, and nothing else does: the guest may have
+                // arrived in another VMM on this machine, and goes on answering
+                // there. Only from where this machine makes them: one beside the
+                // disk may be another machine's, and is not believed without a
+                // unit anyway.
                 _ if has_ended && why.is_none() => {
+                    if was_sent {
+                        // Without the note it would be a guest that failed here.
+                        self.failures.seen(self.layout.scope, &unit).await;
+                        hostfs::forget_failure(self.layout.scope, &unit).await;
+                    }
                     if is_here {
-                        let _ = std::fs::remove_file(&socket);
+                        forget_ended(&socket);
                     }
                     continue;
                 }
@@ -1186,7 +1192,7 @@ impl Vmm for CloudHypervisorVmm {
         if request.boot_disk.is_none() && !self.disk(&request.instance).exists() {
             // The guest resumes into its own root disk, by the path its saved
             // configuration names. A receiver without one takes delivery of a
-            // guest that cannot run.
+            // guest that cannot run. One that boots from a volume has none.
             return Err(HostError::failed(format!(
                 "{} has no root disk on this node",
                 request.instance
@@ -1325,6 +1331,18 @@ impl Vmm for CloudHypervisorVmm {
             Err(why) if self.is_sending(&socket).await => Err(why),
             _ => Ok(()),
         }
+    }
+}
+
+/// Clear away what one VMM left behind that has ended: its socket, and the note
+/// that belongs to it.
+fn forget_ended(socket: &Path) {
+    let note = match socket.ends_with(INCOMING_API) {
+        true => RECEIVER_URL,
+        false => SENT,
+    };
+    for left in [socket, &socket.with_file_name(note)] {
+        let _ = std::fs::remove_file(left);
     }
 }
 
@@ -1857,6 +1875,22 @@ mod tests {
             local_roots: &[],
             fetching: Box::leak(Box::default()),
         }
+    }
+
+    /// Moved within one machine, a guest leaves one VMM and arrives in another
+    /// next to it.
+    #[test]
+    fn a_vmm_that_ended_takes_only_its_own_socket_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = |name: &str| dir.path().join(name);
+        for name in [API, SENT, INCOMING_API, RECEIVER_URL] {
+            std::fs::write(there(name), "").unwrap();
+        }
+        super::forget_ended(&there(API));
+        assert!(!there(API).exists() && !there(SENT).exists());
+        assert!(there(INCOMING_API).exists() && there(RECEIVER_URL).exists());
+        super::forget_ended(&there(INCOMING_API));
+        assert!(!there(INCOMING_API).exists() && !there(RECEIVER_URL).exists());
     }
 
     /// Whatever the pool calls it, the id says which volume it is. A guest's
