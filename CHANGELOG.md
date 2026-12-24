@@ -449,15 +449,13 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   and addresses are quoted for QEMU. Cloud Hypervisor is given only what needs
   no quoting. A guest's files have absolute paths without `..`, and a guest is
   sent to `tcp:<host>:<port>` or to a local socket.
-- **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
-  the NixOS module have it. The node agent starts no guest with an older release
+- **Cloud Hypervisor v54.2 is shipped and is the minimum.** v55.0 is not
+  supported; a release after it is. The node image and the NixOS module have
+  v54.2. The node agent starts no guest with an older release, with v55.0,
   or one that does not name its version, and says so as `GuestsCanStart=False`;
   guests that are already running are left alone. New guests are placed on other
   nodes, and none is moved to this one.
-  **What to do on a 0.1.0 node with `VELSTRA_VMM=cloud-hypervisor`:** update,
-  then stop and start every guest on it once. A running guest keeps the old
-  hypervisor until then, and a reboot from inside the guest does not change
-  that. On Debian the hypervisor is not part of the package: install v54.2 at
+  On Debian the hypervisor is not part of the package: install v54.2 at
   `/usr/bin/cloud-hypervisor` first (`docs/install.md`), because the package
   refuses to upgrade a machine whose guests it could not start afterwards.
 - **What a guest gets from its node is a short list.** An address, the metadata

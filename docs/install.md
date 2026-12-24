@@ -30,7 +30,7 @@ In **Nodes**, verify that the host reports capacity. In **Pools**, verify that t
 
 ### Use Cloud Hypervisor on Debian
 
-QEMU is the default. A node with `VELSTRA_VMM=cloud-hypervisor` needs **v54.2 or later** at `/usr/bin/cloud-hypervisor`, and `ch-remote` from the same release next to it. The package does not bring either:
+QEMU is the default. A node with `VELSTRA_VMM=cloud-hypervisor` needs **v54.2 or later, but not v55.0,** at `/usr/bin/cloud-hypervisor`, and `ch-remote` from the same release next to it. The package does not bring either:
 
 ```sh
 base=https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.2
