@@ -278,7 +278,7 @@ fn named(key: &str) -> String {
 fn so_the_request(whole: &str) -> String {
     match so_far() {
         SoFar::Some(written) => format!(
-            "Your request was carried out only in part, and this was written before: {written}. \
+            "Your request was carried out only in part. {written} \
              Read that before you send the request again."
         ),
         _ => whole.to_string(),
@@ -289,7 +289,7 @@ fn so_the_request(whole: &str) -> String {
 fn store_away(may_be_done: bool) -> ApiError {
     let message = if may_be_done {
         let before = match so_far() {
-            SoFar::Some(written) => format!(" This was written before: {written}."),
+            SoFar::Some(written) => format!(" {written}"),
             _ => String::new(),
         };
         format!(

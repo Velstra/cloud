@@ -3183,18 +3183,8 @@ impl Api {
             None => Expect::Absent,
         };
         let claimed = serde_json::to_vec(&claim).expect("a replay record always serialises");
-        if self
-            .inner
-            .store
-            .put(&store_key, claimed, expect)
-            .await
-            .is_err()
-        {
-            return Err(ApiError::new(
-                Code::Aborted,
-                "a create with this idempotency key is still in flight; retry in a moment                  and you will be given its answer",
-            )
-            .at(IDEMPOTENCY_HEADER));
+        if let Err(error) = self.inner.store.put(&store_key, claimed, expect).await {
+            return Err(half_done::unclaimed(error));
         }
 
         if cut_off && let Some(created) = self.finish(&claim, who).await? {

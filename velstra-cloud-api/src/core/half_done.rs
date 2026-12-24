@@ -5,10 +5,14 @@
 //! believes it makes a second one.
 
 use serde_json::Value;
-use velstra_cloud_model::{idempotency::Replay, meta::ResourceName, place::CellName};
-use velstra_cloud_store::Expect;
+use velstra_cloud_model::{
+    idempotency::{CLAIM_LIFETIME_MS, Replay},
+    meta::ResourceName,
+    place::CellName,
+};
+use velstra_cloud_store::{Expect, StoreError};
 
-use super::{Api, Begun, Created, Identity};
+use super::{Api, Begun, Created, IDEMPOTENCY_HEADER, Identity};
 use crate::error::{ApiError, ApiResult, Code};
 
 /// The answer to a create whose object is stored, and the operation or the
@@ -125,6 +129,31 @@ pub(super) fn credential_left(error: ApiError, name: &ResourceName) -> ApiError 
             error.of_the_store()
         ),
     )
+}
+
+/// The answer to a create whose key could not be claimed.
+pub(super) fn unclaimed(error: StoreError) -> ApiError {
+    let answer = match error {
+        StoreError::Exists { .. } | StoreError::Conflict { .. } | StoreError::Missing { .. } => {
+            ApiError::new(
+                Code::Aborted,
+                "a create with this idempotency key is still in flight; retry in a moment and \
+                 you will be given its answer",
+            )
+        }
+        // The claim may be stored, and then it holds the key until it is too old.
+        StoreError::Unavailable { may_be_done, .. } if may_be_done => ApiError {
+            message: format!(
+                "The cloud state service stopped answering before the create began, and this \
+                 attempt made nothing. Send it again with the same key. If the answer is that a \
+                 create is still in flight, the key is free again after {} minutes.",
+                CLAIM_LIFETIME_MS / 60_000
+            ),
+            ..ApiError::from(error)
+        },
+        _ => return error.into(),
+    };
+    answer.at(IDEMPOTENCY_HEADER)
 }
 
 /// The name a create without one gets, when nobody else can have it: then an

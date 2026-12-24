@@ -736,9 +736,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   now, and for a node or a pool where to get its credential. A create with an
   `Idempotency-Key` that was cut off there is finished by the next attempt with
   the key, two minutes later, and makes no second object; it needs the rights
-  that the create needs. "Was not carried out" is said only when nothing was
-  written, and otherwise the answer names what was. The lookup of the caller's
-  token answers `503` like everything else. *Upgrading:* nothing to do.
+  that the create needs. That holds for a name the platform picked; one with an
+  `id` of its own answers `AlreadyExists`. "Was not carried out" is said only when
+  nothing was written, and otherwise the answer names what was, and what may have
+  been because the store did not answer. When the store fails while a key is being
+  claimed, the answer is the store's error. The lookup of the caller's token answers
+  `503` like everything else. *Upgrading:* nothing to do.
 - **Ending sessions reports what the store could not do.** A password change, a
   sign-out, a revoked token and the delete of a user, a node or a pool answer
   with an error when a session or a credential may be left, and say how to remove

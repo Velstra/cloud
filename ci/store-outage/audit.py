@@ -108,15 +108,20 @@ def stuck(log, cut):
             yield f"{write['who']} took {write['took']:.1f} s ({write['at'] - cut:+.1f} s)"
 
 
+# What the API's answers are recognised by. audit_test.py looks for them in its source.
+NOT_MADE = "not carried out"
+MADE = ("exists now", "is changed")
+
+
 def untrue(who, status, said, made):
     """What an answer says about a write, against what became of it."""
     if status in DONE and not made:
         yield f"{who} was acknowledged and is not there"
     if status == 409 and made:
         yield f"{who} was refused as a conflict and is there"
-    if "not carried out" in said and made:
+    if NOT_MADE in said and made:
         yield f'{who} was "not carried out" and is there'
-    if ("exists now" in said or "is changed" in said) and not made:
+    if any(phrase in said for phrase in MADE) and not made:
         yield f"{who} was said to be made and is not there"
 
 

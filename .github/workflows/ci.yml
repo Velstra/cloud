@@ -897,6 +897,10 @@ jobs:
           cargo build --locked -p velstra-cloud-api --bin velstra-cloud-api
           cp target/debug/velstra-cloud-api outage-bin/
 
+      # It writes creates with an id of their own and patches, and nothing else.
+      # What a create with an `Idempotency-Key`, a session, a credential or a
+      # request of several writes does when the store goes away is tested in
+      # velstra-cloud-api/tests/store_away.rs.
       - name: Cut a member off, twice
         run: ci/store-outage/run.sh outage-bin drop:leader unreachable:leader
 

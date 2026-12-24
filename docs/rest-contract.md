@@ -1635,7 +1635,11 @@ same create, and:
   reuse it. When the state store went away during the create, the key is held
   for two minutes, and the next attempt after that is answered with what the
   first one made, if it made something. That attempt needs the same rights as
-  the create, at the time it is made.
+  the create, at the time it is made. This is so for a name the platform picked. A
+  create with an `id` of its own is answered with 409 `AlreadyExists` when the
+  first attempt made the object.
+- when the state store stopped answering while the key was being written, nothing
+  is made, and the key may be held for the same two minutes. The `503` says so.
 
 Keys are remembered for a day and are scoped to the caller's account **and to what was
 being made** — the project and the collection the create was aimed at. Two
