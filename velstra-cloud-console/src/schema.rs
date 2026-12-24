@@ -4120,14 +4120,13 @@ const MIGRATION_FIELDS: &[Field] = &[
         kind: Kind::Choice {
             options: &[
                 choice("Live", "Live"),
-                choice("PostCopy", "Post-copy"),
                 choice("Reboot", "Reboot"),
             ],
         },
         required: false,
         advanced: false,
-        help: "What a failure costs. Under Live the instance stays where it is; \
-               under Post-copy a failure mid-flight loses it.",
+        help: "Live moves the instance while it runs; if that fails, it stays where \
+               it is. Reboot stops it here and starts it there.",
         when_empty: "",
         derived: false,
         at_creation: false,

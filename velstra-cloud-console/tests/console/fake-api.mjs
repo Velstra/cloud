@@ -1300,6 +1300,7 @@ const server = createServer(async (req, res) => {
       next,
       draining,
       unreadableWindows: [],
+      moving: [],
       // A guest holding a passed-through device is bound to this machine; the
       // rest would move. The same split the real evacuation makes.
       willMove: !draining ? [] : here

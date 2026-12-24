@@ -3653,6 +3653,7 @@ impl Api {
                 ApiError::invalid(format!("labels are a flat map of strings: {e}"))
                     .at("meta.labels")
             })?;
+            crate::collection::refuse_labels_of_the_cell(&Default::default(), labels)?;
         }
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
         let turn = self.finish_with_the_name(&name).await;
@@ -6452,9 +6453,20 @@ impl Api {
         }
         let mut migration: Migration = serde_json::from_value(document.clone())?;
         let instance = self.instance_of(migration.guest()).await?;
-        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let condition = self.moved(&migration, instance.as_ref()).await?;
+        set_condition(&mut migration.status.conditions, condition);
+        *document = serde_json::to_value(&migration)?;
+        Ok(())
+    }
 
-        let mut condition = migration_condition(&migration, instance.as_ref(), age);
+    /// The `Moved` condition of a migration as of now.
+    async fn moved(
+        &self,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> ApiResult<Condition> {
+        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let mut condition = migration_condition(migration, instance, age);
         // A dead or wedged destination cannot report a receiver failure of its
         // own. Use the node heartbeat to turn an otherwise vague
         // "not listening yet" into the actual operator action while the move
@@ -6491,9 +6503,7 @@ impl Api {
                 migration.meta.created_at.0 + u64::from(migration.spec.timeout_s) * 1_000,
             );
         }
-        set_condition(&mut migration.status.conditions, condition);
-        *document = serde_json::to_value(&migration)?;
-        Ok(())
+        Ok(condition)
     }
 
     /// The instance an object names, or `None` if it is not there.
@@ -8181,6 +8191,7 @@ impl Api {
         // Any open window that says so drains the node, not only the one shown.
         let draining =
             velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
+        let mut under_way = Vec::new();
         let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
             let nodes = self.nodes_with_promises().await?;
@@ -8219,6 +8230,24 @@ impl Api {
                 .filter(|m| velstra_cloud_model::handover::is_open(m))
                 .map(|m| m.guest().to_string())
                 .collect();
+            // A move that has begun and cannot end holds up the drain as much as
+            // one that cannot begin.
+            for migration in &migrations {
+                let guest = migration.guest();
+                let Some(guest) = mine.iter().find(|i| i.meta.name.to_string() == guest) else {
+                    continue;
+                };
+                if velstra_cloud_model::handover::is_open(migration) {
+                    let moved = self.moved(migration, Some(guest)).await?;
+                    under_way.push(json!({
+                        "instance": migration.guest(),
+                        "migration": migration.meta.name.to_string(),
+                        "to": migration.destination(),
+                        "state": moved.reason,
+                        "detail": moved.message,
+                    }));
+                }
+            }
             let ranges = self.ranges(&nodes).await?;
             let segments = ranges.segments(&nodes);
             let mut brought = BTreeMap::new();
@@ -8263,6 +8292,7 @@ impl Api {
                 "instance": h.instance,
                 "to": h.to_node,
             })).collect::<Vec<_>>(),
+            "moving": under_way,
             // The half that decides whether tonight goes well. A guest that
             // cannot move will be stopped when the machine is, and the reason
             // is on each line rather than in a footnote.

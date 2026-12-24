@@ -1014,7 +1014,7 @@ await test("changing the mode asks the platform again, and a cold move reaches f
   })()`);
 
   const cold = await page.evaluate(`(async () => {
-    // Three modes, so the control is a segmented row of buttons and not a
+    // A few modes, so the control is a segmented row of buttons and not a
     // select: assigning to its value would do nothing at all, quietly.
     document.querySelector('#f-mode [data-value=Reboot]').click();
     // The picker is refilled from an answer that has to be fetched. Waited for

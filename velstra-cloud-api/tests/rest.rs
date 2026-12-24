@@ -2593,6 +2593,133 @@ async fn a_second_migration_waits_for_the_destinations_completion_receipt() {
     assert!(duplicate.body.to_string().contains("still active"));
 }
 
+/// Until a deleted one is gone, its two nodes have not agreed where the guest
+/// is, and a second one would move it on a guess.
+#[tokio::test]
+async fn a_migration_that_is_being_deleted_still_holds_back_the_next_one() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    running_guest(&h).await;
+    migrate(&h).await;
+    let store = migrations(&h);
+    let mut guarded = store
+        .get("projects/p1/migrations/m1")
+        .await
+        .unwrap()
+        .unwrap();
+    guarded
+        .meta
+        .add_finalizer(velstra_cloud_model::handover::MIGRATION_FINALIZER);
+    store
+        .update(&guarded, &velstra_cloud_model::Writer::controller("test"))
+        .await
+        .unwrap();
+    h.send("DELETE", "projects/p1/migrations/m1", None, &[])
+        .await;
+
+    let next = h
+        .post(
+            "projects/p1/migrations",
+            json!({"id":"m2", "spec":{
+                "instance":"projects/p1/instances/i1", "toNode":"node-b"
+            }}),
+        )
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_REQUEST, "{:?}", next.body);
+    assert!(next.body.to_string().contains("being cancelled"));
+}
+
+#[tokio::test]
+async fn a_post_copy_migration_is_refused() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    running_guest(&h).await;
+    let refused = h
+        .post(
+            "projects/p1/migrations",
+            json!({"id":"m1", "spec":{
+                "instance":"projects/p1/instances/i1", "toNode":"node-b", "mode":"PostCopy"
+            }}),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
+    assert_eq!(refused.field(), "spec.mode");
+}
+
+/// They say which node may run the guest, so setting, changing and removing one
+/// is refused. Sent back as it is stored it is no change, and the rest is done.
+#[tokio::test]
+async fn labels_that_say_who_may_run_a_guest_are_not_a_clients_to_change() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    running_guest(&h).await;
+    let name = "projects/p1/instances/i1";
+    let store: TypedStore<
+        velstra_cloud_model::resources::InstanceSpec,
+        velstra_cloud_model::resources::InstanceStatus,
+    > = TypedStore::new(h.store.clone(), "cell-1", "instances");
+    let mut marked = store.get(name).await.unwrap().unwrap();
+    marked
+        .meta
+        .labels
+        .insert("velstra.io/fenced-from".into(), "node-b".into());
+    store
+        .update(&marked, &velstra_cloud_model::Writer::controller("test"))
+        .await
+        .unwrap();
+
+    for change in [
+        json!({"velstra.io/fenced-from": null, "tier": "web"}),
+        json!({"velstra.io/fenced-from": "node-a", "tier": "web"}),
+        json!({"velstra.io/handed-over": "node-b", "tier": "web"}),
+    ] {
+        let refused = h.patch(name, json!({"meta":{"labels": change}})).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refused.body
+        );
+        assert_eq!(refused.field(), "meta.labels");
+        let labels = store.get(name).await.unwrap().unwrap().meta.labels;
+        assert_eq!(labels, marked.meta.labels, "a refused change was half done");
+    }
+    let refused = h
+        .post(
+            "projects/p1/instances",
+            json!({"id":"i2","meta":{"labels":{"velstra.io/fenced-from":"node-b"}},
+                "spec":{"vcpus":1,"memoryMib":512}}),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
+    assert_eq!(refused.field(), "meta.labels");
+
+    let answer = h
+        .patch(
+            name,
+            json!({"meta":{"labels":{"velstra.io/fenced-from": "node-b", "tier": "web"}}}),
+        )
+        .await;
+    assert!(answer.status.is_success(), "{:?}", answer.body);
+    let labels = store.get(name).await.unwrap().unwrap().meta.labels;
+    assert_eq!(labels.get("tier").map(String::as_str), Some("web"));
+    assert_eq!(
+        labels.get("velstra.io/fenced-from").map(String::as_str),
+        Some("node-b")
+    );
+    assert!(!labels.contains_key("velstra.io/handed-over"));
+}
+
 #[tokio::test]
 async fn what_a_migration_is_doing_is_computed_when_it_is_read() {
     // `Moved` is a judgement over the whole dance, not a fact anybody owns —
@@ -5427,6 +5554,52 @@ async fn a_drain_is_reported_beside_a_window_that_cannot_be_read() {
     assert_eq!(told["draining"], true, "{told}");
 }
 
+/// The drain waits for a guest that is being moved, and one that does not go on
+/// says there what it waits for.
+#[tokio::test]
+async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let name = running_guest(&h).await;
+    let now = velstra_cloud_model::meta::Timestamp::now().0;
+    let drain = json!({ "id": "d", "spec": {
+        "node": "node-a", "startsAt": now, "minutes": 60, "drain": true,
+    }});
+    let made = h.post("maintenance-windows", drain).await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+    // As a destination from before `receiverState` answers.
+    let mut migration = velstra_cloud_model::resources::Resource::new(
+        velstra_cloud_model::meta::Meta::new(
+            "projects/p1/migrations/m1".parse().unwrap(),
+            velstra_cloud_model::meta::Placement::new("eu-central", "cell-1"),
+        ),
+        velstra_cloud_model::migration::MigrationSpec {
+            instance: name.clone(),
+            from_node: "node-a".into(),
+            to_node: "node-b".into(),
+            timeout_s: 300,
+            ..Default::default()
+        },
+        velstra_cloud_model::migration::MigrationStatus {
+            node: Some("node-b".into()),
+            receiver_ready: true,
+            ..Default::default()
+        },
+    );
+    migration.meta.created_at = velstra_cloud_model::meta::Timestamp::now();
+    TypedStore::new(h.store.clone(), "cell-1", "migrations")
+        .create(&migration, &writer())
+        .await
+        .unwrap();
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["willMove"], json!([]), "{told}");
+    let moving = &told["moving"][0];
+    assert_eq!(moving["instance"], name, "{told}");
+    assert_eq!(moving["to"], "node-b");
+    assert_eq!(moving["state"], "DestinationTooOld", "{told}");
+    assert!(moving["detail"].as_str().unwrap().contains("Upgrade"));
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances
@@ -8208,6 +8381,54 @@ async fn backup_restore_inherits_size_before_capacity_and_quota_checks() {
     assert_eq!(
         h.get("projects/p1/volumes/quota").await.status,
         StatusCode::NOT_FOUND
+    );
+}
+
+/// Two nodes act on a migration, each on what the other says about it. Sent back
+/// as it is stored is no change, and everything beside the spec can be changed.
+#[tokio::test]
+async fn a_migration_cannot_be_changed_once_it_is_asked_for() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    running_guest(&h).await;
+    migrate(&h).await;
+    let name = "projects/p1/migrations/m1";
+    let before = h.get(name).await.body;
+    for change in [
+        json!({"toNode": "node-c"}),
+        json!({"fromNode": "node-c"}),
+        json!({"instance": "projects/p1/instances/i2"}),
+        json!({"mode": "PostCopy"}),
+        json!({"mode": "Reboot"}),
+        json!({"timeoutS": 1}),
+        json!({"downtimeMs": 1}),
+        json!({"connections": 4}),
+        json!({"toNode": null}),
+    ] {
+        let refused = h.patch(name, json!({ "spec": change })).await;
+        assert!(
+            refused.status.is_client_error(),
+            "{change}: {:?}",
+            refused.body
+        );
+        assert_eq!(h.get(name).await.body["spec"], before["spec"], "{change}");
+    }
+    let refused = h.patch(name, json!({"spec": {"toNode": "node-a"}})).await;
+    let why = refused.body.to_string();
+    assert!(why.contains("delete it and create a new one"), "{why}");
+
+    let same = h
+        .patch(
+            name,
+            json!({"spec": before["spec"], "meta": {"labels": {"why": "maintenance"}}}),
+        )
+        .await;
+    assert!(same.status.is_success(), "{:?}", same.body);
+    assert_eq!(
+        same.body["meta"]["labels"]["why"],
+        json!("maintenance"),
+        "{:?}",
+        same.body
     );
 }
 
