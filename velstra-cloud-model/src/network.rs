@@ -20,6 +20,13 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+/// The reason a port carries when its range is somebody else's on its node.
+pub const RANGE_IN_USE: &str = "AddressRangeInUse";
+/// The same when it is on a network of the node.
+pub const RANGE_ON_NODE: &str = "AddressRangeOnNode";
+/// The same when the cell gives it to no guest.
+pub const RANGE_RESERVED: &str = "AddressRangeReserved";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CidrError {
     #[error("a CIDR is address/prefix")]

@@ -26,7 +26,7 @@ velstra get instances web-1 --json
 velstra explain instances too-big placement
 ```
 
-The list shows requested and observed state. The last command requires a cell operator token and returns the candidate or per-node rejections. A label query such as `velstra get instances --labels env=prod` may legitimately return no rows.
+The list shows requested and observed state. The last command requires a cell operator token and returns the candidate or per-node rejections. For a guest that is to move, `velstra explain instances web-1 migration --mode Reboot` names the nodes that take it; without `--mode` it asks about a live move. A label query such as `velstra get instances --labels env=prod` may legitimately return no rows.
 
 ## Submit a change to your development cell
 

@@ -140,8 +140,20 @@ store, a resolver or a Ceph monitor, however many routers away. What a node keep
 velstra get nodes hv1 --json | jq '.status.hostNetworks'
 ```
 
-Give the subnet a range that no node is on, or run its guests on the other nodes. A subnet
-that is there already does not get such a range: the API refuses the change. A segment that had guests before the node got the network keeps working and reports the
+The alert `guest-network-refused` names each guest it concerns, what its node says and the
+two commands to move it: one lists the nodes that take it, the other moves it with a
+restart.
+
+```bash
+velstra --project p1 explain instances web migration --mode Reboot
+velstra --project p1 create migrations web-away --set instance=projects/p1/instances/web \
+  --set toNode=hv2 --set mode=Reboot
+```
+
+Nothing moves it by itself. Give the subnet a range that no node is on, or run its guests on
+the other nodes. For a reserved range no node helps, and the alert names no command. A subnet
+that is there already does not get such a range: the API refuses the change. A segment that
+had guests before the node got the network keeps working and reports the
 same reason. Move its guests away before you restart that machine: after a restart it
 would not be set up again. The same goes for one whose bridge you delete. Which subnets
 overlap:

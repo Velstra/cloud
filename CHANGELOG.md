@@ -461,6 +461,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   is due, but no schedule deletes them any more, so the target needs room for them beside
   the new ones. The `Ready` condition of a schedule says how many there are. Delete them
   when you no longer need them.
+- **The alert `guest-network-refused` names each guest whose node does not set up its
+  network, with the reason and the command to move it.** `velstra explain` takes `--mode`
+  for the question `migration`. *Upgrading:* a receiver that filters by rule name needs the
+  new one.
 - **A subnet no longer takes the range of a network its node uses.** On a node that is
   its guests' first hop, a new segment is not set up when its range overlaps an address
   or a directly connected route of the node, or holds an address the node has to reach

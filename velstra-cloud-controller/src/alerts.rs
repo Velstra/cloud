@@ -19,6 +19,7 @@
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
 //! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
 //! | `volume-attached-twice` | more than one attachment has been given the place of one volume; it names them |
+//! | `guest-network-refused` | a node does not set up a guest's network, because the range is one of its own or in use there |
 //! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point from which its guests may be started elsewhere once somebody confirms that the machine is off ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
@@ -99,6 +100,8 @@
 //! And one thing that stops a rule firing at all: a node inside a maintenance
 //! window somebody declared is not reported silent. Being paged for work you
 //! announced is how a team learns to ignore the pager.
+
+mod refused_network;
 
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
@@ -236,6 +239,8 @@ pub const RULES: &[(&str, Severity)] = &[
     // Two guests may be writing to one volume. Neither loses it until somebody
     // decides which one keeps it.
     ("volume-attached-twice", Severity::Critical),
+    // One guest is off the network, or on two that are in each other's way.
+    (refused_network::RULE, Severity::Warning),
     // Data is being carried on fewer disks than it should be, or the cluster
     // says it is in trouble. One more failure is the whole point.
     ("ceph-error", Severity::Critical),
@@ -264,6 +269,8 @@ pub const RULES: &[(&str, Severity)] = &[
     // somebody repairs it — and only its name says where to look.
     ("object-unreadable", Severity::Warning),
 ];
+
+pub use refused_network::for_refused_networks;
 
 /// How loud a rule is, or `Warning` for one nothing has decided about — the
 /// safe direction: an unclassified rule that woke somebody at three in the
