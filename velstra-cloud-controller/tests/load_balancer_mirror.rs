@@ -331,6 +331,31 @@ async fn a_load_balancer_is_programmed_follows_its_spec_and_is_torn_down() {
         "a resync over a converged load balancer performed a write"
     );
 
+    // An address that is none of the subnet's any more takes its member out of the pool.
+    for (moved, address, reason, left) in [
+        ("web2", "10.42.0.11", "Programmed", 1),
+        ("web", "10.42.0.10", "MembersNotAllowed", 0),
+        ("web2", "10.41.0.11", "Programmed", 1),
+        ("web", "10.41.0.10", "Programmed", 2),
+    ] {
+        let name = format!("projects/p1/ports/{moved}");
+        let mut port = ports.get(&name).await.unwrap().unwrap();
+        port.spec.address = Some(address.into());
+        port.meta.generation += 1;
+        let writer = velstra_cloud_model::access::Writer::controller("test");
+        ports.update(&port, &writer).await.unwrap();
+        sweep(&c, &balancers).await.unwrap();
+        let services = client.list_load_balancers(pb::ListLoadBalancersRequest {});
+        let services = services.await.unwrap().into_inner().load_balancers;
+        let members: usize = services.iter().map(|s| s.members.len()).sum();
+        assert_eq!(members, left, "{moved} {address}: {services:?}");
+        let said = balancers.get(LB).await.unwrap().unwrap();
+        let said = condition(&said.status.conditions, "Ready").unwrap().clone();
+        assert_eq!(said.reason, reason, "{address}: {}", said.message);
+        assert!(!said.message.contains("10.4"), "{}", said.message);
+    }
+    let after = balancers.get(LB).await.unwrap().unwrap();
+
     // Shrink the pool. The fabric fails a duplicate id, so this only lands if
     // the mirror replaces rather than re-adds.
     let mut next = after.clone();

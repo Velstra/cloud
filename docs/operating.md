@@ -123,8 +123,8 @@ store, a resolver or a Ceph monitor, however many routers away. What a node keep
 velstra get nodes hv1 --json | jq '.status.hostNetworks'
 ```
 
-Give the subnet a range that no node is on, or run its guests on the other nodes. A
-segment that had guests before the node got the network keeps working and reports the
+Give the subnet a range that no node is on, or run its guests on the other nodes. A subnet
+that is there already does not get such a range: the API refuses the change. A segment that had guests before the node got the network keeps working and reports the
 same reason. Move its guests away before you restart that machine: after a restart it
 would not be set up again. The same goes for one whose bridge you delete. Which subnets
 overlap:

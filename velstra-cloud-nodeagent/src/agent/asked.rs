@@ -22,7 +22,7 @@ use velstra_cloud_model::{
 use super::reading::CellView;
 use crate::{
     keeping::Kept,
-    localnet::{Itself, With},
+    localnet::{Itself, Segment, With},
 };
 
 /// What an address is held against.
@@ -31,8 +31,36 @@ pub(super) struct Place {
     /// `None` while the machine does not say.
     pub itself: Option<Itself>,
     pub kept: Kept,
-    /// What this node carries for its guests already.
-    pub carried: BTreeSet<IpAddr>,
+    pub carried: Carried,
+}
+
+/// What this node carries for its guests already.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Carried {
+    /// The addresses that are on this machine. `None` while it does not say.
+    pub here: Option<BTreeSet<IpAddr>>,
+    /// The segments they were put on. `None` where nobody wrote that down.
+    pub recorded: Option<Vec<Segment>>,
+}
+
+impl Carried {
+    /// Whether this address is carried for the one that asks. That another object has
+    /// it does not count.
+    fn has(&self, asked: &Asked) -> bool {
+        let address = &asked.address;
+        let its_subnet = |name: &str| asked.subnet.as_deref().is_none_or(|its| its == name);
+        let for_it = |segment: &Segment| {
+            (segment.vips.contains(address) && its_subnet(&segment.subnet))
+                // On the segment of the port that has it.
+                || (asked.is_announced && segment.public.contains(address))
+        };
+        let recorded = self.recorded.as_ref();
+        let recorded = recorded.map(|segments| segments.iter().any(for_it));
+        match &self.here {
+            Some(here) => here.contains(address) && recorded.unwrap_or(true),
+            None => recorded.unwrap_or(false),
+        }
+    }
 }
 
 /// An address somebody asks for.
@@ -121,7 +149,7 @@ impl CellView {
                 }
                 Verdict::Unknown(why) => {
                     self.doubts_addresses = true;
-                    if !self.place.carried.contains(&asked.address) {
+                    if !self.place.carried.has(&asked) {
                         turned_away.insert(asked.name, format!("{}: {why}", asked.address));
                     }
                 }
@@ -161,7 +189,7 @@ impl CellView {
         }
         match self.place.is_kept(address, is_public) {
             // What runs goes on.
-            Some(why) if !self.place.carried.contains(&address) => Verdict::Refused(why),
+            Some(why) if !self.place.carried.has(asked) => Verdict::Refused(why),
             _ => Verdict::Free,
         }
     }
@@ -216,7 +244,7 @@ mod tests {
                 needed: vec![(ip("10.8.0.7"), "etcd:2379".into())],
                 reserved: vec![Cidr::parse("10.7.0.0/16").unwrap()],
             },
-            carried: BTreeSet::new(),
+            carried: Carried::default(),
         }
     }
 
@@ -233,6 +261,48 @@ mod tests {
             assert!(place.is_needed(ip(needed)).is_some(), "{needed}");
         }
         assert_eq!(place.is_needed(ip("10.9.0.3")), None);
+    }
+
+    /// What one object has is no reason to give it to another.
+    #[test]
+    fn an_address_is_carried_for_the_one_that_has_it() {
+        let segment = Segment {
+            subnet: "projects/p1/subnets/s1".into(),
+            gateway: ip("10.6.0.1"),
+            prefix_len: 24,
+            network: "10.6.0.0/24".into(),
+            taps: Vec::new(),
+            vips: vec![ip("10.6.0.9")],
+            public: vec![ip("203.0.113.7")],
+        };
+        let asked =
+            |subnet: &str, address: &str| Asked::of("it", Some(address), Told::Is(subnet)).unwrap();
+        let its = asked("projects/p1/subnets/s1", "10.6.0.9");
+        let others = asked("projects/p2/subnets/s1", "10.6.0.9");
+        let here: BTreeSet<IpAddr> = [ip("10.6.0.9"), ip("203.0.113.7")].into();
+        for here in [Some(here.clone()), None] {
+            let carried = Carried {
+                here,
+                recorded: Some(vec![segment.clone()]),
+            };
+            assert!(carried.has(&its) && !carried.has(&others));
+            let public = asked("subnets/public", "203.0.113.7");
+            assert!(!carried.has(&public));
+            assert!(carried.has(&public.announced()));
+        }
+        // Written down and gone since, as after a restart of the machine.
+        let gone = Carried {
+            here: Some(BTreeSet::new()),
+            recorded: Some(vec![segment]),
+        };
+        assert!(!gone.has(&its));
+        // The agent before this one wrote nothing down.
+        let unrecorded = Carried {
+            here: Some(here),
+            recorded: None,
+        };
+        assert!(unrecorded.has(&its));
+        assert!(!Carried::default().has(&its));
     }
 
     /// A neighbour of the node may be a public address and no other.

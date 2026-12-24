@@ -3,14 +3,18 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use velstra_cloud_model::{
-    network::host_address,
+    network::{Cidr, host_address},
     resources::{HostNetwork, Subnet},
 };
 
-use super::{Agent, asked::Place, reading::CellView};
+use super::{
+    Agent,
+    asked::{Carried, Place},
+    reading::CellView,
+};
 use crate::{
     keeping::Keeping,
-    localnet::{InUse, LocalNet, as_reported},
+    localnet::{InUse, LocalNet, Segment, With, as_reported, overlapped},
 };
 
 /// What the names of a first hop's bridges begin with where nobody said otherwise.
@@ -44,39 +48,54 @@ impl Agent {
         let guard = self.guarding.as_ref().map(|g| g.taps());
         let taps = guard.unwrap_or(TAPS);
         let localnet = self.localnet.as_ref();
+        let recorded = localnet.and_then(LocalNet::recorded).map(|r| r.segments);
         match localnet.unwrap_or(&other).itself(taps).await {
             Ok(itself) => {
                 // On a fabric a guest's range may be the one the node is on.
                 let networks = localnet.map_or(&[][..], |_| &itself.networks);
                 *self.host_networks.lock().expect("never poisoned") = as_reported(networks, &kept);
                 Place {
-                    carried: itself.carried.clone(),
+                    carried: Carried {
+                        here: Some(itself.carried.clone()),
+                        recorded,
+                    },
                     itself: Some(itself),
                     kept,
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot read which networks this node is on; no new segment is set up, and no new address");
-                let recorded = localnet.and_then(LocalNet::recorded).unwrap_or_default();
-                let segments = recorded.segments.into_iter();
                 Place {
                     itself: None,
                     kept,
-                    carried: segments.flat_map(|s| [s.vips, s.public].concat()).collect(),
+                    carried: Carried {
+                        here: None,
+                        recorded,
+                    },
                 }
             }
         }
     }
 
-    /// The subnets as they are set up here. One that got a gateway this node needs
-    /// itself keeps the one it had, and is not set up when nobody knows which that was.
-    pub(super) fn with_gateways_of_their_own(
+    /// The subnets as they are set up here, and the new ranges that are not. One that got
+    /// a gateway this node needs itself keeps the one it had, and is not set up when nobody
+    /// knows which that was. One that got a range that is in the way of this node keeps the
+    /// range its segment has.
+    pub(super) fn as_set_up_here(
         &self,
         cell: &CellView,
         localnet: &LocalNet,
-    ) -> BTreeMap<String, Subnet> {
+    ) -> (BTreeMap<String, Subnet>, BTreeMap<String, InUse>) {
         let mut subnets = cell.subnets.clone();
+        let mut kept = BTreeMap::new();
         let recorded = localnet.recorded().unwrap_or_default();
+        for segment in &recorded.segments {
+            if let Some(subnet) = subnets.get_mut(&segment.subnet)
+                && let Some(in_use) = keep_its_range(subnet, segment, &cell.place)
+            {
+                kept.insert(segment.subnet.clone(), in_use);
+            }
+        }
         subnets.retain(|name, subnet| {
             let gateway = host_address(&subnet.spec.gateway);
             if !gateway.is_some_and(|at| cell.place.is_needed(at).is_some()) {
@@ -88,7 +107,7 @@ impl Agent {
             }
             before.is_some()
         });
-        subnets
+        (subnets, kept)
     }
 
     /// Keep whose address this node does not carry. The log says it once.
@@ -128,4 +147,37 @@ impl Agent {
             None => Ok(()),
         }
     }
+}
+
+/// Leave a segment on the range it has when the new one of its subnet is in the way of
+/// this node and the old one is not. What the new one is in the way of comes back, once
+/// this node can tell.
+fn keep_its_range(subnet: &mut Subnet, segment: &Segment, place: &Place) -> Option<InUse> {
+    let wanted = Cidr::parse(&subnet.spec.cidr).ok()?;
+    let has = Cidr::parse(&segment.network).ok()?;
+    if wanted.range() == has.range() {
+        return None;
+    }
+    let with = in_the_way_of(&wanted, place)?;
+    if place.itself.is_some() && in_the_way_of(&has, place).is_some() {
+        return None;
+    }
+    subnet.spec.cidr = segment.network.clone();
+    if !host_address(&subnet.spec.gateway).is_some_and(|at| has.contains(at)) {
+        subnet.spec.gateway = segment.gateway.to_string();
+    }
+    (with != With::Unknown).then(|| InUse {
+        subnet: segment.subnet.clone(),
+        range: wanted.range(),
+        standing: true,
+        with,
+    })
+}
+
+fn in_the_way_of(range: &Cidr, place: &Place) -> Option<With> {
+    let Some(itself) = &place.itself else {
+        return Some(With::Unknown);
+    };
+    let on = overlapped(range, &itself.networks).cloned().map(With::Node);
+    on.or_else(|| place.kept.in_the_way_of(range))
 }

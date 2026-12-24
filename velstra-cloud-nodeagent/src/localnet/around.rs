@@ -20,6 +20,7 @@ use velstra_cloud_model::{network::Cidr, resources::HostNetwork};
 
 use super::{LocalNet, Segment};
 use crate::{
+    datapath::{interface_for, is_an_interface_of},
     host::{HostError, Result},
     hostguard::{On, networks},
     keeping::Kept,
@@ -130,7 +131,7 @@ impl InUse {
 }
 
 /// The first of these networks a range overlaps.
-pub(super) fn overlapped<'a>(range: &Cidr, networks: &'a [On]) -> Option<&'a On> {
+pub(crate) fn overlapped<'a>(range: &Cidr, networks: &'a [On]) -> Option<&'a On> {
     networks.iter().find(|on| on.range.overlaps(range))
 }
 
@@ -165,22 +166,23 @@ pub struct Itself {
     pub addresses: BTreeSet<IpAddr>,
     /// The routers its own routes lead through.
     pub routers: BTreeSet<IpAddr>,
-    /// The single addresses that are on the bridges of its segments, or lead there.
+    /// The single addresses that are on the bridges of its segments, or lead there. Not
+    /// what leads to a guest by its own wire: that is the address of the guest.
     pub carried: BTreeSet<IpAddr>,
 }
 
 impl Itself {
-    /// From `ip -j addr show` and `ip -j route show`. `own` is what the names of its
-    /// guests' bridges and wires begin with.
-    fn seen(shown: &Value, routes: &[Value], own: &[&str]) -> Self {
+    /// From `ip -j addr show` and `ip -j route show`. `bridges` and `taps` are what the
+    /// names of its guests' bridges and wires begin with.
+    fn seen(shown: &Value, routes: &[Value], bridges: &str, taps: &str) -> Self {
+        let wires = wires(shown, taps);
+        let is_bridge = |name: &str| is_an_interface_of(bridges, name);
+        let is_guests = |name: &str| is_bridge(name) || wires.contains(name);
         let mut found = Self {
-            networks: networks(shown, own),
+            networks: networks(shown, &is_guests),
             ..Self::default()
         };
-        let guests = |name: &Value| {
-            let name = name.as_str().unwrap_or_default();
-            own.iter().any(|prefix| name.starts_with(prefix))
-        };
+        let text = |name: &Value| name.as_str().unwrap_or_default().to_string();
         for link in shown.as_array().into_iter().flatten() {
             for address in link["addr_info"].as_array().into_iter().flatten() {
                 let Some(at) = at(&address["local"]) else {
@@ -188,17 +190,22 @@ impl Itself {
                 };
                 let whole =
                     address["prefixlen"].as_u64() == Some(if at.is_ipv4() { 32 } else { 128 });
-                match guests(&link["ifname"]) {
-                    false => found.addresses.insert(at),
-                    true => whole && found.carried.insert(at),
-                };
+                let name = text(&link["ifname"]);
+                if !is_guests(&name) {
+                    found.addresses.insert(at);
+                } else if whole && is_bridge(&name) {
+                    found.carried.insert(at);
+                }
             }
         }
         for routes in routes {
-            found.networks.extend(connected(routes, own));
+            found.networks.extend(connected(routes, &is_guests));
             for route in routes.as_array().into_iter().flatten() {
-                if guests(&route["dev"]) {
-                    found.carried.extend(host_route(route));
+                let device = text(&route["dev"]);
+                if is_guests(&device) {
+                    found
+                        .carried
+                        .extend(host_route(route).filter(|_| is_bridge(&device)));
                     continue;
                 }
                 let hops = route["nexthops"].as_array().into_iter().flatten();
@@ -209,6 +216,17 @@ impl Itself {
         }
         found
     }
+}
+
+/// The wires of guests. Each says which port it is for, and its name follows from that:
+/// another interface of the machine may begin the same way.
+fn wires(shown: &Value, taps: &str) -> BTreeSet<String> {
+    let links = shown.as_array().into_iter().flatten();
+    links
+        .filter_map(|link| Some((link["ifname"].as_str()?, link["ifalias"].as_str()?)))
+        .filter(|(name, port)| *name == interface_for(taps, port))
+        .map(|(name, _)| name.to_string())
+        .collect()
 }
 
 fn at(text: &Value) -> Option<IpAddr> {
@@ -230,7 +248,7 @@ impl LocalNet {
             let table = ["-j", family, "route", "show", "table", "main"];
             routes.push(self.told(&table).await?);
         }
-        Ok(Itself::seen(&shown, &routes, &[&self.prefix, taps]))
+        Ok(Itself::seen(&shown, &routes, &self.prefix, taps))
     }
 
     /// Take away the routes to single addresses on these segments that none of them
@@ -273,7 +291,7 @@ impl LocalNet {
 }
 
 /// The networks a machine reaches without a router, from `ip -j route show`.
-fn connected(routes: &Value, own: &[&str]) -> Vec<On> {
+fn connected(routes: &Value, is_guests: &dyn Fn(&str) -> bool) -> Vec<On> {
     let mut out = Vec::new();
     for route in routes.as_array().into_iter().flatten() {
         let Some(range) = route["dst"].as_str().and_then(destination) else {
@@ -288,7 +306,7 @@ fn connected(routes: &Value, own: &[&str]) -> Vec<On> {
             let Some(interface) = hop["dev"].as_str().filter(|_| !has_router) else {
                 continue;
             };
-            if own.iter().any(|prefix| interface.starts_with(prefix)) {
+            if is_guests(interface) {
                 continue;
             }
             out.push(On {
@@ -327,6 +345,49 @@ mod tests {
         on.iter().map(line).collect()
     }
 
+    fn bridges(name: &str) -> bool {
+        name.starts_with("vbr")
+    }
+
+    /// A wire is known by the port it is for, and the machine's own interfaces stay its
+    /// own whatever their names begin with.
+    #[test]
+    fn only_what_the_agent_made_is_its_guests() {
+        let port = "projects/p1/ports/web";
+        let tap = interface_for("vt", port);
+        let bridge = interface_for("vbr", "projects/p1/subnets/s1");
+        let link = |name: &str, alias: Option<&str>, at: &str, length: u8| {
+            json!({ "ifname": name, "ifalias": alias, "addr_info": [
+                { "family": "inet", "local": at, "prefixlen": length, "scope": "global" },
+            ] })
+        };
+        let shown = json!([
+            link("vtep1000", None, "10.9.0.2", 24),
+            link("vtun0", Some("projects/p1/ports/web"), "10.8.0.2", 24),
+            link("vbridge", None, "10.7.0.2", 24),
+            link(&tap, Some(port), "10.6.0.2", 32),
+            link(&bridge, None, "10.5.0.9", 32),
+        ]);
+        let routes = json!([
+            { "dst": "10.4.0.7", "dev": tap, "flags": [] },
+            { "dst": "10.3.0.7", "dev": bridge, "flags": [] },
+        ]);
+        let seen = Itself::seen(&shown, &[routes], "vbr", "vt");
+        let all = |text: &[&str]| -> BTreeSet<IpAddr> {
+            text.iter().map(|at| at.parse().unwrap()).collect()
+        };
+        assert_eq!(seen.addresses, all(&["10.9.0.2", "10.8.0.2", "10.7.0.2"]));
+        assert_eq!(
+            said(&seen.networks),
+            [
+                "vtep1000 10.9.0.0/24",
+                "vtun0 10.8.0.0/24",
+                "vbridge 10.7.0.0/24"
+            ]
+        );
+        assert_eq!(seen.carried, all(&["10.5.0.9", "10.3.0.7"]));
+    }
+
     /// As `ip` prints them.
     #[test]
     fn a_node_is_on_what_it_reaches_without_a_router() {
@@ -344,7 +405,7 @@ mod tests {
             { "dst": "169.254.0.0/16", "dev": "eth0", "scope": "link", "flags": [] },
         ]);
         assert_eq!(
-            said(&connected(&routes, &["vbr"])),
+            said(&connected(&routes, &bridges)),
             ["eth0 10.9.0.0/24", "wg0 10.8.0.0/16", "eth1 10.7.0.1/32"]
         );
         let routes = json!([
@@ -352,7 +413,7 @@ mod tests {
             { "dst": "fe80::/64", "dev": "eth0", "protocol": "kernel", "flags": [] },
             { "dst": "default", "gateway": "fe80::1", "dev": "eth0", "flags": [] },
         ]);
-        assert_eq!(said(&connected(&routes, &["vbr"])), ["eth0 fd00:9::/64"]);
+        assert_eq!(said(&connected(&routes, &bridges)), ["eth0 fd00:9::/64"]);
     }
 
     /// A tunnel for everything takes the default route in pieces. It is no network
@@ -365,7 +426,7 @@ mod tests {
             { "dst": "2000::/3", "dev": "tun0", "flags": [] },
             { "dst": "0.0.0.0/0", "dev": "ppp0", "flags": [] },
         ]);
-        assert_eq!(connected(&routes, &["vbr"]), []);
+        assert_eq!(connected(&routes, &bridges), []);
     }
 
     /// Several ways to one network: those without a router are the node's own.
@@ -375,7 +436,7 @@ mod tests {
             { "dev": "eth0", "weight": 1, "flags": [] },
             { "gateway": "10.3.0.1", "dev": "eth1", "weight": 1, "flags": [] },
         ] }]);
-        assert_eq!(said(&connected(&routes, &["vbr"])), ["eth0 10.9.0.0/24"]);
+        assert_eq!(said(&connected(&routes, &bridges)), ["eth0 10.9.0.0/24"]);
     }
 
     /// The address says it and the route says it, and the node says it once.

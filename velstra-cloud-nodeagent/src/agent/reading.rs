@@ -256,10 +256,11 @@ impl CellView {
         self.floating.is_known()
     }
 
+    /// With the members they may have: a guest is one for its own project only.
     pub fn balancers(&self) -> Vec<LoadBalancer> {
         let carried = self.balancers.values();
         let carried = carried.filter(|lb| self.is_carried(&lb.name()));
-        carried.cloned().collect()
+        carried.map(with_its_own_members).collect()
     }
 
     /// The balancers, with those nobody could read as far as they say which
@@ -410,6 +411,15 @@ impl CellView {
 
 fn names(unread: &[Unread]) -> BTreeSet<String> {
     unread.iter().map(|u| u.name.clone()).collect()
+}
+
+fn with_its_own_members(balancer: &LoadBalancer) -> LoadBalancer {
+    let mut found = balancer.clone();
+    let is_its_own = |member: &String| {
+        ResourceName::parse(member).is_ok_and(|member| member.is_beside(&balancer.meta.name))
+    };
+    found.spec.members.retain(is_its_own);
+    found
 }
 
 fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {

@@ -60,12 +60,16 @@ use velstra_cloud_model::{
 #[derive(Clone, Debug)]
 pub struct Member {
     pub at: SocketAddr,
+    /// The interface that leads to it, and the only one a connection leaves by. An
+    /// address alone would be looked up in the machine's own routes, and may be there
+    /// too.
+    pub through: String,
     pub allowed: velstra_cloud_model::security::Allowed,
 }
 
 impl PartialEq for Member {
     fn eq(&self, other: &Self) -> bool {
-        self.at == other.at
+        self.at == other.at && self.through == other.through
     }
 }
 impl Eq for Member {}
@@ -140,7 +144,7 @@ fn start_at(service: &Service, from: IpAddr, next: usize) -> usize {
 /// from the probe that runs beside it — so the plan is a pure function of a
 /// pass, and a test can state exactly what a cell produces.
 ///
-/// A member is included when this node carries its port *and* the port has an
+/// A member is included when something leads to its port here *and* the port has an
 /// address. A member that answers nothing is left out — unless nothing answers
 /// at all, in which case every member is kept: a health check that takes the
 /// last member out has turned a degraded service into no service, which is the
@@ -148,7 +152,9 @@ fn start_at(service: &Service, from: IpAddr, next: usize) -> usize {
 pub fn plan(
     balancers: &[LoadBalancer],
     ports: &BTreeMap<String, Port>,
-    mine: &dyn Fn(&Port) -> bool,
+    // The interface that leads to a guest of this node. `None` for a port that is
+    // no member here: another node has it, or its address is none it may have.
+    way: &dyn Fn(&str, &Port) -> Option<String>,
     answering: &BTreeMap<String, Vec<u32>>,
     // What each port's security groups came to, already resolved. The agent
     // resolves them once per pass for the firewall; the balancer reads the
@@ -211,13 +217,13 @@ pub fn plan(
             let usable = serving(&health);
             let members: Vec<Member> = usable
                 .iter()
-                .filter_map(|name| ports.get(name))
-                .filter(|port| mine(port))
-                .filter_map(|port| {
+                .filter_map(|name| Some((name, ports.get(name)?)))
+                .filter_map(|(name, port)| {
                     let address =
                         velstra_cloud_model::network::host_address(port.spec.address.as_ref()?)?;
                     Some(Member {
                         at: SocketAddr::new(address, member_port),
+                        through: way(name, port)?,
                         allowed: allowed(port),
                     })
                 })
@@ -350,7 +356,7 @@ async fn dial(
             tracing::debug!(member = %member.at, %client, "the member's rules do not admit this client");
             continue;
         }
-        match tokio::net::TcpStream::connect(member.at).await {
+        match connect(member.at, &member.through).await {
             Ok(backend) => return Some((backend, member.at)),
             Err(e) => {
                 tracing::debug!(member = %member.at, error = %e, "a member did not take the connection");
@@ -360,12 +366,26 @@ async fn dial(
     None
 }
 
+/// Connect to an address that is reached through this interface, or not at all.
+pub(crate) async fn connect(
+    at: SocketAddr,
+    through: &str,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let socket = match at {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.bind_device(Some(through.as_bytes()))?;
+    socket.connect(at).await
+}
+
 /// A member whose port carries no rules, for the plans that are not about
 /// admission.
 #[cfg(test)]
 fn open(at: SocketAddr) -> Member {
     Member {
         at,
+        through: "lo".into(),
         allowed: Default::default(),
     }
 }
@@ -396,6 +416,7 @@ mod tests {
         use velstra_cloud_model::security::{Direction, PortRange, Protocol, ResolvedRule};
         let guarded = Member {
             at: "10.19.136.2:443".parse().unwrap(),
+            through: "lo".into(),
             allowed: vec![ResolvedRule {
                 direction: Direction::Ingress,
                 protocol: Protocol::Tcp,
@@ -482,8 +503,8 @@ mod tests {
         }
     }
 
-    fn everything(_: &Port) -> bool {
-        true
+    fn everything(_: &str, _: &Port) -> Option<String> {
+        Some("lo".into())
     }
 
     /// The ordinary case: one listener, two members, both answering.
@@ -708,7 +729,7 @@ mod tests {
             ("projects/p1/ports/here".to_string(), vec![8080u32]),
             ("projects/p1/ports/elsewhere".to_string(), vec![8080u32]),
         ]);
-        let only_here = |p: &Port| p.meta.name.to_string().ends_with("/here");
+        let only_here = |name: &str, _: &Port| name.ends_with("/here").then(|| "lo".to_string());
         let plan = plan(
             &[balancer(
                 vec![listener(443, 8080)],
@@ -757,6 +778,15 @@ mod tests {
         assert!(plan(&[going], &ports, &everything, &BTreeMap::new(), &no_rules).is_empty());
     }
 
+    /// A port that is bound and not listened on. While the socket is held it refuses, and
+    /// no other test is given it.
+    fn a_port_that_refuses() -> (tokio::net::TcpSocket, SocketAddr) {
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = held.local_addr().unwrap();
+        (held, at)
+    }
+
     /// A member that refuses is skipped, not handed to the caller as an outage.
     #[tokio::test]
     async fn a_refusing_member_passes_the_connection_on() {
@@ -764,13 +794,7 @@ mod tests {
             .await
             .expect("the loopback has ports");
         let alive = up.local_addr().expect("a bound listener has an address");
-        // A port nothing holds: bind one, read its address, drop it.
-        let dead = {
-            let taken = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("the loopback has ports");
-            taken.local_addr().expect("a bound listener has an address")
-        };
+        let (_held, dead) = a_port_that_refuses();
         let members = vec![dead, alive];
         let members: Vec<Member> = members.into_iter().map(open).collect();
         let anyone: IpAddr = "10.0.0.1".parse().unwrap();
@@ -782,12 +806,7 @@ mod tests {
     /// back — and it says so rather than hanging.
     #[tokio::test]
     async fn a_pool_that_is_all_down_answers_nothing() {
-        let dead = {
-            let taken = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("the loopback has ports");
-            taken.local_addr().expect("a bound listener has an address")
-        };
+        let (_held, dead) = a_port_that_refuses();
         assert!(
             dial(&[open(dead)], 0, "10.0.0.1".parse().unwrap())
                 .await
@@ -812,6 +831,29 @@ mod tests {
             affinity: false,
         };
         assert!(start(service).await.is_none());
+    }
+
+    /// The address answers here, but not where the member is: its wire is gone. It
+    /// is neither asked nor served another way, and the next member is tried.
+    #[tokio::test]
+    async fn a_member_whose_wire_is_gone_is_not_reached_another_way() {
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = open(up.local_addr().unwrap());
+        let gone = Member {
+            through: "vt-gone".into(),
+            ..there.clone()
+        };
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(connect(there.at, &there.through).await.is_ok());
+        assert!(connect(gone.at, &gone.through).await.is_err());
+        let gone_only = [gone.clone(), gone.clone()];
+        assert!(dial(&gone_only, 0, client).await.is_none());
+
+        let (backend, _) = dial(&[gone, there], 0, client).await.unwrap();
+        // Two came: the first of this test, and the one that was passed on.
+        up.accept().await.unwrap();
+        let (_, from) = up.accept().await.unwrap();
+        assert_eq!(backend.local_addr().unwrap(), from);
     }
 
     /// A listener is kept when only the rules of its members changed, and it is

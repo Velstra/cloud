@@ -50,6 +50,7 @@ use std::{
 use velstra_cloud_model::network::Cidr;
 
 use crate::{
+    datapath::interface_for,
     host::{HostError, Result},
     hostguard::On,
     keeping::Kept,
@@ -59,15 +60,12 @@ use crate::{
 mod around;
 mod held;
 
-use around::overlapped;
+pub(crate) use around::overlapped;
 pub use around::{
     InUse, Itself, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED, With,
     as_reported,
 };
 use held::{Before, Wiring, as_it_works};
-
-/// The kernel's limit on an interface name, minus the terminator.
-const IFNAMSIZ: usize = 15;
 
 /// The nftables table this module owns, whole. Named so a person reading `nft
 /// list ruleset` on a node knows who wrote it and what deleting it would undo.
@@ -564,16 +562,7 @@ impl LocalNet {
     /// whose names agree for the first several characters off one another's
     /// segment.
     pub fn bridge_for(&self, subnet: &str) -> String {
-        let leaf = subnet.rsplit('/').next().unwrap_or(subnet);
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(subnet.as_bytes());
-        let tail = format!("{:02x}{:02x}", digest[0], digest[1]);
-        let room = IFNAMSIZ.saturating_sub(self.prefix.len() + tail.len());
-        let head: String = leaf
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(room)
-            .collect();
-        format!("{}{head}{tail}", self.prefix)
+        interface_for(&self.prefix, subnet)
     }
 
     /// What this node would have to become for `segments` to be reachable.
@@ -2425,7 +2414,7 @@ mod tests {
         let net = net();
         let long = "projects/a-very-long-project-name/subnets/a-very-long-subnet-name";
         assert!(
-            net.bridge_for(long).len() <= IFNAMSIZ,
+            net.bridge_for(long).len() <= crate::datapath::IFNAMSIZ,
             "{}",
             net.bridge_for(long)
         );

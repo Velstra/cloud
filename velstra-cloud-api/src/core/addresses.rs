@@ -13,6 +13,7 @@ use velstra_cloud_model::{
     loadbalancer::LoadBalancer,
     meta::ResourceName,
     network::{Cidr, host_address},
+    reconcile::LOCAL_NETWORK_DATAPATH,
     resources::{FloatingIp, Node, Port, Subnet},
 };
 use velstra_cloud_store::Admission;
@@ -127,7 +128,7 @@ impl Api {
             .at(wire));
         }
         let refused = |why: String| ApiError::new(Code::FailedPrecondition, why).at(wire);
-        if self.a_machine_needs(wanted).await? {
+        if self.a_machine_needs(wanted).await? || self.is_beside_its_node(name, wanted).await? {
             return Err(refused(format!(
                 "{pinned} is in use by this cell itself and is given to nobody. Choose another"
             )));
@@ -195,6 +196,99 @@ impl Api {
             own.any(|at| at == address)
                 || kept.any(|on| Cidr::parse(&on.range).is_ok_and(|range| range == host))
         }))
+    }
+
+    /// Whether the node that runs this port is on a network with this address itself, so
+    /// that the address leads to a machine there and not to the guest. For anything else
+    /// than a port the node that carries it decides.
+    async fn is_beside_its_node(&self, port: &ResourceName, at: IpAddr) -> ApiResult<bool> {
+        if port.collection() != "ports" {
+            return Ok(false);
+        }
+        let port: Port = match self.typed(port).await {
+            Ok(port) => port,
+            Err(error) if error.code == Code::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(node) = port.status.node.as_deref() else {
+            return Ok(false);
+        };
+        let (nodes, _): (Vec<Node>, _) = self.every_readable("nodes").await?;
+        let its = |n: &&Node| n.meta.name.to_string() == node || n.meta.name.id() == node;
+        let is_on = nodes.iter().find(its).is_some_and(|node| {
+            node.status.datapath == LOCAL_NETWORK_DATAPATH
+                && node.status.has_an_interface_on(&Cidr::host(at))
+        });
+        if !is_on {
+            return Ok(false);
+        }
+        let network = self.the_network(&port.spec.network).await?;
+        Ok(network.is_none_or(|n| n.spec.host_bridge.is_empty()))
+    }
+
+    /// Refuse a balancer a member that it could not be led to: one with an address no
+    /// guest may have, and one on a bridge of the machines. Those it has already are left
+    /// to the nodes, which look on every pass.
+    pub(super) async fn refuse_members_out_of_place(
+        &self,
+        balancer: &ResourceName,
+        spec: &Value,
+        stored: Option<&LoadBalancer>,
+    ) -> ApiResult<()> {
+        let members = spec.get("members").and_then(Value::as_array);
+        let members = members.into_iter().flatten().filter_map(Value::as_str);
+        let has = |member: &str| {
+            stored.is_some_and(|lb| lb.spec.members.iter().any(|m| m.as_str() == member))
+        };
+        for member in members.filter(|member| !has(member)) {
+            // One of another project is not talked about here.
+            let Ok(name) = ResourceName::parse(member) else {
+                continue;
+            };
+            if name.project() != balancer.project() {
+                continue;
+            }
+            let port: Port = match self.typed(&name).await {
+                Ok(port) => port,
+                // It is waited for.
+                Err(error) if error.code == Code::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(why) = self.why_no_balancer_reaches(&name, &port).await? {
+                let why = format!("{member} cannot be a member: {why}");
+                return Err(ApiError::new(Code::FailedPrecondition, why).at("spec.members"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn why_no_balancer_reaches(
+        &self,
+        name: &ResourceName,
+        port: &Port,
+    ) -> ApiResult<Option<&'static str>> {
+        let network = self.the_network(&port.spec.network).await?;
+        if network.is_some_and(|n| !n.spec.host_bridge.is_empty()) {
+            return Ok(Some(
+                "it is on a bridge of the machines, and no balancer leads there",
+            ));
+        }
+        let Some(address) = port.spec.address.as_deref().and_then(host_address) else {
+            return Ok(None);
+        };
+        let subnet = ResourceName::parse(&port.spec.subnet).map_err(ApiError::from)?;
+        let is_held = match self.typed::<_, _>(&subnet).await {
+            Ok(subnet) => {
+                let subnet: Subnet = subnet;
+                subnet.spec.holds(address).is_ok()
+            }
+            Err(error) if error.code == Code::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        let is_the_guests = is_held
+            && !self.a_machine_needs(address).await?
+            && !self.is_beside_its_node(name, address).await?;
+        Ok((!is_the_guests).then_some("its address is not one a guest may have. Give it another"))
     }
 
     /// Read whole and in every project: the subnets of the cell are used by all.

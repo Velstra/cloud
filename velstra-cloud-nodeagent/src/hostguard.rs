@@ -89,8 +89,8 @@ impl HostGuard {
     /// `before` is what was seen last time, for the names that do not resolve.
     pub async fn look_around(&self, peers: &[String], before: &Around) -> Result<Around, String> {
         let addresses = ip(&["-j", "addr", "show"]).await?;
-        let own: Vec<&str> = self.own_interfaces().collect();
-        let on = networks(&addresses, &own);
+        let is_guests = |name: &str| self.own_interfaces().any(|own| name.starts_with(own));
+        let on = networks(&addresses, &is_guests);
         let mut way_out = Vec::new();
         for (family, v6) in [("-4", false), ("-6", true)] {
             let routes = ip(&["-j", family, "route", "show", "default"]).await?;
@@ -268,12 +268,12 @@ pub struct On {
 }
 
 /// The networks of a machine, from `ip -j addr show`, without the ones on
-/// interfaces that begin with one of `own`.
-pub(crate) fn networks(shown: &Value, own: &[&str]) -> Vec<On> {
+/// interfaces that are its guests'.
+pub(crate) fn networks(shown: &Value, is_guests: &dyn Fn(&str) -> bool) -> Vec<On> {
     let mut out = Vec::new();
     for link in shown.as_array().into_iter().flatten() {
         let name = link["ifname"].as_str().unwrap_or_default();
-        if own.iter().any(|prefix| name.starts_with(prefix)) {
+        if is_guests(name) {
             continue;
         }
         for address in link["addr_info"].as_array().into_iter().flatten() {
@@ -499,7 +499,9 @@ mod tests {
                 {"local": "10.7.0.1", "address": "10.7.0.2", "prefixlen": 32, "scope": "global"}]},
             {"ifname": "vbr1", "addr_info": [{"local": "10.0.0.1", "prefixlen": 24, "scope": "global"}]},
         ]);
-        let on = networks(&addresses, &["vt", "vbr"]);
+        let on = networks(&addresses, &|name| {
+            name.starts_with("vt") || name.starts_with("vbr")
+        });
         let ranges = |of: &[Cidr]| of.iter().map(Cidr::range).collect::<Vec<_>>();
         let all: Vec<Cidr> = on.iter().map(|n| n.range).collect();
         assert_eq!(

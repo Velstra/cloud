@@ -3432,6 +3432,7 @@ impl Api {
         if kind == "load-balancers" {
             self.refuse_a_public_vip_this_project_was_not_given(&spec, allowed_in, who)
                 .await?;
+            self.refuse_members_out_of_place(&name, &spec, None).await?;
         }
         if kind == "instances" {
             self.refuse_a_boot_volume_that_is_not_free(parent, &name, &spec)
@@ -4935,7 +4936,7 @@ impl Api {
                 self.require_subnet_network(name, spec).await?;
             }
             if name.collection() == "subnets" && spec.get("cidr").is_some() {
-                self.refuse_a_move_to_a_reserved_range(name, spec).await?;
+                self.refuse_a_range_of_the_cell(name, spec).await?;
                 let turn = self
                     .refuse_a_range_without_what_is_given_out(name, spec)
                     .await?;
@@ -4966,6 +4967,11 @@ impl Api {
             if name.collection() == "load-balancers" {
                 self.refuse_draining_that_is_not_a_member(name, spec)
                     .await?;
+                if spec.get("members").is_some() {
+                    let stored = self.typed(name).await?;
+                    self.refuse_members_out_of_place(name, spec, Some(&stored))
+                        .await?;
+                }
             }
             if name.collection() == "volumes" {
                 self.refuse_a_new_source(name, spec).await?;

@@ -102,13 +102,9 @@ impl Api {
         if !self.is_reserved(&range) {
             return Ok(());
         }
-        if let Ok(name) = ResourceName::parse(text("network")) {
-            let found: ApiResult<Network> = self.typed(&name).await;
-            match found {
-                Ok(network) if !network.spec.host_bridge.is_empty() => return Ok(()),
-                Err(error) if error.code != Code::NotFound => return Err(error),
-                _ => {}
-            }
+        let network = self.the_network(text("network")).await?;
+        if network.is_some_and(|network| !network.spec.host_bridge.is_empty()) {
+            return Ok(());
         }
         Err(ApiError::invalid(format!(
             "{} overlaps a range that this cell gives to no guest. Choose another one",
@@ -117,9 +113,27 @@ impl Api {
         .at("spec.cidr"))
     }
 
-    /// The same for a subnet that gets another range. One that has its range already may
-    /// be changed in every other respect.
-    pub(super) async fn refuse_a_move_to_a_reserved_range(
+    /// `None` for one that is not there.
+    pub(super) async fn the_network(&self, name: &str) -> ApiResult<Option<Network>> {
+        let Ok(name) = ResourceName::parse(name) else {
+            return Ok(None);
+        };
+        match self.typed(&name).await {
+            Ok(network) => Ok(Some(network)),
+            Err(error) if error.code == Code::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuse another range for a subnet when the cell keeps it, or when a node that is
+    /// its guests' first hop uses it itself and did not use the one before. The guests of
+    /// the subnet are there already, so this is more than the hint a new one gets.
+    ///
+    /// It tells no more than that hint: what a node only keeps free is not refused, or a
+    /// project could look for it with small ranges. The node lets no guest have it.
+    ///
+    /// One that has its range already may be changed in every other respect.
+    pub(super) async fn refuse_a_range_of_the_cell(
         &self,
         name: &ResourceName,
         change: &Value,
@@ -131,7 +145,32 @@ impl Api {
         let network = change.get("network").and_then(Value::as_str);
         let network = network.unwrap_or(&stored.spec.network);
         let after = json!({ "cidr": change["cidr"], "network": network });
-        self.refuse_a_reserved_range(&after).await
+        self.refuse_a_reserved_range(&after).await?;
+        let Some(range) = change["cidr"].as_str().and_then(|c| Cidr::parse(c).ok()) else {
+            return Ok(());
+        };
+        let before = Cidr::parse(&stored.spec.cidr).ok();
+        let nodes = Scratch::default().first_hops(self).await?;
+        let is_new_to = |node: &&Node| {
+            let was_on_it = before
+                .as_ref()
+                .is_some_and(|before| node.status.has_an_interface_on(before));
+            node.status.has_an_interface_on(&range) && !was_on_it
+        };
+        if !nodes.iter().any(|node| is_new_to(&node)) {
+            return Ok(());
+        }
+        // Both have the machines' own range, and are meant to.
+        let network = self.the_network(network).await?;
+        if network.is_some_and(|n| n.spec.external || !n.spec.host_bridge.is_empty()) {
+            return Ok(());
+        }
+        let why = format!(
+            "{} overlaps a network that nodes of this cell use themselves, so the guests of this \
+             subnet cannot get it. Choose a range beside it, or make another subnet",
+            range.range()
+        );
+        Err(ApiError::new(Code::FailedPrecondition, why).at("spec.cidr"))
     }
 
     /// The range of a project's first subnet, which nobody chose: from the number of its

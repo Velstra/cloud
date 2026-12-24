@@ -153,13 +153,22 @@ is. A tag makes that revision a real one instead of `dirty`.
   `spec.vip` and a public one, on a first hop and on a fabric. A node carries none that is
   its own, one of its routers or one it has to reach, and none outside the subnet that is
   named; it announces addresses of `external` networks only. The API takes a chosen
-  address when its subnet can be read and has it, and when nothing in any project and no
-  machine of the cell has it. A subnet's `cidr` changes only when it still holds every
-  address given out in it. A balancer in a public range needs `policy.floatingIps`.
+  address when its subnet can be read and has it, and when it is
+  free. A subnet's `cidr` changes only when it still holds every
+  address given out in it, and not to a range that a first-hop node is on itself. A
+  balancer in a public range needs `policy.floatingIps`.
   *Upgrading:* an address that is not in its subnet stops being carried with the new
   agent, and the balancer or public address says so with reason `AddressNotAllowed`.
   What only the node can tell is in its log. Create a subnet before anything that
   chooses an address in it.
+- **A balancer leads to guests only.** The address of each member is judged like that of
+  any guest: when it is named, when it is programmed, and on the node with every pass.
+  The node asks and serves a member through the bridge or the wire of its guest, so
+  `status.answering` of a port is about that guest, and it takes members of the
+  balancer's own project only. A member that may not have its address is left out and
+  named in the condition of the balancer, and the others go on; with none left the reason
+  is `MembersNotAllowed`. *Upgrading:* a port on a network with a `hostBridge` is no
+  longer a member anywhere, and a new one is refused.
 - A node reports in `status.reachedAt` where the others reach it for migrations and
   through a fabric's tunnels, and every node keeps those addresses free of guests.
 - `RangeIsFree` counts the nodes that are on a network in that range, and no longer those

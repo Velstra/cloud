@@ -374,7 +374,18 @@ port, the `spec.vip` of a balancer, and a public one.
 - An address by which a node is reached or that nodes have to reach is refused with
   `FAILED_PRECONDITION`.
 - A balancer in a public range needs `policy.floatingIps`, like any public address.
-- A subnet gets another `spec.cidr` when every address given out in it is in the new range.
+- A subnet gets another `spec.cidr` when every address given out in it is in the new range,
+  and when that range overlaps no network a first-hop node is on that the old one did
+  not. Otherwise it is refused with `FAILED_PRECONDITION` at `spec.cidr`. A node whose
+  segment is given a range with something it has to reach keeps the one the segment has,
+  and the ports there report `AddressRangeOnNode`. Subnets of an `external` network are not held to this.
+- A port that a node holds does not get an address on a network that node is on itself.
+- **A member of a balancer has the address of a guest.** One whose address is not in its
+  subnet, or is one that no guest may have, is refused at `spec.members`, and so is a port
+  on a network with a `hostBridge`. A node and the controller look again on every pass and
+  leave such a member out, and the others go on. On a node a member is of the project of
+  its balancer, whatever is stored, and it is asked and served only through the bridge or the wire of its guest, and never through a network of the
+  node.
 - `169.254.169.254` and `169.254.1.1` belong to every node, and no subnet may contain them.
 - A node looks once more before it carries one. It takes no address that is its own, one
   of its routers or one it has to reach, none outside the subnet that is named, and
@@ -385,7 +396,7 @@ port, the `spec.vip` of a balancer, and a public one.
   `Allocated=False` with the same reason. A fabric is not given either.
 
 A network with a `hostBridge` is the machines' own network, and none of this applies to
-its subnets.
+its subnets. A port there can be no member of a balancer.
 
 What each port turned away is reported on the port:
 
@@ -1223,7 +1234,8 @@ it names. It says so in `status.conditions`:
 ```
 
 Change the field, or delete the object. What was on a node or on the fabric before
-stays there until then.
+stays there until then, except that a node which balances itself leads to members of the
+balancer's own project only.
 
 ### Withdrawing an image
 
@@ -2026,7 +2038,9 @@ What a client may rely on:
   not resolve yet (no such port, not placed, not programmed) holds the whole
   pool back with `Ready=False` reason `MembersNotReady` naming it; the fabric
   is never programmed with part of a pool, because a pool serving three of its
-  four members looks balanced and silently leaves one out.
+  four members looks balanced and silently leaves one out. A member whose address is
+  not one a guest may have is different, because waiting does not help: it is left out,
+  and the condition names the port. When none is left, the reason is `MembersNotAllowed`.
 - **`draining` names members being taken out of service.** They take no new
   connections and keep the ones they have until the clients finish — which is
   the difference between draining a member and removing it, because removing it

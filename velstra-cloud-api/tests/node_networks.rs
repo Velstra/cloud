@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use velstra_cloud_api::{Api, Identity, StaticTokenVerifier};
+use velstra_cloud_api::{
+    Api, Identity, StaticTokenVerifier,
+    error::{ApiError, Code},
+};
 use velstra_cloud_model::{
     Condition, ConditionStatus,
     access::Writer,
@@ -296,4 +299,148 @@ async fn placement_names_the_node_that_is_on_the_range_itself() {
     assert_eq!(why("a"), "SubnetOverlapsNodeNetwork", "{answer}");
     assert_ne!(why("b"), "SubnetOverlapsNodeNetwork");
     assert_ne!(why("c"), "SubnetOverlapsNodeNetwork");
+}
+
+async fn change(api: &Api, name: &str, spec: Value) -> Result<(), ApiError> {
+    let name = ResourceName::parse(name).unwrap();
+    let change = json!({ "spec": spec });
+    api.patch(&name, &change, None, &who()).await.map(drop)
+}
+
+fn is_refused(result: Result<(), ApiError>, field: &str) -> String {
+    let refused = result.unwrap_err();
+    assert_eq!(refused.code, Code::FailedPrecondition, "{refused:?}");
+    assert_eq!(refused.field.as_deref(), Some(field), "{refused:?}");
+    refused.message
+}
+
+/// A subnet does not grow over a network a node uses itself. That is no more than the
+/// subnet would say of its new range: what a node only keeps free is not told, however
+/// small the range is that is tried. One that is there already can still be changed.
+#[tokio::test]
+async fn a_subnet_does_not_grow_over_a_network_of_a_node() {
+    let (store, api) = cell().await;
+    let nodes: TypedStore<NodeSpec, NodeStatus> = TypedStore::new(store.clone(), CELL, "nodes");
+    let mut b = nodes.get("nodes/b").await.unwrap().unwrap();
+    b.status.host_networks = vec![HostNetwork {
+        interface: String::new(),
+        range: "10.9.0.7/32".into(),
+    }];
+    nodes.update(&b, &Writer::agent("b")).await.unwrap();
+
+    let subnet = format!("{PROJECT}/subnets/s1");
+    said(&api, NETWORK, "s1", "10.1.0.0/24", "10.1.0.1").await;
+    for range in ["10.0.0.0/15", "10.1.0.0/12"] {
+        let spec = json!({ "cidr": range, "gateway": "10.1.0.1" });
+        let why = is_refused(change(&api, &subnet, spec).await, "spec.cidr");
+        for hidden in ["10.0.0.0/16", "10.9.0.7", "eth0", "nodes/"] {
+            assert!(!why.contains(hidden), "{why}");
+        }
+    }
+    said(&api, NETWORK, "small", "10.2.0.0/24", "10.2.0.1").await;
+    let small = format!("{PROJECT}/subnets/small");
+    for (range, gateway) in [("10.8.0.0/15", "10.8.0.1"), ("10.9.0.4/30", "10.9.0.5")] {
+        let spec = json!({ "cidr": range, "gateway": gateway });
+        change(&api, &small, spec).await.unwrap();
+        let name = ResourceName::parse(&small).unwrap();
+        let read = api.get(&name, &who()).await.unwrap();
+        assert!(!read.to_string().contains("RangeIsFree"), "{read}");
+    }
+    let beside = json!({ "cidr": "10.1.0.0/20" });
+    change(&api, &subnet, beside).await.unwrap();
+
+    said(&api, NETWORK, "on-it", "10.0.4.0/24", "10.0.4.1").await;
+    let on_it = format!("{PROJECT}/subnets/on-it");
+    change(&api, &on_it, json!({ "cidr": "10.0.4.0/23" }))
+        .await
+        .unwrap();
+
+    // Both have the range of the machines, and are meant to.
+    for (id, spec) in [
+        ("lan", json!({"vni": 0, "host_bridge": "br0"})),
+        ("public", json!({"vni": 0, "external": true})),
+    ] {
+        create(&api, PROJECT, "networks", id, spec).await;
+        let network = format!("{PROJECT}/networks/{id}");
+        said(&api, &network, id, "10.1.0.0/24", "10.1.0.1").await;
+        let subnet = format!("{PROJECT}/subnets/{id}");
+        let wider = json!({ "cidr": "10.0.0.0/15" });
+        change(&api, &subnet, wider).await.unwrap();
+    }
+}
+
+/// A port on a node does not get the address of a machine beside that node, and none with
+/// one becomes a member of a balancer.
+#[tokio::test]
+async fn a_member_has_the_address_of_a_guest() {
+    let (store, api) = cell().await;
+    said(&api, NETWORK, "s1", "10.0.0.0/24", "10.0.0.1").await;
+    let bridge = json!({"vni": 0, "host_bridge": "br0"});
+    create(&api, PROJECT, "networks", "lan", bridge).await;
+    let subnet = format!("{PROJECT}/subnets/s1");
+    let ports: TypedStore<PortSpec, PortStatus> = TypedStore::new(store.clone(), CELL, "ports");
+    let port = |id: &str| format!("{PROJECT}/ports/{id}");
+    // On a node that is on the range, on one that is not, on one with a fabric, outside of
+    // the subnet, and on a bridge of the machines.
+    for (id, node, network, address) in [
+        ("beside", "a", NETWORK, "10.0.0.5"),
+        ("fine", "b", NETWORK, "10.0.0.6"),
+        ("fabric", "c", NETWORK, "10.0.0.7"),
+        ("outside", "b", NETWORK, "10.2.0.8"),
+        ("lan", "a", "projects/p1/networks/lan", "10.0.0.9"),
+    ] {
+        let spec = PortSpec {
+            network: network.into(),
+            subnet: subnet.clone(),
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        let status = PortStatus {
+            node: Some(node.into()),
+            ..Default::default()
+        };
+        let port = Resource::new(meta(&port(id)), spec, status);
+        let test = Writer::controller("test");
+        ports.create(&port, &test).await.unwrap();
+    }
+    let balancer = |members: &[&str]| {
+        let members: Vec<String> = members.iter().map(|id| port(id)).collect();
+        json!({
+            "network": NETWORK, "subnet": subnet, "members": members,
+            "listeners": [{ "protocol": "Tcp", "port": 80, "member_port": 80 }],
+        })
+    };
+    let make = async |id: &str, members: &[&str]| {
+        let body = json!({ "id": id, "spec": balancer(members) });
+        let made = api.create(PROJECT, "load-balancers", &body, &who()).await;
+        made.map(drop)
+    };
+    // One that is not there yet is waited for.
+    make("lb", &["fine", "fabric", "later"]).await.unwrap();
+    let lb = format!("{PROJECT}/load-balancers/lb");
+    for id in ["beside", "outside", "lan"] {
+        let why = is_refused(make("no", &["fine", id]).await, "spec.members");
+        assert!(why.contains(id) && !why.contains("10."), "{why}");
+        let members = json!({ "members": [port("fine"), port(id)] });
+        is_refused(change(&api, &lb, members).await, "spec.members");
+    }
+
+    // The address of a port that is on a node, on both of them.
+    let moved = json!({ "address": "10.0.0.20" });
+    is_refused(
+        change(&api, &port("beside"), moved.clone()).await,
+        "spec.address",
+    );
+    change(&api, &port("fine"), moved).await.unwrap();
+
+    // A balancer that has such a member can be changed in every other respect.
+    let mut fine = ports.get(&port("fine")).await.unwrap().unwrap();
+    fine.spec.address = Some("10.2.0.6".into());
+    fine.meta.generation += 1;
+    ports
+        .update(&fine, &Writer::controller("test"))
+        .await
+        .unwrap();
+    let members = json!({ "members": [port("fine")] });
+    change(&api, &lb, members).await.unwrap();
 }
