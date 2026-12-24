@@ -85,6 +85,7 @@ pub mod host;
 pub mod hostcpu;
 pub mod hostfs;
 pub mod hostguard;
+pub mod image_fetch;
 pub mod installed;
 pub mod keeping;
 mod listed;

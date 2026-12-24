@@ -2640,6 +2640,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velstra-cloud-fabric",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-store",
 ]
@@ -2658,6 +2659,7 @@ dependencies = [
  "velstra-cloud-api",
  "velstra-cloud-console",
  "velstra-cloud-controller",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-nodeagent",
  "velstra-cloud-store",
@@ -2748,6 +2750,7 @@ dependencies = [
  "tracing-subscriber",
  "velstra-cloud-api",
  "velstra-cloud-fabric",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-store",
  "velstra-cloud-wire",

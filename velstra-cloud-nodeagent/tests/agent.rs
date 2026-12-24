@@ -989,31 +989,57 @@ async fn an_image_changed_after_its_check_is_not_fetched() {
     assert!(vmm.is_running(I1));
 }
 
-/// Nor is one whose record cannot be read now: it may have been changed.
+/// A guest can name an image before there is one, and then one nobody has read
+/// yet. It waits for the controller, also when the bytes are here already.
 #[tokio::test]
-async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
+async fn an_image_that_was_never_checked_is_not_used() {
     use velstra_cloud_model::{
         access::Writer,
         resources::{ImageSpec, ImageStatus},
     };
+    for is_here in [false, true] {
+        let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+        let images: velstra_cloud_store::TypedStore<ImageSpec, ImageStatus> =
+            velstra_cloud_store::TypedStore::new(store.clone(), CELL, "images");
+        let set = async |status: ImageStatus| {
+            let mut image = images.get(IMAGE).await.unwrap().unwrap();
+            image.status = status;
+            let controller = Writer::controller("image-verifier");
+            images.update(&image, &controller).await.unwrap();
+        };
+        let image = images.get(IMAGE).await.unwrap().unwrap();
+        if is_here {
+            vmm.cache_image(&image.spec.digest);
+        }
+        set(ImageStatus::default()).await;
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(vmm.pulled_from(IMAGE).is_none());
+        assert!(!vmm.is_running(I1), "cached: {is_here}");
+        let said = read_instance(&store, I1).await;
+        let why = &condition(&said.status.conditions, "HostActions").message;
+        assert!(why.contains("not been verified yet"), "{why}");
+
+        set(image.status).await;
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(vmm.is_running(I1), "cached: {is_here}");
+    }
+}
+
+/// Nor is one whose record cannot be read now: it may have been changed.
+#[tokio::test]
+async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
     use velstra_cloud_store::Expect;
 
     let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
-    let images = velstra_cloud_store::TypedStore::<ImageSpec, ImageStatus>::new(
-        store.clone(),
-        CELL,
-        "images",
-    );
-    // Known from a pass before, which did not fetch it.
-    let mut image = images.get(IMAGE).await.unwrap().unwrap();
-    image.status.verified_digest = image.spec.digest.clone();
-    image.status.verified_source_url = "https://example.invalid/verified".into();
-    images
-        .update(&image, &Writer::controller("image-verifier"))
-        .await
-        .unwrap();
+    // Known from a pass before, which could not fetch it.
+    vmm.fail(Fault::Pull, IMAGE, "nobody answers");
     agent.resync().await;
-    assert!(vmm.pulled_from(IMAGE).is_none());
+    vmm.heal(Fault::Pull, IMAGE);
+    let tried = vmm.count(Fault::Pull, IMAGE);
 
     let key = velstra_cloud_store::key_for(CELL, "images", IMAGE);
     let entry = store.get(&key).await.unwrap().unwrap();
@@ -1022,7 +1048,7 @@ async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
         .await
         .unwrap();
     agent.resync().await;
-    assert!(vmm.pulled_from(IMAGE).is_none());
+    assert_eq!(vmm.count(Fault::Pull, IMAGE), tried);
     let said = read_instance(&store, I1).await;
     let why = &condition(&said.status.conditions, "HostActions").message;
     assert!(why.contains("cannot be read"), "{why}");

@@ -30,7 +30,7 @@ use crate::{
         Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
         VmRequest, Vmm,
     },
-    hostfs::ImageSource,
+    image_fetch::ImageSource,
 };
 
 /// How much a single `send` copies before it either lands or fails.
@@ -1183,7 +1183,9 @@ mod tests {
     fn from_url(url: &str) -> ImageSource<'_> {
         ImageSource {
             url,
+            size_bytes: 1 << 20,
             local_roots: &[],
+            fetching: Box::leak(Box::default()),
         }
     }
 

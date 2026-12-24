@@ -208,7 +208,7 @@ impl Cell {
     /// nothing. `file://` because the fake VMM does not fetch; what is being
     /// exercised here is that the node is *told where to look*.
     async fn register_image(&self, name: &str) {
-        let image: Image = Resource::new(
+        let mut image: Image = Resource::new(
             Meta::new(
                 ResourceName::parse(name).unwrap(),
                 Placement::new(REGION, CELL),
@@ -232,6 +232,7 @@ impl Cell {
             },
             ImageStatus::default(),
         );
+        image.status.was_verified(&image.spec, 1024);
         self.images
             .create(
                 &image,

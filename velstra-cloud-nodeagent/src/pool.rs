@@ -38,7 +38,7 @@ use crate::{
     cell::PoolReader,
     disk_image::Disk,
     host::{HostError, Result},
-    hostfs::ImageSource,
+    image_fetch::{Fetching, ImageSource, not_verified},
     reporting,
 };
 
@@ -335,7 +335,7 @@ pub async fn image_on_disk(
             incoming_dir: dir.join("incoming"),
             ..Default::default()
         };
-        crate::hostfs::fetch_image(&layout, name, digest, source).await?;
+        crate::image_fetch::fetch_image(&layout, name, digest, source).await?;
     }
     Ok(path)
 }
@@ -468,6 +468,8 @@ pub struct PoolConfig {
     pub agent_version: String,
     /// What a backup is when neither it nor the pool that made it can say.
     pub unrecorded_backups: Option<ImageFormat>,
+    /// How this pool fetches an image it makes a volume from.
+    pub fetching: Fetching,
 }
 
 impl PoolConfig {
@@ -478,6 +480,7 @@ impl PoolConfig {
             resync: Duration::from_secs(30),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             unrecorded_backups: None,
+            fetching: Fetching::default(),
         }
     }
 }
@@ -1907,19 +1910,16 @@ impl PoolAgent {
                     // backend has neither.
                     VolumeSource::Image(image) => {
                         let object = copies.known(image, copies.image(image))?;
-                        if object.is_some_and(|image| image.status.is_outdated_for(&image.spec)) {
-                            return Err(HostError::failed(format!(
-                                "{image} was changed after it was verified, and is used once it \
-                                 is again"
-                            )));
+                        if let Some(object) = object.filter(|i| !i.status.is_verified_for(&i.spec))
+                        {
+                            return Err(HostError::failed(not_verified(object)));
                         }
                         Origin::Image {
                             name: image,
                             stored: stored.as_deref(),
                             digest: object.map(|object| object.spec.digest.as_str()),
-                            source: object.map(|object| ImageSource {
-                                url: &object.spec.source_url,
-                                local_roots: &local_roots,
+                            source: object.and_then(|object| {
+                                ImageSource::of(object, &local_roots, &self.config.fetching)
                             }),
                             format: object.map(|object| object.spec.format).unwrap_or_default(),
                         }
@@ -2562,7 +2562,12 @@ mod tests {
         let url = format!("file://{}", source.display());
         let from = ImageSource {
             url: &url,
+            size_bytes: 3,
             local_roots: std::slice::from_ref(&root),
+            fetching: &Fetching {
+                reserve: 0,
+                ..Fetching::default()
+            },
         };
         let result = image_on_disk(
             &cache,
@@ -4059,7 +4064,7 @@ mod tests {
     async fn an_image_may_only_come_from_a_file_on_a_target() {
         let (cell, agent) = cell("nvme");
         cell.target("archive", true, true).await;
-        let image: velstra_cloud_model::resources::Image = Resource::new(
+        let mut image: velstra_cloud_model::resources::Image = Resource::new(
             Meta::new(
                 ResourceName::parse("images/golden").unwrap(),
                 Placement::new("eu", "cell-1"),
@@ -4067,6 +4072,8 @@ mod tests {
             Default::default(),
             Default::default(),
         );
+        image.spec.digest = format!("sha256:{}", "a".repeat(64));
+        image.status.was_verified(&image.spec, 1);
         let mut copies = agent.copies(&mut Pass::default()).await;
         copies.images.push(image);
         agent

@@ -1717,10 +1717,18 @@ impl ImageStatus {
                 .is_none_or(|format| format == spec.format)
     }
 
-    /// Whether `spec` was changed after its bytes were verified, and those it
-    /// describes now were not yet.
-    pub fn is_outdated_for(&self, spec: &ImageSpec) -> bool {
-        !self.verified_digest.is_empty() && !self.covers(spec)
+    /// The bytes `spec` describes were read, and are what it says.
+    pub fn was_verified(&mut self, spec: &ImageSpec, size_bytes: u64) {
+        self.verified_digest = spec.digest.clone();
+        self.verified_source_url = spec.source_url.clone();
+        self.verified_size_bytes = size_bytes;
+        self.verified_format = Some(spec.format);
+    }
+
+    /// Whether the bytes `spec` describes now have been verified. Nothing is
+    /// fetched or made from an image before that.
+    pub fn is_verified_for(&self, spec: &ImageSpec) -> bool {
+        !self.verified_digest.is_empty() && self.covers(spec)
     }
 }
 

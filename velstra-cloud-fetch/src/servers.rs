@@ -66,6 +66,15 @@ impl FromStr for InternalServer {
     }
 }
 
+/// What an operator gave as a list, which may be an empty one.
+pub fn internal_servers(named: &[String]) -> Result<Vec<InternalServer>, String> {
+    let named = named.iter().map(|one| one.trim());
+    named
+        .filter(|one| !one.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
 impl fmt::Display for InternalServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.host.contains(':'), self.port) {

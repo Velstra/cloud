@@ -139,6 +139,8 @@ pub struct AgentConfig {
     pub image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
     /// Refuse to fetch an image that carries no signature at all.
     pub require_signed_images: bool,
+    /// How this node fetches the images its guests are made from.
+    pub fetching: crate::image_fetch::Fetching,
     /// How long a cached image nothing here needs is kept, in seconds.
     ///
     /// Zero keeps everything, which is what this node did before there was a
@@ -179,6 +181,7 @@ impl AgentConfig {
             disk_transfer: None,
             image_signing_keys: Vec::new(),
             require_signed_images: false,
+            fetching: Default::default(),
             // A month. Long enough that a base image booted now and then is
             // never re-fetched in practice; short enough that a node does not
             // carry a year of one-off images.
@@ -1917,7 +1920,7 @@ impl Agent {
             // Resolved from the cell, exactly as ProgramPort resolves its port:
             // the decision names what must be present, the agent looks up what
             // it needs to make that true.
-            Action::PullImage { digest } => match cell.image(digest) {
+            Action::PullImage { digest } => match cell.verified_image(digest) {
                 // `digest` is the image's *name* — what the decision refers to.
                 // What verifies the download is `spec.digest`, which is why it
                 // is passed separately: the two used to be the same string, and
@@ -1946,7 +1949,7 @@ impl Agent {
                 let (digest, format) = if image.is_empty() {
                     ("", Default::default())
                 } else {
-                    let spec = cell.image(image)?;
+                    let spec = cell.verified_image(image)?;
                     // The same judgement the fetch makes, here too. A cached
                     // image is one no `PullImage` is ever emitted for, so this
                     // is the only door left: without it, turning signature
@@ -2993,11 +2996,9 @@ impl Agent {
             )));
         }
         let record = images.iter().find(|i| i.meta.name.to_string() == image);
-        if record.is_some_and(|i| i.status.is_outdated_for(&i.spec) || i.spec.source_url != url) {
-            return Err(crate::host::HostError::failed(format!(
-                "{image} was changed after it was verified, and is fetched once it is again"
-            )));
-        }
+        let record = record.ok_or_else(|| {
+            crate::host::HostError::failed(format!("{image} is not in the cell any more"))
+        })?;
         // Asked for only when it matters, so an image from the network does not
         // wait for a list it has no use for.
         let local_roots: Vec<std::path::PathBuf> = if url.starts_with("file://") {
@@ -3010,10 +3011,12 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let source = crate::hostfs::ImageSource {
-            url,
-            local_roots: &local_roots,
-        };
+        let source =
+            crate::image_fetch::ImageSource::of(record, &local_roots, &self.config.fetching)
+                .filter(|_| record.spec.digest == digest && record.spec.source_url == url)
+                .ok_or_else(|| {
+                    crate::host::HostError::failed(crate::image_fetch::not_verified(record))
+                })?;
         self.vmm.pull_image(image, digest, source).await
     }
 

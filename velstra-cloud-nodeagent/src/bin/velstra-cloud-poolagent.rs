@@ -18,12 +18,14 @@ use std::{
 };
 
 use clap::{Parser, ValueEnum};
+use velstra_cloud_fetch::Fetcher;
 use velstra_cloud_nodeagent::{
     api_cell::ApiCell,
     cell::{PoolReader, StorePool},
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
     disk_image::{Recorded, check_cached},
+    image_fetch::Fetching,
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
@@ -86,6 +88,17 @@ struct Args {
     /// one copy rather than keeping two.
     #[arg(long, default_value = "/var/lib/velstra/images")]
     images: PathBuf,
+
+    /// Servers that images may be fetched from without being at a public address:
+    /// a name or an address, with a port unless it is 80 or 443. Repeat the flag,
+    /// or separate them with commas in the variable. The controller, which reads
+    /// every image first, needs the same list.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
+
+    /// How much stays free on the disk that images are fetched to, in GiB.
+    #[arg(long, env = "VELSTRA_IMAGE_RESERVE_GIB", default_value_t = 5)]
+    image_reserve_gib: u64,
 
     /// The LVM volume group volumes are made in, for the lvm backend.
     #[arg(long, env = "VELSTRA_LVM_GROUP")]
@@ -314,6 +327,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = PoolConfig::new(&args.pool, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
     config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
+    config.fetching = Fetching {
+        fetcher: Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+        reserve: args.image_reserve_gib.saturating_mul(1 << 30),
+    };
     let agent = match &args.api {
         Some(url) => {
             let token = api_token(&args)?;

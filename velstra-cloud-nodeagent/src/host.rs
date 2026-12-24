@@ -23,7 +23,7 @@ use velstra_cloud_model::{
     security::ResolvedRule,
 };
 
-use crate::hostfs::ImageSource;
+use crate::image_fetch::ImageSource;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {

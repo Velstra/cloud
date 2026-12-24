@@ -267,7 +267,7 @@ pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
     if images.get(name).await.ok().flatten().is_some() {
         return;
     }
-    let image = Resource::new(
+    let mut image = Resource::new(
         meta(name),
         ImageSpec {
             from: String::new(),
@@ -288,6 +288,7 @@ pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
         },
         ImageStatus::default(),
     );
+    image.status.was_verified(&image.spec, 1024);
     let _ = images
         .create(
             &image,

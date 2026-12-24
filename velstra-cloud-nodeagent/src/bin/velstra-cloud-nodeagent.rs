@@ -8,6 +8,7 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, ValueEnum};
+use velstra_cloud_fetch::Fetcher;
 use velstra_cloud_model::network::networks;
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, Boot, Datapath, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
@@ -18,6 +19,7 @@ use velstra_cloud_nodeagent::{
     dhcp,
     fabric::{FabricDatapath, Underlay},
     hostguard,
+    image_fetch::Fetching,
     keeping::{self, Keeping},
     localnet::LocalNet,
     metadata,
@@ -130,6 +132,17 @@ struct Args {
     /// reserved, so this is a staleness bound rather than a resource question.
     #[arg(long, default_value = "3600")]
     dhcp_lease_secs: u64,
+
+    /// Servers that images may be fetched from without being at a public address:
+    /// a name or an address, with a port unless it is 80 or 443. Repeat the flag,
+    /// or separate them with commas in the variable. The controller, which reads
+    /// every image first, needs the same list.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
+
+    /// How much stays free on the disk that images are fetched to, in GiB.
+    #[arg(long, env = "VELSTRA_IMAGE_RESERVE_GIB", default_value_t = 5)]
+    image_reserve_gib: u64,
 
     /// A public key an image's signature must verify under before this node
     /// fetches it: Ed25519, the raw 32 bytes as base64. Repeat the flag, or
@@ -655,6 +668,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     config.require_signed_images = args.require_signed_images;
+    config.fetching = Fetching {
+        fetcher: Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+        reserve: args.image_reserve_gib.saturating_mul(1 << 30),
+    };
     if args.require_signed_images && config.image_signing_keys.is_empty() {
         return Err(
             "--require-signed-images without an --image-signing-key would refuse every \

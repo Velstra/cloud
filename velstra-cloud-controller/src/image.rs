@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use sha2::{Digest as _, Sha256, Sha512};
+use velstra_cloud_fetch::{Failed, Fetcher};
 use velstra_cloud_model::{
     ConditionStatus,
     backup::{BackupTargetSpec, BackupTargetStatus},
@@ -107,10 +108,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
                 ),
             )
         } else if image.spec.source_instance.is_some() && image.spec.source_url.is_empty() {
-            next.status.verified_digest = image.spec.digest.clone();
-            next.status.verified_source_url = image.spec.source_url.clone();
-            next.status.verified_size_bytes = image.spec.size_bytes;
-            next.status.verified_format = Some(image.spec.format);
+            next.status.was_verified(&image.spec, image.spec.size_bytes);
             (
                 ConditionStatus::True,
                 "Captured",
@@ -125,10 +123,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
         } else if image.spec.source_url.starts_with("file://") {
             match self.captured(image).await? {
                 Ok(bytes) => {
-                    next.status.verified_digest = image.spec.digest.clone();
-                    next.status.verified_source_url = image.spec.source_url.clone();
-                    next.status.verified_size_bytes = bytes;
-                    next.status.verified_format = Some(image.spec.format);
+                    next.status.was_verified(&image.spec, bytes);
                     (
                         ConditionStatus::True,
                         "Captured",
@@ -149,10 +144,7 @@ impl<V: Verify> Reconciler for ImageController<V> {
                 .await
             {
                 Ok(bytes) => {
-                    next.status.verified_digest = image.spec.digest.clone();
-                    next.status.verified_source_url = image.spec.source_url.clone();
-                    next.status.verified_size_bytes = bytes;
-                    next.status.verified_format = Some(image.spec.format);
+                    next.status.was_verified(&image.spec, bytes);
                     (
                         ConditionStatus::True,
                         "Verified",
@@ -203,89 +195,46 @@ fn captured_size(image: &Image, captures: &[Capture], targets: &[BackupTarget]) 
     is_as_recorded.then_some(bytes)
 }
 
-pub struct HttpVerifier;
+/// Reads an image from where its record says it is.
+#[derive(Clone)]
+pub struct HttpVerifier {
+    fetcher: Fetcher,
+    /// For an image whose record does not say how large it is, and the most that
+    /// one may say.
+    largest: u64,
+}
 
 impl HttpVerifier {
-    pub fn new() -> std::result::Result<Self, String> {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(30 * 60))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("velstra-cloud/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map(|_| Self)
-            .map_err(|e| e.to_string())
+    pub fn new(fetcher: Fetcher, largest: u64) -> Self {
+        Self { fetcher, largest }
     }
 }
 
 impl Verify for HttpVerifier {
-    fn verify(
+    async fn verify(
         &self,
         url: &str,
         digest: &Digest,
         size_bytes: u64,
         format: ImageFormat,
-    ) -> impl std::future::Future<Output = std::result::Result<u64, String>> + Send {
-        let url = url.to_string();
-        let expected = digest.clone();
-        async move {
-            let mut current = reqwest::Url::parse(&url).map_err(|e| format!("invalid URL: {e}"))?;
-            let mut response = None;
-            for redirects in 0..=5 {
-                if !matches!(current.scheme(), "http" | "https") {
-                    return Err("image sources must use http or https".into());
-                }
-                let host = current
-                    .host_str()
-                    .ok_or_else(|| "the image URL has no host".to_string())?;
-                let port = current
-                    .port_or_known_default()
-                    .ok_or_else(|| "the image URL has no usable port".to_string())?;
-                let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-                    .await
-                    .map_err(|e| format!("could not resolve {host}: {e}"))?
-                    .collect();
-                if addresses.is_empty() || addresses.iter().any(|address| !public(address.ip())) {
-                    return Err(format!(
-                        "{host} resolves to a private, local, or otherwise non-public address; image verification cannot reach control-plane networks"
-                    ));
-                }
-                let client = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(15))
-                    .timeout(std::time::Duration::from_secs(30 * 60))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .user_agent(concat!("velstra-cloud/", env!("CARGO_PKG_VERSION")))
-                    .resolve(host, addresses[0])
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let answer = client
-                    .get(current.clone())
-                    .send()
-                    .await
-                    .map_err(|e| format!("could not fetch {current}: {e}"))?;
-                if answer.status().is_redirection() {
-                    if redirects == 5 {
-                        return Err("the image URL redirects more than five times".into());
-                    }
-                    let location = answer
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|value| value.to_str().ok())
-                        .ok_or_else(|| format!("{} redirects without a Location", current))?;
-                    current = current
-                        .join(location)
-                        .map_err(|e| format!("invalid redirect from {current}: {e}"))?;
-                    continue;
-                }
-                response = Some(answer);
-                break;
+    ) -> std::result::Result<u64, String> {
+        let log = |failed: Failed| {
+            tracing::warn!(url, why = failed.detail(), "an image could not be read");
+            failed
+        };
+        let most = match size_bytes {
+            0 => self.largest,
+            declared if declared > self.largest => {
+                return Err(format!(
+                    "the image declares {declared} bytes, and this cell takes images of up to {}",
+                    self.largest
+                ));
             }
-            let response = response.ok_or_else(|| "the image URL did not answer".to_string())?;
-            if !response.status().is_success() {
-                return Err(format!("{current} answered {}", response.status()));
-            }
-            judge(response.bytes_stream(), &url, &expected, size_bytes, format).await
-        }
+            declared => declared,
+        };
+        let answer = self.fetcher.open(url, most).await;
+        let answer = answer.map_err(log).map_err(|e| e.to_string())?;
+        judge(answer.map_err(log), url, digest, size_bytes, format).await
     }
 }
 
@@ -306,7 +255,7 @@ async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
     let mut sha512 = Sha512::new();
     let mut head = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("could not read {what}: {e}"))?;
+        let chunk = chunk.map_err(|e| e.to_string())?;
         let chunk = chunk.as_ref();
         bytes = bytes.saturating_add(chunk.len() as u64);
         let missing = HEAD_BYTES - head.len();
@@ -318,7 +267,7 @@ async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
     }
     if size_bytes != 0 && bytes != size_bytes {
         return Err(format!(
-            "{what} contains {bytes} bytes, but the image declares {size_bytes}"
+            "{what} is not the {size_bytes} bytes that the image declares"
         ));
     }
     let actual = match expected.algorithm {
@@ -337,32 +286,6 @@ async fn judge<B: AsRef<[u8]>, E: std::fmt::Display>(
 /// A digest as lowercase hex, the form an image's declared checksum takes.
 fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn public(address: std::net::IpAddr) -> bool {
-    match address {
-        std::net::IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && octets[0] != 0
-                && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
-                && !(octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                && !(octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-                && octets[0] < 240
-        }
-        std::net::IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && (segments[0] & 0xfe00) != 0xfc00
-                && (segments[0] & 0xffc0) != 0xfe80
-        }
-    }
 }
 
 #[cfg(test)]
@@ -418,7 +341,7 @@ mod tests {
         assert_eq!(judged(b"a disk", 0, ImageFormat::Raw).await, Ok(6));
 
         for (bytes, size, format, why) in [
-            (&image[..], 511, ImageFormat::Qcow2, "declares 511"),
+            (&image[..], 511, ImageFormat::Qcow2, "not the 511 bytes"),
             (&image[..], 0, ImageFormat::Raw, "recorded as raw"),
             (b"a disk", 0, ImageFormat::Qcow2, "recorded as qcow2"),
             (&qcow2(true)[..], 0, ImageFormat::Qcow2, "self-contained"),
@@ -428,17 +351,79 @@ mod tests {
         }
 
         let other = Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
-        let bytes = futures::stream::iter([Ok::<_, String>(image)]);
+        let bytes = futures::stream::iter([Ok::<_, String>(image.clone())]);
         let said = judge(bytes, "the image", &other, 0, ImageFormat::Qcow2)
             .await
             .unwrap_err();
         assert!(said.contains("does not match"), "{said}");
+
+        // By its first byte too many or too few, and without saying how many.
+        assert!(
+            !judged(&image, 511, ImageFormat::Qcow2)
+                .await
+                .unwrap_err()
+                .contains("512")
+        );
 
         let broken = futures::stream::iter([Err::<Vec<u8>, _>("reset")]);
         let said = judge(broken, "the image", &other, 0, ImageFormat::Qcow2)
             .await
             .unwrap_err();
         assert!(said.contains("reset"), "{said}");
+    }
+
+    /// One that no server is allowed for.
+    fn verifier() -> HttpVerifier {
+        HttpVerifier::new(Fetcher::new(vec![]), 1 << 30)
+    }
+
+    #[tokio::test]
+    async fn an_image_is_read_from_allowed_servers_and_up_to_its_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = server.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = client.read(&mut [0u8; 1024]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\na disk";
+                let _ = client.write_all(answer).await;
+            }
+        });
+        let url = format!("http://{at}/image");
+        let digest = Digest::parse(&format!("sha256:{}", lower_hex(&Sha256::digest(b"a disk"))));
+        let digest = digest.unwrap();
+        let read = async |verifier: HttpVerifier, declared| {
+            let raw = ImageFormat::Raw;
+            verifier.verify(&url, &digest, declared, raw).await
+        };
+        let said = read(verifier(), 0).await.unwrap_err();
+        assert!(said.contains("public address"), "{said}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let allowed = |largest| {
+            let server = at.to_string().parse().unwrap();
+            HttpVerifier::new(Fetcher::new(vec![server]), largest)
+        };
+        assert_eq!(read(allowed(6), 0).await, Ok(6));
+        assert_eq!(read(allowed(6), 6).await, Ok(6));
+        assert!(
+            read(allowed(6), 5)
+                .await
+                .unwrap_err()
+                .contains("the 5 bytes")
+        );
+        assert!(
+            read(allowed(5), 0)
+                .await
+                .unwrap_err()
+                .contains("the 5 bytes")
+        );
+        assert!(read(allowed(5), 6).await.unwrap_err().contains("up to 5"));
     }
 
     struct Answer(std::result::Result<u64, String>);
@@ -609,7 +594,7 @@ mod tests {
     #[tokio::test]
     async fn an_image_made_by_a_capture_becomes_ready() {
         let store = a_captured_image().await;
-        let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+        let image = pass_with(&store, verifier()).await;
         assert!(is_ready(&image), "{:?}", image.status);
         assert_eq!(image.status.verified_digest, image.spec.digest);
         assert_eq!(image.status.verified_source_url, image.spec.source_url);
@@ -621,9 +606,7 @@ mod tests {
         let golden = "projects/p1/captures/golden";
         let revision = captures.get(golden).await.unwrap().unwrap().meta.revision;
         captures.delete(golden, revision, &who).await.unwrap();
-        assert!(is_ready(
-            &pass_with(&store, HttpVerifier::new().unwrap()).await
-        ));
+        assert!(is_ready(&pass_with(&store, verifier()).await));
     }
 
     /// Only that image, though: a file is not vouched for by an image saying
@@ -648,7 +631,7 @@ mod tests {
             image.meta.generation += 1;
             let who = velstra_cloud_model::Writer::controller("test");
             images.update(&image, &who).await.unwrap();
-            let image = pass_with(&store, HttpVerifier::new().unwrap()).await;
+            let image = pass_with(&store, verifier()).await;
             assert!(!is_ready(&image), "change {n}: {:?}", image.spec);
         }
 

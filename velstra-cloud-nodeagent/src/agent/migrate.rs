@@ -934,14 +934,14 @@ impl Agent {
             // an ordinary pass does. Finding out here that it cannot — before a
             // receiver is opened — is what keeps a half-prepared destination
             // from waiting for a transfer that will never be usable.
-            let image = cell.image(&instance.spec.image)?;
+            let image = cell.verified_image(&instance.spec.image)?;
             let (source, digest) = (image.source_url.clone(), image.digest.clone());
             self.fetch(&instance.spec.image, &digest, &source)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         if instance.spec.boot_volume.is_empty() && !host.disks.contains(name) {
-            let image_format = cell.image(&instance.spec.image)?.format;
+            let image_format = cell.verified_image(&instance.spec.image)?.format;
             self.vmm
                 // A destination makes the same disk from the same image, so it
                 // needs the same format — a raw copy of a qcow2 here would land

@@ -35,6 +35,18 @@ const SEED_IMAGE: &str = "projects/p1/images/sha256-3f9a2b";
 const SEED_IMAGE_DIGEST: &str =
     "sha256:bed9c5091e4cb31402af634b1c7a4494cb07c2119bb1a470cd12f9c3323a3b6f";
 const SEED_IMAGE_URL: &str = "https://example.invalid/debian-13-amd64.raw";
+
+/// The seeded images are not there to be read, and the guests made from them are
+/// not real ones either.
+fn verified() -> velstra_cloud_model::resources::ImageStatus {
+    velstra_cloud_model::resources::ImageStatus {
+        verified_digest: SEED_IMAGE_DIGEST.into(),
+        verified_source_url: SEED_IMAGE_URL.into(),
+        verified_size_bytes: 1_073_741_824,
+        verified_format: Some(Default::default()),
+        ..Default::default()
+    }
+}
 const CELL: &str = "cell-1";
 
 #[tokio::main]
@@ -91,6 +103,10 @@ async fn main() {
         fabric: None,
         releases_dir: std::env::temp_dir().join("velstra-e2e-releases"),
         node: None,
+        images: velstra_cloud_controller::image::HttpVerifier::new(
+            velstra_cloud_fetch::Fetcher::new(Vec::new()),
+            100 << 30,
+        ),
     };
     let loops = velstra_cloud_controller::wiring::Loops::unelected(
         config,
@@ -321,9 +337,9 @@ async fn seed(store: Arc<dyn Store>) {
     use velstra_cloud_model::{
         meta::{Meta, Placement, ResourceName},
         resources::{
-            ImageFormat, ImageSpec, ImageStatus, InstanceSpec, InstanceStatus, NetworkSpec,
-            NetworkStatus, PortSpec, PortStatus, ProjectSpec, ProjectStatus, Quota, Resource,
-            SnapshotSpec, SnapshotStatus, SubnetSpec, SubnetStatus, VolumeSpec, VolumeStatus,
+            ImageFormat, ImageSpec, InstanceSpec, InstanceStatus, NetworkSpec, NetworkStatus,
+            PortSpec, PortStatus, ProjectSpec, ProjectStatus, Quota, Resource, SnapshotSpec,
+            SnapshotStatus, SubnetSpec, SubnetStatus, VolumeSpec, VolumeStatus,
         },
     };
 
@@ -411,7 +427,7 @@ async fn seed(store: Arc<dyn Store>) {
                 replacement: String::new(),
                 shared_with: Default::default(),
             },
-            ImageStatus::default(),
+            verified(),
         ),
     )
     .await;
@@ -437,7 +453,7 @@ async fn seed(store: Arc<dyn Store>) {
                 replacement: String::new(),
                 shared_with: Default::default(),
             },
-            ImageStatus::default(),
+            verified(),
         ),
     )
     .await;

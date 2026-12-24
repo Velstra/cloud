@@ -114,6 +114,17 @@ struct Args {
     #[arg(long)]
     no_leader_election: bool,
 
+    /// Servers that images may be fetched from without being at a public address:
+    /// a name or an address, with a port unless it is 80 or 443. Repeat the flag,
+    /// or separate them with commas in the variable. The nodes and pools that
+    /// fetch images need the same list.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
+
+    /// The largest image this cell takes, in GiB.
+    #[arg(long, env = "VELSTRA_LARGEST_IMAGE_GIB", default_value_t = 100)]
+    largest_image_gib: u64,
+
     /// Where to POST an alert — one JSON object per transition, `firing` or
     /// `resolved`. Nothing is posted without it.
     #[arg(long, env = "VELSTRA_ALERT_WEBHOOK")]
@@ -166,6 +177,13 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    let image_servers = match velstra_cloud_fetch::internal_servers(&args.image_server) {
+        Ok(servers) => servers,
+        Err(error) => {
+            error!(%error, "refusing this --image-server");
+            std::process::exit(2);
+        }
+    };
     // Checked before anything is opened, so a timing under which a healthy
     // leader would flap is a refusal to start rather than an incident.
     let election_config = ElectionConfig::for_lease(Duration::from_secs(args.lease_seconds));
@@ -239,6 +257,10 @@ async fn main() {
         fabric: args.fabric.clone(),
         releases_dir: args.releases_dir.clone(),
         node: args.node.clone().filter(|n| !n.trim().is_empty()),
+        images: velstra_cloud_controller::image::HttpVerifier::new(
+            velstra_cloud_fetch::Fetcher::new(image_servers),
+            args.largest_image_gib.saturating_mul(1 << 30),
+        ),
     };
     let alerts = velstra_cloud_controller::alerts::Config {
         targets: velstra_cloud_controller::alerts::Targets {

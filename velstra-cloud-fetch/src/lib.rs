@@ -10,12 +10,12 @@
 
 mod servers;
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
 use reqwest::{Client, Response, Url, header::LOCATION, redirect::Policy};
-pub use servers::InternalServer;
+pub use servers::{InternalServer, internal_servers};
 use velstra_cloud_model::internet::is_public;
 
 const MOST_REDIRECTS: usize = 5;
@@ -74,6 +74,23 @@ pub struct Fetcher {
     internal: Arc<[InternalServer]>,
     resolve: Resolve,
 }
+
+impl fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct("Fetcher");
+        shown.field("internal", &self.internal);
+        shown.finish_non_exhaustive()
+    }
+}
+
+/// Two that may ask the same servers.
+impl PartialEq for Fetcher {
+    fn eq(&self, other: &Self) -> bool {
+        self.internal == other.internal
+    }
+}
+
+impl Eq for Fetcher {}
 
 impl Fetcher {
     /// `internal` are the servers that need no public address.

@@ -77,7 +77,8 @@ use crate::{
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL},
     guest_units::{self, Silences},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
-    hostfs::{self, Boot, ImageSource, slug, unslug},
+    hostfs::{self, Boot, slug, unslug},
+    image_fetch::{self, ImageSource},
     options::{Options, checked_path},
     release_gate::ReleaseGate,
 };
@@ -619,7 +620,7 @@ impl Vmm for CloudHypervisorVmm {
     /// digest. Fetching them is somebody else's job — this node's job is to
     /// refuse to boot anything it has not hashed itself.
     async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
-        hostfs::fetch_image(&self.layout, image, digest, source).await
+        image_fetch::fetch_image(&self.layout, image, digest, source).await
     }
 
     /// A sparse file of the asked-for size. Real, and covered by a test.
@@ -1354,7 +1355,9 @@ mod tests {
     fn from_url(url: &str) -> ImageSource<'_> {
         ImageSource {
             url,
+            size_bytes: 1 << 20,
             local_roots: &[],
+            fetching: Box::leak(Box::default()),
         }
     }
 

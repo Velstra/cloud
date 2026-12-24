@@ -16,6 +16,7 @@ path = "src/main.rs"
 velstra-cloud-api = { path = "../velstra-cloud-api" }
 velstra-cloud-console = { path = "../velstra-cloud-console" }
 velstra-cloud-controller = { path = "../velstra-cloud-controller" }
+velstra-cloud-fetch = { workspace = true }
 velstra-cloud-model = { workspace = true }
 velstra-cloud-nodeagent = { path = "../velstra-cloud-nodeagent" }
 velstra-cloud-store = { workspace = true }
