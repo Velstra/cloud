@@ -1343,6 +1343,10 @@ async fn read(
                     api.get(&name, &who).await?;
                 }
             }
+            // And whichever it was, the session is about this guest and this
+            // person, who may still do what it was opened for.
+            let opened = ResourceName::parse(&session)?;
+            api.judge_console(&opened, &name, &who).await?;
             // Only once the caller is allowed does the shape of the request
             // matter. A refusal that leads with "you did not ask to upgrade"
             // tells somebody presenting a ticket for another machine that their
@@ -1352,18 +1356,14 @@ async fn read(
                     "a console stream is a websocket; this request did not ask to upgrade",
                 ));
             };
-            let endpoint = api
-                .console_endpoint_for(&ResourceName::parse(&session)?)
-                .await?;
+            let endpoint = api.console_endpoint_for(&opened).await?;
             // `wss://` when the node says it serves TLS on this port, and
             // `ws://` when it says it does not. Asked of the node rather than
             // configured here: only the machine knows what it actually bound,
             // and an API that assumed TLS would fail every attach on a node
             // that has no certificate — while one that assumed plaintext would
             // throw away the protection on a node that does.
-            let private = api
-                .console_is_private(&ResourceName::parse(&session)?)
-                .await;
+            let private = api.console_is_private(&opened).await;
             let scheme = if private { "wss" } else { "ws" };
             let url = format!("{scheme}://{endpoint}/console?session={session}&ticket={ticket}");
             if !private {

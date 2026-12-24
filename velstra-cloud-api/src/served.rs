@@ -81,6 +81,10 @@ impl Source for Documents {
             .decode(&entry.value, entry.revision)
             .map_err(|e| e.to_string())
     }
+
+    fn has_place_for(&self, name: &str) -> bool {
+        velstra_cloud_model::place::check(self.0.kind(), name).is_ok()
+    }
 }
 
 #[derive(Clone)]

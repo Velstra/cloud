@@ -13,6 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     access::{Changed, Ownership, Writer, judge, judge_create, judge_delete},
     meta::Revision,
+    place,
     resources::{Assigned, Observed, Resource},
     unread::Unread,
 };
@@ -48,6 +49,8 @@ pub enum TypedError {
         here: String,
         claimed: String,
     },
+    #[error(transparent)]
+    OutOfPlace(#[from] place::OutOfPlace),
 }
 
 pub type Result<T> = std::result::Result<T, TypedError>;
@@ -167,7 +170,30 @@ where
         crate::prefix_for(&self.cell, self.kind)
     }
 
+    /// Whether an object of this collection can have this name.
+    ///
+    /// One that cannot is not served, whoever asks and however it got there:
+    /// everything that looks something up by its bare id would take it for the
+    /// one that has the name. See [`velstra_cloud_model::place`].
+    pub fn has_place_for(&self, name: &str) -> bool {
+        match place::check(self.kind, name) {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::warn!(kind = self.kind, name, %why, "left out a stored object");
+                false
+            }
+        }
+    }
+
+    fn in_place(&self, entries: Vec<crate::Entry>) -> Vec<crate::Entry> {
+        let is_in_place = |e: &crate::Entry| name_in(&e.key).is_none_or(|n| self.has_place_for(&n));
+        entries.into_iter().filter(is_in_place).collect()
+    }
+
     pub async fn get(&self, name: &str) -> Result<Option<Resource<S, T>>> {
+        if !self.has_place_for(name) {
+            return Ok(None);
+        }
         let Some(entry) = self.store.get(&self.key(name)).await? else {
             return Ok(None);
         };
@@ -179,7 +205,7 @@ where
     /// For a reader that acts on an object being *gone*: one that cannot be read
     /// is not.
     pub async fn exists(&self, name: &str) -> Result<bool> {
-        Ok(self.store.get(&self.key(name)).await?.is_some())
+        Ok(self.has_place_for(name) && self.store.get(&self.key(name)).await?.is_some())
     }
 
     /// Take an object away without reading what is in it.
@@ -199,6 +225,7 @@ where
     /// why nothing calls it except a delete whose ordinary path has already
     /// failed on the object's contents.
     pub async fn delete_unreadable(&self, name: &str) -> Result<()> {
+        place::check(self.kind, name)?;
         let Some(entry) = self.store.get(&self.key(name)).await? else {
             return Ok(());
         };
@@ -235,7 +262,7 @@ where
     /// are opposite answers, and [`Self::list`] gives them the same shape.
     pub async fn list_accounted(&self) -> Result<Accounted<S, T>> {
         let entries = self.store.list(&self.prefix()).await?;
-        Ok(self.account(entries))
+        Ok(self.account(self.in_place(entries)))
     }
 
     fn account(&self, entries: Vec<crate::Entry>) -> Accounted<S, T> {
@@ -256,9 +283,8 @@ where
 
     /// Admission must not treat an unreadable holder as free capacity.
     pub async fn list_strict(&self) -> Result<Vec<Resource<S, T>>> {
-        self.store
-            .list(&self.prefix())
-            .await?
+        let entries = self.store.list(&self.prefix()).await?;
+        self.in_place(entries)
             .into_iter()
             .map(|e| self.decode(&e.value, e.revision))
             .collect()
@@ -308,7 +334,7 @@ where
         // Skipped rather than fatal, for the reason `list` gives at length: one
         // object nobody can read must not take a collection down.
         Ok(TypedPage {
-            found: self.account(page.entries),
+            found: self.account(self.in_place(page.entries)),
             last,
             more: page.more,
         })
@@ -321,7 +347,8 @@ where
     /// such a reader decodes each entry the same way it will decode each event,
     /// through [`Self::decode`].
     pub async fn entries_at(&self) -> Result<(Vec<crate::Entry>, Revision)> {
-        Ok(self.store.list_at(&self.prefix()).await?)
+        let (entries, at) = self.store.list_at(&self.prefix()).await?;
+        Ok((self.in_place(entries), at))
     }
 
     /// An object as stored, checked: refused if it is not valid, or if it says
@@ -337,6 +364,7 @@ where
                 kind: self.kind,
                 source,
             })?;
+        place::check(self.kind, &r.meta.name.to_string())?;
         // Where the object says it lives has to be where it was read from.
         //
         // `meta.placement` has been written on every object since the first
@@ -385,7 +413,9 @@ where
     /// it cannot create a pre-owned object either.
     pub async fn create(&self, resource: &Resource<S, T>, writer: &Writer) -> Result<Revision> {
         judge_create(writer)?;
-        let key = self.key(&resource.meta.name.to_string());
+        let name = resource.meta.name.to_string();
+        place::check(self.kind, &name)?;
+        let key = self.key(&name);
         let bytes = serde_json::to_vec(resource).expect("a resource always serialises");
         Ok(self.put(&key, bytes, Expect::Absent).await?)
     }
@@ -461,6 +491,7 @@ where
         writer: &Writer,
     ) -> Result<Revision> {
         judge_delete(writer)?;
+        place::check(self.kind, name)?;
         Ok(self
             .store
             .delete(&self.key(name), Expect::Revision(revision))

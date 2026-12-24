@@ -12,7 +12,8 @@ use velstra_cloud_api::{
 };
 use velstra_cloud_model::{
     idempotency::{CLAIM_LIFETIME_MS, Replay},
-    meta::{Revision, Timestamp},
+    meta::{ResourceName, Revision, Timestamp},
+    place::CellName,
 };
 use velstra_cloud_store::{
     Admission, Entry, Event, Expect, MemoryStore, Page, Result, Store, StoreError,
@@ -467,7 +468,9 @@ async fn a_session_that_may_be_open_is_not_reported_as_ended() {
     assert!(!error.message.contains("stopped answering"), "{error}");
     identity.revoke_all("ada").await.unwrap_err();
     identity.sign_out(&ada.token).await.unwrap_err();
-    identity.forget("ada").await.unwrap_err();
+    let name = ResourceName::parse("users/ada").unwrap();
+    let account = CellName::of("users", &name).unwrap();
+    identity.forget(&account).await.unwrap_err();
     assert_eq!(names(&store, "sessions").await.len(), 2);
     // What could be taken away is.
     assert!(names(&store, "credentials").await.is_empty());

@@ -1575,37 +1575,10 @@ export const OPERATIONS: Op[] = [
   ]
  },
  {
-  "id": "create-console-sessions",
-  "method": "POST",
-  "path": "/api/v1/projects/{project}/console-sessions",
-  "summary": "Create one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
-  "id": "delete-console-sessions",
-  "method": "DELETE",
-  "path": "/api/v1/projects/{project}/console-sessions/{name}",
-  "summary": "Delete one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
   "id": "get-console-sessions",
   "method": "GET",
   "path": "/api/v1/projects/{project}/console-sessions/{name}",
   "summary": "Read one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
-  "id": "patch-console-sessions",
-  "method": "PATCH",
-  "path": "/api/v1/projects/{project}/console-sessions/{name}",
-  "summary": "Change the spec of one of console-sessions",
   "tags": [
    "console-sessions"
   ]
@@ -2349,21 +2322,9 @@ export const reportStatusVolumes = (project: string, name: string, body?: unknow
 export const listConsoleSessions = (project: string, query?: Record<string, string | number | boolean | undefined>) =>
   call("list-console-sessions", "GET", `/api/v1/projects/${encodeURIComponent(project)}/console-sessions`, query);
 
-/** Create one of console-sessions — POST /api/v1/projects/{project}/console-sessions */
-export const createConsoleSessions = (project: string, body?: unknown) =>
-  call("create-console-sessions", "POST", `/api/v1/projects/${encodeURIComponent(project)}/console-sessions`, undefined, body);
-
-/** Delete one of console-sessions — DELETE /api/v1/projects/{project}/console-sessions/{name} */
-export const deleteConsoleSessions = (project: string, name: string) =>
-  call("delete-console-sessions", "DELETE", `/api/v1/projects/${encodeURIComponent(project)}/console-sessions/${encodeURIComponent(name)}`, undefined);
-
 /** Read one of console-sessions — GET /api/v1/projects/{project}/console-sessions/{name} */
 export const getConsoleSessions = (project: string, name: string) =>
   call("get-console-sessions", "GET", `/api/v1/projects/${encodeURIComponent(project)}/console-sessions/${encodeURIComponent(name)}`, undefined);
-
-/** Change the spec of one of console-sessions — PATCH /api/v1/projects/{project}/console-sessions/{name} */
-export const patchConsoleSessions = (project: string, name: string, body?: unknown) =>
-  call("patch-console-sessions", "PATCH", `/api/v1/projects/${encodeURIComponent(project)}/console-sessions/${encodeURIComponent(name)}`, undefined, body);
 
 /** List snapshots — GET /api/v1/projects/{project}/snapshots */
 export const listSnapshots = (project: string, query?: Record<string, string | number | boolean | undefined>) =>

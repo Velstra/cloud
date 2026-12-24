@@ -92,6 +92,32 @@ Collections, in the order the API serves them: `projects`, `users`,
 `snapshot-schedules`,
 `maintenance-windows`, `releases`, `rollouts`, `operations`, `flavors`, `bgp-peers`.
 
+### Where a kind lives
+
+| Place | Kinds |
+| --- | --- |
+| The cell: `nodes/hv-1` | `audit`, `backup-targets`, `bgp-peers`, `ceph-clusters`, `device-classes`, `enrollments`, `flavors`, `folders`, `image-sources`, `maintenance-windows`, `nodes`, `pools`, `projects`, `releases`, `roles`, `rollouts`, `users` |
+| A project: `projects/p1/instances/i1` | `attachments`, `backup-schedules`, `backups`, `captures`, `console-sessions`, `floatingips`, `instances`, `load-balancers`, `migrations`, `ports`, `routers`, `security-groups`, `snapshot-schedules`, `usage`, `volumes` |
+| Either | `images`, `networks`, `subnets`, `operations` |
+| A volume: `projects/p1/volumes/data/snapshots/s1` | `snapshots` |
+
+A name says where an object lives, and a kind lives nowhere else. Every other
+name is refused with `INVALID_ARGUMENT` on `meta.name`, for every verb and every
+caller, whether something is stored under it or not:
+
+```
+POST /api/v1/projects/p1/nodes   { "id": "hv-1" }
+400 { "error": { "code": "INVALID_ARGUMENT", "field": "meta.name",
+                 "message": "there are no nodes at projects/p1: they belong to the cell and are named nodes/<id>" } }
+```
+
+A list or a watch without a project still covers the whole cell.
+
+`audit`, `usage`, `operations` and `console-sessions` are written by the platform
+when something happens. Nobody creates, changes or deletes one, an operator
+included, with one exception: an operator who has read an `audit` record may
+delete it.
+
 ### BGP peers: announcing the cell to the router in front of it
 
 `bgp-peers` are the cell's own (operator-only, like nodes): one object is one
@@ -784,6 +810,10 @@ asking for its screen. The serial relay enforces "may only watch" by dropping
 what a viewer types; RFB cannot be watched that way — its own handshake is bytes
 the client sends — so a view-only screen would be a broken screen. The refusal
 says to use the serial console, which viewers can watch.
+
+**The stream asks again.** The session has to be about this guest and this
+person, and the person has to be allowed what it was opened for at the moment
+the stream opens: reading the guest to watch, operating it to type.
 
 **The ticket is spent once and expires in a minute.** It is minted by the API,
 stored **hashed** on the session — every node in the cell may read the cell, and
