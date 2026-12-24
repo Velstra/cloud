@@ -774,3 +774,65 @@ async fn a_mask_naming_nothing_is_refused_by_name() {
         refused.message()
     );
 }
+
+/// What a field may name is one rule, however the object comes in.
+#[tokio::test]
+async fn both_transports_refuse_a_name_of_another_project() {
+    use velstra_cloud_proto::v1::{
+        CreatePortRequest, UpdatePortRequest, networking_server::Networking,
+    };
+
+    let both = Both::new();
+    for project in ["p1", "p2"] {
+        let body = json!({ "id": project, "spec": {} });
+        both.http("POST", "projects", Some(body)).await;
+        let network = json!({ "id": "n", "spec": {} });
+        let path = format!("projects/{project}/networks");
+        let (status, said) = both.http("POST", &path, Some(network)).await;
+        assert!(status.is_success(), "{said}");
+    }
+    let on = |project: &str, group: &str| v1::PortSpec {
+        network: format!("projects/{project}/networks/n"),
+        security_groups: vec![format!("projects/{group}/security-groups/g")],
+        ..Default::default()
+    };
+    let port = |name: &str, spec: v1::PortSpec| {
+        Some(v1::Port {
+            meta: Some(v1::Meta {
+                name: name.into(),
+                ..Default::default()
+            }),
+            spec: Some(spec),
+            status: None,
+        })
+    };
+    let make = |id: &str, spec: v1::PortSpec| {
+        signed(CreatePortRequest {
+            parent: "projects/p1".into(),
+            port_id: id.into(),
+            port: port("", spec),
+        })
+    };
+    let refused = both.grpc.create_port(make("a", on("p2", "p1"))).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("spec.network"), "{refused}");
+    both.grpc
+        .create_port(make("a", on("p1", "p1")))
+        .await
+        .unwrap();
+    let change = signed(UpdatePortRequest {
+        port: port("projects/p1/ports/a", on("p1", "p2")),
+        ..Default::default()
+    });
+    let refused = both.grpc.update_port(change).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("securityGroups"), "{refused}");
+
+    let body = json!({ "id": "b", "spec": { "network": "projects/p2/networks/n" }});
+    let (status, said) = both.http("POST", "projects/p1/ports", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    let body = json!({ "spec": { "securityGroups": ["projects/p2/security-groups/g"] }});
+    let (status, said) = both.http("PATCH", "projects/p1/ports/a", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+}

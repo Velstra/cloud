@@ -64,9 +64,10 @@ impl Rulebook {
         unread_ports: &BTreeMap<String, Unread>,
     ) -> Self {
         let mut counted = Members::default();
-        for port in ports.values() {
+        for (name, port) in ports {
             if let Some(address) = port.spec.address.as_deref() {
                 counted.add(
+                    name,
                     address,
                     port.spec.mac.as_deref(),
                     port.spec.security_groups.iter().map(String::as_str),

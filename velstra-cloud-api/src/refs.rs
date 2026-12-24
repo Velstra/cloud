@@ -23,6 +23,7 @@
 use serde_json::Value;
 use velstra_cloud_model::{
     meta::ResourceName,
+    references::{self, Form, Reference},
     unread::{Told, Unread},
 };
 
@@ -31,105 +32,18 @@ use crate::{
     json::to_camel,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    /// `node-a` — an id on its own.
-    BareId,
-    /// `projects/p1/volumes/v1` — collection/id pairs, all the way up.
-    Name,
-}
-
-/// The reference fields of each collection, in the model's spelling.
-///
-/// Only fields whose form the model states: a field that could plausibly be
-/// either is left alone rather than guessed at, because refusing a spelling
-/// somebody was told to use is worse than not checking it.
-fn fields(kind: &str) -> &'static [(&'static str, Form)] {
-    match kind {
-        "instances" => &[
-            ("node", Form::BareId),
-            ("image", Form::Name),
-            ("ports", Form::Name),
-        ],
-        "attachments" => &[
-            ("node", Form::BareId),
-            ("volume", Form::Name),
-            ("instance", Form::Name),
-        ],
-        "migrations" => &[
-            ("instance", Form::Name),
-            ("from_node", Form::BareId),
-            ("to_node", Form::BareId),
-        ],
-        "volumes" => &[
-            ("source_image", Form::Name),
-            ("source_snapshot", Form::Name),
-            // The way back from a lost pool. A reference like the other two, so
-            // a name that points at no backup is refused when the volume is
-            // made rather than discovered by the pool agent much later.
-            ("source_backup", Form::Name),
-            // A pool is named by its id, like a node. Nothing checked this, and
-            // the cost was silent: `pools/local` was accepted, no pool's watch
-            // filter ever matched it, and the volume sat unprovisioned for ever
-            // with an empty status and nothing anywhere saying why.
-            ("pool", Form::BareId),
-        ],
-        // The same field, the same reason. A snapshot names no volume — the
-        // volume is in its own name — so the pool is the whole of it.
-        "snapshots" => &[("pool", Form::BareId)],
-        "backups" => &[
-            ("volume", Form::Name),
-            ("target", Form::Name),
-            ("pool", Form::BareId),
-        ],
-        "snapshot-schedules" => &[("volume", Form::Name)],
-        "backup-schedules" => &[("volume", Form::Name), ("target", Form::Name)],
-        "ports" => &[
-            ("network", Form::Name),
-            ("subnet", Form::Name),
-            // Checked for *shape*, not for existence: a group can be created
-            // after the port that names it, and a port whose group has been
-            // deleted keeps working with fewer allowances rather than falling
-            // over. What is refused here is a name nothing could ever resolve.
-            ("security_groups", Form::Name),
-        ],
-        "subnets" => &[("network", Form::Name)],
-        // Shape only, like a port's groups: a router may name a network that
-        // does not exist yet, and a network deleted out from under one leaves
-        // the router routing what remains rather than failing over.
-        "routers" => &[("networks", Form::Name)],
-        // Shape only, and for a stronger reason than the others: a floating IP
-        // whose port is deleted is precisely the state a floating IP exists to
-        // be in — the address is held while the machine behind it is replaced.
-        "floatingips" => &[("subnet", Form::Name), ("port", Form::Name)],
-        // `members` is deliberately **not** shape-only on delete: it is in this
-        // table, so a port a pool still names cannot be deleted out from under
-        // it (see `REFERRING_KINDS`). At write time it is checked for shape
-        // like every list of names — a member may be created after the load
-        // balancer that names it, and the controller waits for the whole pool
-        // rather than balancing across part of one.
-        "load-balancers" => &[
-            ("network", Form::Name),
-            ("subnet", Form::Name),
-            ("members", Form::Name),
-        ],
-        "projects" => &[("parent", Form::Name)],
-        // The same field, one level up. It is what makes a folder with anything
-        // under it undeletable — otherwise tidying up above somebody silently
-        // takes every role granted there away from every project below.
-        "folders" => &[("parent", Form::Name)],
-        _ => &[],
-    }
+/// The fields of a kind whose spelling is checked here and that keep what they
+/// name from being deleted. The table is the model's.
+fn fields(kind: &str) -> impl Iterator<Item = &'static Reference> {
+    references::of(kind).filter(|reference| reference.is_held)
 }
 
 /// The collections that name other objects at all.
 ///
-/// The same knowledge as [`fields`], listed rather than matched, because a
-/// delete has to ask the question in the other direction: not "is this
-/// reference well-formed" but "does anything still hold this object". One table
-/// serving both directions means a reference added for the first also protects
-/// against the second, and the test below is what keeps the two in step — add a
-/// kind to `fields` without adding it here and it fails.
+/// The same knowledge as the table, listed by kind, because a delete has to ask
+/// the question in the other direction: not "is this reference well-formed" but
+/// "does anything still hold this object". The test below keeps the two in
+/// step — give a kind a held reference without adding it here and it fails.
 pub const REFERRING_KINDS: &[&str] = &[
     "instances",
     "attachments",
@@ -153,57 +67,20 @@ pub const REFERRING_KINDS: &[&str] = &[
 
 /// Every resource this spec names, in full-name form.
 ///
-/// A bare node id becomes `nodes/<id>`, so a caller comparing against a resource
-/// name does not have to know which spelling a field uses — the distinction is
-/// this module's and should not leak into the question "who holds this".
+/// A bare id becomes `nodes/<id>` or `pools/<id>`, so a caller comparing against
+/// a resource name does not have to know which spelling a field uses — the
+/// distinction is the table's and should not leak into the question "who holds
+/// this".
 pub fn names_referenced(kind: &str, spec: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for (field, form) in fields(kind) {
-        let Some(value) = spec.get(field) else {
-            continue;
-        };
-        let mut push = |text: &str| {
-            if text.is_empty() {
-                return;
-            }
-            out.push(match form {
-                Form::BareId => format!("nodes/{text}"),
+    fields(kind)
+        .flat_map(|reference| {
+            let whole = |text: &str| match reference.form {
+                Form::BareId => format!("{}/{text}", reference.into[0]),
                 Form::Name => text.to_string(),
-            });
-        };
-        match value {
-            Value::String(one) => push(one),
-            Value::Array(many) => {
-                for item in many {
-                    if let Value::String(one) = item {
-                        push(one);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Which collections a reference field can point into.
-fn points_into(field: &str) -> &'static [&'static str] {
-    match field {
-        "node" | "from_node" | "to_node" => &["nodes"],
-        "image" | "source_image" => &["images"],
-        "port" | "ports" | "members" => &["ports"],
-        "volume" => &["volumes"],
-        "instance" => &["instances"],
-        "source_snapshot" => &["snapshots"],
-        "source_backup" => &["backups"],
-        "target" => &["backup-targets"],
-        "network" | "networks" => &["networks"],
-        "subnet" => &["subnets"],
-        "security_groups" => &["security-groups"],
-        "parent" => &["projects", "folders"],
-        "pool" => &["pools"],
-        _ => &[],
-    }
+            };
+            reference.named(spec).into_iter().map(whole)
+        })
+        .collect()
 }
 
 /// Whether an object nobody can read may name `target`.
@@ -228,11 +105,10 @@ pub fn may_reference(
         || target.collection() == "projects"
         || unread.is_beside(&name);
     fields(kind)
-        .iter()
-        .filter(|(field, _)| points_into(field).contains(&target.collection()))
-        .any(|(field, form)| {
-            let path = format!("spec/{field}");
-            let wanted = match form {
+        .filter(|reference| reference.into.contains(&target.collection()))
+        .any(|reference| {
+            let path = format!("spec/{}", reference.field);
+            let wanted = match reference.form {
                 Form::BareId => target.id(),
                 Form::Name => name.as_str(),
             };
@@ -260,40 +136,17 @@ pub fn may_reference(
 /// host. Only a reference that names an object *inside a project* is a
 /// permission question at all, so only those come back here.
 pub fn names_to_authorize(kind: &str, spec: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for (field, form) in fields(kind) {
-        if *form != Form::Name {
-            continue;
-        }
-        let Some(value) = spec.get(field) else {
-            continue;
-        };
-        let mut push = |text: &str| {
-            // An unset reference names nothing, and nobody needs permission for
-            // nothing.
-            if !text.is_empty() {
-                out.push(text.to_string());
-            }
-        };
-        match value {
-            Value::String(one) => push(one),
-            Value::Array(many) => {
-                for item in many {
-                    if let Value::String(one) = item {
-                        push(one);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
+    fields(kind)
+        .filter(|reference| reference.form == Form::Name)
+        .flat_map(|reference| reference.named(spec))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Check every reference in a spec — whole or partial, since a change carries
 /// only what it changes and that is exactly what needs checking.
 pub fn check(kind: &str, spec: &Value) -> ApiResult<()> {
-    for (field, form) in fields(kind) {
+    for Reference { field, form, .. } in fields(kind) {
         let Some(value) = spec.get(field) else {
             continue;
         };
@@ -384,10 +237,6 @@ mod tests {
         assert!(may_reference("instances", &silent, &port, false));
         assert!(!may_reference("instances", &silent, &port, true));
         assert!(may_reference("instances", &spoiled, &port, true));
-        // Every field that names something says into which collection.
-        for kind in REFERRING_KINDS {
-            assert!(fields(kind).iter().all(|(f, _)| !points_into(f).is_empty()));
-        }
     }
 
     #[test]
@@ -454,7 +303,7 @@ mod referrer_tests {
 
     /// The two directions of one table have to stay in step.
     ///
-    /// `fields` says how to *check* a reference on the way in; `REFERRING_KINDS`
+    /// The table says how to *check* a reference on the way in; `REFERRING_KINDS`
     /// says where to *look* for one on the way out. A kind added to the first
     /// and forgotten in the second is a resource that can be deleted while
     /// something still names it — silently, because the check simply never
@@ -468,7 +317,7 @@ mod referrer_tests {
     #[test]
     fn every_kind_that_names_something_is_searched_when_something_is_deleted() {
         for kind in crate::core::COLLECTIONS {
-            let names = !fields(kind).is_empty();
+            let names = fields(kind).next().is_some();
             let searched = REFERRING_KINDS.contains(&kind);
             assert_eq!(
                 names, searched,
@@ -485,6 +334,12 @@ mod referrer_tests {
         let mut found = names_referenced("instances", &spec);
         found.sort();
         assert_eq!(found, vec!["nodes/node-a", "projects/p1/images/i"]);
+    }
+
+    #[test]
+    fn a_pool_comes_back_as_a_pool() {
+        let spec = serde_json::json!({ "size_gib": 1, "pool": "local" });
+        assert_eq!(names_referenced("volumes", &spec), vec!["pools/local"]);
     }
 
     #[test]

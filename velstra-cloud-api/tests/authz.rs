@@ -2210,7 +2210,7 @@ async fn a_network_in_somebody_elses_project_is_not_one_to_mint_on() {
         .err()
         .expect("a guest cannot be put on another project's network");
     assert!(
-        refusal.to_string().contains("its own project"),
+        refusal.to_string().contains("is not one of the networks"),
         "wrong refusal: {refusal}"
     );
     let strangers = api
@@ -3915,7 +3915,7 @@ async fn publishing_from_another_tenants_image_is_refused() {
         .await
         .err()
         .expect("bob republished another tenant's image");
-    assert_eq!(refused.code, Code::PermissionDenied);
+    assert_eq!(refused.code, Code::InvalidArgument);
 
     // And the same answer for one that does not exist, so the refusal says
     // nothing about which names are taken.
@@ -3931,7 +3931,7 @@ async fn publishing_from_another_tenants_image_is_refused() {
         .expect("a name bob may not read answered as if it were his to ask about");
     assert_eq!(
         missing.code,
-        Code::PermissionDenied,
+        Code::InvalidArgument,
         "the refusal told bob whether that image exists"
     );
 }
@@ -4384,7 +4384,11 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
         api.patch(&schedule, &json!({"spec": {"keep": 3}}), None, &who(ADA))
             .await
             .expect("retention remains editable without repeating the source");
-        for subject in [ADA, OPERATOR] {
+        // One may not read it. The other may, and it is no source here either.
+        for (subject, code) in [
+            (ADA, Code::PermissionDenied),
+            (OPERATOR, Code::InvalidArgument),
+        ] {
             let denied = api
                 .create(
                     "projects/p1",
@@ -4395,7 +4399,7 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
                 .await
                 .err()
                 .expect("foreign source was admitted");
-            assert_eq!(denied.code, Code::PermissionDenied);
+            assert_eq!(denied.code, code);
             let denied = api
                 .patch(
                     &schedule,
@@ -4405,7 +4409,7 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
                 )
                 .await
                 .expect_err("source changed across projects");
-            assert_eq!(denied.code, Code::PermissionDenied);
+            assert_eq!(denied.code, code);
         }
         let missing = api
             .create(

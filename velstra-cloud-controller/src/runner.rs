@@ -30,7 +30,10 @@ use std::{sync::Arc, time::Duration};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
-use velstra_cloud_model::resources::{Observed, Resource};
+use velstra_cloud_model::{
+    references::stranger_in,
+    resources::{Observed, Resource},
+};
 use velstra_cloud_store::{Store, TypedStore, parse_key};
 
 use crate::{Metrics, Result, queue::WorkQueue};
@@ -188,11 +191,38 @@ pub trait Reconciler: Send + Sync + 'static {
         None
     }
 
+    /// Whether this controller also has work on an object that names something
+    /// its project may not name, and asks [`stranger_in`] itself where it acts
+    /// on what is named. The others are not handed such an object.
+    ///
+    /// Said by those that keep a guard on an object, so that nothing of it is
+    /// left behind when it goes: that has to hold whatever it names.
+    fn asks_what_it_names(&self) -> bool {
+        false
+    }
+
     fn reconcile(
         &self,
         name: &str,
         object: Option<&Resource<Self::Spec, Self::Status>>,
     ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Whether this object is left as it is because of what it names. The API says
+/// so on the object. One on its way out is let go, whatever it named.
+fn is_left_alone<R: Reconciler>(
+    reconciler: &R,
+    object: Option<&Resource<R::Spec, R::Status>>,
+) -> bool {
+    if reconciler.asks_what_it_names() {
+        return false;
+    }
+    let standing = object.filter(|object| !object.meta.is_deleting());
+    let Some(stranger) = standing.and_then(stranger_in) else {
+        return false;
+    };
+    warn!(controller = reconciler.name(), field = stranger.field, %stranger, "left alone");
+    true
 }
 
 /// One pass over every object of this kind, with no watch and no queue.
@@ -208,6 +238,9 @@ pub async fn sweep<R: Reconciler>(
     store: &TypedStore<R::Spec, R::Status>,
 ) -> Result<()> {
     for object in store.list().await? {
+        if is_left_alone(reconciler, Some(&object)) {
+            continue;
+        }
         let name = object.meta.name.to_string();
         reconciler.reconcile(&name, Some(&object)).await?;
     }
@@ -427,6 +460,11 @@ async fn reconcile_one<R: Reconciler>(
             return;
         }
     };
+
+    if is_left_alone(reconciler.as_ref(), object.as_ref()) {
+        queue.done(name);
+        return;
+    }
 
     metrics.count("controller_reconcile_total", &[("controller", controller)]);
     match reconciler.reconcile(name, object.as_ref()).await {

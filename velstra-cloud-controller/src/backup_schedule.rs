@@ -159,6 +159,11 @@ impl Reconciler for BackupScheduleController {
         "backup-schedule"
     }
 
+    /// It says on the schedule what is wrong with its source.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     fn related(&self) -> Vec<Related> {
         let sources = self.sources.clone();
         vec![Related::named(self.volumes.prefix(), move |volume| {
@@ -238,7 +243,11 @@ impl Reconciler for BackupScheduleController {
         // Listed once and kept: the views drive the decision, and the objects
         // carry the revisions a delete needs. Two lists would be two pictures
         // of a world that moved in between.
-        let objects = self.backups.list().await?;
+        //
+        // Of this project only: which schedule made a copy is a name written on
+        // the copy, and one of another project is never this schedule's to expire.
+        let mut objects = self.backups.list().await?;
+        objects.retain(|backup| backup.meta.name.is_beside(&schedule.meta.name));
         let all: Vec<BackupView> = objects.iter().map(Self::view).collect();
         let writer = Writer::controller(WHO);
 

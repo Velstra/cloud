@@ -1112,13 +1112,41 @@ Three rules hold for a cell operator too:
   out; a number that is taken is refused.
 * **A MAC address is free on its network**, is no gateway's, and stays for as long
   as the port is there.
-* **A disk that is opened is one of the same project**: `volumes` of an instance,
-  both ends of an attachment, and the guest of a capture. Copies (`source…` of a
-  volume, backups and schedules) keep to it as well, except for an operator, who
-  may bring one back somewhere else.
+* **What an object names is of its own project**, see the next section.
 
 On an external network the prefixes are given to the cell from above, so `cidr` and
 `gateway` of a subnet there are an operator's to say.
+
+### What a field may name
+
+A field that names another object names one of the same project. To be allowed to
+read the other object is not enough, and the rule holds for a cell operator too.
+It is asked when an object is made, when it is changed, and when it is sent back
+whole:
+
+| | |
+|---|---|
+| instances: `ports`, `networks`, `volumes`, `bootVolume`; attachments and captures: what they are of; ports: `network`, `subnet`, `securityGroups`, and the groups in a rule; subnets: `network`; routers: `networks`; floating IPs: `port`, `instance`; load balancers: `members`, `draining`; volumes: `sourceSnapshot`, `sourceBackup`; backups and schedules: `volume` | of the same project |
+| floating IPs: `subnet`; load balancers: `network`, `subnet` | of the same project, or of the cell if the network is `external` |
+| volumes: `sourceImage` | of the same project, or of the cell |
+| instances: `image`; images: `from`, `replacement` | of the same project, of the cell, or shared with the project in `sharedWith` |
+| flavors, pools, backup targets, device classes, nodes, folders | of the cell; the policy of a project says which it may use |
+
+A name that is refused is a `400` with the field, and the text is the same whether
+the other object exists or not.
+
+An object can be stored that breaks the rule, after a restore for example. The
+controllers and the pools leave it alone: it is not placed, given an address, filled
+from a copy, copied out or put on the fabric, and nothing is deleted because of what
+it names. It says so in `status.conditions`:
+
+```
+{ "kind": "References", "status": "False", "reason": "NotOfThisProject",
+  "message": "`projects/p2/ports/a` is not one of the ports of projects/p1, so …" }
+```
+
+Change the field, or delete the object. What was on a node or on the fabric before
+stays there until then.
 
 ### Withdrawing an image
 
@@ -2539,6 +2567,9 @@ where "beside its sibling" loses to "anywhere else" and still beats "not running
 at all". The order is lexicographic and not weighted — be with your group, then
 away from your siblings, then on the emptiest machine — because a weight is a
 number somebody has to tune and the first time it is wrong it is wrong silently.
+
+A group is one of its project: guests of two projects that use the same word are not
+in one group.
 
 Affinity only bites once a member is placed: before that there is nothing to be
 near, and refusing every node would mean a group whose first member could never

@@ -593,10 +593,10 @@ async fn a_disk_is_one_of_the_same_project() {
     ];
     let both = made
         .into_iter()
+        .chain(copied)
         .flat_map(|one| [(one.clone(), TENANT), (one, OPERATOR)]);
-    let one = copied.into_iter().map(|one| (one, TENANT));
     let mut wrong = Vec::new();
-    for ((kind, spec, at), who) in both.chain(one) {
+    for ((kind, spec, at), who) in both {
         let answer = cell.make(PROJECT, kind, spec, who).await;
         let refused = answer.err().map(|e| (e.code, e.field));
         if refused != Some((Code::InvalidArgument, Some(at.to_string()))) {

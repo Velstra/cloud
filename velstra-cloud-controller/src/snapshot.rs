@@ -57,6 +57,11 @@ impl Reconciler for SnapshotController {
         "snapshot"
     }
 
+    /// Only its guard is kept here.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     async fn reconcile(&self, name: &str, object: Option<&Snapshot>) -> Result<()> {
         let Some(snapshot) = object else {
             return Ok(());

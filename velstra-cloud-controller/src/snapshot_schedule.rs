@@ -135,6 +135,11 @@ impl Reconciler for SnapshotScheduleController {
         "snapshot-schedule"
     }
 
+    /// It says on the schedule what is wrong with its source.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     fn related(&self) -> Vec<Related> {
         let sources = self.sources.clone();
         vec![Related::named(self.volumes.prefix(), move |volume| {

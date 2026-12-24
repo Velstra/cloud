@@ -27,6 +27,7 @@ use velstra_cloud_model::{
     access::Writer,
     meta::{ConditionStatus, ResourceName, condition},
     reconcile::{FinalizerStep, finalizer_step},
+    references::stranger_in,
     resources::{InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER, Port, PortSpec, PortStatus},
     unread::Unread,
 };
@@ -135,7 +136,11 @@ impl PortController {
         else {
             return Ok(false);
         };
-        if port.meta.is_deleting() || self.instances.get(guest).await.is_some() {
+        // A label can be written by anybody who may write the port. Of a guest
+        // in another project it says nothing about this one.
+        let is_elsewhere = ResourceName::parse(guest)
+            .is_ok_and(|g| g.project().is_some() && !g.is_beside(&port.meta.name));
+        if is_elsewhere || port.meta.is_deleting() || self.instances.get(guest).await.is_some() {
             return Ok(false);
         }
         // The cache says the guest is gone. Before acting on that — and this
@@ -249,14 +254,17 @@ impl PortController {
     /// A port no instance uses belongs to nobody, and that is a perfectly
     /// ordinary state: a port is created before the guest that will use it, and
     /// outlives it.
-    async fn holder(&self, port: &str) -> Result<Option<String>> {
+    /// A guest of another project does not come by it by naming it.
+    async fn holder(&self, port: &ResourceName) -> Result<Option<String>> {
+        let name = port.to_string();
         Ok(self
             .instances
             .all()
             .await
             .0
             .into_iter()
-            .find(|i| i.spec.ports.iter().any(|p| p == port))
+            .filter(|i| i.meta.name.is_beside(port))
+            .find(|i| i.spec.ports.contains(&name))
             .and_then(|i| i.status.node.clone()))
     }
 }
@@ -267,6 +275,11 @@ impl Reconciler for PortController {
 
     fn name(&self) -> &'static str {
         "port"
+    }
+
+    /// Its guard is kept.
+    fn asks_what_it_names(&self) -> bool {
+        true
     }
 
     fn related(&self) -> Vec<Related> {
@@ -323,7 +336,13 @@ impl Reconciler for PortController {
             return Ok(());
         }
 
-        let holder = self.holder(name).await?;
+        // It stays with whom it is, and is given to nobody.
+        if let Some(stranger) = stranger_in(port) {
+            warn!(port = name, %stranger, "not assigned");
+            return Ok(());
+        }
+
+        let holder = self.holder(&port.meta.name).await?;
         if port.spec.node == holder {
             // Level-triggered: the ordinary pass writes nothing at all, which is
             // what keeps a settled cell settled.
