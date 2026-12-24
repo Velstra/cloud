@@ -90,6 +90,7 @@ pub(super) fn as_it_works(segment: &Segment, bridge: &str, observed: &[Bridge]) 
 #[cfg(test)]
 mod tests {
     use super::{super::*, *};
+    use crate::fake::write_script;
 
     fn segment() -> Segment {
         Segment {
@@ -197,9 +198,7 @@ mod tests {
             asked.display()
         );
         let ip = dir.join("ip");
-        std::fs::write(&ip, script).unwrap();
-        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&ip, executable).unwrap();
+        write_script(&ip, script);
         std::fs::create_dir_all(dir.join("ipv4")).unwrap();
         net.ip = ip.display().to_string();
         net.nft = "true".into();
@@ -221,9 +220,7 @@ mod tests {
             dir.join("loaded").display()
         );
         let nft = dir.join("nft");
-        std::fs::write(&nft, script).unwrap();
-        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&nft, executable).unwrap();
+        write_script(&nft, script);
         net.nft = nft.display().to_string();
     }
 
