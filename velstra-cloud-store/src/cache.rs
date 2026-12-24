@@ -164,6 +164,9 @@ pub trait Source: Send + Sync + 'static {
     fn watch(&self, from: Revision) -> mpsc::Receiver<Event>;
 
     fn decode(&self, entry: &Entry) -> Result<Self::Value, String>;
+
+    /// Whether what is stored under this name is this source's to show.
+    fn has_place_for(&self, name: &str) -> bool;
 }
 
 struct Subscriber {
@@ -437,6 +440,9 @@ impl<V: Send + Sync + 'static> Engine<V> {
                 let Some((_, _, name)) = parse_key(&entry.key) else {
                     continue;
                 };
+                if !source.has_place_for(name) {
+                    continue;
+                }
                 match source.decode(entry) {
                     Ok(value) => {
                         objects.insert(name.to_string(), Arc::new(value));
@@ -470,13 +476,16 @@ impl<V: Send + Sync + 'static> Engine<V> {
     }
 
     fn apply<Src: Source<Value = V>>(&self, source: &Src, event: Event) {
+        let Some((_, _, name)) = parse_key(event.key()) else {
+            return;
+        };
+        if !source.has_place_for(name) {
+            return;
+        }
         // Decoded before the lock, so readers are not held up behind it.
         let decoded = match &event {
             Event::Put(entry) => Some(source.decode(entry).map_err(|e| (e, entry))),
             Event::Delete { .. } => None,
-        };
-        let Some((_, _, name)) = parse_key(event.key()) else {
-            return;
         };
         let mut state = self.state.write().unwrap();
         // Older than the view: already in the list it was built from. A watch
@@ -548,6 +557,10 @@ where
         self.store
             .decode(&entry.value, entry.revision)
             .map_err(|e| e.to_string())
+    }
+
+    fn has_place_for(&self, name: &str) -> bool {
+        self.store.has_place_for(name)
     }
 }
 
@@ -1067,6 +1080,52 @@ mod tests {
             .update(&again, &writer())
             .await
             .expect("a write from the cached copy was refused as stale");
+    }
+
+    /// A name its kind cannot have, by every way there is to read: not there, and
+    /// not among what could not be read either, which holds up a delete.
+    #[tokio::test]
+    async fn an_object_out_of_its_place_is_not_served() {
+        let (raw, typed, _) = cell();
+        let planted = |name: &str| {
+            let mut object = instance("i1");
+            object.meta.name = ResourceName::parse(name).unwrap();
+            let bytes = serde_json::to_vec(&object).unwrap();
+            (crate::key_for("cell-1", "instances", name), bytes)
+        };
+        let before = "folders/f/instances/i1";
+        let (key, bytes) = planted(before);
+        raw.put(&key, bytes, crate::Expect::Absent).await.unwrap();
+
+        let prefix = crate::prefix_for("cell-1", "instances");
+        let cache = Cached::start(typed.clone(), raw.clone(), prefix);
+        assert!(cache.all().await.0.is_empty());
+        let mut events = cache.subscribe();
+        let later = "instances/i1";
+        let (key, bytes) = planted(later);
+        raw.put(&key, bytes, crate::Expect::Absent).await.unwrap();
+        // One that has its place, so that the others were seen by now.
+        typed.create(&instance("i2"), &writer()).await.unwrap();
+        next(&mut events).await;
+
+        assert_eq!(cache.all().await.0.len(), 1);
+        assert!(cache.unreadable().await.is_empty());
+        for name in [before, later] {
+            assert!(cache.get(name).await.is_none(), "{name}");
+            assert!(typed.get(name).await.unwrap().is_none(), "{name}");
+            // Not served, and not gone either.
+            assert!(typed.exists(name).await.unwrap(), "{name}");
+        }
+        let found = typed.list_accounted().await.unwrap();
+        assert_eq!((found.objects.len(), found.unreadable.len()), (1, 0));
+        assert_eq!(typed.list_strict().await.unwrap().len(), 1);
+        let page = typed.list_page(None, 10).await.unwrap();
+        assert_eq!(page.found.objects.len(), 1);
+
+        let mut misplaced = instance("i1");
+        misplaced.meta.name = ResourceName::parse("instances/i3").unwrap();
+        let refused = typed.create(&misplaced, &writer()).await.unwrap_err();
+        assert!(matches!(refused, crate::typed::TypedError::OutOfPlace(_)));
     }
 
     /// #93. Every other read refuses an object stored in this cell that says

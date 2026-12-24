@@ -43,6 +43,7 @@ use velstra_cloud_model::{
         new_session_token, session_is_live, token_digest, verify_password,
     },
     meta::{Meta, Placement, Timestamp},
+    place::CellName,
     resources::Resource,
 };
 use velstra_cloud_store::{Store, StoreError, TypedStore, typed::TypedError};
@@ -413,7 +414,7 @@ impl IdentityStore {
     /// The record is written as a controller: it is a `spec`, which the node
     /// itself may never write, in a collection with no route — which is what
     /// makes it a credential the node cannot rotate.
-    pub async fn mint_node_credential(&self, node: &str) -> ApiResult<String> {
+    pub async fn mint_node_credential(&self, node: &CellName) -> ApiResult<String> {
         self.mint_agent_credential(node, AgentKind::Node, None, "")
             .await
     }
@@ -425,14 +426,14 @@ impl IdentityStore {
     /// wrote straight to the store, and a machine with no etcd has no store to
     /// write to. Reading through the API it already did; authenticating is what
     /// was missing.
-    pub async fn mint_pool_credential(&self, pool: &str) -> ApiResult<String> {
+    pub async fn mint_pool_credential(&self, pool: &CellName) -> ApiResult<String> {
         self.mint_agent_credential(pool, AgentKind::Pool, None, "")
             .await
     }
 
     async fn mint_agent_credential(
         &self,
-        node: &str,
+        node: &CellName,
         kind: AgentKind,
         expires_at: Option<Timestamp>,
         purpose: &str,
@@ -445,7 +446,7 @@ impl IdentityStore {
                 self.placement.clone(),
             ),
             spec: NodeCredentialSpec {
-                node: node.to_string(),
+                node: node.id().to_string(),
                 kind,
                 issued_at: now,
                 expires_at,
@@ -461,7 +462,7 @@ impl IdentityStore {
             .await
             .map_err(store_error)?;
         tracing::info!(
-            agent = node,
+            agent = node.id(),
             kind = kind.subject_prefix(),
             "minted a per-agent token"
         );
@@ -475,7 +476,7 @@ impl IdentityStore {
     /// put an end date on the one they are handing to somebody else.
     pub async fn mint_agent_credential_for(
         &self,
-        agent: &str,
+        agent: &CellName,
         kind: AgentKind,
         expires_at: Option<Timestamp>,
         purpose: &str,
@@ -678,9 +679,9 @@ impl IdentityStore {
     /// Listed and filtered by node rather than keyed, because the store key is
     /// the token digest and a deletion names the node — the rare, deliberate cost
     /// of keying by digest for a fast verify. There is normally one.
-    pub async fn forget_node(&self, node: &str) -> ApiResult<()> {
+    pub async fn forget_node(&self, node: &CellName) -> ApiResult<()> {
         let all = self.node_credentials.list().await.map_err(store_error)?;
-        let of_the_node = all.iter().filter(|c| c.spec.node == node);
+        let of_the_node = all.iter().filter(|c| c.spec.node == node.id());
         take_all_away(&self.node_credentials, of_the_node.map(|c| &c.meta)).await?;
         Ok(())
     }
@@ -842,7 +843,8 @@ impl IdentityStore {
     /// Remove a user's credential and sessions. Called when the user is deleted.
     ///
     /// Both are tried, whatever becomes of the other.
-    pub async fn forget(&self, username: &str) -> ApiResult<()> {
+    pub async fn forget(&self, user: &CellName) -> ApiResult<()> {
+        let username = user.id();
         let password = self.forget_password(username).await;
         self.revoke_all(username).await?;
         password
@@ -950,6 +952,25 @@ impl IdentityStore {
             identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
         }
         Ok(identity)
+    }
+
+    /// The person behind a subject, as their account is now: `None` once it is
+    /// disabled, and with the cell's scope only while they hold it.
+    ///
+    /// A subject without an account is one another verifier answers for, and
+    /// what it may do is written in the bindings.
+    pub async fn as_they_are(&self, subject: &str) -> ApiResult<Option<Identity>> {
+        let mut identity = Identity::new(subject);
+        let Some(user) = self.user(subject).await? else {
+            return Ok(Some(identity));
+        };
+        if user.spec.disabled {
+            return Ok(None);
+        }
+        if user.spec.cell_admin {
+            identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
+        }
+        Ok(Some(identity))
     }
 
     /// Read a user, for the API's own `users` handling.

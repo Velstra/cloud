@@ -1511,7 +1511,7 @@ pub fn nobody_reports_on(kind: &str) -> bool {
 /// once here instead of as an exception per caller — the next record kind
 /// should inherit the answer rather than repeat the bug.
 pub fn is_a_record(kind: &str) -> bool {
-    matches!(kind, "audit" | "usage" | "operations")
+    matches!(kind, "audit" | "usage" | "operations" | "console-sessions")
 }
 
 /// Whether a pending operation has finished, computed from its target.

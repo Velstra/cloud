@@ -396,3 +396,17 @@ async fn a_machine_with_somebody_elses_attachment_still_cannot() {
         "the refusal does not say what is holding it: {refusal}"
     );
 }
+
+#[tokio::test]
+async fn a_pool_with_a_volume_in_it_cannot_be_deleted() {
+    let api = cell().await;
+    let pool = json!({ "id": "local", "spec": { "accepting": true }});
+    api.create("", "pools", &pool, &who()).await.unwrap();
+    let volume = json!({ "id": "data", "spec": { "size_gib": 1, "pool": "local" }});
+    api.create("projects/p1", "volumes", &volume, &who())
+        .await
+        .unwrap();
+    let refusal = api.delete(&name("pools/local"), None, &who()).await;
+    let refusal = refusal.err().expect("the volume is in it").to_string();
+    assert!(refusal.contains("projects/p1/volumes/data"), "{refusal}");
+}

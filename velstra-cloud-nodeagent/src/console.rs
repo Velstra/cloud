@@ -44,8 +44,8 @@ use rustls_pki_types::pem::PemObject;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
-    console::{Refused, admits},
-    meta::Timestamp,
+    console::{Refused, admits, is_beside},
+    meta::{ResourceName, Timestamp},
 };
 
 use crate::cell::CellReader;
@@ -174,7 +174,7 @@ async fn attach(
     // Checked before it is asked for: this string comes from whoever is knocking,
     // and it is about to become part of a request made with this node's own
     // credentials. A session's name and nothing else gets that far.
-    let is_a_session = velstra_cloud_model::meta::ResourceName::parse(&query.session)
+    let is_a_session = ResourceName::parse(&query.session)
         .is_ok_and(|name| name.collection() == "console-sessions");
     if !is_a_session {
         tracing::debug!("a console attach named something that is not a session");
@@ -213,6 +213,16 @@ async fn attach(
         // guessing tickets" — and answered with the same sentence either way.
         tracing::info!(session = %query.session, why = %why, "console attach refused");
         let _: Refused = why;
+        return refusal();
+    }
+
+    // Only a session in the guest's own project is about this guest.
+    let is_beside = ResourceName::parse(&query.session)
+        .ok()
+        .zip(ResourceName::parse(&session.spec.instance).ok())
+        .is_some_and(|(session, guest)| is_beside(&session, &guest));
+    if !is_beside {
+        tracing::warn!(session = %query.session, "a console session outside its guest's project");
         return refusal();
     }
 

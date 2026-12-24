@@ -158,6 +158,11 @@ impl ResourceName {
         self.ancestor("projects")
     }
 
+    /// Whether both are in one project. What is in none is beside nothing.
+    pub fn is_beside(&self, other: &ResourceName) -> bool {
+        self.project().is_some() && self.project() == other.project()
+    }
+
     /// Whether this name sits under `prefix` — the containment test IAM
     /// inheritance and quota both need.
     pub fn is_under(&self, prefix: &ResourceName) -> bool {

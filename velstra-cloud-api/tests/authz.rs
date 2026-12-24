@@ -149,7 +149,7 @@ async fn a_tenant_reads_the_refusals_about_their_own_objects_and_nobody_elses() 
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -231,7 +231,7 @@ async fn a_tenant_cannot_read_another_tenants_object() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -262,7 +262,7 @@ async fn a_tenant_cannot_write_or_delete_in_another_project() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -272,7 +272,7 @@ async fn a_tenant_cannot_write_or_delete_in_another_project() {
         .create(
             "projects/p1",
             "networks",
-            &json!({"id": "n2", "spec": {"vni": 5002, "mtu": 1500}}),
+            &json!({"id": "n2", "spec": {"mtu": 1500}}),
             &who(BOB),
         )
         .await;
@@ -312,7 +312,7 @@ async fn a_viewer_may_look_and_not_touch() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -356,7 +356,7 @@ async fn an_editor_cannot_grant_themselves_more() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -520,7 +520,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "hers", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "hers", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -528,7 +528,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p2",
         "networks",
-        &json!({"id": "his", "spec": {"vni": 5002, "mtu": 1500}}),
+        &json!({"id": "his", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -564,7 +564,7 @@ async fn a_cell_wide_watch_carries_only_what_the_caller_may_see() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "another", "spec": {"vni": 5003, "mtu": 1500}}),
+        &json!({"id": "another", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -628,7 +628,7 @@ async fn a_tenant_does_not_see_another_tenants_operations() {
         api.create(
             &format!("projects/{project}"),
             "networks",
-            &json!({"id": id, "spec": {"vni": 5001, "mtu": 1500}}),
+            &json!({"id": id, "spec": {"mtu": 1500}}),
             &who(admin),
         )
         .await
@@ -919,7 +919,7 @@ async fn a_tenant_cannot_patch_a_reference_into_another_project() {
     api.create(
         "projects/p2",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(BOB),
     )
     .await
@@ -1194,7 +1194,7 @@ async fn a_refusal_is_recorded_with_who_what_and_the_same_sentence() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({"id": "n1", "spec": {"vni": 5001, "mtu": 1500}}),
+        &json!({"id": "n1", "spec": {"mtu": 1500}}),
         &who(ADA),
     )
     .await
@@ -1334,7 +1334,7 @@ async fn listing_a_collection_does_not_fill_the_audit_with_what_was_filtered() {
         api.create(
             "projects/p1",
             "networks",
-            &json!({"id": format!("n{i}"), "spec": {"vni": 5000 + i, "mtu": 1500}}),
+            &json!({"id": format!("n{i}"), "spec": {"mtu": 1500}}),
             &who(ADA),
         )
         .await
@@ -2211,7 +2211,7 @@ async fn a_network_in_somebody_elses_project_is_not_one_to_mint_on() {
         .err()
         .expect("a guest cannot be put on another project's network");
     assert!(
-        refusal.to_string().contains("its own project"),
+        refusal.to_string().contains("is not one of the networks"),
         "wrong refusal: {refusal}"
     );
     let strangers = api
@@ -2301,7 +2301,7 @@ async fn a_role_granted_on_a_folder_reaches_the_projects_under_it() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({ "id": "durch-den-ordner", "spec": { "vni": 5001, "mtu": 1500 }}),
+        &json!({ "id": "durch-den-ordner", "spec": { "mtu": 1500 }}),
         &who("ada"),
     )
     .await
@@ -2326,7 +2326,7 @@ async fn a_role_reaches_all_the_way_down_a_chain() {
     api.create(
         "projects/p1",
         "networks",
-        &json!({ "id": "von-ganz-oben", "spec": { "vni": 5002, "mtu": 1500 }}),
+        &json!({ "id": "von-ganz-oben", "spec": { "mtu": 1500 }}),
         &who("ada"),
     )
     .await
@@ -2338,7 +2338,7 @@ async fn a_role_reaches_all_the_way_down_a_chain() {
         .create(
             "projects/p1",
             "networks",
-            &json!({ "id": "nur-gucken", "spec": { "vni": 5003, "mtu": 1500 }}),
+            &json!({ "id": "nur-gucken", "spec": { "mtu": 1500 }}),
             &who("bob"),
         )
         .await;
@@ -3095,7 +3095,10 @@ async fn a_tenant_sees_no_machines_through_any_window() {
         .patch(&web, &odd, None, &who(OPERATOR))
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("not a machine type"), "{refused}");
+    assert!(
+        refused.to_string().contains("not a machine type"),
+        "{refused}"
+    );
     api.patch(&web, &raised, None, &who(OPERATOR))
         .await
         .unwrap();
@@ -3933,7 +3936,7 @@ async fn publishing_from_another_tenants_image_is_refused() {
         .await
         .err()
         .expect("bob republished another tenant's image");
-    assert_eq!(refused.code, Code::PermissionDenied);
+    assert_eq!(refused.code, Code::InvalidArgument);
 
     // And the same answer for one that does not exist, so the refusal says
     // nothing about which names are taken.
@@ -3949,7 +3952,7 @@ async fn publishing_from_another_tenants_image_is_refused() {
         .expect("a name bob may not read answered as if it were his to ask about");
     assert_eq!(
         missing.code,
-        Code::PermissionDenied,
+        Code::InvalidArgument,
         "the refusal told bob whether that image exists"
     );
 }
@@ -4402,7 +4405,11 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
         api.patch(&schedule, &json!({"spec": {"keep": 3}}), None, &who(ADA))
             .await
             .expect("retention remains editable without repeating the source");
-        for subject in [ADA, OPERATOR] {
+        // One may not read it. The other may, and it is no source here either.
+        for (subject, code) in [
+            (ADA, Code::PermissionDenied),
+            (OPERATOR, Code::InvalidArgument),
+        ] {
             let denied = api
                 .create(
                     "projects/p1",
@@ -4413,7 +4420,7 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
                 .await
                 .err()
                 .expect("foreign source was admitted");
-            assert_eq!(denied.code, Code::PermissionDenied);
+            assert_eq!(denied.code, code);
             let denied = api
                 .patch(
                     &schedule,
@@ -4423,7 +4430,7 @@ async fn schedules_cannot_copy_another_projects_volume_on_create_or_patch() {
                 )
                 .await
                 .expect_err("source changed across projects");
-            assert_eq!(denied.code, Code::PermissionDenied);
+            assert_eq!(denied.code, code);
         }
         let missing = api
             .create(

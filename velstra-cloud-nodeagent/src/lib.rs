@@ -96,6 +96,7 @@ pub mod nftfilter;
 pub mod options;
 mod pages;
 pub mod pcidev;
+pub mod places;
 pub mod pool;
 pub mod qemu;
 pub mod qemu_release;
@@ -112,8 +113,8 @@ pub use cloud_hypervisor::CloudHypervisorVmm;
 pub use fake::{FakeDatapath, FakeNetwork, FakeVmm, Fault};
 pub use guests::{GuestRegistry, GuestView, Interface};
 pub use host::{
-    Datapath, HostError, HostState, Nic, Receiver, Result as HostResult, Transfer, VmObservation,
-    VmRequest, Vmm,
+    Datapath, HostError, HostState, Nic, OpenDisk, Receiver, Result as HostResult, Transfer,
+    VmObservation, VmRequest, Vmm,
 };
 pub use hostfs::{Boot, Layout, Scope};
 pub use listed::Listed;

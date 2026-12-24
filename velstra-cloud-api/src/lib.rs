@@ -15,6 +15,7 @@ pub mod console_files;
 pub mod console_proxy;
 pub mod core;
 pub mod error;
+mod field_names;
 pub mod grpc;
 /// The JSON the contract promises, from the model as it is.
 ///
@@ -31,6 +32,7 @@ pub mod refs;
 pub mod rest;
 pub mod served;
 pub mod sessions;
+mod shape;
 mod turns;
 mod written;
 

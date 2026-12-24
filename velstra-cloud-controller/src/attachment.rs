@@ -16,6 +16,7 @@ use velstra_cloud_model::{
     access::Writer,
     meta::{ConditionStatus, condition},
     reconcile::{FinalizerStep, finalizer_step},
+    references::stranger_in,
     resources::{Attachment, AttachmentSpec, AttachmentStatus, NODE_RELEASE_FINALIZER},
     unread::Told,
 };
@@ -83,7 +84,8 @@ impl AttachmentController {
     /// large hole for a small fact. The fact comes to the node instead, on an
     /// object it already holds — the same move the node field itself makes.
     async fn mirror_the_place(&self, attachment: &Attachment) -> Result<bool> {
-        if attachment.meta.is_deleting() {
+        // What is behind the volume of somebody else is not for this node.
+        if attachment.meta.is_deleting() || stranger_in(attachment).is_some() {
             return Ok(false);
         }
         let volume = self.volumes.get(&attachment.spec.volume).await?;
@@ -185,6 +187,11 @@ impl Reconciler for AttachmentController {
 
     fn name(&self) -> &'static str {
         "attachment"
+    }
+
+    /// Its guard is kept.
+    fn asks_what_it_names(&self) -> bool {
+        true
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Attachment>) -> Result<()> {

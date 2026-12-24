@@ -21,6 +21,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Condition, ConditionStatus, Placement, Timestamp, set_condition},
+    references::{NOT_OF_THIS_PROJECT, stranger_in},
     resources::{
         ImageFormat, POOL_RELEASE_FINALIZER, Pool, PoolBackend, PoolSpec, PoolStatus, Snapshot,
         SnapshotSpec, SnapshotStatus, Volume, VolumeSpec, VolumeStatus,
@@ -806,15 +807,25 @@ impl PoolAgent {
         {
             tracing::warn!(volume = %name, error = %e, "what is left of this volume could not be removed");
             pass.failures += 1;
-            trouble = Some(e.to_string());
+            trouble = Some(("PoolFailed", e.to_string()));
         }
-        for action in reconcile_volume(stored, here) {
+        // What is here already is looked after whatever it was made from. It is
+        // the filling of a new one that would read somebody else's bytes.
+        let stranger = stranger_in(stored).filter(|_| !here.exists && !stored.meta.is_deleting());
+        let actions = match stranger {
+            Some(stranger) => {
+                trouble = Some((NOT_OF_THIS_PROJECT, format!("{stranger}; nothing was made")));
+                Vec::new()
+            }
+            None => reconcile_volume(stored, here),
+        };
+        for action in actions {
             match self.perform(&action, copies).await {
                 Ok(()) => pass.actions += 1,
                 Err(e) => {
                     tracing::warn!(volume = %name, error = %e, "this volume could not be brought into line");
                     pass.failures += 1;
-                    trouble = Some(e.to_string());
+                    trouble = Some(("PoolFailed", e.to_string()));
                     break;
                 }
             }
@@ -846,10 +857,10 @@ impl PoolAgent {
         set_condition(
             &mut next.status.conditions,
             match trouble {
-                Some(why) => Condition::new(
+                Some((reason, why)) => Condition::new(
                     "Ready",
                     ConditionStatus::False,
-                    "PoolFailed",
+                    reason,
                     &why,
                     stored.meta.generation,
                 ),
@@ -1538,6 +1549,12 @@ impl PoolAgent {
         targets: &[velstra_cloud_model::resources::BackupTarget],
         pass: &mut Pass,
     ) -> Option<String> {
+        if let Some(stranger) = stranger_in(stored) {
+            let why = format!("{stranger}; nothing was copied");
+            self.backup_trouble(stored, why, NOT_OF_THIS_PROJECT, pass)
+                .await;
+            return None;
+        }
         let Some(target) = targets
             .iter()
             .find(|t| t.meta.name.to_string() == stored.spec.target)
@@ -4698,5 +4715,77 @@ mod tests {
         #[cfg(unix)]
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn why_not(conditions: &[Condition]) -> (&str, &str) {
+        let ready = ready_condition(conditions);
+        (&ready.reason, &ready.message)
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_not_filled_from_a_backup_of_another_project() {
+        let (cell, agent) = cell("nvme");
+        cell.register_pool("nvme").await;
+        cell.volume("nvme", 40).await;
+        cell.target("archive", true, true).await;
+        cell.backup("b1", "nvme", "archive").await;
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(cell.reload_backup("b1").await.status.taken);
+
+        let name = "projects/p2/volumes/copy";
+        let spec = VolumeSpec {
+            size_gib: 40,
+            pool: "nvme".into(),
+            source_backup: Some("projects/p1/backups/b1".into()),
+            ..Default::default()
+        };
+        let meta = Meta::new(
+            ResourceName::parse(name).unwrap(),
+            Placement::new("eu", "cell-1"),
+        );
+        let copy = Resource::new(meta, spec, VolumeStatus::default());
+        let writer = Writer::controller("pool");
+        cell.volumes.create(&copy, &writer).await.unwrap();
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        let copy = cell.volumes.get(name).await.unwrap().unwrap();
+        assert!(!copy.status.provisioned);
+        assert_eq!(cell.fake.restored_from(name), None);
+        let (reason, why) = why_not(&copy.status.conditions);
+        assert_eq!(reason, NOT_OF_THIS_PROJECT);
+        assert!(why.contains("projects/p1/backups/b1"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_volume_of_another_project_is_not_copied_out() {
+        let (cell, agent) = cell("nvme");
+        cell.register_pool("nvme").await;
+        cell.volume("nvme", 40).await;
+        cell.target("archive", true, true).await;
+        let name = "projects/p2/backups/b1";
+        let spec = velstra_cloud_model::backup::BackupSpec {
+            volume: VOLUME.into(),
+            target: "backup-targets/archive".into(),
+            pool: "nvme".into(),
+            schedule: None,
+        };
+        let meta = Meta::new(
+            ResourceName::parse(name).unwrap(),
+            Placement::new("eu", "cell-1"),
+        );
+        let copy = Resource::new(meta, spec, Default::default());
+        let writer = Writer::controller("pool");
+        cell.backups.create(&copy, &writer).await.unwrap();
+        for _ in 0..4 {
+            agent.resync().await;
+        }
+        let copy = cell.backups.get(name).await.unwrap().unwrap();
+        assert!(!copy.status.taken);
+        let path = backup_path(&cell.target_dir("archive", true), name);
+        assert_eq!(cell.fake.copied_out(&path), None);
+        assert_eq!(why_not(&copy.status.conditions).0, NOT_OF_THIS_PROJECT);
     }
 }

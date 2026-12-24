@@ -27,61 +27,22 @@ use tracing::{info, warn};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, condition, set_condition},
+    network::{gateway_mac_for, l3_vni_for},
     resources::{NetworkSpec, NetworkStatus, Router, RouterSpec, RouterStatus},
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Result,
+    numbers::{self, NOT_ITS_OWN},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "router";
 
 /// The condition this controller owns: whether routing is verified in the data plane.
 const ROUTED: &str = "Routed";
-
-/// Derive a router's routed VNI from its name.
-///
-/// A 32-bit FNV-1a hash — the same function fabric uses for a security group's
-/// `policy_id`, so the two derivations behave alike — folded into `1..=0xFF_FFFF`,
-/// which is the whole of fabric's L3 VNI space. The L3 space is its own: an L3
-/// VNI numerically equal to some L2 VNI is a different context, not the same
-/// one, so there is nothing here to keep clear of.
-pub fn l3_vni_for(name: &str) -> u32 {
-    // `% 0xFF_FFFF` lands in `0..=0xFF_FFFE`; `+ 1` shifts it to `1..=0xFF_FFFF`,
-    // which excludes the zero fabric refuses without excluding anything else.
-    (fnv1a(name) % 0xFF_FFFF) + 1
-}
-
-/// Derive a router's anycast gateway MAC from its name.
-///
-/// The first octet is fixed at `0x02`: bit 0 clear makes it unicast (fabric
-/// refuses a multicast one, and a multicast address can never be an inner
-/// source), and bit 1 set makes it locally administered, which is what an
-/// address nobody bought from the IEEE must claim. The remaining five octets
-/// come from the hash, so every host serving the tenant derives the identical
-/// address and a guest keeps its default-gateway ARP entry when it migrates.
-pub fn gateway_mac_for(name: &str) -> String {
-    let h = fnv1a(name);
-    // Five octets from four hash bytes plus one more mixing pass, so the two
-    // halves of the address do not repeat for names that share a prefix.
-    let g = fnv1a(&format!("{name}/gw"));
-    format!(
-        "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        (h >> 24) as u8,
-        (h >> 16) as u8,
-        (h >> 8) as u8,
-        h as u8,
-        g as u8
-    )
-}
-
-fn fnv1a(s: &str) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in s.bytes() {
-        hash ^= byte as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
 
 pub struct RouterController {
     /// A router has no agent — no single machine owns a cell-wide routing fact
@@ -127,10 +88,14 @@ impl RouterController {
                 "no networks, so there is nothing to route between; add at least two".into(),
             ));
         }
+        let numbers = numbers::read(&self.networks).await?;
         let mut vnis = Vec::new();
         let mut missing = Vec::new();
         for name in networks {
             match self.networks.get(name).await? {
+                Some(network) if numbers.belongs_to(&network).is_some() => {
+                    return Ok(Err(format!("{name} cannot be routed: {NOT_ITS_OWN}")));
+                }
                 Some(network) => vnis.push(network.spec.vni),
                 None => missing.push(name.clone()),
             }
@@ -352,19 +317,22 @@ mod tests {
         )
     }
 
+    /// Made in the order of their names, whatever the clock says.
     async fn add_network(nets: &TypedStore<NetworkSpec, NetworkStatus>, id: &str, vni: u32) {
+        let mut network = Resource::new(
+            meta(&format!("projects/p1/networks/{id}")),
+            NetworkSpec {
+                host_bridge: String::new(),
+                vni,
+                mtu: 1500,
+                external: false,
+                announce: Default::default(),
+            },
+            NetworkStatus::default(),
+        );
+        network.meta.created_at.0 = id.bytes().map(u64::from).sum();
         nets.create(
-            &Resource::new(
-                meta(&format!("projects/p1/networks/{id}")),
-                NetworkSpec {
-                    host_bridge: String::new(),
-                    vni,
-                    mtu: 1500,
-                    external: false,
-                    announce: Default::default(),
-                },
-                NetworkStatus::default(),
-            ),
+            &network,
             &velstra_cloud_model::access::Writer::controller("router"),
         )
         .await
@@ -379,53 +347,6 @@ mod tests {
             },
             RouterStatus::default(),
         )
-    }
-
-    /// The derived numbers are a function of the name and nothing else — the
-    /// property the whole design rests on, because a failover re-derives rather
-    /// than remembers.
-    #[test]
-    fn the_numbers_are_a_function_of_the_name() {
-        let a = "projects/p1/routers/r1";
-        let b = "projects/p1/routers/r2";
-        assert_eq!(l3_vni_for(a), l3_vni_for(a));
-        assert_eq!(gateway_mac_for(a), gateway_mac_for(a));
-        assert_ne!(l3_vni_for(a), l3_vni_for(b));
-        assert_ne!(gateway_mac_for(a), gateway_mac_for(b));
-    }
-
-    /// Every derived VNI is one the fabric will accept: non-zero and 24-bit.
-    ///
-    /// The fold is the easy thing to get wrong by one — `% 0xFF_FFFF` alone can
-    /// produce the zero fabric refuses, and `% 0x100_0000 + 1` can produce the
-    /// `0x100_0000` it also refuses. Walk enough names to hit both ends.
-    #[test]
-    fn every_derived_l3_vni_is_one_the_fabric_accepts() {
-        for i in 0..20_000 {
-            let vni = l3_vni_for(&format!("projects/p{i}/routers/r{i}"));
-            assert!(
-                vni != 0 && vni <= 0xFF_FFFF,
-                "name {i} derived l3_vni {vni}, which fabric refuses"
-            );
-        }
-    }
-
-    /// Every derived gateway MAC is one the fabric will accept: non-zero, and
-    /// unicast — fabric refuses a group-bit address because it can never be an
-    /// inner source.
-    #[test]
-    fn every_derived_gateway_mac_is_unicast_and_locally_administered() {
-        for i in 0..20_000 {
-            let mac = gateway_mac_for(&format!("projects/p{i}/routers/r{i}"));
-            let octets: Vec<u8> = mac
-                .split(':')
-                .map(|o| u8::from_str_radix(o, 16).expect("not hex"))
-                .collect();
-            assert_eq!(octets.len(), 6, "{mac}");
-            assert_eq!(octets[0] & 1, 0, "{mac} is multicast");
-            assert_eq!(octets[0] & 2, 2, "{mac} is not locally administered");
-            assert!(octets.iter().any(|&o| o != 0), "{mac} is all zero");
-        }
     }
 
     /// The ordinary case: the router's networks resolve to their VNIs.
@@ -444,6 +365,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vnis, Ok(vec![5001, 5002]));
+    }
+
+    /// The number would route the other network's traffic.
+    #[tokio::test]
+    async fn a_network_with_anothers_number_is_not_routed() {
+        let (raw, _routers, nets) = stores();
+        for (id, vni) in [("n1", 5001), ("n2", 5002), ("n3", 5001)] {
+            add_network(&nets, id, vni).await;
+        }
+        let c = RouterController::new(raw, CELL, nets, None);
+        let both = ["projects/p1/networks/n2", "projects/p1/networks/n3"];
+        let why = c.vnis_for(&router(&both)).await.unwrap().unwrap_err();
+        assert!(why.contains("projects/p1/networks/n3"), "{why}");
+        assert!(!why.contains("networks/n1"), "{why}");
     }
 
     /// A network named twice is one network routed once. Fabric would see a

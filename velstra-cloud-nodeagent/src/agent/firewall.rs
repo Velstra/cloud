@@ -64,9 +64,10 @@ impl Rulebook {
         unread_ports: &BTreeMap<String, Unread>,
     ) -> Self {
         let mut counted = Members::default();
-        for port in ports.values() {
+        for (name, port) in ports {
             if let Some(address) = port.spec.address.as_deref() {
                 counted.add(
+                    name,
                     address,
                     port.spec.mac.as_deref(),
                     port.spec.security_groups.iter().map(String::as_str),
@@ -200,6 +201,10 @@ pub(super) fn made_out(unread: &Unread) -> Option<FloatingIp> {
     else {
         return None;
     };
+    // Of another project, it binds nothing here.
+    if !unread.is_beside(port) {
+        return None;
+    }
     let delivery = match unread.text("spec/delivery") {
         Told::Is("Routed") => Delivery::Routed,
         Told::Is("Nat") => Delivery::Nat,
@@ -227,7 +232,7 @@ pub(super) fn doubted_address<'a>(
     unread
         .into_iter()
         .filter(|fip| match fip.text("spec/port") {
-            Told::Is(of) => of == port,
+            Told::Is(of) => of == port && fip.is_beside(port),
             Told::Nothing => false,
             Told::Unknown => fip.is_beside(port),
         })

@@ -40,7 +40,7 @@ pub(super) fn growth_lv_name(volume: &str) -> String {
 }
 
 /// The volume a logical volume is, if it is one.
-fn volume_of(lv: &str) -> Option<String> {
+pub fn volume_of(lv: &str) -> Option<String> {
     Some(lv.strip_prefix(VOLUME)?.replace('+', "/"))
 }
 

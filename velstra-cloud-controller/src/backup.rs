@@ -50,6 +50,11 @@ impl Reconciler for BackupController {
         "backup"
     }
 
+    /// Only its guard is kept here.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     async fn reconcile(&self, name: &str, object: Option<&Backup>) -> Result<()> {
         let Some(backup) = object else {
             return Ok(());

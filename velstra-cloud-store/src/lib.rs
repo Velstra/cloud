@@ -108,6 +108,12 @@ impl Admission {
         Self::read_key(store, ipam_key(cell, subnet)).await
     }
 
+    /// The numbers networks have on the fabric: every writer that gives one out
+    /// commits against this, so two of them cannot give out the same.
+    pub async fn network_numbers(store: &dyn Store, cell: &str) -> Result<Self> {
+        Self::read_key(store, key_for(cell, "admission", "network-numbers")).await
+    }
+
     /// Any watermark, by key. A key nothing has written yet is at revision 0,
     /// and the first commit against it creates it.
     pub async fn read_key(store: &dyn Store, key: String) -> Result<Self> {

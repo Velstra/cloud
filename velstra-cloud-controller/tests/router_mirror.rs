@@ -13,14 +13,12 @@
 use std::{path::PathBuf, process::Child, sync::Arc, time::Duration};
 
 use velstra_cloud_controller::{
-    network::NetworkController,
-    router::{RouterController, gateway_mac_for, l3_vni_for},
-    runner::Reconciler,
-    sweep,
+    network::NetworkController, router::RouterController, runner::Reconciler, sweep,
 };
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
     meta::{Meta, Placement, ResourceName},
+    network::{gateway_mac_for, l3_vni_for},
     resources::{
         NetworkSpec, NetworkStatus, Resource, RouterSpec, RouterStatus, SubnetSpec, SubnetStatus,
     },

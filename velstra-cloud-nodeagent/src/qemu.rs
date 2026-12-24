@@ -49,7 +49,9 @@ use crate::{
     guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
-    host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
+    host::{
+        HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
+    },
     hostfs::{self, Boot, ImageSource, Layout, unslug},
     options::{Options, checked_path, checked_transfer_url},
     qemu_release::QemuRelease,
@@ -438,13 +440,15 @@ impl QemuVmm {
     /// Device IDs preserve the resource name; block node names must fit in
     /// QEMU's 31-byte limit. Older guests identify their volumes by node name.
     async fn open_volumes(&self, instance: &str) -> Vec<(String, String)> {
-        let Ok(answer) = self.qmp(instance, "query-block", json!({})).await else {
-            return Vec::new();
-        };
-        let Some(devices) = answer.as_array() else {
-            return Vec::new();
-        };
-        devices.iter().filter_map(volume_from_block).collect()
+        volumes_in(&self.block_devices(instance).await)
+    }
+
+    /// `query-block`, or nothing where the guest does not answer.
+    async fn block_devices(&self, instance: &str) -> Vec<Value> {
+        match self.qmp(instance, "query-block", json!({})).await {
+            Ok(Value::Array(devices)) => devices,
+            _ => Vec::new(),
+        }
     }
 
     async fn remove_volume_block_node(&self, instance: &str, volume: &str) -> Result<()> {
@@ -743,8 +747,12 @@ impl Vmm for QemuVmm {
             // `Duplicate nodes with node-name='…'` for ever while the guest sat
             // there with the disk perfectly well attached. The fake filled it in,
             // which is why the tests were happy.
-            for (volume, device) in self.open_volumes(&instance).await {
-                host.volumes.insert(volume, device);
+            let devices = self.block_devices(&instance).await;
+            host.volumes.extend(volumes_in(&devices));
+            let own = self.layout.dir(&instance);
+            let open: Vec<OpenDisk> = devices.iter().filter_map(|d| open_disk(d, &own)).collect();
+            if !open.is_empty() {
+                host.open_disks.insert(instance.clone(), open);
             }
 
             host.vms.insert(
@@ -1371,6 +1379,41 @@ fn named_block_node_exists(listing: &Value, node: &str) -> Option<bool> {
             .iter()
             .any(|block| block.get("node-name").and_then(Value::as_str) == Some(node)),
     )
+}
+
+fn volumes_in(devices: &[Value]) -> Vec<(String, String)> {
+    devices.iter().filter_map(volume_from_block).collect()
+}
+
+/// A disk a guest has open beside those in its `own` directory, and where QEMU
+/// reads it. A volume the guest boots from has no name in the answer, one that was
+/// attached has. Nothing for a disk whose place cannot be made out.
+fn open_disk(block: &Value, own: &Path) -> Option<OpenDisk> {
+    let place = place_of(block["inserted"]["file"].as_str()?)?;
+    let volume = volume_from_block(block).map(|(volume, _)| volume);
+    if volume.is_none() && Path::new(&place).starts_with(own) {
+        return None;
+    }
+    Some(OpenDisk { volume, place })
+}
+
+/// A file name as QEMU gives it, spelled as an attachment spells a place.
+///
+/// A plain path where the options come to no more than that. Otherwise the
+/// options, as `json:{…}`, one layer in another down to the storage itself.
+fn place_of(filename: &str) -> Option<String> {
+    let Some(options) = filename.strip_prefix("json:") else {
+        return Some(filename.to_string());
+    };
+    let mut layer: Value = serde_json::from_str(options).ok()?;
+    while layer["file"].is_object() {
+        layer = layer["file"].take();
+    }
+    if layer["driver"] == "rbd" {
+        let (pool, image) = (layer["pool"].as_str()?, layer["image"].as_str()?);
+        return Some(format!("{}{pool}/{image}", crate::ceph_access::PREFIX));
+    }
+    layer["filename"].as_str().map(str::to_string)
 }
 
 fn volume_from_block(block: &serde_json::Value) -> Option<(String, String)> {
@@ -2776,6 +2819,42 @@ mod what_query_block_really_answers {
         "inserted": { "node-name": "projects_p1_volumes_data",
                       "file": "/var/lib/velstra/pool/projects~p1~volumes~data.qcow2" } }
     ]"##;
+
+    /// The three ways a place comes back, one per kind of pool.
+    #[test]
+    fn an_open_disk_is_said_with_its_place() {
+        let answer: serde_json::Value = serde_json::from_str(ANSWER).unwrap();
+        let open: Vec<_> = answer.as_array().unwrap().iter().collect();
+        let own = std::path::Path::new("/var/lib/velstra/instances/projects~p1~instances~m");
+        assert_eq!(super::open_disk(open[0], own), None, "the agent's own file");
+        // What another guest boots from, and a volume this one boots from.
+        let elsewhere = super::open_disk(open[0], &own.with_extension("2")).unwrap();
+        assert_eq!(elsewhere.volume, None);
+        assert_eq!(elsewhere.place, own.join("root.raw").to_string_lossy());
+        let named = |file: &str| {
+            let mut block = open[1].clone();
+            block["inserted"]["file"] = file.into();
+            super::open_disk(&block, own).map(|disk| {
+                assert_eq!(disk.volume.as_deref(), Some("projects/p1/volumes/data"));
+                disk.place
+            })
+        };
+        for (file, place) in [
+            ("/srv/pool/a.qcow2", Some("/srv/pool/a.qcow2")),
+            (
+                r#"json:{"driver":"raw","file":{"driver":"host_device","filename":"/dev/vg/lv"}}"#,
+                Some("/dev/vg/lv"),
+            ),
+            (
+                r#"json:{"driver":"raw","file":{"pool":"vols","image":"p~v","conf":"/etc/c","driver":"rbd","user":"u"}}"#,
+                Some("rbd:vols/p~v"),
+            ),
+            ("json:{", None),
+            (r#"json:{"driver":"null-co"}"#, None),
+        ] {
+            assert_eq!(named(file).as_deref(), place, "{file}");
+        }
+    }
 
     fn volumes(answer: &serde_json::Value) -> Vec<(String, String)> {
         answer

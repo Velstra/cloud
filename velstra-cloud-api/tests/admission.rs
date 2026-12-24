@@ -18,6 +18,8 @@ struct Racing {
     /// The distance to a store that is not in this process: without it two
     /// requests hardly ever overlap.
     distance: std::time::Duration,
+    /// What is made just after it was asked for the first time.
+    late: std::sync::Mutex<Option<String>>,
 }
 
 impl Racing {
@@ -27,6 +29,7 @@ impl Racing {
             armed: AtomicBool::new(false),
             barrier: Barrier::new(2),
             distance: std::time::Duration::from_millis(1),
+            late: Default::default(),
         })
     }
 }
@@ -37,10 +40,18 @@ impl Store for Racing {
         if !self.distance.is_zero() {
             tokio::time::sleep(self.distance).await;
         }
+        if self.late.lock().unwrap().take_if(|k| k == key).is_some() {
+            return Ok(None);
+        }
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
-        self.inner.list(prefix).await
+        let found = self.inner.list(prefix).await;
+        // An answer travels as well: by the time it is here it may be old.
+        if !self.distance.is_zero() {
+            tokio::time::sleep(self.distance).await;
+        }
+        found
     }
     async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
         self.inner.list_at(prefix).await
@@ -81,6 +92,7 @@ async fn two_api_replicas_cannot_both_spend_the_last_volume_of_quota() {
         armed: AtomicBool::new(false),
         barrier: Barrier::new(2),
         distance: std::time::Duration::ZERO,
+        late: Default::default(),
     });
     let api = || {
         Api::new(
@@ -260,6 +272,40 @@ async fn a_guest_admitted_at_the_second_try_has_one_port() {
     assert_eq!(store.list("/cell-1/ports/").await.unwrap().len(), 10);
 }
 
+/// The first guests of many projects at once: each brings a network with it, and
+/// every network has a number of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn networks_made_at_once_have_a_number_each() {
+    let store = Racing::far_away();
+    let servers = servers(store.clone());
+    let projects = at_once(
+        &servers,
+        "",
+        "projects",
+        8,
+        |i| json!({"id": format!("p{i}")}),
+    )
+    .await;
+    let who = Identity::new("ops");
+    let guests = projects.into_iter().enumerate().map(|(i, project)| {
+        let (server, who, project) = (&servers[i % 2], &who, project.unwrap());
+        async move {
+            let guest = json!({"id": "web", "spec": {"vcpus": 1, "memory_mib": 512}});
+            server.create(&project, "instances", &guest, who).await
+        }
+    });
+    for guest in futures::future::join_all(guests).await {
+        assert!(guest.is_ok(), "{:?}", guest.err());
+    }
+    let networks = store.list("/cell-1/networks/").await.unwrap();
+    let numbers: std::collections::BTreeSet<u64> = networks
+        .iter()
+        .map(|entry| serde_json::from_slice::<serde_json::Value>(&entry.value).unwrap())
+        .map(|network| network["spec"]["vni"].as_u64().unwrap())
+        .collect();
+    assert_eq!((networks.len(), numbers.len()), (8, 8), "{numbers:?}");
+}
+
 /// Somebody else's change to the object is still the sender's to look at.
 #[tokio::test]
 async fn a_change_to_an_object_that_moved_on_is_refused_as_before() {
@@ -341,4 +387,29 @@ impl Drop for Stopped {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The range is made from the number the network has, whoever made which.
+#[tokio::test]
+async fn a_guest_goes_by_the_network_another_one_made() {
+    let store = Racing::far_away();
+    let server = &servers(store.clone())[0];
+    let who = Identity::new("ops");
+    let make = async |parent: &str, kind: &str, body: serde_json::Value| {
+        let made = server.create(parent, kind, &body, &who).await;
+        assert!(made.is_ok(), "{:?}", made.err());
+    };
+    make("", "projects", json!({"id": "p1"})).await;
+    let network = json!({"id": "default", "spec": {"vni": 7000, "mtu": 1450}});
+    make("projects/p1", "networks", network).await;
+    // Whoever made it has not come to its subnet yet.
+    let key = "/cell-1/networks/projects/p1/networks/default".to_string();
+    store.late.lock().unwrap().replace(key);
+    let guest = json!({"id": "web", "spec": {"vcpus": 1, "memory_mib": 512}});
+    make("projects/p1", "instances", guest).await;
+    assert!(store.late.lock().unwrap().is_none());
+
+    let subnets = store.list("/cell-1/subnets/").await.unwrap();
+    let subnet: serde_json::Value = serde_json::from_slice(&subnets[0].value).unwrap();
+    assert_eq!(subnet["spec"]["cidr"], "10.27.88.0/24");
 }

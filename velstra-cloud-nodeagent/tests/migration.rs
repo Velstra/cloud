@@ -20,7 +20,7 @@ use velstra_cloud_model::{
     resources::{Capacity, InstanceState},
 };
 use velstra_cloud_nodeagent::{
-    Agent, FakeDatapath, FakeNetwork, FakeVmm, Fault, Pass, VmRequest, Vmm,
+    Agent, FakeDatapath, FakeNetwork, FakeVmm, Fault, OpenDisk, Pass, VmRequest, Vmm,
 };
 
 const I1: &str = "projects/p1/instances/i1";
@@ -995,4 +995,68 @@ async fn a_missing_local_disk_never_releases_the_source() {
             .iter()
             .any(|c| c.message.contains("local root disk is missing"))
     );
+}
+
+/// A guest takes its open disks along by their places, so one that has a disk
+/// open where none of its volumes is stays where it is.
+#[tokio::test]
+async fn a_guest_with_a_disk_at_another_place_is_not_sent() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.source_vmm.has_open(
+        I1,
+        OpenDisk {
+            volume: Some("projects/p1/volumes/data".into()),
+            place: "/srv/pool/projects~p2~volumes~data.qcow2".into(),
+        },
+    );
+    cell.destination_listens().await;
+    assert!(cell.destination_vmm.is_receiving(I1));
+    cell.source.resync().await;
+
+    assert_eq!(cell.source_vmm.count(Fault::Send, I1), 0);
+    assert!(cell.source_vmm.is_running(I1));
+    let guest = read_instance(&cell.store, I1).await;
+    let why = condition(&guest.status.conditions, "HostActions");
+    assert_eq!(why.status, ConditionStatus::False);
+    assert!(why.message.contains("projects/p1/volumes/data"), "{why:?}");
+}
+
+/// The node a guest moves to opens the disk it boots from, and judges the place
+/// like the node that starts one.
+#[tokio::test]
+async fn a_destination_takes_a_guest_only_with_its_own_boot_volume() {
+    const VOLUME: &str = "projects/p1/volumes/root";
+    for (image, is_its_own) in [("root", true), ("root-2", false)] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        edit_instance(&cell.store, I1, |s| s.boot_volume = VOLUME.into()).await;
+        let name = "projects/p1/attachments/i1-root";
+        create_attachment(&cell.store, name, VOLUME, I1, SOURCE).await;
+        let mut stored = read_attachment(&cell.store, name).await;
+        stored.spec.at = format!("rbd:volumes/projects~p1~volumes~{image}");
+        stored.meta.generation += 1;
+        attachments(&cell.store)
+            .update(&stored, &velstra_cloud_model::Writer::controller("test"))
+            .await
+            .unwrap();
+        cell.destination_listens().await;
+        let guest = read_instance(&cell.store, I1).await;
+        let said = guest.status.conditions;
+        assert_eq!(
+            cell.destination_vmm.is_receiving(I1),
+            is_its_own,
+            "{image}: {said:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_destination_takes_no_guest_with_the_port_of_another_project() {
+    const THEIRS: &str = "projects/p2/ports/a";
+    let cell = two_nodes(MigrationStatus::default()).await;
+    create_port(&cell.store, THEIRS, "10.0.0.7/24", SOURCE).await;
+    edit_instance(&cell.store, I1, |s| s.ports.push(THEIRS.into())).await;
+    cell.destination_listens().await;
+    assert!(!cell.destination_vmm.is_receiving(I1));
+    assert!(!cell.destination_datapath.is_programmed(PORT_A));
+    assert!(!cell.destination_datapath.is_programmed(THEIRS));
 }

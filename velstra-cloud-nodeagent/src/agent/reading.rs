@@ -26,7 +26,11 @@ use velstra_cloud_model::{
     loadbalancer::{LoadBalancer, LoadBalancerSpec},
     meta::{Meta, Placement, ResourceName},
     migration::Migration,
-    resources::{FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Subnet},
+    numbers::Numbers,
+    references::{NOT_OF_THIS_PROJECT, stranger_in},
+    resources::{
+        FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Resource, Subnet,
+    },
     security::SecurityGroup,
     unread::{Told, Unread},
 };
@@ -35,6 +39,7 @@ use super::{
     Agent, Pass,
     firewall::{Rulebook, doubted_address, made_out},
     known::{Answer, Kept, Named, Reading, Reads},
+    open_disks::Misplaced,
 };
 use crate::{host::Result as HostResult, listed::Listed, localnet::Unsure};
 
@@ -85,6 +90,11 @@ pub(super) struct CellView {
     /// port would be the same answer fetched many times.
     pub networks: BTreeMap<String, NetworkSpec>,
     pub network_objects: BTreeMap<String, Network>,
+    /// The ones whose number belongs to another network, where this node goes by
+    /// numbers. See [`velstra_cloud_model::numbers`].
+    pub without_a_number: BTreeSet<String>,
+    /// What guests here have open that is not their volume's own.
+    pub misplaced: Misplaced,
     /// The segments those networks are cut into — where a port's address, mask
     /// and gateway come from.
     ///
@@ -124,6 +134,13 @@ pub(super) struct CellView {
     pub floating: Reading<FloatingIp>,
 }
 
+/// Why a port gets no wire here.
+pub(super) struct NoWire {
+    pub reason: &'static str,
+    /// For the owner of the port, who is told nothing about other projects.
+    pub why: String,
+}
+
 /// What [`Agent::add_arrivals`] adds to.
 struct Arrivals {
     ports: BTreeMap<String, Port>,
@@ -133,6 +150,38 @@ struct Arrivals {
 }
 
 impl CellView {
+    /// The network a port is on, or why the port gets no wire.
+    pub fn network_for(&self, port: &Port) -> Result<&NetworkSpec, String> {
+        let (name, network) = (&port.meta.name, &port.spec.network);
+        if let Some(NoWire { why, .. }) = self.no_wire(port) {
+            return Err(format!("{name} gets no wire: {why}"));
+        }
+        self.networks
+            .get(network)
+            .ok_or_else(|| format!("{name} is on {network}, which is not in the store yet"))
+    }
+
+    /// Why this port has none on this node whatever its guest is, if so.
+    pub fn no_wire(&self, port: &Port) -> Option<NoWire> {
+        if let Some(stranger) = stranger_in(port) {
+            return Some(NoWire {
+                reason: NOT_OF_THIS_PROJECT,
+                why: stranger.to_string(),
+            });
+        }
+        let network = &port.spec.network;
+        self.without_a_number.contains(network).then(|| NoWire {
+            reason: "NumberTaken",
+            why: number_taken(network),
+        })
+    }
+
+    /// The same for one that is known by name only.
+    pub fn is_wireless(&self, port: &str) -> bool {
+        let port = self.ports.get(port).or(self.arriving_ports.get(port));
+        port.is_some_and(|port| self.no_wire(port).is_some())
+    }
+
     /// A registered image, or why there is nothing to say about it.
     pub fn image(&self, name: &str) -> Result<&ImageSpec, String> {
         if let Some(image) = self.images.get(name) {
@@ -318,6 +367,21 @@ impl CellView {
     }
 }
 
+/// What is left of a collection without the objects that name something of
+/// another project. Nothing is done for those, as if they were not there.
+fn of_one_project<S: serde::Serialize, T>(
+    mut read: Reading<Resource<S, T>>,
+) -> Reading<Resource<S, T>> {
+    read.objects.retain(|name, object| {
+        let stranger = stranger_in(object);
+        if let Some(stranger) = &stranger {
+            tracing::debug!(object = %name, %stranger, "left alone");
+        }
+        stranger.is_none()
+    });
+    read
+}
+
 fn names(unread: &[Unread]) -> BTreeSet<String> {
     unread.iter().map(|u| u.name.clone()).collect()
 }
@@ -334,7 +398,30 @@ fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {
     ))
 }
 
+/// Whose the number is, is not said: it may be another project's.
+pub(super) fn number_taken(network: &str) -> String {
+    format!(
+        "the number of {network} belongs to another network that was there first, and with one \
+         number the two would be one segment. Make another network and put the port there"
+    )
+}
+
 impl Agent {
+    /// The networks this node gives no port a wire on.
+    fn without_a_number(&self, networks: &Reading<Network>) -> BTreeSet<String> {
+        if !self.datapath.goes_by_number() {
+            return BTreeSet::new();
+        }
+        let numbers = Numbers::of(networks.objects.values(), networks.unseen.values());
+        let without = networks.objects.iter().filter_map(|(name, network)| {
+            let whose = numbers.belongs_to(network)?;
+            tracing::warn!(network = %name, vni = network.spec.vni, %whose,
+                "the number is another network's, so no port on this one gets a wire");
+            Some(name.clone())
+        });
+        without.collect()
+    }
+
     /// Read the cell, or `None` when there is no plan to be made from what
     /// answered.
     ///
@@ -378,8 +465,10 @@ impl Agent {
                 pass,
             )
             .await;
-        let balancers = self.shared(&known.balancers, self.cell.load_balancers().await, pass);
-        let floating = self.shared(&known.floating, self.cell.floating_ips().await, pass);
+        let balancers =
+            of_one_project(self.shared(&known.balancers, self.cell.load_balancers().await, pass));
+        let floating =
+            of_one_project(self.shared(&known.floating, self.cell.floating_ips().await, pass));
 
         // Not made from what was known before, unlike the rest: these say what
         // this node is to *do*, and doing yesterday's work again is how a guest
@@ -421,7 +510,9 @@ impl Agent {
                 .iter()
                 .map(|(name, network)| (name.clone(), network.spec.clone()))
                 .collect(),
+            without_a_number: self.without_a_number(&networks),
             network_objects: networks.objects,
+            misplaced: Misplaced::default(),
             unread_segments: networks
                 .unseen
                 .keys()

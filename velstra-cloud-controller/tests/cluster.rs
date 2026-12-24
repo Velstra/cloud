@@ -202,7 +202,7 @@ fn unplaced(id: &str) -> Instance {
             devices: Vec::new(),
             vcpus: 2,
             memory_mib: 2048,
-            image: "sha256:abc".into(),
+            image: "projects/p1/images/sha256-abc".into(),
             root_disk_gib: 20,
             ..Default::default()
         },

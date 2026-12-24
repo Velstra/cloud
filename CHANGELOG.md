@@ -146,6 +146,62 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
+  the other kinds of the cell are named without a project, and instances,
+  volumes and the other kinds of a project always with one. Any other name is
+  refused for every verb. The table is in `docs/rest-contract.md`. An object
+  stored under another name is not served and not taken for deleted, and the log
+  names it. `docs/operating.md` says how to remove one.
+- `audit`, `usage`, `operations` and `console-sessions` are written by the
+  platform only.
+- A console session does not hold up the delete of its project. It goes by
+  itself.
+- A console stream asks at the moment it opens whether the person may still read
+  the guest, or operate it if the console is one to type into.
+- **A document sent to the API has named fields everywhere.** `spec`, `meta`,
+  `meta.labels` and a reported `status` have to be objects, and so does every
+  part of a spec that has fields, inside a list too. Anything else is refused
+  with the place it sits, on a create and on a change.
+- **Every field of an object in a project has a writer.** What a project writes is
+  on a list for each kind, and everything else is written by the cell: quota,
+  policy, folder and home cell of a project, number, `external` and `announce` of a
+  network, the ceiling of a port, place and limits of an attached disk, state,
+  replacement and origin of an image, the pool of a copy. The value is judged, so
+  clearing a field is a change, and sending one back as it was read is none. The
+  table is in `docs/rest-contract.md`, *Who writes a field*. *Upgrading:* leave
+  `vni` out when a member of a project makes a network.
+- **A network has a number of its own and keeps it.** One that is taken is refused,
+  for an operator too, and two networks made at the same time get two. A network
+  that is stored with the number of an older one is not put on the fabric, says so
+  in `Mirrored` with the reason `NumberTaken`, and takes nothing away when it is
+  deleted. *Upgrading:* make such a network again without a `vni`.
+- A MAC address chosen for a port has to be free on its network and stays with the
+  port.
+- **What an object names is of its own project.** That holds for every field that
+  names another object: ports, networks, subnets, security groups, volumes,
+  copies, guests and the members of a balancer. An image may also be the cell's or
+  one that is shared, and the network of a floating IP or a balancer the cell's if
+  it is external. It is asked on every create and change, for an operator too, and
+  again before a controller or a pool acts. An object that is stored with another
+  name is left alone by them and says so in the condition `References`. The table
+  is in `docs/rest-contract.md`, *What a field may name*. *Upgrading:* a copy is
+  restored into the project it was taken in, also by an operator.
+- The affinity and anti-affinity groups of guests, and the members of a security
+  group, are counted within one project.
+- A pool with volumes, snapshots or backups in it cannot be deleted.
+- **A node checks what it opens and wires.** It opens a volume only at the place its
+  pool named after it, for an attachment, for the disk a guest boots from and for a
+  guest that arrives. A disk that is open elsewhere stays open, is said in
+  `DisksInPlace` on the guest and the node, raises the alert `disk-out-of-place`, and
+  keeps the guest from being moved. A port on a network whose number is an older
+  network's gets no wire on the fabric and says `NumberTaken`. A capture of another
+  project's guest is refused. What names something of another project is given
+  nothing by a node: no wire, no start, no place for a guest that arrives.
+  `docs/operating.md` says what to do.
+- An old subnet under a network's number is taken off the fabric also when the
+  network has more than one subnet, and `Mirrored` says so while it stays.
+- Hardware added to a guest, and a size by hand, need the project's leave also
+  when the guest is there already.
 - **A guest that has its root disk starts without its image.** The node fetched
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has

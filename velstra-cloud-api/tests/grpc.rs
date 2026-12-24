@@ -479,7 +479,7 @@ async fn grpc_list_operations_shows_a_tenant_only_their_own() {
         api.create(
             &format!("projects/{project}"),
             "networks",
-            &json!({"id": format!("n-{admin}"), "spec": {"vni": 5001, "mtu": 1500}}),
+            &json!({"id": format!("n-{admin}"), "spec": {"mtu": 1500}}),
             &Identity::new(admin),
         )
         .await
@@ -521,6 +521,80 @@ async fn grpc_list_operations_shows_a_tenant_only_their_own() {
         names.iter().all(|n| !n.contains("/p2/")),
         "gRPC handed a tenant another tenant's operations: {names:?}"
     );
+}
+
+/// A tenant sends a port back over gRPC as it was read, with one change to it.
+/// The message has a place for everything, also for what is the cell's.
+#[tokio::test]
+async fn a_tenant_changes_a_port_over_grpc_and_only_what_is_theirs() {
+    use velstra_cloud_api::Identity;
+    use velstra_cloud_proto::v1::{GetRequest, UpdatePortRequest, networking_server::Networking};
+
+    const PORT: &str = "projects/p1/ports/web-0";
+    let verifier = Arc::new(StaticTokenVerifier::new([(
+        TOKEN.to_string(),
+        Identity::new("ada"),
+    )]));
+    let api = Api::new(
+        Arc::new(MemoryStore::new()),
+        "eu-central",
+        "cell-1",
+        verifier,
+    )
+    .with_cell_admins(vec!["operator".into()]);
+    let operator = Identity::new("operator");
+    let hers = json!([{"role": "admin", "members": ["ada"]}]);
+    for (parent, kind, body) in [
+        (
+            "",
+            "projects",
+            json!({"id": "p1", "spec": {"bindings": hers}}),
+        ),
+        ("projects/p1", "networks", json!({"id": "n1", "spec": {}})),
+        (
+            "projects/p1",
+            "ports",
+            json!({"id": "web-0", "spec": {
+                "network": "projects/p1/networks/n1", "node": "hv-1", "rate_limit_mbit": 100
+            }}),
+        ),
+    ] {
+        api.create(parent, kind, &body, &operator).await.unwrap();
+    }
+    let grpc = Service::new(api);
+    let name = PORT.to_string();
+    let mut port = grpc
+        .get_port(signed(GetRequest { name }))
+        .await
+        .unwrap()
+        .into_inner();
+    // The status is the agent's, and is not sent back.
+    port.status = None;
+    let update = |port: &v1::Port| {
+        signed(UpdatePortRequest {
+            port: Some(port.clone()),
+            ..Default::default()
+        })
+    };
+    let group = "projects/p1/security-groups/web".to_string();
+    port.spec.as_mut().unwrap().security_groups = vec![group.clone()];
+    let changed = grpc.update_port(update(&port)).await.unwrap().into_inner();
+    assert_eq!(changed.spec.unwrap().security_groups, [group]);
+
+    for (field, change) in [
+        (
+            "node",
+            (|spec| spec.node = Some("hv-1".into())) as fn(&mut v1::PortSpec),
+        ),
+        ("rateLimitMbit", |spec| spec.rate_limit_mbit = Some(1000)),
+        ("rateLimitMbit", |spec| spec.rate_limit_mbit = None),
+    ] {
+        let mut port = port.clone();
+        change(port.spec.as_mut().unwrap());
+        let refused = grpc.update_port(update(&port)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{field}");
+        assert!(refused.message().contains(field), "{}", refused.message());
+    }
 }
 
 /// A mask keeps a gRPC update from writing what it did not come to change.
@@ -700,4 +774,66 @@ async fn a_mask_naming_nothing_is_refused_by_name() {
         "{}",
         refused.message()
     );
+}
+
+/// What a field may name is one rule, however the object comes in.
+#[tokio::test]
+async fn both_transports_refuse_a_name_of_another_project() {
+    use velstra_cloud_proto::v1::{
+        CreatePortRequest, UpdatePortRequest, networking_server::Networking,
+    };
+
+    let both = Both::new();
+    for project in ["p1", "p2"] {
+        let body = json!({ "id": project, "spec": {} });
+        both.http("POST", "projects", Some(body)).await;
+        let network = json!({ "id": "n", "spec": {} });
+        let path = format!("projects/{project}/networks");
+        let (status, said) = both.http("POST", &path, Some(network)).await;
+        assert!(status.is_success(), "{said}");
+    }
+    let on = |project: &str, group: &str| v1::PortSpec {
+        network: format!("projects/{project}/networks/n"),
+        security_groups: vec![format!("projects/{group}/security-groups/g")],
+        ..Default::default()
+    };
+    let port = |name: &str, spec: v1::PortSpec| {
+        Some(v1::Port {
+            meta: Some(v1::Meta {
+                name: name.into(),
+                ..Default::default()
+            }),
+            spec: Some(spec),
+            status: None,
+        })
+    };
+    let make = |id: &str, spec: v1::PortSpec| {
+        signed(CreatePortRequest {
+            parent: "projects/p1".into(),
+            port_id: id.into(),
+            port: port("", spec),
+        })
+    };
+    let refused = both.grpc.create_port(make("a", on("p2", "p1"))).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("spec.network"), "{refused}");
+    both.grpc
+        .create_port(make("a", on("p1", "p1")))
+        .await
+        .unwrap();
+    let change = signed(UpdatePortRequest {
+        port: port("projects/p1/ports/a", on("p1", "p2")),
+        ..Default::default()
+    });
+    let refused = both.grpc.update_port(change).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("securityGroups"), "{refused}");
+
+    let body = json!({ "id": "b", "spec": { "network": "projects/p2/networks/n" }});
+    let (status, said) = both.http("POST", "projects/p1/ports", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    let body = json!({ "spec": { "securityGroups": ["projects/p2/security-groups/g"] }});
+    let (status, said) = both.http("PATCH", "projects/p1/ports/a", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
 }

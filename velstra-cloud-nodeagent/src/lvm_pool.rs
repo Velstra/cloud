@@ -56,7 +56,7 @@ use std::{
 
 use clearing::{Clearing, State};
 use names::{Listing, Lv, growth_lv_name};
-pub use names::{lv_name, snap_lv_name};
+pub use names::{lv_name, snap_lv_name, volume_of};
 use velstra_cloud_model::resources::ImageFormat;
 
 use crate::{

@@ -22,11 +22,14 @@ impl Membership {
         let mut found = Members::default();
         for port in ports {
             let spec = &port["spec"];
-            let Some(address) = spec["address"].as_str() else {
+            let (Some(name), Some(address)) =
+                (joined(&port["meta"]["name"]), spec["address"].as_str())
+            else {
                 continue;
             };
             let groups = spec["security_groups"].as_array().into_iter().flatten();
             found.add(
+                &name,
                 address,
                 spec["mac"].as_str(),
                 groups.filter_map(Value::as_str),

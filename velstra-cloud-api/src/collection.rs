@@ -26,7 +26,10 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Entry, Event, Store, TypedStore};
 
-use crate::error::{ApiError, ApiResult, Code};
+use crate::{
+    error::{ApiError, ApiResult, Code},
+    shape,
+};
 
 /// The identity every write from this API is made under.
 ///
@@ -121,13 +124,22 @@ pub trait Collection: Send + Sync {
     /// grown.
     fn empty_spec(&self) -> Value;
 
+    /// Every field a spec of this kind has, also those that are left out while
+    /// they are empty.
+    fn spec_fields(&self) -> &'static [&'static str];
+
     /// Check that a complete spec really is one, naming the field if it is not.
     ///
     /// Separate from `create` because everything a create does before writing —
     /// counting quota, above all — has to read the spec as its real type, and
     /// whichever of those touches it first would otherwise be the one to report
     /// the failure, in its own words and without the field.
-    fn check_spec(&self, spec: &Value) -> ApiResult<()>;
+    fn check_spec(&self, spec: &Value) -> ApiResult<()> {
+        self.settled(spec).map(|_| ())
+    }
+
+    /// A complete spec as it would be stored, with everything it leaves out.
+    fn settled(&self, spec: &Value) -> ApiResult<Value>;
 
     /// Refuse a field this platform has never heard of.
     ///
@@ -140,6 +152,14 @@ pub trait Collection: Send + Sync {
     ///
     /// So the strictness lives here, at the boundary, and not on the types.
     fn check_known(&self, sent: &Value) -> ApiResult<()>;
+
+    /// Refuse what has another shape than this collection's spec writes there:
+    /// a list where the type has fields, an object where it has a word.
+    ///
+    /// `before` is the spec `sent` is laid over, and what is judged is what that
+    /// makes. Asked before any rule about a field, because a rule finds a field
+    /// by its name.
+    fn check_shape(&self, before: &Value, sent: &Value) -> ApiResult<()>;
 
     /// Create from a complete `meta` and a complete `spec`.
     async fn create(&self, meta: Value, spec: Value) -> ApiResult<Value>;
@@ -208,8 +228,8 @@ pub struct TypedCollection<S, T> {
 
 impl<S, T> TypedCollection<S, T>
 where
-    S: Serialize + DeserializeOwned + Default + PartialEq + Assigned + Send + Sync,
-    T: Serialize + DeserializeOwned + Default + PartialEq + Observed + Send + Sync,
+    S: Serialize + DeserializeOwned + Default + PartialEq + Assigned + Send + Sync + 'static,
+    T: Serialize + DeserializeOwned + Default + PartialEq + Observed + Send + Sync + 'static,
 {
     pub fn new(store: Arc<dyn Store>, cell: &str, kind: &'static str) -> Self {
         Self {
@@ -258,6 +278,9 @@ where
         // known-good copy a failure is measured against.
         let before = document["spec"].clone();
         if let Some(spec) = &patch.spec {
+            // Again, of the document this is laid over: the object may be a
+            // later one than whoever asked first has seen, or was not there yet.
+            self.check_shape(&before, spec)?;
             merge(
                 document
                     .get_mut("spec")
@@ -466,9 +489,13 @@ where
         serde_json::to_value(S::default()).expect("a spec always serialises")
     }
 
-    fn check_spec(&self, spec: &Value) -> ApiResult<()> {
+    fn spec_fields(&self) -> &'static [&'static str] {
+        crate::field_names::of::<S>()
+    }
+
+    fn settled(&self, spec: &Value) -> ApiResult<Value> {
         match serde_json::from_value::<S>(spec.clone()) {
-            Ok(_) => Ok(()),
+            Ok(spec) => Ok(serde_json::to_value(spec).expect("a spec always serialises")),
             Err(e) => Err(blame::<S>(spec, &self.empty_spec(), e)),
         }
     }
@@ -545,6 +572,25 @@ where
             return Err(refuse_unknown(self.kind(), key));
         }
         Ok(())
+    }
+
+    fn check_shape(&self, before: &Value, sent: &Value) -> ApiResult<()> {
+        shape::an_object(Some(sent), "spec")?;
+        let mut whole = before.clone();
+        merge(&mut whole, sent);
+        let written = match serde_json::from_value::<S>(whole.clone()) {
+            Ok(spec) => serde_json::to_value(spec)
+                .map_err(|e| ApiError::internal(format!("a spec could not be rendered: {e}")))?,
+            Err(e) => {
+                // A field nobody has, or a value the field does not take.
+                self.check_known(sent)?;
+                return Err(blame::<S>(&whole, before, e));
+            }
+        };
+        match shape::misshapen(sent, &written) {
+            Some(wrong) => Err(wrong.refused("spec")),
+            None => Ok(()),
+        }
     }
 
     async fn create_admitted(
@@ -793,7 +839,7 @@ fn unknown_within(sent: &Value, echoed: Option<&Value>) -> Option<String> {
 }
 
 /// Whether a value carries no intention: absent, empty, or zero.
-fn is_nothing(value: &Value) -> bool {
+pub(crate) fn is_nothing(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => s.is_empty(),

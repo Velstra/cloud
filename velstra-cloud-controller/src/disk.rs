@@ -25,7 +25,7 @@
 //! inconvenience, it is data. So this controller marks its own work with
 //! [`MINTED_FOR`] and touches nothing else, for ever.
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
@@ -75,6 +75,9 @@ impl DiskController {
 /// would be a machine that boots from the wrong one. Nothing relies on the
 /// order today — the agent picks the boot disk out by name — and the day
 /// something does, the answer is already here.
+///
+/// Of its own project, as the API has it: a disk of another one is not opened,
+/// whoever stored its name here.
 fn boot_first(instance: &Instance) -> Vec<String> {
     let mut all = Vec::with_capacity(instance.spec.volumes.len() + 1);
     if !instance.spec.boot_volume.is_empty() {
@@ -85,6 +88,15 @@ fn boot_first(instance: &Instance) -> Vec<String> {
             all.push(volume.clone());
         }
     }
+    let project = instance.meta.name.project().unwrap_or_default();
+    let its = format!("projects/{project}/volumes/");
+    all.retain(|volume| {
+        let is_its = volume.starts_with(&its);
+        if !is_its {
+            warn!(instance = %instance.meta.name, %volume, "a disk of another project is not opened");
+        }
+        is_its
+    });
     all
 }
 
@@ -92,6 +104,12 @@ pub fn attachment_name(instance: &str, volume: &str) -> Option<String> {
     let i = ResourceName::parse(instance).ok()?;
     let v = ResourceName::parse(volume).ok()?;
     Some(format!("{}/attachments/{}-{}", i.parent()?, i.id(), v.id()))
+}
+
+/// Whether an attachment is in the project of the guest it names. The label and
+/// the field are both written by people too, and neither reaches further.
+fn is_beside(attachment: &Attachment, guest: &str) -> bool {
+    ResourceName::parse(guest).is_ok_and(|guest| guest.is_beside(&attachment.meta.name))
 }
 
 impl DiskController {
@@ -103,6 +121,7 @@ impl DiskController {
             .await?
             .into_iter()
             .filter(|a| a.meta.labels.get(MINTED_FOR).is_some_and(|f| f == instance))
+            .filter(|a| is_beside(a, instance))
             .collect())
     }
 
@@ -121,7 +140,10 @@ impl DiskController {
             let Some(guest) = attachment.meta.labels.get(MINTED_FOR) else {
                 continue;
             };
-            if attachment.meta.is_deleting() || gone.contains(guest) {
+            if attachment.meta.is_deleting()
+                || gone.contains(guest)
+                || !is_beside(&attachment, guest)
+            {
                 continue;
             }
             // Whether it is there, not whether it can be read: another guest's
@@ -170,6 +192,11 @@ impl Reconciler for DiskController {
 
     fn name(&self) -> &'static str {
         WHO
+    }
+
+    /// The other disks of the guest are looked after. See [`boot_first`].
+    fn asks_what_it_names(&self) -> bool {
+        true
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Instance>) -> Result<()> {
@@ -284,7 +311,7 @@ impl Reconciler for DiskController {
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.spec.instance == name)
+            .filter(|a| a.spec.instance == name && is_beside(a, name))
         {
             if !attachment.meta.is_deleting() && attachment.spec.node != node {
                 let mut next = attachment.clone();
@@ -424,6 +451,17 @@ pub mod tests {
             "projects/p1/attachments/db-data",
             "the name is derived, so two passes racing cannot make two attachments"
         );
+    }
+
+    #[tokio::test]
+    async fn a_disk_of_another_project_is_not_opened() {
+        let (disk, attachments, instances) = cell().await;
+        let asked = ["projects/p2/volumes/theirs", "projects/p1/volumes/data"];
+        let object = guest(&instances, &asked, Some("nodes/n1")).await;
+        disk.reconcile(GUEST, Some(&object)).await.unwrap();
+        let made = attachments.list().await.unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].spec.volume, "projects/p1/volumes/data");
     }
 
     #[tokio::test]

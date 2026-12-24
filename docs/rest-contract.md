@@ -92,6 +92,32 @@ Collections, in the order the API serves them: `projects`, `users`,
 `snapshot-schedules`,
 `maintenance-windows`, `releases`, `rollouts`, `operations`, `flavors`, `bgp-peers`.
 
+### Where a kind lives
+
+| Place | Kinds |
+| --- | --- |
+| The cell: `nodes/hv-1` | `audit`, `backup-targets`, `bgp-peers`, `ceph-clusters`, `device-classes`, `enrollments`, `flavors`, `folders`, `image-sources`, `maintenance-windows`, `nodes`, `pools`, `projects`, `releases`, `roles`, `rollouts`, `users` |
+| A project: `projects/p1/instances/i1` | `attachments`, `backup-schedules`, `backups`, `captures`, `console-sessions`, `floatingips`, `instances`, `load-balancers`, `migrations`, `ports`, `routers`, `security-groups`, `snapshot-schedules`, `usage`, `volumes` |
+| Either | `images`, `networks`, `subnets`, `operations` |
+| A volume: `projects/p1/volumes/data/snapshots/s1` | `snapshots` |
+
+A name says where an object lives, and a kind lives nowhere else. Every other
+name is refused with `INVALID_ARGUMENT` on `meta.name`, for every verb and every
+caller, whether something is stored under it or not:
+
+```
+POST /api/v1/projects/p1/nodes   { "id": "hv-1" }
+400 { "error": { "code": "INVALID_ARGUMENT", "field": "meta.name",
+                 "message": "there are no nodes at projects/p1: they belong to the cell and are named nodes/<id>" } }
+```
+
+A list or a watch without a project still covers the whole cell.
+
+`audit`, `usage`, `operations` and `console-sessions` are written by the platform
+when something happens. Nobody creates, changes or deletes one, an operator
+included, with one exception: an operator who has read an `audit` record may
+delete it.
+
 ### BGP peers: announcing the cell to the router in front of it
 
 `bgp-peers` are the cell's own (operator-only, like nodes): one object is one
@@ -166,7 +192,7 @@ PATCH /api/v1/projects/p1/images/sha256-golden  {"spec": {"sharedWith": ["*"]}}
 ```
 
 `*` is every project in the cell — how a provider publishes one golden image
-instead of copying it into every tenant.
+instead of copying it into every tenant. Only a cell operator may say it.
 
 The grant is **one-way and read-only**. A project it is shared with can read
 the image and boot from it; it cannot edit, deprecate, retire or delete it.
@@ -653,7 +679,7 @@ which it checks every port's address — so two families means two networks, two
 subnets and two ports on one guest:
 
 ```
-POST /api/v1/projects/p1/networks   { "id": "v6",  "spec": { "vni": 5006, "mtu": 1500 } }
+POST /api/v1/projects/p1/networks   { "id": "v6",  "spec": { "mtu": 1500 } }
 POST /api/v1/projects/p1/subnets    { "id": "v6",  "spec": { "network": "projects/p1/networks/v6",
                                                              "cidr": "fd00:19:136::/64",
                                                              "gateway": "fd00:19:136::1" } }
@@ -784,6 +810,10 @@ asking for its screen. The serial relay enforces "may only watch" by dropping
 what a viewer types; RFB cannot be watched that way — its own handshake is bytes
 the client sends — so a view-only screen would be a broken screen. The refusal
 says to use the serial console, which viewers can watch.
+
+**The stream asks again.** The session has to be about this guest and this
+person, and the person has to be allowed what it was opened for at the moment
+the stream opens: reading the guest to watch, operating it to type.
 
 **The ticket is spent once and expires in a minute.** It is minted by the API,
 stored **hashed** on the session — every node in the cell may read the cell, and
@@ -1049,6 +1079,80 @@ Changing bindings needs `admin` — kept apart from everything else so an editor
 cannot grant themselves more than they were given. A role name that does not
 parse reads as `viewer`: a typo lands on the least, not the most.
 
+### Who writes a field
+
+A role says what a member may do with an object. Which of its fields are the
+project's is a second question, and it has the same answer for every role: for
+each kind there is a list of the fields a project writes, and every other field
+is the cell's. A new field is the cell's until it is put on that list
+(`velstra-cloud-api/src/core/fields.rs`). A cell operator may write them all.
+
+What is judged is the **value a document would leave behind**, on REST and on
+gRPC, for a create, a change and a whole object sent back. So clearing a field is
+a change like any other, and a field that comes back as it was read is none.
+
+| Fields | |
+|---|---|
+| projects: `parent`, `cell`, `quota`, `policy`; folders: `parent` | the cell's |
+| networks: `vni`, `external`, `announce` | the cell's |
+| ports: `rateLimitMbit` | the cell's |
+| attachments: `at`, `limits` | the cell's; they follow from the volume and its pool |
+| images: `state`, `replacement`, `sourceInstance`, and `*` in `sharedWith` | the cell's |
+| snapshots: `pool`, `scheduleUid`; backups: `pool`, `schedule` | the cell's |
+| instances, attachments, ports, captures: `node` | the cell's, and not shown to a project; naming it is refused whatever it says |
+| volumes: `pool`, `encryptionKey`, `source…`; attachments: `volume`, `instance`; ports: `network`, `subnet`, `mac`; backups and captures: what they are of; images: `digest`, `signature`; instances: `bootVolume` | said once, when the object is made |
+
+`volumes.limits` is what a volume asks for and is the project's. The ceiling is on
+the pool, and the lower of the two is in force.
+
+Three rules hold for a cell operator too:
+
+* **The number of a network is its own and does not change.** Two networks with
+  one number are one segment on the fabric. Leave `vni` out and the cell gives one
+  out; a number that is taken is refused.
+* **A MAC address is free on its network**, is no gateway's, and stays for as long
+  as the port is there.
+* **What an object names is of its own project**, see the next section.
+
+On an external network the prefixes are given to the cell from above, so `cidr` and
+`gateway` of a subnet there are an operator's to say.
+
+### What a field may name
+
+A field that names another object names one of the same project. To be allowed to
+read the other object is not enough, and the rule holds for a cell operator too.
+It is asked when an object is made, when it is changed, and when it is sent back
+whole:
+
+| | |
+|---|---|
+| instances: `ports`, `networks`, `volumes`, `bootVolume`; attachments and captures: what they are of; ports: `network`, `subnet`, `securityGroups`, and the groups in a rule; subnets: `network`; routers: `networks`; floating IPs: `port`, `instance`; load balancers: `members`, `draining`; volumes: `sourceSnapshot`, `sourceBackup`; backups and schedules: `volume` | of the same project |
+| floating IPs: `subnet`; load balancers: `network`, `subnet` | of the same project, or of the cell if the network is `external` |
+| volumes: `sourceImage` | of the same project, or of the cell |
+| instances: `image`; images: `from`, `replacement` | of the same project, of the cell, or shared with the project in `sharedWith` |
+| flavors, pools, backup targets, device classes, nodes, folders | of the cell; the policy of a project says which it may use |
+
+A name that is refused is a `400` with the field, and the text is the same whether
+the other object exists or not.
+
+An object can be stored that breaks the rule, after a restore for example. The
+controllers and the pools leave it alone: it is not placed, given an address, filled
+from a copy, copied out or put on the fabric, and nothing is deleted because of what
+it names. It says so in `status.conditions`:
+
+```
+{ "kind": "References", "status": "False", "reason": "NotOfThisProject",
+  "message": "`projects/p2/ports/a` is not one of the ports of projects/p1, so …" }
+```
+
+A node does not go by it either. The port gets no wire, and one that is there is
+taken out; its `Ready` has the same reason. The guest is not started and not
+received from another node, and one that runs goes on. The disk is not opened. A
+floating IP or a load balancer counts as if it were not there.
+
+Change the field, or delete the object. What is on the fabric already, and a guest
+that runs, stay until then.
+
 ### Withdrawing an image
 
 An image is content-addressed and immutable, so one is never replaced — a newer
@@ -1062,6 +1166,7 @@ replacement on every list, so `spec.state` says where it is in its life:
 | `Deprecated` | still boots; no longer chosen by family, so new guests land on the newer image while everything pinned to the digest keeps working |
 | `Obsolete` | refused for anything new; guests already built from it are untouched |
 
+Both are said by a cell operator, also about the image of a project.
 `spec.replacement` names what to use instead, and it is read out in the
 refusal:
 
@@ -2468,6 +2573,9 @@ at all". The order is lexicographic and not weighted — be with your group, the
 away from your siblings, then on the emptiest machine — because a weight is a
 number somebody has to tune and the first time it is wrong it is wrong silently.
 
+A group is one of its project: guests of two projects that use the same word are not
+in one group.
+
 Affinity only bites once a member is placed: before that there is nothing to be
 near, and refusing every node would mean a group whose first member could never
 start. When it cannot be honoured, the rejection says where the group actually
@@ -2784,6 +2892,20 @@ accepted in silence. That is somebody echoing back an object or clearing a
 field, and no intention is lost. **`false` is not nothing**: there are two
 values and somebody picked one, so a switch turned off on a field nobody has is
 refused like any other.
+
+### A document has named fields
+
+`spec`, `meta`, `meta.labels` and a reported `status` are objects when they are
+sent, and so is every part of a spec that has fields, inside a list too. A value
+of another kind is refused where it sits, on a create and on a change:
+
+```
+PATCH /api/v1/projects/p1   { "spec": { "quota": [4, 8] } }
+400 { "error": { "code": "INVALID_ARGUMENT", "field": "spec.quota",
+                 "message": "spec.quota is an object with named fields, and what was sent is a list" } }
+```
+
+A field inside a spec is cleared with `null`; the spec itself is not.
 
 ### A query parameter this platform does not have
 

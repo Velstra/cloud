@@ -197,7 +197,8 @@ pub fn groups_of_unread(
     unread
         .iter()
         .filter(|guest| match guest.text(field) {
-            Told::Is(group) => group == mine,
+            // A group is a project's: another one may use the same word.
+            Told::Is(group) => group == mine && guest.is_beside(&beside),
             Told::Nothing => false,
             Told::Unknown => guest.is_beside(&beside),
         })

@@ -1913,10 +1913,10 @@ async fn every_collection_the_contract_lists_is_served() {
     // there and missing here is a page that renders an error.
     let h = Harness::new();
     for kind in velstra_cloud_api::core::COLLECTIONS {
-        // `projects` and `nodes` are at the root; everything else hangs under a
+        // What is the cell's is at the root; everything else hangs under a
         // project, which is what makes a project the thing quota is counted on.
-        let path = match kind {
-            "projects" | "nodes" => kind.to_string(),
+        let path = match velstra_cloud_model::place::of(kind).map(|k| k.place) {
+            Some(velstra_cloud_model::place::Place::Cell) => kind.to_string(),
             _ => format!("projects/p1/{kind}"),
         };
         let answer = h.get(&path).await;
@@ -3033,7 +3033,7 @@ async fn a_snapshot_that_is_not_under_a_volume_is_refused() {
         refused.body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("volumes/data-1/snapshots"),
+            .contains("volumes/<volume>/snapshots"),
         "the refusal did not show the shape that works: {}",
         refused.body
     );
@@ -4885,7 +4885,7 @@ async fn a_list_is_narrowed_by_label_and_an_empty_selector_narrows_nothing() {
                 "projects/p1/networks",
                 json!({ "meta": { "name": format!("projects/p1/networks/{id}"),
                                   "labels": { "env": env } },
-                        "spec": { "vni": 5000 + id.len(), "mtu": 1500 } }),
+                        "spec": { "mtu": 1500 } }),
             )
             .await;
         assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
@@ -6146,7 +6146,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "erste", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2
             }}),
         )
@@ -6187,7 +6187,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "zweite", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2
             }}),
         )
@@ -6205,7 +6205,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "allein", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 // Saying nothing and saying "none" are different requests.
                 "ports": []
@@ -6259,7 +6259,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "vage", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/networks/twin"]
             }}),
@@ -6280,7 +6280,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "genau", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/subnets/back"]
             }}),
@@ -6302,7 +6302,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "geist", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/subnets/gibtsnicht"]
             }}),
@@ -7839,7 +7839,7 @@ async fn a_boot_volume_is_refused_when_something_else_holds_it() {
         refused.body["error"]["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("its own project"),
+            .contains("is not one of the volumes of projects/p1"),
         "{:?}",
         refused.body
     );

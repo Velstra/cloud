@@ -250,7 +250,7 @@ impl Scheduler {
         all: &Accounted<InstanceSpec, InstanceStatus>,
         nodes: &[Node],
     ) -> Vec<(String, String)> {
-        let mut occupied = Self::groups_by(&all.objects, |i| {
+        let mut occupied = Self::groups_by(instance, &all.objects, |i| {
             i.spec.placement_policy.anti_affinity_group.clone()
         });
         occupied.extend(groups_of_unread(
@@ -277,7 +277,7 @@ impl Scheduler {
         nodes: &[Node],
     ) -> Vec<(String, String)> {
         let field = "spec/placement_policy/affinity_group";
-        let mut together = Self::groups_by(&all.objects, |i| {
+        let mut together = Self::groups_by(instance, &all.objects, |i| {
             i.spec.placement_policy.affinity_group.clone()
         });
         let told: Vec<Unread> = all
@@ -296,12 +296,15 @@ impl Scheduler {
         together
     }
 
+    /// A group is a project's: another one may use the same word.
     fn groups_by(
+        instance: &Instance,
         instances: &[Instance],
         group_of: impl Fn(&Instance) -> Option<String>,
     ) -> Vec<(String, String)> {
         instances
             .iter()
+            .filter(|i| i.meta.name.is_beside(&instance.meta.name))
             .filter_map(|i| Some((group_of(i)?, i.spec.node.clone()?)))
             .collect()
     }

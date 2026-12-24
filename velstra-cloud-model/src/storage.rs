@@ -57,6 +57,10 @@ use crate::{
     resources::{Snapshot, Volume, VolumeSpec},
 };
 
+/// The condition, on a guest and on its node, that says whether every disk a
+/// guest has open is at its volume's own place.
+pub const DISKS_IN_PLACE: &str = "DisksInPlace";
+
 /// Where a volume's bytes come from at the moment it is created.
 ///
 /// One value rather than two optional names, because a volume comes from
@@ -526,6 +530,51 @@ pub fn may_create_volume(
         });
     }
     Ok(())
+}
+
+/// "Keep a recent snapshot of this volume, and the last few."
+///
+/// The cheap half of the pair. A snapshot lives in the volume's own pool: it
+/// costs almost nothing, it is taken in a moment, and it is the right tool for
+/// "let me be able to go back an hour". It is not a backup — lose the pool and
+/// it goes with it — which is why [`crate::backup`] exists beside it and why
+/// the two are separate schedules rather than one with a flag.
+///
+/// Cheap enough that the interval is in **hours like the other one but usually
+/// set to one**: every hour, keep twenty-four, and an operator who breaks
+/// something at 14:05 is back at 14:00 rather than at last night.
+///
+/// The arithmetic is [`crate::backup::due`] and [`crate::backup::prune`],
+/// which take an interval and a count rather than a backup — so this shares
+/// the rules that were hard to get right (an unfinished copy holds the
+/// schedule; only finished ones count toward `keep`; at least one always
+/// survives) instead of growing a second copy of them that drifts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotScheduleSpec {
+    pub volume: String,
+    /// How stale the newest snapshot may get before another is taken.
+    pub every_hours: u32,
+    /// How many of this schedule's snapshots to keep. Only ones it took are
+    /// counted or expired: a snapshot somebody made by hand is theirs.
+    pub keep: u32,
+}
+
+impl Default for SnapshotScheduleSpec {
+    fn default() -> Self {
+        Self {
+            volume: String::new(),
+            every_hours: 1,
+            // A day of hourly points. Enough to undo this morning, and small
+            // enough that a pool is not quietly full of yesterday.
+            keep: 24,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotScheduleStatus {
+    pub observed_generation: u64,
+    pub conditions: Vec<crate::meta::Condition>,
 }
 
 #[cfg(test)]
@@ -1040,49 +1089,4 @@ mod tests {
         };
         assert_eq!(VolumeSource::of(&blank), VolumeSource::Blank);
     }
-}
-
-/// "Keep a recent snapshot of this volume, and the last few."
-///
-/// The cheap half of the pair. A snapshot lives in the volume's own pool: it
-/// costs almost nothing, it is taken in a moment, and it is the right tool for
-/// "let me be able to go back an hour". It is not a backup — lose the pool and
-/// it goes with it — which is why [`crate::backup`] exists beside it and why
-/// the two are separate schedules rather than one with a flag.
-///
-/// Cheap enough that the interval is in **hours like the other one but usually
-/// set to one**: every hour, keep twenty-four, and an operator who breaks
-/// something at 14:05 is back at 14:00 rather than at last night.
-///
-/// The arithmetic is [`crate::backup::due`] and [`crate::backup::prune`],
-/// which take an interval and a count rather than a backup — so this shares
-/// the rules that were hard to get right (an unfinished copy holds the
-/// schedule; only finished ones count toward `keep`; at least one always
-/// survives) instead of growing a second copy of them that drifts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SnapshotScheduleSpec {
-    pub volume: String,
-    /// How stale the newest snapshot may get before another is taken.
-    pub every_hours: u32,
-    /// How many of this schedule's snapshots to keep. Only ones it took are
-    /// counted or expired: a snapshot somebody made by hand is theirs.
-    pub keep: u32,
-}
-
-impl Default for SnapshotScheduleSpec {
-    fn default() -> Self {
-        Self {
-            volume: String::new(),
-            every_hours: 1,
-            // A day of hourly points. Enough to undo this morning, and small
-            // enough that a pool is not quietly full of yesterday.
-            keep: 24,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SnapshotScheduleStatus {
-    pub observed_generation: u64,
-    pub conditions: Vec<crate::meta::Condition>,
 }

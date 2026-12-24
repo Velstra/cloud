@@ -78,7 +78,9 @@ use crate::{
     guest_failures::{Failures, with_reason},
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL, SENT},
     guest_units::{self, Silences},
-    host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
+    host::{
+        HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
+    },
     hostfs::{self, Boot, ImageSource, slug, unslug},
     options::{Options, checked_path},
     release_gate::ReleaseGate,
@@ -654,6 +656,10 @@ impl Vmm for CloudHypervisorVmm {
                     // did — from a live cell.
                     for (volume, device) in open_volumes(&body) {
                         host.volumes.insert(volume, device);
+                    }
+                    let open = open_disks(&body, &dir);
+                    if !open.is_empty() {
+                        host.open_disks.insert(instance.clone(), open);
                     }
                     VmObservation {
                         // Out of the VMM's own view of itself, which `vm.info`
@@ -1455,6 +1461,23 @@ fn rate_limiter(limits: velstra_cloud_model::throttle::Limits) -> Option<serde_j
     (!config.is_empty()).then_some(serde_json::Value::Object(config))
 }
 
+/// The disks of a guest that are not in its own directory, out of `vm.info`.
+///
+/// Where each one is, and not what it was opened as: that is not in the answer.
+fn open_disks(body: &str, own: &Path) -> Vec<OpenDisk> {
+    let info: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let disks = info["config"]["disks"].as_array().into_iter().flatten();
+    disks
+        .filter_map(|disk| disk["path"].as_str())
+        .filter(|path| !Path::new(path).starts_with(own))
+        .map(|path| OpenDisk {
+            volume: None,
+            place: path.to_string(),
+        })
+        .collect()
+}
+
+/// The volumes of a guest by the names of their files, out of the same answer.
 fn open_volumes(body: &str) -> Vec<(String, String)> {
     let Ok(info) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -1558,6 +1581,23 @@ mod tests {
 
     use super::*;
     use crate::host::Nic;
+
+    #[test]
+    fn a_disk_outside_the_guests_directory_is_said_with_its_place() {
+        let own = Path::new("/run/guests/projects~p1~instances~i1");
+        let body = serde_json::json!({ "config": { "disks": [
+            { "path": "/run/guests/projects~p1~instances~i1/root.raw" },
+            { "path": "/run/guests/projects~p1~instances~i11/root.raw" },
+            { "path": "/dev/vg/velstra+projects+p1+volumes+a" },
+            { "path": null, "vhost_user": true },
+        ] } });
+        let open = open_disks(&body.to_string(), own);
+        assert!(open.iter().all(|disk| disk.volume.is_none()));
+        let places: Vec<&str> = open.iter().map(|disk| disk.place.as_str()).collect();
+        let others = "/run/guests/projects~p1~instances~i11/root.raw";
+        assert_eq!(places, [others, "/dev/vg/velstra+projects+p1+volumes+a"]);
+        assert!(open_disks("", own).is_empty());
+    }
 
     /// A directory of our own, cleaned up by the test that made it.
     struct Scratch(PathBuf);

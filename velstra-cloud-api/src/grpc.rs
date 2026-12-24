@@ -362,7 +362,10 @@ macro_rules! service {
                             .await?;
                     }
                     let spec = <$spec>::from(&sent.spec.unwrap_or_default());
-                    let whole = json!({ "spec": spec, "meta": { "labels": meta.labels } });
+                    let mut whole = json!({ "spec": spec, "meta": { "labels": meta.labels } });
+                    if request.update_mask.as_ref().is_none_or(|mask| mask.paths.is_empty()) {
+                        self.api.leave_out_a_machine_not_named($kind, &mut whole["spec"], &who);
+                    }
                     // Only what the mask names. Empty is everything, which is
                     // what every client had before this existed — see
                     // `velstra_cloud_model::mask`, where the reasoning lives.
