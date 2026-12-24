@@ -123,6 +123,7 @@ async fn a_directly_booted_kernel_runs_and_says_so() {
         boot_volume: None,
         nics: vec![],
         cpu_baseline: None,
+        machine_type: None,
         cloud_init: None,
     };
 

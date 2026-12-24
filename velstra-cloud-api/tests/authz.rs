@@ -3083,6 +3083,23 @@ async fn a_tenant_sees_no_machines_through_any_window() {
         .expect_err("a tenant re-pinned a guest by patch");
     assert!(refused.to_string().contains("cannot pin"), "{refused}");
 
+    // The machine type says which nodes can take the guest over: theirs to
+    // read, and the cell's to set.
+    let web = name("projects/p1/instances/web");
+    let machine = |t: &str| json!({ "spec": { "machine_type": t } });
+    let raised = machine("pc-i440fx-11.1");
+    let refused = api.patch(&web, &raised, None, &who(ADA)).await.unwrap_err();
+    assert!(refused.to_string().contains("cell's decision"), "{refused}");
+    let odd = machine("pc-i440fx-10.0,accel=tcg");
+    let refused = api
+        .patch(&web, &odd, None, &who(OPERATOR))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not a machine type"), "{refused}");
+    api.patch(&web, &raised, None, &who(OPERATOR))
+        .await
+        .unwrap();
+
     // And not through `:explainReach` either, which used to answer a tenant
     // with `"on": "<machine>"` and the list of announcing nodes.
     api.create(

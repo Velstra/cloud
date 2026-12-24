@@ -86,6 +86,7 @@ fn instance(name: &str, vcpus: u32) -> v1::Instance {
         }),
         spec: Some(v1::InstanceSpec {
             start_order: 0,
+            machine_type: None,
             start_delay_s: 0,
             on_node_loss: Default::default(),
             console: false,

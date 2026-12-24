@@ -427,6 +427,13 @@ message NodeStatus {
   // slot written onto a disk that has none.
   Installed installed = 19;
   repeated string local_migration_targets = 20;
+  // The release of the hypervisor named in `vmm`, and the machine types it has.
+  NodeHypervisor hypervisor = 21;
+}
+
+message NodeHypervisor {
+  string version = 1;
+  repeated string machine_types = 2;
 }
 
 // One PCI device, as the node holding it sees it.
@@ -897,6 +904,9 @@ message InstanceSpec {
   // filesystem. Empty is the older shape: a file in the node's state directory,
   // sized by the flavor — and the reason such a guest cannot leave its machine.
   string boot_volume = 19;
+  // The QEMU machine type this guest is started with. Set by the scheduler, to
+  // the newest one every node has, and changed only by an operator.
+  optional string machine_type = 20;
 }
 
 message GuestUsage {
@@ -962,6 +972,14 @@ message InstanceStatus {
   // "1 843 seconds of CPU" answers no question anybody asks. Absent on a guest
   // that is not running: a zero would read as idle.
   GuestUsage usage = 14;
+  // The hypervisor process this guest runs in. Absent on a guest that is not
+  // running.
+  GuestHypervisor hypervisor = 15;
+}
+
+message GuestHypervisor {
+  string version = 1;
+  string machine_type = 2;
 }
 
 message RunningSize {

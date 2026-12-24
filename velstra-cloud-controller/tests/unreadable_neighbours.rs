@@ -52,6 +52,10 @@ async fn a_node(cell: &Cell, id: &str, memory_mib: u64, evacuate: bool) {
         last_heartbeat: Timestamp::now(),
         shared_state: true,
         vmm: "qemu".into(),
+        hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+            version: "11.1.2".into(),
+            machine_types: vec!["pc-i440fx-11.1".into()],
+        }),
         capacity: Capacity {
             vcpus: 32,
             memory_mib,
@@ -666,6 +670,10 @@ async fn a_guest_an_unreadable_migration_may_be_moving_is_not_sent_twice() {
         a_node(&cell, "b", 65536, false).await;
         let (mut spec, mut status) = guest(Some("a"));
         spec.image = "images/debian".into();
+        status.hypervisor = Some(velstra_cloud_model::hypervisor::GuestHypervisor {
+            version: "11.1.2".into(),
+            machine_type: "pc-i440fx-11.1".into(),
+        });
         status.cpu = Some(velstra_cloud_model::cpu::GuestCpu {
             model: "host".into(),
             arch: "x86_64".into(),

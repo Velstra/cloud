@@ -98,6 +98,7 @@ mod pages;
 pub mod pcidev;
 pub mod pool;
 pub mod qemu;
+pub mod qemu_release;
 pub mod ra;
 pub mod release_gate;
 pub(crate) mod reporting;

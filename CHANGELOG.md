@@ -31,6 +31,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- **A live move is refused when the other hypervisor cannot take the guest over.** A
+  QEMU guest needs a node that has its machine type. A Cloud Hypervisor guest goes to
+  the same release or at most two releases ahead, never back. The reason names both
+  sides. *Upgrading:* a guest that was started by an earlier node agent has to be
+  stopped and started once before it can be moved live.
 - **New and grown volumes on LVM without a thin pool are zeroed.** That is done
   before a guest can see the space, and the volume says `Preparing` or `Growing`
   with a percentage meanwhile. A disk that can zero by itself is done quickly;
@@ -46,6 +51,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Added
 
+- **A QEMU guest keeps its machine type.** The scheduler gives a new guest the newest
+  one that every node has, in `spec.machineType`. It stays over restarts and
+  upgrades, and an operator can raise it. `status.hypervisor` says on a node which
+  release and machine types it has, and on a guest what it runs with.
 - **A script for the first etcd member with mutual TLS.**
   `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
   the Debian package installs into the member `reconcile.sh` grows a cluster

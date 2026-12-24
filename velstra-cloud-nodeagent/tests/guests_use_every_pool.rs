@@ -20,7 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use velstra_cloud_model::resources::ImageFormat;
+use velstra_cloud_model::{
+    hypervisor::{self, GuestHypervisor},
+    resources::ImageFormat,
+};
 use velstra_cloud_nodeagent::{
     Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
     ceph_pool::{CephConfig, CephPool},
@@ -36,6 +39,17 @@ const MIB: usize = 1 << 20;
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Asked for by name where only one hypervisor is worth the time.
+fn is_wanted(kind: &str) -> bool {
+    if std::env::var("VELSTRA_TEST_HYPERVISOR").is_ok_and(|only| only != kind) {
+        return false;
+    }
+    if !on_path(kind) {
+        eprintln!("skipped {kind}: not on this machine");
+    }
+    on_path(kind)
 }
 
 /// A disk with [`MARK`] on its second sector, published as an image.
@@ -108,6 +122,7 @@ impl Machine {
             boot_volume,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
@@ -246,12 +261,7 @@ async fn a_guest_reads_its_disks_on_every_pool() {
         let stored = publish(&dir.path().join("images"), format);
         assert!(hostfs::stored_as(&stored.replace('-', ":")).is_some());
         for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
-            // Asked for by name where only one of them is worth the time.
-            if std::env::var("VELSTRA_TEST_HYPERVISOR").is_ok_and(|only| only != kind) {
-                continue;
-            }
-            if !on_path(kind) {
-                eprintln!("skipped {kind}: not on this machine");
+            if !is_wanted(kind) {
                 continue;
             }
             let machine = Machine::new(kind, dir.path(), &guest);
@@ -271,4 +281,69 @@ async fn a_guest_reads_its_disks_on_every_pool() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Of a running guest: its release, which is this node's, and the machine type
+/// it was started with. One that this QEMU does not have becomes its newest.
+#[tokio::test]
+async fn a_running_guest_is_what_it_was_started_with() {
+    let Some(guest) = std::env::var_os("VELSTRA_TEST_GUEST").map(PathBuf::from) else {
+        eprintln!("skipped: no VELSTRA_TEST_GUEST");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("vm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("images/incoming")).unwrap();
+    let stored = publish(&dir.path().join("images"), ImageFormat::Raw);
+    for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
+        if !is_wanted(kind) {
+            continue;
+        }
+        let machine = Machine::new(kind, dir.path(), &guest);
+        let node = machine.vmm.observe().await.unwrap().hypervisor.unwrap();
+        let newest = hypervisor::newest(&node.machine_types);
+        let older = node
+            .machine_types
+            .iter()
+            .find(|t| Some(*t) != newest.as_ref());
+        assert_eq!(older.is_some(), kind.starts_with("qemu"), "{node:?}");
+        for (given, wanted) in [
+            (older.cloned(), older.cloned()),
+            (Some("pc-i440fx-99.0".to_string()), newest),
+        ] {
+            let has = runs_with(&machine, &stored, given).await;
+            assert!(
+                has.version.starts_with(&node.version),
+                "{has:?} on {node:?}"
+            );
+            assert_eq!(has.machine_type, wanted.unwrap_or_default());
+        }
+        eprintln!("ok: {kind} {}", node.version);
+    }
+}
+
+async fn runs_with(machine: &Machine, stored: &str, given: Option<String>) -> GuestHypervisor {
+    let instance = "projects/p1/instances/machine-1";
+    let digest = stored.replace('-', ":");
+    let made = machine
+        .vmm
+        .create_disk(instance, 1, &digest, ImageFormat::Raw)
+        .await;
+    made.unwrap();
+    let request = VmRequest {
+        machine_type: given,
+        ..machine.request(instance, None)
+    };
+    machine.vmm.start(&request).await.unwrap();
+    let mut seen = None;
+    let started = Instant::now();
+    while seen.is_none() && started.elapsed() < patience() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let host = machine.vmm.observe().await.unwrap();
+        seen = host.hypervisors.get(instance).cloned();
+    }
+    machine.vmm.delete(instance).await.unwrap();
+    seen.expect("it runs and says under what")
 }

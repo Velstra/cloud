@@ -1230,6 +1230,14 @@ impl Api {
                 part.remove("node");
             }
         }
+        // A guest sees its own hardware, so the machine type stays. Which
+        // release the cell runs is for those who upgrade it.
+        if let Some(process) = document
+            .pointer_mut("/status/hypervisor")
+            .and_then(Value::as_object_mut)
+        {
+            process.remove("version");
+        }
         // The fifth door, found live in a tenant's own list after the other
         // four were shut: a port carries the machine's name twice — the two
         // `node` fields above, and again in the words of the computed Ready
@@ -3526,6 +3534,9 @@ impl Api {
             )
             .at("spec.node"));
         }
+        if kind == "instances" {
+            self.may_set_the_machine_type(&spec, who)?;
+        }
         if kind == "attachments" {
             self.refuse_an_attachment_to_something_that_is_not_there(&spec)
                 .await?;
@@ -5219,6 +5230,9 @@ impl Api {
                 )
                 .at("spec.node"));
             }
+            if name.collection() == "instances" {
+                self.may_set_the_machine_type(spec, who)?;
+            }
             // The same rule on the way in as on creation: a port handed to a
             // second guest by an edit is the same silent failure as one handed
             // to it at birth.
@@ -6723,6 +6737,32 @@ impl Api {
                 )
                 .at("spec.volume"));
             }
+        }
+        Ok(())
+    }
+
+    /// The machine type decides which nodes a guest can be moved to, and those
+    /// are not part of a project's view. An operator may set it, to one that
+    /// guests are started with.
+    fn may_set_the_machine_type(&self, spec: &Value, who: &Identity) -> ApiResult<()> {
+        let Some(stated) = spec.get("machine_type").filter(|t| !t.is_null()) else {
+            return Ok(());
+        };
+        if !self.is_operator(who) {
+            return Err(
+                ApiError::forbidden("the machine type of a guest is the cell's decision")
+                    .at("spec.machineType"),
+            );
+        }
+        let is_known = stated
+            .as_str()
+            .is_some_and(|t| velstra_cloud_model::hypervisor::board_version(t).is_some());
+        if !is_known {
+            return Err(ApiError::new(
+                Code::InvalidArgument,
+                format!("{stated} is not a machine type guests are started with; one is `pc-i440fx-10.0`"),
+            )
+            .at("spec.machineType"));
         }
         Ok(())
     }

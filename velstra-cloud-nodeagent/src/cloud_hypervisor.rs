@@ -67,6 +67,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
+    hypervisor::{GuestHypervisor, NodeHypervisor},
     migration::MigrationMode,
     resources::{Capacity, ImageFormat, InstanceState},
 };
@@ -230,6 +231,13 @@ impl CloudHypervisorVmm {
     /// `ch-remote receive-migration` ends when the guest has landed.
     async fn is_receiving(&self, instance: &str) -> bool {
         hostfs::unit_is_active(self.layout.scope, &self.receive_unit(instance)).await
+    }
+
+    /// What a running guest was started with, asked of its own process.
+    async fn running_hypervisor(&self, instance: &str) -> Option<GuestHypervisor> {
+        let (_, socket) = self.live(instance).await;
+        let answer = self.api_at(&socket, "GET", "/api/v1/vmm.ping", "").await;
+        guest_hypervisor(&answer.ok()?)
     }
 
     async fn ask(&self, socket: &Path) -> Answer {
@@ -707,6 +715,17 @@ impl Vmm for CloudHypervisorVmm {
             host.vms.insert(instance, observation);
         }
 
+        host.hypervisor = self.release.accepted().await.map(|version| NodeHypervisor {
+            version: version.to_string(),
+            machine_types: Vec::new(),
+        });
+        for (instance, vm) in &host.vms {
+            if vm.state == InstanceState::Running
+                && let Some(process) = self.running_hypervisor(instance).await
+            {
+                host.hypervisors.insert(instance.clone(), process);
+            }
+        }
         Ok(host)
     }
 
@@ -1280,6 +1299,16 @@ fn size_of(vm_info: &str, disk_gib: u64) -> Option<velstra_cloud_model::resource
 fn is_held(vm_info: &str) -> bool {
     let info: serde_json::Value = serde_json::from_str(vm_info).unwrap_or_default();
     matches!(info["state"].as_str(), Some("Running" | "Paused"))
+}
+
+/// The release in an answer to `vmm.ping`.
+fn guest_hypervisor(ping: &str) -> Option<GuestHypervisor> {
+    let ping: serde_json::Value = serde_json::from_str(ping).ok()?;
+    let version = ping.get("version")?.as_str()?;
+    Some(GuestHypervisor {
+        version: format!("v{}", version.trim_start_matches('v')),
+        machine_type: String::new(),
+    })
 }
 
 fn state_of(vm_info: &str) -> InstanceState {
@@ -1868,6 +1897,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let err = vmm
@@ -2040,6 +2070,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let why = node
@@ -2086,6 +2117,7 @@ mod tests {
                 },
             ],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let args = words(&vmm_args(
@@ -2114,6 +2146,7 @@ mod tests {
             boot_volume: boot_disk.map(|_| "projects/p1/volumes/root".to_string()),
             nics: Vec::new(),
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
@@ -2178,6 +2211,14 @@ mod tests {
         assert!(r.contains("Content-Length: 2"));
         assert!(r.ends_with("\r\n\r\n{}"));
     }
+    #[test]
+    fn a_running_guest_says_its_release() {
+        let ping = r#"{"build_version":"v54.2.0","version":"54.2.0","pid":7,"features":[]}"#;
+        assert_eq!(guest_hypervisor(ping).unwrap().version, "v54.2.0");
+        assert_eq!(guest_hypervisor("{}"), None);
+        assert_eq!(guest_hypervisor(""), None);
+    }
+
     /// The size comes out of `vm.info`, which the VMM already answers.
     ///
     /// Without this, a resize of a Cloud Hypervisor guest showed nothing

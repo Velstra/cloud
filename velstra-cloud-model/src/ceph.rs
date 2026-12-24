@@ -1573,6 +1573,7 @@ mod tests {
                 NodeStatus {
                     shared_state: false,
                     vmm: "qemu".into(),
+                    hypervisor: None,
                     fetching: Vec::new(),
                     last_heartbeat: Timestamp(beat),
                     ..NodeStatus::default()

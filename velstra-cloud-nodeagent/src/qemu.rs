@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use velstra_cloud_model::{
+    hypervisor::{GuestHypervisor, board_version, to_start_with},
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
 };
@@ -51,6 +52,7 @@ use crate::{
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
     hostfs::{self, Boot, ImageSource, Layout, unslug},
     options::{Options, checked_path, checked_transfer_url},
+    qemu_release::QemuRelease,
 };
 
 /// A guest's unit, and the unit of one that arrived by migration.
@@ -70,6 +72,7 @@ pub struct QemuVmm {
     /// per spell, which a value rebuilt every pass would defeat by making
     /// every pass the first one.
     cephadm: CephAdmin,
+    release: QemuRelease,
     silences: Silences,
     failures: Failures,
 }
@@ -78,9 +81,11 @@ impl QemuVmm {
     /// `layout.binary` is the QEMU to run — `qemu-system-x86_64` on a normal
     /// node — and `layout.firmware` is what it boots.
     pub fn new(layout: Layout) -> Self {
+        let release = QemuRelease::new(&layout.binary);
         Self {
             layout,
             cephadm: CephAdmin::default(),
+            release,
             silences: Silences::default(),
             failures: Failures::default(),
         }
@@ -254,8 +259,27 @@ impl QemuVmm {
     /// **Untested:** needs a live QEMU. Whether a transfer this node started is
     /// still running — the thing that stops a pass from issuing a second
     /// `migrate` on top of the first.
+    /// What a running guest was started with, asked of its own process.
+    async fn running_hypervisor(&self, instance: &str) -> Option<GuestHypervisor> {
+        let version = self.qmp(instance, "query-version", json!({})).await.ok()?;
+        let board = json!({ "path": "/machine", "property": "type" });
+        let board = self.qmp(instance, "qom-get", board).await.ok()?;
+        guest_hypervisor(&version, &board)
+    }
+
     async fn migration_state(&self, instance: &str) -> Option<Value> {
         self.qmp(instance, "query-migrate", json!({})).await.ok()
+    }
+
+    /// The request with a machine type this QEMU has. For a start only: a guest
+    /// that arrives already runs with one.
+    async fn with_machine(&self, request: &VmRequest) -> VmRequest {
+        let known = self.release.read().await.unwrap_or_default();
+        let given = request.machine_type.as_deref();
+        VmRequest {
+            machine_type: to_start_with(given, &known.machine_types),
+            ..request.clone()
+        }
     }
 
     async fn ensure_outgoing_tls(&self, instance: &str) -> Result<()> {
@@ -782,6 +806,14 @@ impl Vmm for QemuVmm {
             }
         }
 
+        host.hypervisor = self.release.read().await;
+        for (instance, vm) in &host.vms {
+            if vm.state == InstanceState::Running
+                && let Some(process) = self.running_hypervisor(instance).await
+            {
+                host.hypervisors.insert(instance.clone(), process);
+            }
+        }
         Ok(host)
     }
 
@@ -852,7 +884,12 @@ impl Vmm for QemuVmm {
             &self.layout.slice,
             &dir,
             &self.layout.binary,
-            &qemu_args(&self.layout, request, &monitor, None)?,
+            &qemu_args(
+                &self.layout,
+                &self.with_machine(request).await,
+                &monitor,
+                None,
+            )?,
         )
         .await?;
         self.come_up(&unit, &monitor, guest_units::FAILS_WITHIN)
@@ -1392,6 +1429,30 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> Result<OsString> {
     drive.set("node-name", node).done()
 }
 
+/// Without a machine type it is this QEMU's own newest, which the guest then
+/// reports like any other.
+fn machine_arg(request: &VmRequest) -> Result<String> {
+    match request.machine_type.as_deref() {
+        Some(machine_type) if board_version(machine_type).is_none() => Err(HostError::failed(
+            format!("{machine_type} is not a machine type guests are started with"),
+        )),
+        Some(machine_type) => Ok(format!("{machine_type},accel=kvm")),
+        None => Ok("accel=kvm".to_string()),
+    }
+}
+
+/// Out of the answers to `query-version` and to `qom-get` of the board's type,
+/// which is the machine type with `-machine` behind it.
+fn guest_hypervisor(version: &Value, board: &Value) -> Option<GuestHypervisor> {
+    let number = |key: &str| version.get("qemu")?.get(key)?.as_u64();
+    let (major, minor, micro) = (number("major")?, number("minor")?, number("micro")?);
+    let machine_type = board.as_str()?.strip_suffix("-machine")?;
+    Some(GuestHypervisor {
+        version: format!("{major}.{minor}.{micro}"),
+        machine_type: machine_type.to_string(),
+    })
+}
+
 fn qemu_args(
     layout: &Layout,
     request: &VmRequest,
@@ -1400,7 +1461,7 @@ fn qemu_args(
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = vec![
         "-machine".into(),
-        "accel=kvm".into(),
+        machine_arg(request)?.into(),
         // Never omitted. QEMU's x86_64 default is `qemu64`, an Opteron-G1-era
         // model without SSSE3, SSE4.1, SSE4.2 or POPCNT — below x86-64-v2,
         // which RHEL 9, CentOS Stream 9 and a growing list of distributions
@@ -1812,6 +1873,7 @@ mod tests {
                 },
             ],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
@@ -1828,6 +1890,43 @@ mod tests {
             .split(',')
             .map(|part| part.split('=').next().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_guest_is_started_with_the_machine_type_it_was_given() {
+        let machine = |machine_type: Option<&str>| {
+            let request = VmRequest {
+                machine_type: machine_type.map(str::to_string),
+                ..request()
+            };
+            super::qemu_args(&layout(), &request, Path::new("/q"), None)
+                .map(|args| words(&args)[1].clone())
+        };
+        assert_eq!(
+            machine(Some("pc-i440fx-10.0")).unwrap(),
+            "pc-i440fx-10.0,accel=kvm"
+        );
+        assert_eq!(machine(None).unwrap(), "accel=kvm");
+        for other in ["q35", "pc-i440fx-10.0,kernel-irqchip=off", ""] {
+            assert!(machine(Some(other)).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_running_guest_says_its_release_and_its_machine_type() {
+        let version = json!({
+            "qemu": { "major": 10, "minor": 0, "micro": 13 },
+            "package": "Debian 1:10.0.13+ds-0+deb13u1",
+        });
+        let of = |board: Value| guest_hypervisor(&version, &board);
+        let told = of(json!("pc-i440fx-10.0-machine")).unwrap();
+        assert_eq!(told.version, "10.0.13");
+        assert_eq!(told.machine_type, "pc-i440fx-10.0");
+        assert_eq!(of(json!(null)), None);
+        assert_eq!(
+            guest_hypervisor(&json!({}), &json!("pc-i440fx-10.0-machine")),
+            None
+        );
     }
 
     #[test]

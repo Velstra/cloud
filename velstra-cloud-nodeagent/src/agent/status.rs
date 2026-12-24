@@ -186,6 +186,12 @@ pub(super) fn observe_instance(
                 InstanceState::Running => vm.size,
                 _ => None,
             };
+            status.hypervisor = match (vm.state, host.hypervisors.get(name)) {
+                (InstanceState::Running, Some(process)) => Some(process.clone()),
+                // One that did not answer is still the process it was.
+                (InstanceState::Running, None) if same_run => status.hypervisor.take(),
+                _ => None,
+            };
             status.cpu = match vm.state {
                 // Recorded once per run, from what this node presents. Not
                 // re-derived on every pass: the point of the field is to
@@ -250,6 +256,7 @@ pub(super) fn observe_instance(
             status.console_tail = String::new();
             status.console_bytes = 0;
             status.running_size = None;
+            status.hypervisor = None;
             status.usage = None;
         }
     }
@@ -530,6 +537,44 @@ mod cadence_tests {
                 started_at: None,
             },
         );
+    }
+
+    #[test]
+    fn a_guest_carries_the_hypervisor_it_runs_in_for_as_long_as_it_runs() {
+        use velstra_cloud_model::hypervisor::GuestHypervisor;
+
+        let name = "projects/p1/instances/i1";
+        let process = GuestHypervisor {
+            version: "11.1.2".into(),
+            machine_type: "pc-i440fx-11.1".into(),
+        };
+        let mut host = HostState {
+            cpu: Some(Default::default()),
+            ..HostState::default()
+        };
+        running(&mut host, name);
+        host.hypervisors.insert(name.into(), process.clone());
+        let mut status = InstanceStatus::default();
+        let look = |status: &mut InstanceStatus, host: &HostState| {
+            observe_instance(status, host, name, false, false, None, 2, 0);
+        };
+
+        look(&mut status, &host);
+        assert_eq!(status.hypervisor, Some(process.clone()));
+
+        // It did not answer this time, and is the same process.
+        host.hypervisors.clear();
+        look(&mut status, &host);
+        assert_eq!(status.hypervisor, Some(process));
+
+        // Another one, which has not said anything yet.
+        host.vms.get_mut(name).unwrap().started_at = Some(Timestamp(7));
+        look(&mut status, &host);
+        assert_eq!(status.hypervisor, None);
+
+        host.vms.clear();
+        look(&mut status, &host);
+        assert_eq!(status.hypervisor, None);
     }
 
     /// A reading is reported on its own cadence, not on the resync. Every

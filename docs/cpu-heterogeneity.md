@@ -27,6 +27,30 @@ velstra --project p1 explain instances web-1 migration
 
 A destination must meet more than CPU requirements: hypervisor capabilities, image availability, storage, devices and capacity also matter. Ask about the intended mode. The HTTP method accepts `?mode=Live` or `?mode=Reboot` to compare their decisions.
 
+## Machine type and hypervisor release
+
+A live move also needs a hypervisor at the other end that can take the running guest over. A guest that is moved with `Reboot` starts anew and needs none of this.
+
+| Hypervisor | A running guest can be received by |
+| --- | --- |
+| QEMU | A node whose QEMU has the guest's machine type, older or newer |
+| Cloud Hypervisor | A node with the same release or one at most two releases later, never an earlier one |
+
+The scheduler gives a new QEMU guest the newest `pc-i440fx` machine type that every node has, and writes it to `spec.machineType`. The guest keeps it over restarts and upgrades. What a running guest really has is in `status.hypervisor`; a guest without it has to be stopped and started once before it can be moved live. A guest is not moved live from one kind of hypervisor to the other.
+
+```sh
+velstra get nodes node-a --json | jq '{vmm: .status.vmm, hypervisor: .status.hypervisor}'
+velstra --project p1 get instances web-1 --json | jq '{machineType: .spec.machineType, hypervisor: .status.hypervisor}'
+```
+
+Update one node after the other: move its guests away, update it, take guests back. Cloud Hypervisor guests cannot go back to a node with the older release, so update a node that has none first. QEMU guests with an older machine type can go both ways. Once all nodes have the new QEMU, an operator can raise the machine type of a guest; it takes effect at its next start:
+
+```sh
+velstra --project p1 patch instances web-1 --set machineType=pc-i440fx-11.1
+```
+
+A guest that starts on a node without its machine type, for example after a move with `Reboot`, gets the newest one of that node.
+
 ## Choose a baseline
 
 On a QEMU node, an operator can declare a compatible x86-64 baseline, for example `x86-64-v2`. The API checks whether the host can present it. Cloud Hypervisor exposes the host CPU and does not support this QEMU baselining path. Leave its hosts in compatible groups or consider a planned reboot migration.

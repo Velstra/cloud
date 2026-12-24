@@ -42,6 +42,12 @@ fn exempt(collection: &str, field: &str) -> Option<&'static str> {
             "where a guest runs is the scheduler's answer, not an operator's \
              request; forcing it is a separate deliberate action",
         ),
+        ("instances", "machine_type") => Some(
+            "chosen by the scheduler from what every node has, and kept so that \
+             the guest's hardware does not change under it. Raising it is an \
+             operator's step after an upgrade, described in the docs, and not a \
+             question to meet while creating a guest",
+        ),
         ("backup-targets", "kind") => Some(
             "there is exactly one kind of target, and a control with one \
              option is a question with one answer. It comes back the day a \
@@ -110,6 +116,7 @@ mod complete {
             flavor: None,
             boot_volume: String::new(),
             start_order: 0,
+            machine_type: None,
             start_delay_s: 0,
             on_node_loss: Default::default(),
             console: false,
@@ -862,6 +869,7 @@ mod settled {
     pub fn instance() -> InstanceStatus {
         InstanceStatus {
             running_size: None,
+            hypervisor: None,
             stop_requested_at: None,
             console_tail: String::new(),
             console_bytes: 0,

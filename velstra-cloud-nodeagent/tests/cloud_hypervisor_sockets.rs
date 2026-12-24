@@ -231,6 +231,7 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
         boot_volume: None,
         nics: vec![],
         cpu_baseline: None,
+        machine_type: None,
         cloud_init: None,
     };
 

@@ -242,6 +242,7 @@ mod tests {
                 shared_state: false,
                 local_migration_targets: vec!["node-b".into()],
                 vmm: "qemu".into(),
+                hypervisor: None,
                 datapath: "local-network".into(),
                 console_tls: true,
                 balancers: vec!["projects/p1/load-balancers/web".into()],

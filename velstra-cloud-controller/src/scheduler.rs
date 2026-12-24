@@ -18,6 +18,7 @@ use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
     holdings::{Read, groups_of_unread},
+    hypervisor,
     meta::{condition, set_condition},
     reconcile::{
         Footprint, LOCAL_NETWORK_DATAPATH, needs_placement, place, scheduled_condition,
@@ -394,6 +395,10 @@ impl Reconciler for Scheduler {
                 }
 
                 assigned.spec.node = Some(node.clone());
+                // Once. A guest that is placed again keeps the hardware it has.
+                if assigned.spec.machine_type.is_none() {
+                    assigned.spec.machine_type = hypervisor::newest_shared(&nodes);
+                }
                 assigned.meta.generation += 1;
                 // The compare-and-swap is the entire race protocol: whoever
                 // writes second is told the object moved, reads it again, and
@@ -455,6 +460,7 @@ mod tests {
                 ),
                 InstanceSpec {
                     start_order: 0,
+                    machine_type: None,
                     start_delay_s: 0,
                     on_node_loss: Default::default(),
                     console: false,
@@ -501,6 +507,7 @@ mod tests {
                     last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                     shared_state: false,
                     vmm: "qemu".into(),
+                    hypervisor: None,
                     fetching: Vec::new(),
                     capacity: Capacity {
                         vcpus: 16,
@@ -531,6 +538,51 @@ mod tests {
                 .unwrap()
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn a_guest_gets_the_newest_machine_type_all_nodes_have_and_keeps_it() {
+        let f = fixture();
+        let has = |types: &[&str]| {
+            Some(hypervisor::NodeHypervisor {
+                version: String::new(),
+                machine_types: types.iter().map(|t| t.to_string()).collect(),
+            })
+        };
+        for (id, types) in [
+            ("a", has(&["pc-i440fx-11.1", "pc-i440fx-10.0"])),
+            ("b", has(&["pc-i440fx-10.0", "pc-i440fx-9.2"])),
+        ] {
+            f.node(id, 16384, true).await;
+            let node = f.nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();
+            let mut told = node.clone();
+            told.status.hypervisor = types;
+            f.nodes
+                .update(&told, &velstra_cloud_model::access::Writer::agent(id))
+                .await
+                .unwrap();
+        }
+        let place = async |i: &Instance| {
+            let name = i.meta.name.to_string();
+            f.scheduler().reconcile(&name, Some(i)).await.unwrap();
+            f.reload(i.meta.name.id()).await
+        };
+
+        let first = place(&f.instance("i1", 2048).await).await;
+        assert_eq!(first.spec.machine_type.as_deref(), Some("pc-i440fx-10.0"));
+
+        // Placed again after its node was lost, it has the hardware it had.
+        let mut again = first.clone();
+        again.spec.node = None;
+        again.spec.machine_type = Some("pc-i440fx-9.2".into());
+        again.meta.generation += 1;
+        f.instances
+            .update(&again, &Writer::controller("recovery"))
+            .await
+            .unwrap();
+        let again = place(&f.reload("i1").await).await;
+        assert!(again.spec.node.is_some());
+        assert_eq!(again.spec.machine_type.as_deref(), Some("pc-i440fx-9.2"));
     }
 
     #[tokio::test]

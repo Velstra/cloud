@@ -1018,6 +1018,14 @@ impl Agent {
                 baseline: self.declared_baseline().await?,
                 devices,
                 boot_disk,
+                // The one it runs with, which need not be the one it is meant
+                // to have at its next start.
+                machine_type: instance
+                    .status
+                    .hypervisor
+                    .as_ref()
+                    .map(|h| h.machine_type.clone())
+                    .filter(|t| !t.is_empty()),
             },
             cloud_init,
         )?;

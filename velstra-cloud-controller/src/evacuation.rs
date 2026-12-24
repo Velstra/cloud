@@ -398,6 +398,10 @@ mod tests {
                     // and what happens when it cannot has its own test below.
                     shared_state: true,
                     vmm: "qemu".into(),
+                    hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                        version: "11.1.2".into(),
+                        machine_types: vec!["pc-i440fx-11.1".into()],
+                    }),
                     fetching: Vec::new(),
                     capacity: Capacity {
                         vcpus: 32,
@@ -450,6 +454,10 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                hypervisor: Some(velstra_cloud_model::hypervisor::GuestHypervisor {
+                    version: "11.1.2".into(),
+                    machine_type: "pc-i440fx-11.1".into(),
+                }),
                 cpu: Some(velstra_cloud_model::cpu::GuestCpu {
                     model: "host".into(),
                     arch: "x86_64".into(),
