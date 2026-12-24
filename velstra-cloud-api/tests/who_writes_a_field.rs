@@ -86,6 +86,7 @@ fn of_the_cell() -> Vec<Field> {
         field(SNAPSHOT, "schedule_uid", json!("one"), json!("two")),
         field(BACKUP, "pool", json!("pool-a"), json!("pool-b")),
         field(BACKUP, "schedule", json!("one"), json!("two")),
+        field(BACKUP, "schedule_uid", json!("one"), json!("two")),
         field(
             IMAGE,
             "source_instance",

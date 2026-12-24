@@ -53,7 +53,7 @@ fn exempt(collection: &str, field: &str) -> Option<&'static str> {
              and a wrong one would assign the copy to a pool that cannot see \
              the source",
         ),
-        ("backups", "schedule") => Some(
+        ("backups", "schedule" | "scheduleUid") => Some(
             "written by the schedule that created the copy, and the reason it \
              exists is that retention must never expire a backup somebody took \
              by hand. A person setting it could hand their own copy to a \
@@ -233,6 +233,7 @@ mod complete {
             target: "backup-targets/archive".into(),
             pool: "nvme".into(),
             schedule: Some("projects/p1/backup-schedules/nightly".into()),
+            schedule_uid: Some("6b1f-0000".into()),
         }
     }
 

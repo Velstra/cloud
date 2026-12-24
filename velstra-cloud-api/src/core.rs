@@ -3497,6 +3497,7 @@ impl Api {
         if kind == "migrations" {
             self.settle_migration(&mut spec).await?;
         }
+        refuse_a_schedule_uid(&spec, &Value::Null)?;
         if kind == "snapshots" {
             self.settle_snapshot(&name, &mut spec).await?;
         }
@@ -4978,16 +4979,11 @@ impl Api {
                 self.refuse_a_moved_pool(name, spec).await?;
                 self.refuse_a_smaller_volume(name, spec).await?;
             }
-            if name.collection() == "snapshots"
-                && let Some(asked) = spec.get("schedule_uid")
-            {
-                let stored: velstra_cloud_model::resources::Snapshot = self.typed(name).await?;
-                if *asked != json!(stored.spec.schedule_uid) {
-                    return Err(ApiError::invalid(
-                        "Snapshot schedule ownership is immutable and assigned by the schedule controller.",
-                    )
-                    .at("spec.scheduleUid"));
-                }
+            if spec.get("schedule_uid").is_some() {
+                let stored = self.collection(name.collection())?;
+                let stored = stored.get(&name.to_string()).await?;
+                let stored = stored.map(|copy| copy["spec"]["schedule_uid"].clone());
+                refuse_a_schedule_uid(spec, &stored.unwrap_or_default())?;
             }
             if name.collection() == "ceph-clusters" {
                 self.refuse_a_disk_that_is_not_free(spec).await?;
@@ -7005,15 +7001,6 @@ impl Api {
     /// not something any backend does. Stated and wrong is refused rather than
     /// corrected.
     async fn settle_snapshot(&self, name: &ResourceName, spec: &mut Value) -> ApiResult<()> {
-        if spec
-            .get("schedule_uid")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(ApiError::invalid(
-                "Snapshot schedule ownership is assigned by the schedule controller, not by clients.",
-            )
-            .at("spec.scheduleUid"));
-        }
         let source = name
             .parent()
             .filter(|parent| parent.collection() == "volumes")
@@ -11560,6 +11547,17 @@ fn check_vip(spec: &Value) -> ApiResult<()> {
         ))
         .at("spec.vip")),
     }
+}
+
+/// Which schedule made a copy, of a disk or a backup, is written down by the schedule
+/// that did, and it expires copies by it. Nobody else says it, an operator neither.
+/// `is` is what is stored, and saying the same again is no change.
+fn refuse_a_schedule_uid(spec: &Value, is: &Value) -> ApiResult<()> {
+    if spec.get("schedule_uid").is_none_or(|asked| asked == is) {
+        return Ok(());
+    }
+    let why = "which schedule made a copy is written down by the schedule and by nobody else";
+    Err(ApiError::invalid(why).at("spec.scheduleUid"))
 }
 
 fn check_rules(kind: &str, spec: &Value, document: Document) -> ApiResult<()> {

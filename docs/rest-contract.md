@@ -1044,6 +1044,13 @@ A controller creates a `backup` when nothing this schedule made is younger than
   worked, which is precisely the week somebody will need it.
 * Copies taken by hand carry no `schedule` and are never expired by one. They
   are somebody's decision.
+* A copy is a schedule's when it is in the schedule's project, of the volume the
+  schedule names, and carries its `meta.uid` in `spec.scheduleUid`. Only the
+  schedule writes that, and an operator cannot set or clear it either. A schedule made again under the same name, or given another
+  volume, starts with no copies, and the ones from before stay.
+* A copy from before `scheduleUid` was written down has only the name in `schedule`.
+  The youngest still says when the next one is due. None is counted toward `keep`
+  or deleted, and the schedule's `Ready` says how many there are.
 
 **Restoring is making a new volume**, never writing one back:
 
@@ -1186,7 +1193,7 @@ a change like any other, and a field that comes back as it was read is none.
 | ports: `rateLimitMbit` | the cell's |
 | attachments: `at`, `limits` | the cell's; they follow from the volume and its pool |
 | images: `state`, `replacement`, `sourceInstance`, and `*` in `sharedWith` | the cell's |
-| snapshots: `pool`, `scheduleUid`; backups: `pool`, `schedule` | the cell's |
+| snapshots: `pool`, `scheduleUid`; backups: `pool`, `schedule`, `scheduleUid` | the cell's |
 | instances, attachments, ports, captures: `node` | the cell's, and not shown to a project; naming it is refused whatever it says |
 | volumes: `pool`, `encryptionKey`, `source…`; attachments: `volume`, `instance`; ports: `network`, `subnet`, `mac`; backups and captures: what they are of; images: `digest`, `signature`; instances: `bootVolume` | said once, when the object is made |
 
