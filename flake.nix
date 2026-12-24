@@ -481,7 +481,7 @@
           pkgs.clippy
           pkgs.rustfmt
           pkgs.protobuf
-          pkgs.etcd
+          (import ./nix/etcd.nix { inherit pkgs; })
           pkgs.nodejs
         ];
         PROTOC = "${pkgs.protobuf}/bin/protoc";
@@ -976,6 +976,16 @@
                 ]:
                     home.wait_for_unit(unit)
                 home.wait_until_succeeds(f"curl -fsS {auth} {api}/pools")
+
+            with subtest("the store stays in the etcd series it has"):
+                # Written out, and not read from ci/etcd.version: whoever moves
+                # it has to look here. One minor release at a time, and there is
+                # no way back.
+                store = json.loads(home.succeed(
+                    "curl -fsS http://127.0.0.1:2379/version"
+                ))
+                for part in ["etcdserver", "etcdcluster"]:
+                    assert store[part].startswith("3.5."), store
 
             with subtest("the box registers as its own node"):
                 created = json.loads(home.succeed(

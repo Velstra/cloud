@@ -18,6 +18,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Changed
 
+- **The store of a cell on NixOS is etcd 3.5, whatever release NixOS brings.** It
+  moves to the next series in a step of its own. Debian nodes have the etcd of
+  their distribution, which is 3.5 as well.
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
