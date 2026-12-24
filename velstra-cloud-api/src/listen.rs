@@ -33,8 +33,16 @@ pub async fn open(stated: &[String]) -> Result<Vec<TcpListener>> {
             .await
             .with_context(|| format!("{text:?} is not an address to listen on"))?
             .collect();
-        addresses
-            .push(one_of(&named).with_context(|| format!("{text:?} has no address to listen on"))?);
+        let address =
+            one_of(&named).with_context(|| format!("{text:?} has no address to listen on"))?;
+        if stays_here(text, address) {
+            tracing::warn!(
+                %address,
+                "{text:?} is this machine's loopback, so no other machine reaches the API there. \
+                 If others should, state the address itself"
+            );
+        }
+        addresses.push(address);
     }
     let addresses = distinct(&addresses);
     anyhow::ensure!(!addresses.is_empty(), "no address to listen on");
@@ -65,14 +73,24 @@ pub async fn open(stated: &[String]) -> Result<Vec<TcpListener>> {
 
 /// The one address to serve of all that a name has.
 ///
-/// The first this machine holds. A name that also resolves to somebody else's
+/// The first this machine holds, and one that others reach before loopback:
+/// Debian's `/etc/hosts` gives a machine's own name as 127.0.1.1, beside whatever
+/// the network says it is. A name that also resolves to somebody else's
 /// address, or to IPv6 on a machine without any, would otherwise be served where
 /// nobody can connect, because [`bind`] waits for an address that is missing.
 /// It does that for the first one when there is no better choice.
 fn one_of(named: &[SocketAddr]) -> Option<SocketAddr> {
     let is_here =
         |address: &&SocketAddr| std::net::UdpSocket::bind(SocketAddr::new(address.ip(), 0)).is_ok();
-    named.iter().find(is_here).or(named.first()).copied()
+    let mut here: Vec<_> = named.iter().filter(is_here).collect();
+    here.sort_by_key(|address| address.ip().is_loopback());
+    here.first().copied().or(named.first()).copied()
+}
+
+/// Whether a name that does not say so stands for loopback alone.
+fn stays_here(text: &str, address: SocketAddr) -> bool {
+    let host = text.rsplit_once(':').map_or(text, |(host, _)| host);
+    address.ip().is_loopback() && host != "localhost" && text.parse::<SocketAddr>().is_err()
 }
 
 /// The addresses without repeats, and without those a wildcard already takes.
@@ -237,6 +255,35 @@ mod tests {
         // Waited for, as any single address is.
         assert_eq!(one_of(&[elsewhere]), Some(elsewhere));
         assert_eq!(one_of(&[]), None);
+    }
+
+    /// The address towards the network, when this machine has one.
+    fn towards_others() -> Option<SocketAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("192.0.2.1:9").ok()?;
+        Some(SocketAddr::new(socket.local_addr().unwrap().ip(), 8443))
+    }
+
+    /// `127.0.1.1 cell-1` in `/etc/hosts`, as Debian's installer writes it.
+    #[test]
+    fn a_name_is_served_where_others_reach_it_before_loopback() {
+        let own_name: SocketAddr = "127.0.1.1:8443".parse().unwrap();
+        assert_eq!(one_of(&[own_name]), Some(own_name));
+        let Some(reached) = towards_others() else {
+            println!("skipped: this machine has no route to anywhere");
+            return;
+        };
+        assert_eq!(one_of(&[own_name, reached]), Some(reached));
+    }
+
+    #[test]
+    fn a_name_that_is_loopback_alone_is_told_apart() {
+        let loopback: SocketAddr = "127.0.1.1:8443".parse().unwrap();
+        assert!(stays_here("cell-1:8443", loopback));
+        assert!(!stays_here("localhost:8443", loopback));
+        assert!(!stays_here("127.0.1.1:8443", loopback));
+        assert!(!stays_here("[::1]:8443", "[::1]:8443".parse().unwrap()));
+        assert!(!stays_here("cell-1:8443", "10.0.0.5:8443".parse().unwrap()));
     }
 
     #[test]
