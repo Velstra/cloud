@@ -19,6 +19,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use velstra_cloud_model::meta::Timestamp;
 
+use crate::guest_sockets::make_private;
+
 /// The time in which a node does not know whose its guests are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Doubt {
@@ -114,7 +116,11 @@ impl Remembered {
         // guests left that this could be about.
         let next = file.with_extension("next");
         let bytes = serde_json::to_vec(&*record).expect("a record always serialises");
-        let written = std::fs::write(&next, bytes).and_then(|()| std::fs::rename(&next, file));
+        // The first to need the directory, on a machine that has had no guest.
+        let made = file.parent().map_or(Ok(()), |dir| make_private(dir, true));
+        let written = made
+            .and_then(|()| std::fs::write(&next, bytes))
+            .and_then(|()| std::fs::rename(&next, file));
         if let Err(e) = written {
             tracing::warn!(file = %file.display(), error = %e, "could not keep what this node knows about its guests");
         }
@@ -128,7 +134,7 @@ mod tests {
     #[test]
     fn a_record_outlives_the_agent_and_a_broken_one_says_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("guests.json");
+        let file = dir.path().join("not/there/yet/guests.json");
         let open = |cell, node| Remembered::open(Some(file.clone()), cell, node);
         let known = open("cell-1", "node-a");
         assert_eq!(known.get().heartbeat, Timestamp(0));

@@ -558,6 +558,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     };
+    let guests_file = layout.guests_file(&args.node);
     // Taken before the hypervisor is built, because building one moves fields
     // out of the layout — and the console service needs only where a guest's
     // directory is.
@@ -662,7 +663,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The same place the VMM is told to look (see `Layout.ceph` above).
     config.ceph_client_dir = Some(args.state_dir.join("ceph"));
     config.updates_dir = args.state_dir.join("updates");
-    config.guests_file = Some(args.state_dir.join("guests.json"));
+    config.guests_file = Some(guests_file);
     config.image_signing_keys = args
         .image_signing_key
         .iter()
