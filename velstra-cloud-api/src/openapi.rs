@@ -496,7 +496,7 @@ const VERBS: &[Verb] = &[
         summary: "Where the guest could move, and which node refused for what.",
         query: &[(
             "mode",
-            "`Live`, `PostCopy` or `Reboot` (stop here, start there); they refuse different things. Default `Live`.",
+            "`Live` or `Reboot` (stop here, start there); they refuse different things. Default `Live`. `PostCopy` is known and not available.",
         )],
     },
     Verb {

@@ -407,7 +407,7 @@ impl CellView {
             .migrations
             .iter()
             .filter(|m| self.is_stale(m))
-            .find(|m| m.spec.instance == guest)
+            .find(|m| m.guest() == guest)
             .map(|m| m.meta.name.to_string());
         moving
             .or_else(|| {
@@ -691,10 +691,10 @@ impl Agent {
         for migration in migrations.filter(|m| {
             !m.meta.is_deleting()
                 && m.status.completed_at.is_none()
-                && m.spec.to_node == self.config.node
+                && m.destination() == self.config.node
         }) {
-            let name = &migration.spec.instance;
-            if !found.instances.iter().any(|i| i.name() == *name) {
+            let name = migration.guest();
+            if !found.instances.iter().any(|i| i.name() == name) {
                 match self.cell.instance(name).await {
                     Ok(Some(instance)) => found.instances.push(instance),
                     Ok(None) => {}
@@ -703,14 +703,14 @@ impl Agent {
                         pass.failures += 1;
                         found
                             .unread_instances
-                            .insert(name.clone(), Unread::named(name));
+                            .insert(name.to_string(), Unread::named(name));
                     }
                 }
             }
             let wires: Vec<String> = found
                 .instances
                 .iter()
-                .filter(|i| i.name() == *name)
+                .filter(|i| i.name() == name)
                 .flat_map(|i| i.spec.ports.clone())
                 .filter(|port| !ports.contains_key(port))
                 .collect();

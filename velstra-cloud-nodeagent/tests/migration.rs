@@ -109,6 +109,20 @@ impl Cell {
         self.destination.resync().await;
         self.destination.resync().await;
     }
+
+    /// The source's two passes up to the transfer: write down that it begins,
+    /// then begin. An agent replaced in between has to be able to find out.
+    async fn source_sends(&self) -> Pass {
+        self.source.resync().await;
+        self.source.resync().await
+    }
+
+    /// And the end of it: the destination says that it has the guest, and only
+    /// then does the source let go.
+    async fn hand_over(&self) {
+        self.destination.resync().await;
+        self.source.resync().await;
+    }
 }
 
 #[tokio::test]
@@ -203,7 +217,7 @@ async fn a_failed_send_leaves_the_guest_running_where_it_was() {
     cell.source_vmm
         .fail(Fault::Send, I1, "the far end stopped answering");
 
-    let pass = cell.source.resync().await;
+    let pass = cell.source_sends().await;
 
     assert!(
         cell.source_vmm.is_running(I1),
@@ -223,22 +237,16 @@ async fn a_failed_send_leaves_the_guest_running_where_it_was() {
     assert_eq!(host.status, ConditionStatus::False);
     assert!(host.message.contains("stopped answering"), "{host:?}");
 
-    // What was copied before it failed is not pretended away: the destination
-    // reports it, because the destination is the one that received it.
+    // The receiver took part of a guest and will not take another one. It is
+    // closed, and a new one opened.
+    cell.destination.resync().await;
     cell.destination.resync().await;
     let migration = read_migration(&cell.store, M1).await;
-    assert!(
-        migration.status.transferred_mib > 0,
-        "a transfer that copied memory reported none: {:?}",
-        migration.status
-    );
-    assert!(
-        migration.status.receiver_ready,
-        "the receiver was torn down after one failure"
-    );
+    assert!(migration.status.receiver_ready, "{:?}", migration.status);
+    assert_eq!(cell.destination_vmm.count(Fault::PrepareReceiver, I1), 2);
 
     // The machine recovers and nobody has to intervene: the next pass sends
-    // again, on the receiver that is still listening.
+    // again.
     cell.source_vmm.heal(Fault::Send, I1);
     cell.source.resync().await;
     assert!(
@@ -264,9 +272,9 @@ async fn a_failed_source_guest_repairs_itself_before_migration_continues() {
     assert_eq!(instance.status.node.as_deref(), Some(SOURCE));
     assert_eq!(instance.status.state, InstanceState::Running);
 
-    // The next pass resumes the pending migration without an operator having
-    // to cancel it, restart the guest, or submit a second request.
-    cell.source.resync().await;
+    // The pending migration goes on without an operator having to cancel it,
+    // restart the guest, or submit a second request.
+    cell.source_sends().await;
     assert!(!cell.source_vmm.is_running(I1));
     assert!(cell.destination_vmm.is_running(I1));
 }
@@ -277,23 +285,20 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
     cell.destination_listens().await;
     let before = read_migration(&cell.store, M1).await.meta.revision;
 
-    cell.source.resync().await;
+    cell.source_sends().await;
 
     // The guest is on the other machine, and it is the same guest: the fake
     // carries its start time across, the way a live migration does.
     assert!(!cell.source_vmm.is_running(I1));
     assert!(cell.destination_vmm.is_running(I1));
 
+    // That it is gone from here is not proof that it is there. The source says
+    // what it sees and holds on.
+    cell.source.resync().await;
     let instance = read_instance(&cell.store, I1).await;
-    assert_eq!(
-        instance.status.node, None,
-        "the source did not let go, so nothing can ever pick it up"
-    );
-    // `Unknown` and not `Stopped`: this node stopped nothing, it simply cannot
-    // see the guest any more.
+    assert_eq!(instance.status.node.as_deref(), Some(SOURCE));
     assert_eq!(instance.status.state, InstanceState::Unknown);
-    assert!(instance.status.vmm_pid.is_none());
-    assert!(instance.status.addresses.is_empty());
+    assert!(!cell.source_vmm.is_running(I1), "it was started again");
 
     // And the source wrote nothing at all on the migration. It is not its
     // object: two agents on one status is the failure this whole design
@@ -304,6 +309,18 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
         "the source wrote the migration's status"
     );
     assert_eq!(after.status.node.as_deref(), Some(DESTINATION));
+
+    cell.hand_over().await;
+    let instance = read_instance(&cell.store, I1).await;
+    assert_eq!(
+        instance.status.node, None,
+        "the source did not let go, so nothing can ever pick it up"
+    );
+    // `Unknown` and not `Stopped`: this node stopped nothing, it simply cannot
+    // see the guest any more.
+    assert_eq!(instance.status.state, InstanceState::Unknown);
+    assert!(instance.status.vmm_pid.is_none());
+    assert!(instance.status.addresses.is_empty());
 
     // Nothing has claimed the instance yet, and the source does not take it
     // back on the next pass even though the spec still names it.
@@ -320,7 +337,8 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
 async fn a_migration_that_has_happened_costs_nothing_to_reconcile() {
     let cell = two_nodes(MigrationStatus::default()).await;
     cell.destination_listens().await;
-    cell.source.resync().await;
+    cell.source_sends().await;
+    cell.hand_over().await;
 
     // The controller's one spec write, at the one moment the model allows it:
     // the source has reported that it no longer has the guest.
@@ -466,7 +484,7 @@ async fn a_transfer_that_is_under_way_is_not_started_a_second_time() {
     cell.destination_listens().await;
     cell.source_vmm.stall(I1);
 
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.source_vmm.is_sending(I1), "the transfer never started");
     assert!(
         cell.source_vmm.is_running(I1),
@@ -482,9 +500,8 @@ async fn a_transfer_that_is_under_way_is_not_started_a_second_time() {
         "the source started the transfer again while it was still running"
     );
 
-    // When it lands, the source notices on its own — nobody tells it.
     cell.source_vmm.finish_transfer(I1).unwrap();
-    cell.source.resync().await;
+    cell.hand_over().await;
     assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
     assert!(cell.destination_vmm.is_running(I1));
 }
@@ -494,7 +511,7 @@ async fn abandoning_a_migration_keeps_the_guest_and_stops_the_receiver() {
     let cell = two_nodes(MigrationStatus::default()).await;
     cell.destination_listens().await;
     cell.source_vmm.stall(I1);
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.source_vmm.is_sending(I1));
 
     request_delete_migration(&cell.store, M1).await;
@@ -698,7 +715,7 @@ async fn an_agent_restarted_mid_migration_finds_its_own_receiver() {
 
     // And the migration still completes, driven by the agent that did not start
     // it.
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.destination_vmm.is_running(I1));
 }
 
@@ -1035,6 +1052,80 @@ async fn a_missing_local_disk_never_releases_the_source() {
             .iter()
             .any(|c| c.message.contains("local root disk is missing"))
     );
+}
+
+/// Between looking at a receiver and ending it, the guest can arrive in it. A
+/// hypervisor that is still there afterwards and says nothing may be running it,
+/// and it is the only copy.
+#[tokio::test]
+async fn a_guest_that_arrives_while_its_receiver_is_closed_is_not_ended() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    request_delete_migration(&cell.store, M1).await;
+    cell.destination_vmm.arrive_while_it_is_closed(I1);
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(
+        !cell.destination_vmm.was_killed(I1),
+        "it was ended on a guess"
+    );
+    let migration = read_migration(&cell.store, M1).await;
+    let host = condition(&migration.status.conditions, "HostActions");
+    assert_ne!(
+        migration.status.receiver_state,
+        velstra_cloud_model::handover::ReceiverState::Closed,
+        "{host:?}"
+    );
+
+    cell.destination_vmm.hear(I1);
+    cell.destination.resync().await;
+    let migration = read_migration(&cell.store, M1).await;
+    assert_eq!(
+        migration.status.receiver_state,
+        velstra_cloud_model::handover::ReceiverState::Holding
+    );
+}
+
+/// The two nodes' clocks are apart. What is still on the wire gets its time to
+/// load by the clock of the node it loads on.
+#[tokio::test]
+async fn a_receiver_is_not_ended_early_because_two_clocks_are_apart() {
+    use velstra_cloud_model::{
+        handover::{GuestTransfer, LAST_BYTES_GRACE_MS, TransferState},
+        meta::Timestamp,
+    };
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    cell.source_vmm.stall(I1);
+    cell.source_sends().await;
+    assert!(cell.source_vmm.is_sending(I1));
+
+    let mut instance = read_instance(&cell.store, I1).await;
+    instance.status.transfer = Some(GuestTransfer {
+        migration: read_migration(&cell.store, M1).await.meta.uid,
+        state: TransferState::Gone,
+        since: Timestamp(Timestamp::now().0 - 10 * LAST_BYTES_GRACE_MS),
+    });
+    instances(&cell.store)
+        .update(
+            &instance,
+            &velstra_cloud_model::access::Writer::agent(SOURCE),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(
+        !cell.destination_vmm.was_killed(I1),
+        "ended by the source's clock"
+    );
+
+    cell.destination
+        .pretend_it_was_asked(std::time::Duration::from_millis(LAST_BYTES_GRACE_MS));
+    cell.destination.resync().await;
+    assert!(cell.destination_vmm.was_killed(I1), "it waits for ever");
 }
 
 /// A guest takes its open disks along by their places, so one that has a disk

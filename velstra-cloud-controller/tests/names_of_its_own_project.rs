@@ -17,7 +17,7 @@ use velstra_cloud_model::{
     backup::{BackupScheduleSpec, BackupScheduleStatus, BackupSpec, BackupStatus},
     loadbalancer::{Listener, LoadBalancerSpec, LoadBalancerStatus, Protocol},
     meta::{Condition, Timestamp, set_condition},
-    migration::{MigrationSpec, MigrationStatus},
+    migration::{MigrationMode, MigrationSpec, MigrationStatus},
     resources::*,
 };
 use velstra_cloud_store::{Cached, prefix_for};
@@ -523,6 +523,7 @@ async fn a_migration_hands_over_a_guest_of_its_own_project() {
             instance: GUEST.into(),
             from_node: "node-a".into(),
             to_node: "node-b".into(),
+            mode: MigrationMode::Reboot,
             ..Default::default()
         };
         let name = format!("{project}/migrations/m");
@@ -531,7 +532,12 @@ async fn a_migration_hands_over_a_guest_of_its_own_project() {
             ..Default::default()
         };
         cell.put("migrations", &name, spec, status).await;
-        let controller = MigrationController::new(cell.of("instances"), CELL);
+        let controller = MigrationController::new(
+            cell.of("instances"),
+            cell.of("migrations"),
+            cell.of("nodes"),
+            CELL,
+        );
         sweep(&controller, &cell.of("migrations")).await.unwrap();
         node_of(&cell, GUEST).await
     };

@@ -135,6 +135,10 @@ pub struct AgentConfig {
     /// Whether this machine's state directory is storage every node reaches.
     /// Told, never worked out — see the flag's own documentation.
     pub shared_state: bool,
+    /// How often to look at a live transfer that involves this node.
+    pub transfer_poll: Duration,
+    /// How long after beginning a transfer it may be begun again.
+    pub resend_after: Duration,
     pub disk_transfer: Option<crate::disk_transfer::Config>,
     /// The keys an image's signature must verify under before this node fetches
     /// it. Judged here as well as at the API, because a node's copy of the
@@ -182,6 +186,8 @@ impl AgentConfig {
             console_endpoint: String::new(),
             console_tls: false,
             shared_state: false,
+            transfer_poll: Duration::from_secs(2),
+            resend_after: Duration::from_secs(30),
             disk_transfer: None,
             image_signing_keys: Vec::new(),
             require_signed_images: false,
@@ -550,6 +556,19 @@ pub struct Agent {
     /// where pressing it four times a second for ever does.
     handover_asked: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     disk_copies: std::sync::Mutex<BTreeMap<String, tokio::task::JoinHandle<Result<(), String>>>>,
+    /// The last reason a moving guest was warned about, so that a pass every
+    /// two seconds does not repeat it.
+    said_about: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Since when this node has known, by migration, that nothing more comes
+    /// from the source. Forgotten when the agent is replaced, which waits longer
+    /// and ends nothing early.
+    asked_at: std::sync::Mutex<BTreeMap<String, velstra_cloud_model::meta::Timestamp>>,
+    /// When a transfer was last begun, by migration uid. Only so that it is not
+    /// begun again a second later; an agent that forgets it loses nothing.
+    sent_at: std::sync::Mutex<BTreeMap<String, (std::time::Instant, u32)>>,
+    /// Whether a live transfer involves this node, and the next pass should not
+    /// wait for an event: a hypervisor that is done does not write to the cell.
+    transfer_open: AtomicBool,
     /// This node's fencing deadline, as last read from its own object.
     ///
     /// Cached rather than read when it is needed, and that is the whole design:
@@ -624,6 +643,10 @@ impl Agent {
             sink: None,
             handover_asked: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             disk_copies: std::sync::Mutex::new(BTreeMap::new()),
+            said_about: std::sync::Mutex::new(BTreeMap::new()),
+            asked_at: std::sync::Mutex::new(BTreeMap::new()),
+            sent_at: std::sync::Mutex::new(BTreeMap::new()),
+            transfer_open: AtomicBool::new(false),
             last_report: AtomicU64::new(velstra_cloud_model::meta::Timestamp::now().0),
             names: crate::dns::Names::new(),
             fence_after_s: AtomicU32::new(0),
@@ -829,6 +852,8 @@ impl Agent {
             let next = tokio::select! {
                 _ = &mut shutdown => return,
                 _ = ticker.tick() => Next::Tick,
+                _ = tokio::time::sleep(self.config.transfer_poll),
+                    if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
                 }
@@ -1009,6 +1034,15 @@ impl Agent {
         self.known.instances.stop_doubting();
     }
 
+    /// Move what this node was asked about its receivers into the past. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn pretend_it_was_asked(&self, ago: std::time::Duration) {
+        for at in self.asked_at.lock().unwrap().values_mut() {
+            at.0 = at.0.saturating_sub(ago.as_millis() as u64);
+        }
+    }
+
     async fn self_fence_pass(&self, host: &crate::host::HostState, pass: &mut Pass) {
         let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
         let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
@@ -1019,9 +1053,10 @@ impl Agent {
 
         let running: Vec<String> = host
             .vms
-            .iter()
-            .filter(|(_, vm)| vm.state == velstra_cloud_model::resources::InstanceState::Running)
-            .map(|(name, _)| name.clone())
+            .keys()
+            .filter(|name| host.runs(name))
+            .chain(&host.unanswered)
+            .cloned()
             .collect();
         if running.is_empty() {
             return;
@@ -1297,6 +1332,17 @@ impl Agent {
             migrations,
             ..
         } = &cell;
+        self.transfer_open.store(
+            migrations.iter().any(|m| {
+                let me = self.config.node.as_str();
+                let state = m.status.receiver_state;
+                velstra_cloud_model::handover::is_open(m)
+                    && velstra_cloud_model::handover::is_transfer(m)
+                    && (m.source() == me || m.destination() == me)
+                    && state != velstra_cloud_model::handover::ReceiverState::Closed
+            }),
+            Ordering::Relaxed,
+        );
 
         // Sending comes first in the pass because a send that lands changes
         // what the instance loop below is looking at: the guest is gone from
@@ -1306,7 +1352,7 @@ impl Agent {
         // Both halves of "leave this instance alone", in one place and before
         // any instance is acted on: what this node is giving up, and what is on
         // its way here.
-        self.freeze_arrivals(migrations, &host, &mut moving);
+        self.freeze_arrivals(migrations, instances, &host, &mut moving);
         let host = if moving.released.is_empty() {
             host
         } else {
@@ -1358,15 +1404,26 @@ impl Agent {
                 }
                 continue;
             }
-            let ownership = self.ownership(
-                instance.status.node.as_deref(),
-                instance.spec.node.as_deref(),
-            );
+            let holder = instance.status.node.as_deref();
+            let assigned = instance.spec.node.as_deref();
+            // The entry of a node that was fenced does not count any more. See
+            // `ha::FENCED_FROM_LABEL`.
+            let taken = holder.is_some_and(|holder| {
+                velstra_cloud_model::ha::taken_from(&instance.meta.labels, assigned, holder)
+            });
+            let ownership = self.ownership(holder.filter(|_| !taken), assigned);
             if let Some(why) = cell.untouchable(&instance.meta.name.to_string()) {
                 tracing::warn!(instance = %instance.meta.name, "left as it is: {why}");
                 if ownership == Ownership::Mine {
                     left_alone.push(instance);
                 }
+                continue;
+            }
+            // Also once its new node holds it: this one may have been away for
+            // longer than that took. After the check above: what cannot be read
+            // ends nothing.
+            if self.was_fenced_from(instance) {
+                self.end_a_fenced_guest(instance, &host, pass).await;
                 continue;
             }
             match ownership {
@@ -1380,7 +1437,11 @@ impl Agent {
                     self.claim(
                         &self.instances,
                         instance,
-                        |status| status.node = Some(me),
+                        |status| {
+                            status.node = Some(me);
+                            // What the last holder said about moving it.
+                            status.transfer = None;
+                        },
                         pass,
                     )
                     .await
@@ -1395,13 +1456,26 @@ impl Agent {
         let known: BTreeSet<String> = instances.iter().map(|i| i.meta.name.to_string()).collect();
         let mut has_unknown_guest = false;
         for name in host.vms.keys() {
+            // One nobody can read is known by name, and its wires with it.
+            if known.contains(name) || cell.is_unread_guest(name) {
+                continue;
+            }
+            // Not in this node's share any more because it was given to another
+            // one after this one was fenced. That is written on the instance,
+            // unlike everything below, which is only the absence of a record.
+            // Before the next check, which would pass it over: it is another
+            // node's guest, and it runs here.
+            if (host.runs(name) || host.unanswered.contains(name))
+                && cell.untouchable(name).is_none()
+                && let Ok(Some(instance)) = self.cell.instance(name).await
+                && self.was_fenced_from(&instance)
+            {
+                self.end_a_fenced_guest(&instance, &host, pass).await;
+                continue;
+            }
             // Another node's guest is none of this one's business: where the
             // guests' directory is shared, this machine sees every one of them.
-            // And one nobody can read is known by name, and its wires with it.
-            if known.contains(name)
-                || self.known.instances.is_elsewhere(name)
-                || cell.is_unread_guest(name)
-            {
+            if self.known.instances.is_elsewhere(name) {
                 continue;
             }
             has_unknown_guest = true;
@@ -1475,10 +1549,12 @@ impl Agent {
                         || migrations.iter().any(|m| {
                             // Only an unfinished arrival reserves a wire.
                             // Historical requests must not retain source ports.
-                            !m.meta.is_deleting()
-                                && m.spec.instance == i.meta.name.to_string()
-                                && m.status.completed_at.is_none()
-                                && m.spec.to_node == me
+                            // Nor does one that will bring nothing any more.
+                            velstra_cloud_model::handover::is_open(m)
+                                && m.status.receiver_state
+                                    != velstra_cloud_model::handover::ReceiverState::Closed
+                                && m.guest() == i.meta.name.to_string()
+                                && m.destination() == me
                         }))
             })
             .flat_map(|i| i.spec.ports.iter().map(String::as_str))
@@ -1652,6 +1728,49 @@ impl Agent {
         }
     }
 
+    /// See [`velstra_cloud_model::ha::FENCED_FROM_LABEL`].
+    fn was_fenced_from(&self, instance: &Instance) -> bool {
+        velstra_cloud_model::ha::taken_from(
+            &instance.meta.labels,
+            instance.spec.node.as_deref(),
+            &self.config.node,
+        )
+    }
+
+    /// This node was fenced and the guest given to another one. Usually it was
+    /// powered off and there is nothing left; if the guest is still here, the
+    /// fencing did not do what somebody confirmed it had.
+    async fn end_a_fenced_guest(&self, instance: &Instance, host: &HostState, pass: &mut Pass) {
+        let name = instance.meta.name.to_string();
+        // Also one that does not answer: here it has been said, by whoever fenced
+        // this machine, that nothing of it is left.
+        if !host.runs(&name) && !host.unanswered.contains(&name) {
+            return;
+        }
+        // Asked for by name, because a list may be half a minute old. The guest may
+        // have been moved back here since, and what runs here is then the only copy.
+        match self.cell.instance(&name).await {
+            Ok(Some(now)) if self.was_fenced_from(&now) => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, instance = %name,
+                    "could not ask whether this guest is still another node's; it is left alone");
+                pass.failures += 1;
+                return;
+            }
+        }
+        tracing::error!(instance = %name,
+            "this node was fenced and this guest given to another one, and it still runs here; \
+             ending it. Check that fencing really stops this machine");
+        match self.vmm.kill(&name).await {
+            Ok(()) => pass.actions += 1,
+            Err(e) => {
+                tracing::error!(error = %e, instance = %name, "could not end it");
+                pass.failures += 1;
+            }
+        }
+    }
+
     // ---- instances -------------------------------------------------------
 
     async fn instance_pass(
@@ -1684,7 +1803,11 @@ impl Agent {
         // case where this node reports and does nothing else. Tearing down is
         // still allowed: a delete is a decision somebody made about the object,
         // and it outranks a migration that is on its way to being abandoned.
-        let frozen = !stored.meta.is_deleting() && moving.stalled.contains(&name);
+        //
+        // Not during a live transfer, though. There it could tear down the wrong
+        // copy, or say that nothing is left while the guest runs elsewhere.
+        let transferring = moving.transferring.contains(&name);
+        let frozen = transferring || (!stored.meta.is_deleting() && moving.stalled.contains(&name));
 
         for round in 0..=ROUNDS {
             if frozen {
@@ -1827,6 +1950,7 @@ impl Agent {
         // list: this node holds nothing of the object when no guest of it is
         // here and none of its ports are in the datapath.
         let released = stored.meta.is_deleting()
+            && !transferring
             && !host.vms.contains_key(&name)
             && stored.spec.ports.iter().all(|p| !taps.contains_key(p));
 
@@ -1850,6 +1974,18 @@ impl Agent {
             stored.spec.vcpus,
             self.config.usage_every_ms,
         );
+        if let Some(said) = moving.transfer.get(&name) {
+            next.status.transfer = said.clone();
+        }
+        if next
+            .status
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.state == velstra_cloud_model::handover::TransferState::Gone)
+        {
+            // Not `Stopped`: it may be running on the destination.
+            next.status.state = velstra_cloud_model::resources::InstanceState::Unknown;
+        }
         next.status.addresses = if stored.meta.is_deleting() {
             Vec::new()
         } else {

@@ -1909,6 +1909,8 @@ async fn a_node_that_cannot_read_the_world_still_fences_itself() {
     // One pass to learn the deadline, then the world goes away.
     assert_eq!(agent.resync().await.failures, 0);
     datapath.fail_observe("the datapath is unreachable");
+    // A hypervisor that does not answer goes on running its guest all the same.
+    vmm.silence(I1);
     agent.pretend_last_report_was(Duration::from_secs(600));
 
     let pass = agent.resync().await;

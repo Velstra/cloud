@@ -328,7 +328,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
     );
     spawn!(
         "migration",
-        MigrationController::new(instances.clone(), id),
+        MigrationController::new(instances.clone(), migrations.clone(), nodes.clone(), id),
         migrations.clone()
     );
     spawn!(

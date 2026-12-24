@@ -213,6 +213,49 @@ fn only_the_destination_decides_what_became_of_it() {
     }
 }
 
+/// A migration of another project moves nothing. One that had begun is settled
+/// like one that was cancelled, because the guest may be on its way.
+#[test]
+fn a_migration_of_another_project_begins_nothing_and_leaves_nothing_open() {
+    let theirs = |state| {
+        let mut m = migration(state);
+        m.meta.name = ResourceName::parse("projects/p2/migrations/m1").unwrap();
+        m
+    };
+    let m = theirs(ReceiverState::Waiting);
+    assert_eq!(
+        source_step(&m, &instance(), RUNNING, NOW),
+        SourceStep::Nothing
+    );
+    let waiting = DestinationView {
+        receiver: Some(ReceiverPhase::Waiting),
+        ..Default::default()
+    };
+    assert_eq!(
+        destination_step(&m, Some(&instance()), waiting, NOW),
+        DestinationStep::Close
+    );
+
+    let i = said(&m, TransferState::Sending);
+    assert_eq!(source_step(&m, &i, RUNNING, NOW), SourceStep::Watch);
+    let m = theirs(ReceiverState::Receiving);
+    let i = said(&m, TransferState::Sending);
+    assert_eq!(source_step(&m, &i, SENDING, NOW), SourceStep::Cancel);
+    assert_eq!(source_step(&m, &i, EMPTY, NOW), SourceStep::Ask);
+    let arriving = DestinationView {
+        receiver: Some(ReceiverPhase::Receiving),
+        ..Default::default()
+    };
+    assert_eq!(
+        destination_step(&m, Some(&i), arriving, NOW),
+        DestinationStep::Nothing,
+        "it may be about to run there"
+    );
+    let m = theirs(ReceiverState::Holding);
+    let i = said(&m, TransferState::Sending);
+    assert_eq!(source_step(&m, &i, EMPTY, NOW), SourceStep::LetGo);
+}
+
 #[test]
 fn a_transfer_nobody_wants_is_cancelled_and_then_waited_for() {
     let m = deleted(migration(ReceiverState::Receiving));

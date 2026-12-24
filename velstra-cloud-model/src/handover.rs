@@ -71,7 +71,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    meta::{Meta, Timestamp},
+    meta::{Meta, ResourceName, Timestamp},
     migration::{Migration, MigrationMode},
     resources::{Instance, Node},
     unread::{Told, Unread},
@@ -260,9 +260,18 @@ pub(crate) fn said_by_source(migration: &Migration, instance: &Instance) -> Opti
         .filter(|t| t.migration == migration.meta.uid)
 }
 
+/// Whether it names a guest of another project, which is nobody's to move. None is
+/// begun, and one that was is brought to its end like one that was cancelled: the
+/// guest may be on its way.
+pub fn is_of_another_project(migration: &Migration) -> bool {
+    ResourceName::parse(migration.guest())
+        .is_ok_and(|guest| guest.project() != migration.meta.name.project())
+}
+
 /// Nobody wants this transfer any more.
 fn unwanted(migration: &Migration, instance: Option<&Instance>, now: Timestamp) -> bool {
     migration.meta.is_deleting()
+        || is_of_another_project(migration)
         || instance.is_none_or(|i| i.meta.is_deleting())
         || overdue(migration, now)
 }

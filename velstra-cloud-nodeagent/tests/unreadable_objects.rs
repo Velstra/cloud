@@ -13,6 +13,7 @@ use common::{scene::*, *};
 use serde_json::json;
 use velstra_cloud_model::{
     access::Writer,
+    meta::Timestamp,
     migration::{MigrationMode, MigrationStatus},
     resources::{Port, PortSpec, PortStatus},
     security::Remote,
@@ -589,8 +590,9 @@ async fn a_guest_given_away_while_the_lists_failed_is_let_go_of_and_not_restarte
     let starts = cell.vmm.count(Fault::Start, GUEST);
     cell.flaky.stop_answering("instances");
     for _ in 0..3 {
-        agent.pretend_last_report_was(Duration::from_secs(600));
+        agent.pretend_last_report_was(Duration::from_secs(50));
         agent.resync().await;
+        assert!(agent.last_heard().age(Timestamp::now()).as_secs() < 20);
     }
     assert!(cell.vmm.is_running(GUEST));
 

@@ -6451,7 +6451,7 @@ impl Api {
             return Ok(());
         }
         let mut migration: Migration = serde_json::from_value(document.clone())?;
-        let instance = self.instance_of(&migration.spec.instance).await?;
+        let instance = self.instance_of(migration.guest()).await?;
         let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
 
         let mut condition = migration_condition(&migration, instance.as_ref(), age);
@@ -6460,7 +6460,7 @@ impl Api {
         // "not listening yet" into the actual operator action while the move
         // is still recoverable.
         if condition.status == ConditionStatus::Unknown {
-            if let Some(destination) = self.node(&migration.spec.to_node).await? {
+            if let Some(destination) = self.node(migration.destination()).await? {
                 if migration_node_is_silent(&destination, Timestamp::now()) {
                     condition = Condition::new(
                         "Moved",
@@ -6468,7 +6468,7 @@ impl Api {
                         "DestinationUnreachable",
                         &format!(
                             "{} has not reported within the last {} seconds",
-                            migration.spec.to_node,
+                            migration.destination(),
                             velstra_cloud_model::ceph::NODE_STALE_AFTER_MS / 1000
                         ),
                         migration.meta.generation,
@@ -8217,7 +8217,7 @@ impl Api {
             let moving: Vec<String> = migrations
                 .iter()
                 .filter(|m| velstra_cloud_model::handover::is_open(m))
-                .map(|m| m.spec.instance.clone())
+                .map(|m| m.guest().to_string())
                 .collect();
             let ranges = self.ranges(&nodes).await?;
             let segments = ranges.segments(&nodes);
@@ -9977,14 +9977,25 @@ impl Api {
                 "migrations",
             )
             .await?;
-        if let Some(active) = pending.iter().find(|m| {
-            m.spec.instance == instance_name
-                && !m.meta.is_deleting()
-                && m.status.completed_at.is_none()
-        }) {
-            return Err(ApiError::new(Code::FailedPrecondition,
-                format!("{} is still active; wait for completion or cancel it before starting another migration", active.meta.name))
-                .at("spec.instance"));
+        if let Some(active) = pending
+            .iter()
+            .find(|m| m.guest() == instance_name && velstra_cloud_model::handover::is_open(m))
+        {
+            // One that is being deleted counts: until it is gone, its two nodes
+            // have not agreed where the guest is.
+            let what = if active.meta.is_deleting() {
+                "is being cancelled; wait until it is gone"
+            } else {
+                "is still active; wait for completion or cancel it"
+            };
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{} {what} before starting another migration",
+                    active.meta.name
+                ),
+            )
+            .at("spec.instance"));
         }
 
         let Some(from) = instance.status.node.clone().filter(|n| !n.is_empty()) else {
@@ -10058,6 +10069,7 @@ impl Api {
             let field = match &refusal {
                 velstra_cloud_model::migration::Refusal::NotRunning { .. }
                 | velstra_cloud_model::migration::Refusal::NotFromThere { .. } => "spec.instance",
+                velstra_cloud_model::migration::Refusal::PostCopyNotAvailable => "spec.mode",
                 _ => "spec.toNode",
             };
             return Err(ApiError::new(
