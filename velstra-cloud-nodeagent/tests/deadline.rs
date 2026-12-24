@@ -8,8 +8,11 @@ use std::{
 };
 
 use common::{scene::*, *};
-use velstra_cloud_model::access::Writer;
-use velstra_cloud_nodeagent::{Agent, Deadline, FakeVmm, Fault, clock::Moment};
+use velstra_cloud_model::{
+    access::Writer,
+    meta::{ConditionStatus, condition},
+};
+use velstra_cloud_nodeagent::{Agent, AgentConfig, Deadline, FakeVmm, Fault, clock::Moment};
 
 const FENCE_AFTER_S: u32 = 2;
 
@@ -27,7 +30,16 @@ async fn watched() -> (Cell, Agent) {
         .await
         .unwrap();
     let deadline = deadline(&cell);
-    let agent = cell.agent().with_deadline(deadline.clone());
+    let mut config = AgentConfig::new(NODE, REGION, CELL);
+    config.stuck_after = Duration::from_secs(u64::from(FENCE_AFTER_S) / 2);
+    let (vmm, datapath) = (cell.vmm.clone(), cell.datapath.clone());
+    let agent = Agent::new(
+        cell.flaky.clone(),
+        config,
+        Arc::new(vmm),
+        Arc::new(datapath),
+    )
+    .with_deadline(deadline.clone());
     deadline.watch(Arc::new(cell.vmm.clone())).unwrap();
     for _ in 0..3 {
         agent.resync().await;
@@ -120,6 +132,64 @@ async fn a_node_that_is_busy_for_longer_than_its_deadline_is_still_heard() {
     assert!(began.elapsed() >= long, "it was not busy");
     assert!(cell.vmm.is_running(new));
     assert!(cell.vmm.is_running(GUEST));
+}
+
+/// The same before it knows what runs on it.
+#[tokio::test]
+async fn a_node_that_takes_long_to_look_at_itself_is_still_heard() {
+    let (cell, agent) = watched().await;
+    let long = Duration::from_secs(u64::from(FENCE_AFTER_S) * 2);
+    cell.vmm.observing_takes(long);
+    let began = Instant::now();
+    agent.resync().await;
+    assert!(began.elapsed() >= long, "it was not busy");
+    assert!(cell.vmm.is_running(GUEST));
+}
+
+/// A pass that hangs ends no guest, and nobody takes the node for a good one.
+#[tokio::test]
+async fn a_node_whose_pass_hangs_says_so_until_it_goes_on() {
+    let (cell, agent) = watched().await;
+    let ready = async || {
+        let node = read_node(&cell.store, NODE).await;
+        condition(&node.status.conditions, "Ready").unwrap().clone()
+    };
+    assert_eq!(ready().await.status, ConditionStatus::True);
+    let new = "projects/p1/instances/new";
+    create_instance(&cell.store, new, Some(NODE), Some(NODE), &[]).await;
+    let long = Duration::from_secs(u64::from(FENCE_AFTER_S) * 2);
+    cell.vmm.making_a_disk_takes(long);
+    let pass = agent.resync();
+    let watching = async {
+        tokio::time::sleep(long * 3 / 4).await;
+        ready().await
+    };
+    let (_, stuck) = tokio::join!(pass, watching);
+    assert_eq!(stuck.status, ConditionStatus::False, "{}", stuck.message);
+    assert_eq!(stuck.reason, "PassIsStuck");
+    assert!(stuck.message.contains(new), "{}", stuck.message);
+    assert!(cell.vmm.is_running(GUEST));
+    assert_eq!(ready().await.status, ConditionStatus::True);
+}
+
+/// However many of them there are.
+#[tokio::test]
+async fn many_disks_that_do_not_answer_hold_up_only_their_guests() {
+    let (cell, agent) = watched().await;
+    let hanging = Duration::from_millis(500);
+    cell.vmm.a_stuck_disk_takes(hanging);
+    for n in 0..20 {
+        // Before and after it in every list.
+        let guest = format!("projects/p1/instances/{n}-stuck");
+        create_instance(&cell.store, &guest, Some(NODE), Some(NODE), &[]).await;
+        cell.vmm.disk_answers(&guest, false);
+    }
+    let new = "projects/p1/instances/new";
+    create_instance(&cell.store, new, Some(NODE), Some(NODE), &[]).await;
+    let began = Instant::now();
+    agent.resync().await;
+    assert!(began.elapsed() < hanging * 4, "{:?}", began.elapsed());
+    assert!(cell.vmm.is_running(new) && cell.vmm.is_running(GUEST));
 }
 
 /// The guests run on without the controller of the datapath, and the cell can

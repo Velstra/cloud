@@ -81,7 +81,7 @@ use crate::{
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
     },
-    hostfs::{self, Boot, slug, unslug},
+    hostfs::{self, Boot, Console, slug, unslug},
     image_fetch::{self, ImageSource},
     options::{Options, checked_path},
     release_gate::ReleaseGate,
@@ -667,12 +667,13 @@ impl Vmm for CloudHypervisorVmm {
         }
 
         let units = hostfs::known_units(self.layout.scope, &UNIT_PREFIXES).await;
-        for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
+        let mut here = hostfs::dir_names(&self.layout.run_dir).await?;
+        here.retain(|entry| !self.is_elsewhere(&unslug(entry), units.as_ref()));
+        let mut looks = hostfs::look_at(&self.layout, &here, Console::Written).await;
+        for entry in here {
             let instance = unslug(&entry);
+            let look = looks.remove(&entry).unwrap_or_default();
             let dir = self.layout.run_dir.join(&entry);
-            if self.is_elsewhere(&instance, units.as_ref()) {
-                continue;
-            }
             let incoming = self.incoming(&instance).await;
             match incoming {
                 // A VMM in receive mode answers on its socket, but there is no
@@ -716,15 +717,15 @@ impl Vmm for CloudHypervisorVmm {
             {
                 host.sending.insert(instance.clone());
             }
-            let started_at = hostfs::started_at(socket.parent().unwrap_or(&dir))
-                .or_else(|| hostfs::started_at(&dir));
+            let started_at = socket
+                .parent()
+                .filter(|parent| *parent != dir)
+                .and_then(hostfs::started_at)
+                .or(look.made_at);
             // Cloud Hypervisor writes its serial output to the same file QEMU
             // does, so the capture and everything above it is one feature for
             // both backends rather than two.
-            let (console_tail, console_bytes) = hostfs::console_tail(
-                &self.layout.console(&instance),
-                velstra_cloud_model::resources::CONSOLE_TAIL_BYTES,
-            );
+            let (console_tail, console_bytes) = (look.console_tail, look.console_bytes);
             let answer = self.ask(&socket).await;
             let is_over = match answer {
                 Answer::Guest(_) => Some(false),
@@ -755,15 +756,12 @@ impl Vmm for CloudHypervisorVmm {
                             host.silent_on_disks.insert(instance.clone());
                         }
                     }
-                    let disk_gib = self.root_disk_gib(&instance).await;
                     VmObservation {
                         // Out of the VMM's own view of itself, which `vm.info`
                         // carries beside the state — so this costs no extra call
                         // and needs no memory of what was asked for. Unreported
                         // when the storage of its disk does not answer.
-                        size: disk_gib
-                            .ok()
-                            .and_then(|gib| size_of(&body, gib.unwrap_or(0))),
+                        size: look.disk_gib.and_then(|gib| size_of(&body, gib)),
                         console_tail: console_tail.clone(),
                         console_bytes,
                         // Cloud Hypervisor passthrough is not in this phase: the
@@ -1093,7 +1091,8 @@ impl Vmm for CloudHypervisorVmm {
 
         let url = match &self.layout.migration_address {
             Some(address) => {
-                let instances: BTreeSet<String> = hostfs::read_dir_names(&self.layout.run_dir)?
+                let instances: BTreeSet<String> = hostfs::dir_names(&self.layout.run_dir)
+                    .await?
                     .iter()
                     .map(|entry| unslug(entry))
                     .collect();

@@ -55,8 +55,8 @@ pub(super) struct Returned {
     /// When this agent was started, which is when it began to ask.
     started: Mutex<Moment>,
     /// The guests that ran here when this pass looked, for what is said about
-    /// them.
-    running: Mutex<BTreeSet<String>>,
+    /// them. Nothing until the first one has.
+    running: Mutex<Option<BTreeSet<String>>>,
     /// And those that something here was waiting for, or taking in.
     arriving: Mutex<BTreeSet<String>>,
 }
@@ -115,6 +115,7 @@ impl Returned {
             .lock()
             .expect("the set is never poisoned")
             .clone()
+            .unwrap_or_default()
     }
 
     pub fn arriving(&self) -> BTreeSet<String> {
@@ -138,7 +139,7 @@ impl Returned {
     pub fn begin(&self, host: &HostState) {
         let running = running_here(host);
         *self.arriving.lock().expect("the set is never poisoned") = arriving_here(host);
-        *self.running.lock().expect("the set is never poisoned") = running;
+        *self.running.lock().expect("the set is never poisoned") = Some(running);
         self.keep();
         if let Standing::Doubted(doubt) = self.standing()
             && !doubt.heard
@@ -512,7 +513,11 @@ impl Returned {
                     whose.push(format!("stopped because of it: {}", listing(&stopped)));
                 }
                 if whose.is_empty() {
-                    whose.push("none is running here, and it starts none until then".to_string());
+                    let looked = self.running.lock().expect("the set is never poisoned");
+                    whose.push(match *looked {
+                        Some(_) => "none is running here, and it starts none until then".into(),
+                        None => "it starts none until then".to_string(),
+                    });
                 }
                 let mut said = Condition::new(
                     ha::GUESTS_KNOWN,

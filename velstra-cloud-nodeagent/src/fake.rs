@@ -121,6 +121,10 @@ struct Machine {
     disks_looked_at: BTreeSet<String>,
     /// Those whose storage does not answer.
     stuck_disks: BTreeSet<String>,
+    /// Reading the whole machine takes this long.
+    observing_takes: std::time::Duration,
+    /// For how long the first question about one of them is waited for.
+    stuck_disk_takes: std::time::Duration,
     /// How big each root disk is, as the fake was asked to make it.
     disk_gib: BTreeMap<String, u64>,
     /// How old a test says a cached image is, in seconds.
@@ -723,6 +727,18 @@ impl FakeVmm {
         }
     }
 
+    /// Looking at this machine takes this long, as with many guests that do not
+    /// answer.
+    pub fn observing_takes(&self, long: std::time::Duration) {
+        self.machine.lock().unwrap().observing_takes = long;
+    }
+
+    /// The first question about a disk that does not answer takes this long. Those
+    /// after it do not wait for one that is still open.
+    pub fn a_stuck_disk_takes(&self, long: std::time::Duration) {
+        self.machine.lock().unwrap().stuck_disk_takes = long;
+    }
+
     /// Whether anybody has asked about this guest's root disk.
     pub fn was_disk_looked_at(&self, instance: &str) -> bool {
         self.machine
@@ -893,6 +909,10 @@ impl Vmm for FakeVmm {
     }
 
     async fn observe(&self) -> Result<HostState> {
+        let takes = self.machine.lock().unwrap().observing_takes;
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let m = self.machine.lock().unwrap();
         // What the real ones show of a process that does not answer: a guest
         // that looks broken, no receiver, no transfer, and that it is there.
@@ -1114,8 +1134,16 @@ impl Vmm for FakeVmm {
     }
 
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
-        let mut m = self.machine.lock().unwrap();
-        m.disks_looked_at.insert(instance.to_string());
+        let waits = {
+            let mut m = self.machine.lock().unwrap();
+            let is_first = m.disks_looked_at.insert(instance.to_string());
+            let waits = is_first && m.stuck_disks.contains(instance);
+            waits.then_some(m.stuck_disk_takes)
+        };
+        if let Some(long) = waits {
+            tokio::time::sleep(long).await;
+        }
+        let m = self.machine.lock().unwrap();
         if m.stuck_disks.contains(instance) {
             return Err(HostError::NoAnswer(format!(
                 "the storage of {instance} does not answer"

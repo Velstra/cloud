@@ -70,7 +70,7 @@ impl Layout {
         let here = self.socket(instance, name);
         if let Some(earlier) = self.earlier_socket(instance, name)
             && !here.exists()
-            && earlier.exists()
+            && hostfs::is_there(&earlier).await
             && hostfs::unit_names(self.scope, unit, &earlier).await != Some(false)
         {
             return earlier;

@@ -41,7 +41,7 @@ where
     F: FnOnce(&Path) -> Result<T> + Send + 'static,
 {
     if still_waiting(path) {
-        return Err(HostError::failed(format!(
+        return Err(HostError::NoAnswer(format!(
             "{} has not answered an earlier call; the storage it is on may be hanging",
             path.display()
         )));
@@ -59,7 +59,7 @@ where
         Ok(answer) => answer.map_err(|e| HostError::failed(format!("{}: {e}", path.display())))?,
         Err(_) => {
             waiting().push((path.to_path_buf(), back));
-            Err(HostError::failed(format!(
+            Err(HostError::NoAnswer(format!(
                 "{} did not answer within {} s; the storage it is on may be hanging",
                 path.display(),
                 patience.as_secs()

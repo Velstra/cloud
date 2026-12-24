@@ -62,6 +62,7 @@ use crate::{
     guests::GuestRegistry,
     host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
     lease::Lease,
+    progress::{self, Progress},
 };
 
 mod asked;
@@ -186,6 +187,9 @@ pub struct AgentConfig {
     pub usage_every_ms: u64,
     /// See [`velstra_cloud_model::resources::NodeStatus::reached_at`].
     pub reached_at: Vec<String>,
+    /// How long a pass may be at one thing without getting further before this
+    /// node says that it is not ready. See [`crate::progress`].
+    pub stuck_after: Duration,
 }
 
 impl AgentConfig {
@@ -209,6 +213,8 @@ impl AgentConfig {
             // carry a year of one-off images.
             image_keep_seconds: 30 * 24 * 60 * 60,
             usage_every_ms: 5 * 60 * 1000,
+            // Longer than anything takes that does not say how far it is.
+            stuck_after: Duration::from_secs(5 * 60),
             reached_at: Vec::new(),
             ceph_client_dir: None,
             updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
@@ -216,6 +222,9 @@ impl AgentConfig {
         }
     }
 }
+
+/// Why a node is not ready that is heard and does nothing.
+const PASS_IS_STUCK: &str = "PassIsStuck";
 
 impl Agent {
     /// Make this node the first hop for the segments its guests are on.
@@ -560,6 +569,8 @@ pub struct Agent {
     ///
     /// [`ha::may_try_again`]: velstra_cloud_model::ha::may_try_again
     try_again: AtomicBool,
+    /// How far the pass is that is under way.
+    progress: Progress,
     /// The cell's names, refreshed every pass and read by the resolver.
     names: crate::dns::Names,
     /// The balancer listeners this node is holding open, by the socket they
@@ -670,6 +681,7 @@ impl Agent {
             transfer_open: AtomicBool::new(false),
             lease: deadline.lease(),
             try_again: AtomicBool::new(false),
+            progress: Progress::default(),
             names: crate::dns::Names::new(),
             returned: deadline.returned.clone(),
             deadline,
@@ -779,6 +791,7 @@ impl Agent {
         self.say_what_cannot_be_read(&mut next);
         self.returned.say(&mut next);
         self.say_what_is_not_filtered(&mut next);
+        self.say_whether_it_is_stuck(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
             match sink.write_status("nodes", &value, &self.writer).await {
@@ -797,6 +810,37 @@ impl Agent {
             Ok(_) => self.heard(&next, Some(sent)),
             Err(e) => tracing::debug!(error = %e, "could not write this node's heartbeat"),
         }
+    }
+
+    /// A pass that hangs leaves the guests as they are, and does nothing for them
+    /// or for new ones. So the node is not ready until it goes on. It is heard all
+    /// the same: its guests run, and to end them would help nobody.
+    fn say_whether_it_is_stuck(&self, node: &mut velstra_cloud_model::resources::Node) {
+        let longest = self.config.stuck_after;
+        let was_stuck = velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
+            .is_some_and(|c| c.reason == PASS_IS_STUCK);
+        let (status, reason, message) = match self.progress.stuck_at(longest) {
+            Some(doing) => (
+                ConditionStatus::False,
+                PASS_IS_STUCK,
+                format!(
+                    "this node has not got any further for {} s, with this: {doing}. Its guests \
+                     run, and nothing is started, stopped or changed until it goes on",
+                    longest.as_secs()
+                ),
+            ),
+            None if was_stuck => (
+                ConditionStatus::True,
+                "Ready",
+                "the agent is running and answering".to_string(),
+            ),
+            None => return,
+        };
+        let generation = node.meta.generation;
+        set_condition(
+            &mut node.status.conditions,
+            Condition::new("Ready", status, reason, &message, generation),
+        );
     }
 
     /// The registry the metadata service and the DHCP responder both answer
@@ -1195,12 +1239,17 @@ impl Agent {
     /// object. The report at the end of a pass reads it again.
     async fn while_heard<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         let mut work = std::pin::pin!(work);
+        let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
+        // The one before was sent before this began. Not at once, though: a short
+        // pass says it with everything else.
+        let mut wait = self.heartbeat_interval().saturating_sub(quiet);
+        wait = wait.max(Duration::from_secs(1));
         loop {
-            let next = tokio::time::sleep(self.heartbeat_interval());
             tokio::select! {
                 done = &mut work => return done,
-                _ = next => self.touch_heartbeat().await,
+                _ = tokio::time::sleep(wait) => self.touch_heartbeat().await,
             }
+            wait = self.heartbeat_interval();
         }
     }
 
@@ -1449,12 +1498,36 @@ impl Agent {
 
     pub async fn resync(&self) -> Pass {
         let mut pass = Pass::default();
+        // What is read before a heartbeat and what is read after it are kept
+        // apart where that matters, see [`Agent::settle_doubt`].
+        //
+        // On the heap: a pass is far too large for the stack of a thread.
+        let work = self.progress.during(Box::pin(self.one_pass(&mut pass)));
+        let seen = self.while_heard(work).await;
+        // A pass that could not go on, as without the controller of the datapath,
+        // has said nothing. This node is there all the same.
+        let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
+        if seen.is_none() || quiet >= self.heartbeat_interval() {
+            self.touch_heartbeat().await;
+        }
+        // Last, and unconditionally. If the report inside landed, the deadline
+        // has just been pushed out and nothing here fires; if it did not — or
+        // if the pass never got that far — this is what notices.
+        if let Some(seen) = seen {
+            self.self_fence_pass(&seen, &mut pass).await;
+        }
+        pass
+    }
+
+    /// One pass, and what it found on this machine. `None` if that could not be
+    /// read.
+    async fn one_pass(&self, pass: &mut Pass) -> Option<HostState> {
         // Before anything that can end the pass early: this one depends on nothing
         // the cell says.
         if !self.guard_host().await {
             pass.failures += 1;
         }
-        self.clean_up_after_the_deadline(&mut pass).await;
+        self.clean_up_after_the_deadline(pass).await;
         self.look_at_what_it_needs().await;
 
         let mut host = match self.vmm.observe().await {
@@ -1464,8 +1537,7 @@ impl Agent {
                 // do: acting blind is how two copies of a guest happen.
                 tracing::error!(error = %e, "could not read this machine; skipping the pass");
                 pass.failures += 1;
-                self.touch_heartbeat().await;
-                return pass;
+                return None;
             }
         };
         // Before anything is done or said: whether this node was away for so long
@@ -1479,22 +1551,13 @@ impl Agent {
         // The view the fence judges by, taken before the pass so it survives
         // an early exit. One clone per pass, against the cost of not fencing.
         let seen = host.clone();
-        self.reconcile_pass(host, &mut pass).await;
-        // A pass that could not go on, as without the controller of the datapath,
-        // has said nothing. This node is there all the same.
-        let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
-        if quiet >= self.heartbeat_interval() {
-            self.touch_heartbeat().await;
-        }
-        // Last, and unconditionally. If the report inside landed, the deadline
-        // has just been pushed out and nothing here fires; if it did not — or
-        // if the pass never got that far — this is what notices.
-        self.self_fence_pass(&seen, &mut pass).await;
-        pass
+        self.reconcile_pass(host, pass).await;
+        Some(seen)
     }
 
     /// Everything one pass does, once the machine has been read.
     async fn reconcile_pass(&self, host: crate::host::HostState, pass: &mut Pass) {
+        progress::step("reading the datapath");
         let programmed = match self.datapath.observe().await {
             Ok(programmed) => programmed,
             Err(e) => {
@@ -1519,10 +1582,7 @@ impl Agent {
             return;
         }
         cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
-        // Only from here on: a heartbeat decides whether what was read above
-        // counts.
-        self.while_heard(self.work_through(host, programmed, &cell, pass))
-            .await;
+        Box::pin(self.work_through(host, programmed, &cell, pass)).await;
     }
 
     async fn work_through(
@@ -1579,6 +1639,7 @@ impl Agent {
         // Before a single guest is acted on. A port programmed on an earlier
         // pass — after a restart, say — has a tap and no bridge until somebody
         // makes one, and the guest on it is already running.
+        progress::step("connecting the networks of the guests");
         let taps_now = taps_of(&programmed);
         if !self.ensure_first_hop(cell, &taps_now).await {
             pass.failures += 1;
@@ -1591,6 +1652,8 @@ impl Agent {
             pass.failures += 1;
         }
 
+        progress::step("looking at the disks of the guests");
+        self.look_at_disks(cell).await;
         let mut mine = Vec::new();
         // This node's too, and nothing is done about them. See
         // [`CellView::untouchable`].
@@ -1637,6 +1700,7 @@ impl Agent {
             }
             match ownership {
                 Ownership::Mine => {
+                    progress::step(&format!("looking after {}", instance.meta.name));
                     self.instance_pass(instance, &host, &programmed, cell, &moving, pass)
                         .await;
                     mine.push(instance);
@@ -1698,12 +1762,13 @@ impl Agent {
         match self.cell.attachments().await {
             Ok(attachments) => {
                 for attachment in &attachments {
+                    progress::step(&format!("attaching {}", attachment.spec.volume));
                     match self.ownership(
                         attachment.status.node.as_deref(),
                         Some(attachment.spec.node.as_str()),
                     ) {
                         Ownership::Mine => {
-                            self.attachment_pass(attachment, &host, &cell, pass).await
+                            self.attachment_pass(attachment, &host, cell, pass).await
                         }
                         Ownership::Claim => {
                             let me = self.config.node.clone();
@@ -1818,7 +1883,7 @@ impl Agent {
         //
         // Nothing is probed for balancers nobody could read, and the ports keep
         // the last reading: the balancer fails open.
-        let answering = self.probe_members(&cell, &taps).await;
+        let answering = self.probe_members(cell, &taps).await;
 
         // What each port's firewall turned away, read once for the pass. Empty
         // on a datapath that does not filter here, which is what makes the
@@ -1843,6 +1908,7 @@ impl Agent {
             .clone();
 
         for port in ports.values() {
+            progress::made();
             let name = port.meta.name.to_string();
             let owner = port.status.node.as_deref();
             // …but reporting on it is a different question from carrying it. A
@@ -1885,6 +1951,7 @@ impl Agent {
 
         // The routing daemon, after the wires: what this cell announces is a
         // statement about addresses the passes above have just made true.
+        progress::step("announcing the networks of the guests");
         self.bgp_pass(cell, pass).await;
 
         // Receiving comes last, so that on the pass where a guest arrives and
@@ -1919,8 +1986,32 @@ impl Agent {
         // Before the node status is written, because the status is where this
         // node's Ceph report goes and the pass fills it in.
         room::mark_held_devices(&mut host, cell, &self.config.node);
+        progress::step("looking after Ceph");
         self.ceph_pass(&mut host, pass).await;
         self.node_pass(&held, cell, &host, pass).await;
+    }
+
+    /// Ask for the disks of all guests that are this node's, together. One that does
+    /// not answer is waited for once, and refused at once when its guest is looked
+    /// after. Asked for one by one, a hundred of them would hold up the rest of the
+    /// pass for minutes.
+    async fn look_at_disks(&self, cell: &CellView) {
+        let me = Some(self.config.node.as_str());
+        let mine = cell.instances.iter().filter(|instance| {
+            let holder = instance
+                .status
+                .node
+                .as_deref()
+                .or(instance.spec.node.as_deref());
+            holder == me
+                && instance.spec.boot_volume.is_empty()
+                && cell.untouchable(&instance.meta.name.to_string()).is_none()
+        });
+        let looks = mine.map(|instance| async move {
+            let name = instance.meta.name.to_string();
+            let _ = self.vmm.root_disk_gib(&name).await;
+        });
+        futures::future::join_all(looks).await;
     }
 
     fn ownership(&self, owner: Option<&str>, assigned: Option<&str>) -> Ownership {
@@ -2587,7 +2678,10 @@ impl Agent {
                 capture.status.node.as_deref(),
                 Some(capture.spec.node.as_str()),
             ) {
-                Ownership::Mine => self.one_capture(capture, mine, &targets, pass).await,
+                Ownership::Mine => {
+                    progress::step(&format!("copying the disk of {}", capture.spec.instance));
+                    self.one_capture(capture, mine, &targets, pass).await
+                }
                 Ownership::Claim => {
                     let me = self.config.node.clone();
                     self.claim(
@@ -2685,7 +2779,9 @@ impl Agent {
             target.spec.path.trim_end_matches('/'),
             name.replace('/', "~")
         );
-        if let Err(e) = tokio::fs::copy(&from, &staging).await {
+        let copy = tokio::fs::copy(&from, &staging);
+        let copied = progress::while_written(std::path::Path::new(&staging), copy).await;
+        if let Err(e) = copied {
             tracing::warn!(capture = %name, error = %e, "the disk could not be copied out");
             pass.failures += 1;
             self.say_about_capture(

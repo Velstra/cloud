@@ -44,6 +44,7 @@ use super::{
 use crate::{
     clock::Moment,
     host::{HostState, Transfer},
+    progress,
 };
 
 /// How often one migration is tried. What makes a transfer fail five times in a
@@ -164,6 +165,7 @@ impl Agent {
             if cell.is_stale(migration) {
                 continue;
             }
+            progress::step(&format!("moving {}", migration.guest()));
             // A cold move leaves a private root-disk copy behind on its source.
             // Keep that copy until the destination has recorded completion, so
             // an interrupted handover can still recover here. After the receipt,

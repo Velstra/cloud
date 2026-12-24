@@ -52,7 +52,7 @@ use crate::{
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
     },
-    hostfs::{self, Boot, Layout, unslug},
+    hostfs::{self, Boot, Console, Layout, unslug},
     image_fetch::{self, ImageSource},
     options::{Options, checked_path, checked_transfer_url},
 };
@@ -508,7 +508,7 @@ impl QemuVmm {
     /// using them.
     async fn ports_in_use(&self) -> Result<BTreeSet<u16>> {
         let mut taken = BTreeSet::new();
-        for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
+        for entry in hostfs::dir_names(&self.layout.run_dir).await? {
             let instance = unslug(&entry);
             let Some(command) =
                 // The incoming unit is the one started with `-incoming <url>`, so
@@ -590,14 +590,13 @@ impl Vmm for QemuVmm {
         }
 
         let units = hostfs::known_units(self.layout.scope, &UNIT_PREFIXES).await;
-        for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
+        let mut here = hostfs::dir_names(&self.layout.run_dir).await?;
+        here.retain(|entry| !self.is_elsewhere(&unslug(entry), units.as_ref()));
+        let mut looks = hostfs::look_at(&self.layout, &here, Console::Appended).await;
+        for entry in here {
             let instance = unslug(&entry);
-            let dir = self.layout.run_dir.join(&entry);
-            if self.is_elsewhere(&instance, units.as_ref()) {
-                continue;
-            }
-            let started_at = hostfs::started_at(&self.layout.sockets(&instance))
-                .or_else(|| hostfs::started_at(&dir));
+            let look = looks.remove(&entry).unwrap_or_default();
+            let started_at = hostfs::started_at(&self.layout.sockets(&instance)).or(look.made_at);
             if !self.live(&instance).await.1.exists() {
                 // No monitor. Usually that means no VMM was ever asked for here
                 // — a directory left from a guest that has gone — and skipping
@@ -647,18 +646,7 @@ impl Vmm for QemuVmm {
                 }
                 continue;
             }
-            // Trimmed before it is read: a guest stuck in a boot loop writes
-            // its console for ever into a file nothing reads back whole, and
-            // on a small host the log becomes the thing that fills the disk.
-            // 32 MiB cap, 4 MiB kept — the tail is what a console shows.
-            hostfs::trim_console(&self.layout.console(&instance), 32 << 20, 4 << 20);
-            // Read once per guest per pass, before either branch: a VMM that
-            // has just died still has its log on disk, and this is the moment
-            // to pick it up.
-            let (console_tail, console_bytes) = hostfs::console_tail(
-                &self.layout.console(&instance),
-                velstra_cloud_model::resources::CONSOLE_TAIL_BYTES,
-            );
+            let (console_tail, console_bytes) = (look.console_tail, look.console_bytes);
             let Some(state) = self.run_state(&instance).await else {
                 // The socket is there and nobody is behind it: the VMM died and
                 // left it, or it runs and does not answer. A failure, not a stop —
@@ -749,10 +737,7 @@ impl Vmm for QemuVmm {
                 .await
                 .unwrap_or_default();
             // Unreported when its storage does not answer.
-            let disk_gib = self.root_disk_gib(&instance).await;
-            let size = disk_gib
-                .ok()
-                .and_then(|gib| running_size(&command, gib.unwrap_or(0)));
+            let size = look.disk_gib.and_then(|gib| running_size(&command, gib));
             host.vms.insert(
                 instance.clone(),
                 VmObservation {

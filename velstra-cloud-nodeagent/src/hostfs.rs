@@ -26,8 +26,10 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
+    file_calls::on_file_within,
     host::{HostError, Result},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
+    progress,
 };
 
 /// Whose systemd runs the guests.
@@ -177,13 +179,16 @@ impl Default for Layout {
     }
 }
 
+const ROOT_DISK: &str = "root.raw";
+const CONSOLE_LOG: &str = "console.log";
+
 impl Layout {
     pub fn dir(&self, instance: &str) -> PathBuf {
         self.run_dir.join(slug(instance))
     }
 
     pub fn disk(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("root.raw")
+        self.dir(instance).join(ROOT_DISK)
     }
 
     /// Where the guest's serial output is kept.
@@ -194,7 +199,7 @@ impl Layout {
     /// exist. A console is also the only thing that answers "why is it not
     /// coming up" for an image the operator did not build.
     pub fn console(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("console.log")
+        self.dir(instance).join(CONSOLE_LOG)
     }
 
     /// The guest's serial line, as something that can be attached to.
@@ -217,7 +222,7 @@ impl Layout {
 }
 
 /// How long a file may take to be looked at.
-const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How large a guest's disk file is, in whole gibibytes, or `None` when there is
 /// none. An error when its storage does not say.
@@ -226,18 +231,105 @@ const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 /// takes far less room than it presents, and what a guest sees is the number
 /// its spec is about.
 pub async fn root_disk_gib(path: &Path) -> Result<Option<u64>> {
-    match tokio::time::timeout(LOOK_TAKES, tokio::fs::metadata(path)).await {
-        Ok(Ok(found)) => Ok(Some(found.len() / GIB)),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Ok(Err(e)) => Err(HostError::failed(format!("{}: {e}", path.display()))),
-        Err(_) => Err(HostError::NoAnswer(format!(
-            "the storage of {} does not answer",
-            path.display()
-        ))),
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    // By its directory, as [`look_at`] asks. One of them that hangs is enough.
+    let dir = path.parent().unwrap_or(path);
+    on_file_within(dir, LOOK_TAKES, move |dir| size_of_disk(&dir.join(name))).await
+}
+
+fn size_of_disk(path: &Path) -> Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(found) => Ok(Some(found.len() / GIB)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(HostError::failed(format!("{}: {e}", path.display()))),
     }
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Whether there is something at `path` in the directory of a guest. Not, if its
+/// storage does not say.
+pub async fn is_there(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    let dir = path.parent().unwrap_or(path);
+    let looked = on_file_within(dir, LOOK_TAKES, move |dir| Ok(dir.join(name).exists()));
+    looked.await.unwrap_or(false)
+}
+
+/// What the files of a guest say about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// 0 without a disk here, and nothing if that is not known.
+    pub disk_gib: Option<u64>,
+    pub console_tail: String,
+    pub console_bytes: u64,
+    /// When something was last made in its directory, for a guest whose sockets
+    /// are not kept anywhere else.
+    pub made_at: Option<Timestamp>,
+}
+
+/// How much of a console is kept, and above which size it is cut to that.
+const CONSOLE_KEEPS: u64 = 4 << 20;
+const CONSOLE_AT_MOST: u64 = 32 << 20;
+
+/// Look at the files of all these guests, by the name of their directory.
+///
+/// All at once, so however many are on storage that does not answer, this takes
+/// no longer than one of them. Each keeps a thread until its storage answers, and
+/// is not looked at again before that. What it says about its guest is nothing,
+/// and the others are not held up by it.
+pub async fn look_at(
+    layout: &Layout,
+    dirs: &BTreeSet<String>,
+    console: Console,
+) -> BTreeMap<String, Look> {
+    look_within(LOOK_TAKES, layout, dirs, console).await
+}
+
+/// Whether a hypervisor goes on at the end of its console when that is cut
+/// short, or where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    Appended,
+    Written,
+}
+
+async fn look_within(
+    patience: std::time::Duration,
+    layout: &Layout,
+    dirs: &BTreeSet<String>,
+    console: Console,
+) -> BTreeMap<String, Look> {
+    let looks = dirs.iter().map(|name| async move {
+        let dir = layout.run_dir.join(name);
+        let found = on_file_within(&dir, patience, move |dir| Ok(look_into(dir, console))).await;
+        let look = found.unwrap_or_else(|why| {
+            tracing::warn!(guest = %unslug(name), "its files cannot be looked at: {why}");
+            Look::default()
+        });
+        (name.clone(), look)
+    });
+    futures::future::join_all(looks).await.into_iter().collect()
+}
+
+fn look_into(dir: &Path, console: Console) -> Look {
+    let log = dir.join(CONSOLE_LOG);
+    // Before it is read: a guest that starts again and again writes to it for
+    // ever, and it would fill the disk of a small host. A guest that has just
+    // died still has its last words in it.
+    if console == Console::Appended {
+        trim_console(&log, CONSOLE_AT_MOST, CONSOLE_KEEPS);
+    }
+    let cap = velstra_cloud_model::resources::CONSOLE_TAIL_BYTES;
+    let (console_tail, console_bytes) = console_tail(&log, cap);
+    let disk = size_of_disk(&dir.join(ROOT_DISK));
+    Look {
+        disk_gib: disk.ok().map(|gib| gib.unwrap_or(0)),
+        console_tail,
+        console_bytes,
+        made_at: started_at(dir),
+    }
+}
 
 /// The last `cap` bytes a guest wrote to its console, and how much it wrote.
 ///
@@ -435,6 +527,7 @@ pub async fn hash_file(
         if read == 0 {
             break;
         }
+        progress::made();
         match algorithm {
             velstra_cloud_model::images::Algorithm::Sha256 => sha256.update(&buffer[..read]),
             velstra_cloud_model::images::Algorithm::Sha512 => sha512.update(&buffer[..read]),
@@ -673,12 +766,14 @@ pub async fn create_disk(
             let _ = std::fs::remove_file(&partial);
             match format {
                 ImageFormat::Qcow2 => {
-                    convert_image("qemu-img", image, Disk::raw(&partial)).await?;
+                    let work = convert_image("qemu-img", image, Disk::raw(&partial));
+                    progress::while_written(&partial, work).await?;
                 }
                 // Copied and not converted, so a node needs no `qemu-img` for it.
                 ImageFormat::Raw => {
                     check_image(image).await?;
-                    tokio::fs::copy(image.path, &partial).await?;
+                    let work = tokio::fs::copy(image.path, &partial);
+                    progress::while_written(&partial, work).await?;
                 }
             }
         }
@@ -702,6 +797,11 @@ pub async fn create_disk(
 }
 
 // ---- the filesystem ------------------------------------------------------
+
+/// The same, of a directory that may be on storage that does not answer.
+pub async fn dir_names(dir: &Path) -> Result<BTreeSet<String>> {
+    on_file_within(dir, LOOK_TAKES, read_dir_names).await
+}
 
 pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
@@ -1747,6 +1847,65 @@ mod tests {
         let refused = systemd_run(&layout, unit, Path::new("/"), "true", &[]).await;
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("fencing deadline"), "{why}");
+    }
+
+    /// The console of a guest whose storage hangs: a pipe nobody writes to takes
+    /// for ever to open. Until this is dropped, because a thread that waits keeps
+    /// the test from ending.
+    struct Hanging(PathBuf);
+
+    impl Hanging {
+        fn guest(layout: &Layout, name: &str) -> Self {
+            let console = layout.console(name);
+            std::fs::create_dir_all(console.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&console).status();
+            assert!(made.unwrap().success());
+            Self(console)
+        }
+    }
+
+    impl Drop for Hanging {
+        fn drop(&mut self) {
+            let mut both = std::fs::OpenOptions::new();
+            drop(both.read(true).write(true).open(&self.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn guests_whose_storage_hangs_cost_one_wait_together_and_no_second_one() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            run_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let _hanging: Vec<Hanging> = (0..40)
+            .map(|n| Hanging::guest(&layout, &format!("h{n}")))
+            .collect();
+        let disk = layout.disk("well");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        std::fs::File::create(&disk)
+            .unwrap()
+            .set_len(3 * GIB)
+            .unwrap();
+        std::fs::write(layout.console("well"), "login:").unwrap();
+        let here = dir_names(&layout.run_dir).await.unwrap();
+        assert_eq!(here.len(), 41);
+
+        let patience = std::time::Duration::from_millis(500);
+        for round in ["the first", "the second"] {
+            let began = std::time::Instant::now();
+            let looks = look_within(patience, &layout, &here, Console::Appended).await;
+            let took = began.elapsed();
+            assert!(took < patience * 4, "{round}: {took:?}");
+            if round == "the second" {
+                assert!(took < patience, "{round}: {took:?}");
+            }
+            assert_eq!(looks["well"].disk_gib, Some(3));
+            assert_eq!(looks["well"].console_tail, "login:");
+            assert_eq!(looks["h7"], Look::default());
+        }
+        let why = root_disk_gib(&layout.disk("h7")).await.unwrap_err();
+        assert!(matches!(why, HostError::NoAnswer(_)), "{why}");
     }
 
     #[tokio::test]

@@ -102,6 +102,7 @@ mod pages;
 pub mod pcidev;
 pub mod places;
 pub mod pool;
+pub mod progress;
 pub mod qemu;
 pub mod ra;
 pub mod release_gate;

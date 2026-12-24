@@ -21,6 +21,7 @@ use crate::{
     clock::{self, Moment},
     guests,
     host::HostState,
+    progress,
 };
 
 impl Agent {
@@ -52,6 +53,7 @@ impl Agent {
         host: &HostState,
         pass: &mut Pass,
     ) {
+        progress::step("reporting on this node");
         let stored = match self.own_node().await {
             Ok(Some(node)) => node,
             // A node that was never registered is not this agent's to invent.

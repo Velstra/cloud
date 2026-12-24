@@ -564,6 +564,7 @@ impl Agent {
         held: &BTreeSet<String>,
         pass: &mut Pass,
     ) -> Option<CellView> {
+        crate::progress::step("reading the cell");
         let known = &self.known;
         let ports = self
             .assigned(
