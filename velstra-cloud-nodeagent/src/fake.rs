@@ -668,10 +668,13 @@ impl FakeVmm {
     pub fn kill_hypervisor(&self, instance: &str) {
         let (sending_to, listening) = {
             let mut m = self.machine.lock().unwrap();
-            m.vms.remove(instance);
+            let ran = m.vms.remove(instance).is_some();
             m.open_disks.remove(instance);
             m.landed.remove(instance);
             m.silent.remove(instance);
+            if !ran && !m.receivers.contains_key(instance) {
+                return;
+            }
             (
                 m.sending.remove(instance),
                 m.receivers.remove(instance).map(|r| r.url),
@@ -700,6 +703,16 @@ impl FakeVmm {
             .unwrap()
             .silent
             .insert(instance.to_string());
+    }
+
+    /// Everything that runs here was started this much longer ago.
+    pub fn pretend_time_passed(&self, by: std::time::Duration) {
+        let mut m = self.machine.lock().unwrap();
+        for vm in m.vms.values_mut() {
+            if let Some(at) = &mut vm.started_at {
+                at.0 = at.0.saturating_sub(by.as_millis() as u64);
+            }
+        }
     }
 
     /// How often this guest was booted here. Asking for it and being refused

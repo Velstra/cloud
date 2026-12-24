@@ -11,9 +11,10 @@ use std::time::Duration;
 use common::{scene::*, *};
 use velstra_cloud_model::{
     access::Writer,
-    ha::{self, OnNodeLoss},
+    ha,
     meta::{Condition, ConditionStatus, Timestamp, condition},
     migration::{MigrationMode, MigrationStatus},
+    resources::InstanceState,
 };
 use velstra_cloud_nodeagent::{Agent, Fault};
 
@@ -284,6 +285,7 @@ async fn a_returning_node_starts_nothing_from_a_list_that_is_behind() {
 #[tokio::test]
 async fn an_agent_that_was_cut_off_reads_before_it_starts_anything() {
     let cell = away_for(1).await;
+    cell.may_be_recovered(GUEST).await;
     let agent = cell.agent();
     agent.resync().await;
     cell.flaky.cut();
@@ -379,17 +381,22 @@ async fn a_guest_given_away_is_ended_however_long_that_takes() {
     );
 }
 
-/// A migration of it that nobody can read says nothing about that, and without
-/// a deadline nothing else would ever end it.
+/// A migration that nobody can read may say anything about the guest, so nothing
+/// is ended because of what the rest says. Once it can be read, the copy goes.
 #[tokio::test]
-async fn an_unreadable_migration_does_not_keep_a_guest_that_was_given_away() {
+async fn an_unreadable_migration_ends_no_guest() {
     for claimed in [false, true] {
         let cell = away_for(600).await;
         set_deadline(&cell, 0).await;
         moved_once(&cell).await;
         fenced_and_given_away(&cell, GUEST, claimed).await;
-        cell.garble("migrations", MOVED_ONCE).await;
+        let was = cell.garble("migrations", MOVED_ONCE).await;
         let agent = cell.agent();
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(cell.vmm.is_running(GUEST), "claimed: {claimed}");
+        cell.overwrite("migrations", MOVED_ONCE, was).await;
         for _ in 0..3 {
             agent.resync().await;
         }
@@ -399,6 +406,41 @@ async fn an_unreadable_migration_does_not_keep_a_guest_that_was_given_away() {
         );
         assert!(cell.vmm.is_running(OTHER), "claimed: {claimed}");
     }
+}
+
+/// It ended by itself, and nobody can read whether it was moved away. It is not
+/// started, and it does not go on being called running.
+#[tokio::test]
+async fn a_guest_that_ended_and_may_not_be_started_says_why() {
+    let cell = away_for(1).await;
+    moved_once(&cell).await;
+    let agent = cell.agent();
+    for _ in 0..2 {
+        agent.resync().await;
+    }
+    let was = cell.garble("migrations", MOVED_ONCE).await;
+    let agent = cell.agent();
+    agent.resync().await;
+    let running = read_instance(&cell.store, GUEST).await;
+    assert_eq!(running.status.state, InstanceState::Running);
+
+    let starts = cell.vmm.count(Fault::Start, GUEST);
+    cell.vmm.vanish(GUEST);
+    for _ in 0..2 {
+        agent.resync().await;
+    }
+    assert_eq!(cell.vmm.count(Fault::Start, GUEST), starts);
+    let guest = read_instance(&cell.store, GUEST).await;
+    assert_eq!(guest.status.state, InstanceState::Unknown);
+    let ready = condition(&guest.status.conditions, "Ready").unwrap();
+    assert_eq!(ready.status, ConditionStatus::False);
+    assert!(ready.message.contains(MOVED_ONCE), "{}", ready.message);
+
+    cell.overwrite("migrations", MOVED_ONCE, was).await;
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    assert!(cell.vmm.is_running(GUEST));
 }
 
 /// What is known of the guest from before says nothing: it may be this node's
@@ -440,13 +482,6 @@ async fn moved_once(cell: &Cell) {
 
 // ---- a second silence, and one read that fails ------------------------------
 
-async fn may_be_recovered(cell: &Cell, guest: &str) {
-    edit_instance(&cell.store, guest, |spec| {
-        spec.on_node_loss = OnNodeLoss::Restart
-    })
-    .await;
-}
-
 /// The operator confirms that the machine is off, at the heartbeat that is
 /// stored now.
 async fn confirm_fencing(cell: &Cell) {
@@ -467,6 +502,7 @@ async fn confirm_fencing(cell: &Cell) {
 async fn a_second_silence_puts_every_guest_in_doubt_again() {
     for unreadable in [false, true] {
         let cell = away_for(600).await;
+        cell.may_be_recovered(GUEST).await;
         if unreadable {
             cell.garble("instances", OTHER).await;
         }
@@ -629,9 +665,172 @@ async fn a_restart_does_not_put_the_deadline_off() {
     assert!((50..60).contains(&age), "{age}");
     assert!(cell.vmm.is_running(GUEST));
 
-    last_heard(&cell, 61).await;
+    last_heard(&cell, 95).await;
     cell.agent().resync().await;
     assert!(!cell.vmm.is_running(GUEST), "a crash loop never fences");
+}
+
+/// The agent was away for a little longer than the deadline, as in an upgrade,
+/// and the first thing it writes is refused. That is one write, and nobody may
+/// have started anything elsewhere yet. It ends when somebody may.
+#[tokio::test]
+async fn one_refused_write_after_a_late_restart_stops_nothing() {
+    let cell = away_for(1).await;
+    cell.may_be_recovered(GUEST).await;
+    cell.agent_with_disk().resync().await;
+    cell.agent_with_disk().resync().await;
+    last_heard(&cell, 70).await;
+    cell.flaky.cut();
+    let agent = cell.agent_with_disk();
+    agent.resync().await;
+    assert!(cell.vmm.is_running(GUEST), "stopped over one write");
+    let starts = cell.vmm.count(Fault::Start, GUEST);
+    cell.flaky.restore();
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    assert!(cell.vmm.is_running(GUEST));
+    assert_eq!(cell.vmm.count(Fault::Start, GUEST), starts);
+
+    cell.flaky.cut();
+    last_heard(&cell, 91).await;
+    cell.agent_with_disk().resync().await;
+    assert!(!cell.vmm.is_running(GUEST), "somebody may act any moment");
+}
+
+/// Nobody hears the node. A guest that nobody would start on another one stays,
+/// whether the agent ran all the time or was restarted into it.
+#[tokio::test]
+async fn an_outage_stops_only_what_can_run_elsewhere() {
+    for restarted in [false, true] {
+        let cell = away_for(1).await;
+        cell.may_be_recovered(GUEST).await;
+        let mut agent = cell.agent_with_disk();
+        for _ in 0..2 {
+            agent.resync().await;
+        }
+        cell.flaky.cut();
+        if restarted {
+            drop(agent);
+            last_heard(&cell, 600).await;
+            agent = cell.agent_with_disk();
+        } else {
+            agent.pretend_last_report_was(Duration::from_secs(600));
+        }
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(!cell.vmm.is_running(GUEST), "restarted: {restarted}");
+        assert!(cell.vmm.is_running(OTHER), "restarted: {restarted}");
+
+        cell.flaky.restore();
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(cell.vmm.is_running(GUEST) && cell.vmm.is_running(OTHER));
+    }
+}
+
+/// The spec of a migration can be changed by an older API after it was taken up.
+/// Which guest it moves is what it was then.
+#[tokio::test]
+async fn a_guest_being_moved_is_remembered_whatever_the_migration_says_later() {
+    let cell = away_for(1).await;
+    let name = "projects/p1/migrations/m1";
+    create_migration(
+        &cell.store,
+        name,
+        GUEST,
+        NODE,
+        ELSEWHERE,
+        MigrationMode::Live,
+        MigrationStatus::default(),
+    )
+    .await;
+    let store = migrations(&cell.store);
+    let mut taken = store.get(name).await.unwrap().unwrap();
+    taken.status.node = Some(ELSEWHERE.into());
+    taken.status.taken_up = Some(taken.as_taken_up());
+    store
+        .update(&taken, &Writer::agent(ELSEWHERE))
+        .await
+        .unwrap();
+    let mut edited = store.get(name).await.unwrap().unwrap();
+    edited.spec.instance = OTHER.into();
+    edited.meta.generation += 1;
+    store
+        .update(&edited, &Writer::controller("an older api"))
+        .await
+        .unwrap();
+    overdue(&cell).await;
+    assert!(!cell.vmm.is_running(GUEST), "may have arrived, and runs on");
+    assert!(cell.vmm.is_running(OTHER));
+}
+
+/// The clock of this machine was ahead and is put right. Counted from the
+/// future, the deadline would be put off by as much as the clock was wrong.
+#[tokio::test]
+async fn a_clock_that_is_put_back_puts_no_deadline_off() {
+    let cell = away_for(1).await;
+    cell.may_be_recovered(GUEST).await;
+    for _ in 0..2 {
+        cell.agent_with_disk().resync().await;
+    }
+    cell.flaky.cut();
+    // Last heard from in an hour, by the clock as it is now.
+    let file = cell.disk.path().join("guests.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["heartbeat"] = (Timestamp::now().0 + 3_600_000).into();
+    std::fs::write(&file, record.to_string()).unwrap();
+    let agent = cell.agent_with_disk();
+    agent.resync().await;
+    assert!(cell.vmm.is_running(GUEST), "it was heard from just now");
+
+    agent.pretend_time_passed(Duration::from_secs(95));
+    agent.resync().await;
+    assert!(!cell.vmm.is_running(GUEST));
+}
+
+/// The same while the agent runs, which is when a clock is usually put right.
+#[tokio::test]
+async fn a_clock_that_is_put_back_under_a_running_agent_puts_no_deadline_off() {
+    let cell = away_for(1).await;
+    cell.may_be_recovered(GUEST).await;
+    let agent = cell.agent_with_disk();
+    for _ in 0..2 {
+        agent.resync().await;
+    }
+    cell.flaky.cut();
+    agent.pretend_the_clock_was_ahead(Duration::from_secs(3600));
+    agent.resync().await;
+    assert!(cell.vmm.is_running(GUEST), "it was heard from just now");
+
+    agent.pretend_time_passed(Duration::from_secs(95));
+    agent.resync().await;
+    assert!(!cell.vmm.is_running(GUEST));
+}
+
+/// The state directory was copied from another machine, and with it what that
+/// one knew about its guests.
+#[tokio::test]
+async fn what_another_node_remembered_is_not_believed() {
+    let cell = away_for(1).await;
+    cell.agent_with_disk().resync().await;
+    let file = cell.disk.path().join("guests.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(record["node"], NODE);
+    record["node"] = serde_json::json!(ELSEWHERE);
+    std::fs::write(&file, record.to_string()).unwrap();
+
+    cell.flaky.cut();
+    last_heard(&cell, 600).await;
+    cell.agent_with_disk().resync().await;
+    assert!(
+        !cell.vmm.is_running(GUEST) && !cell.vmm.is_running(OTHER),
+        "one nothing is known about may run elsewhere"
+    );
 }
 
 /// Everything fails, the node's own object included, and the agent is new. What
@@ -639,6 +838,9 @@ async fn a_restart_does_not_put_the_deadline_off() {
 #[tokio::test]
 async fn a_node_that_can_read_nothing_at_all_still_stops_its_guests() {
     let cell = away_for(1).await;
+    for guest in [GUEST, OTHER] {
+        cell.may_be_recovered(guest).await;
+    }
     let agent = cell.agent_with_disk();
     agent.resync().await;
     for kind in ["nodes", "instances", "migrations", "ports"] {
@@ -650,7 +852,7 @@ async fn a_node_that_can_read_nothing_at_all_still_stops_its_guests() {
     let file = cell.disk.path().join("guests.json");
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    record["heartbeat"] = serde_json::json!(ago(61).0);
+    record["heartbeat"] = serde_json::json!(ago(91).0);
     std::fs::write(&file, record.to_string()).unwrap();
     let agent = cell.agent_with_disk();
     let starts = cell.vmm.count(Fault::Start, GUEST);
@@ -706,7 +908,7 @@ async fn overdue(cell: &Cell) -> Agent {
 #[tokio::test]
 async fn only_a_guest_that_can_run_elsewhere_is_stopped() {
     let cell = away_for(1).await;
-    may_be_recovered(&cell, GUEST).await;
+    cell.may_be_recovered(GUEST).await;
     let agent = overdue(&cell).await;
     assert!(!cell.vmm.is_running(GUEST), "may run twice, and runs on");
     assert!(cell.vmm.is_running(OTHER), "stopped for nothing");
@@ -750,7 +952,7 @@ async fn a_guest_that_was_being_moved_can_run_elsewhere() {
 #[tokio::test]
 async fn without_a_deadline_nothing_is_stopped() {
     let cell = away_for(1).await;
-    may_be_recovered(&cell, GUEST).await;
+    cell.may_be_recovered(GUEST).await;
     let mut node = read_node(&cell.store, NODE).await;
     node.spec.fence_after_s = 0;
     node.meta.generation += 1;
@@ -807,7 +1009,7 @@ async fn a_guest_that_was_stopped_says_why() {
 #[tokio::test]
 async fn a_restart_in_an_old_doubt_does_not_touch_the_others() {
     let cell = away_for(1).await;
-    may_be_recovered(&cell, OTHER).await;
+    cell.may_be_recovered(OTHER).await;
     let agent = cell.agent_with_disk();
     agent.resync().await;
     drop(agent);
@@ -861,8 +1063,8 @@ struct Walk {
 impl Walk {
     async fn new() -> Self {
         let cell = away_for(1).await;
-        may_be_recovered(&cell, GUEST).await;
-        may_be_recovered(&cell, OTHER).await;
+        cell.may_be_recovered(GUEST).await;
+        cell.may_be_recovered(OTHER).await;
         moved_once(&cell).await;
         let agent = cell.agent_with_disk();
         agent.resync().await;
@@ -984,7 +1186,8 @@ impl Walk {
         for (guest, was) in std::mem::take(&mut self.garbled) {
             self.cell.overwrite("instances", guest, was).await;
         }
-        self.said.push("all guests can be read again".into());
+        self.mend_the_migration().await;
+        self.said.push("everything can be read again".into());
         for _ in 0..5 {
             self.agent.resync().await;
         }
@@ -996,12 +1199,6 @@ impl Walk {
                 self.said.join("\n")
             );
         }
-        self.mend_the_migration().await;
-        self.said.push("so can the migration".into());
-        for _ in 0..5 {
-            self.agent.resync().await;
-        }
-        self.check();
         for guest in [GUEST, OTHER] {
             if !self.gone.contains_key(guest) {
                 assert!(

@@ -138,6 +138,13 @@ impl QemuVmm {
             .await
     }
 
+    /// Only where this machine makes them: one in the guest's directory may be
+    /// another machine's, and in use.
+    fn forget_receiver_sockets(&self, instance: &str) {
+        let _ = std::fs::remove_file(self.layout.socket(instance, INCOMING_MONITOR));
+        let _ = std::fs::remove_file(self.migrate_socket(instance));
+    }
+
     async fn write_cloud_init_seed(&self, request: &VmRequest) -> Result<()> {
         let Some(seed) = &request.cloud_init else {
             return Ok(());
@@ -1111,10 +1118,7 @@ impl Vmm for QemuVmm {
             }
             let _ = std::fs::remove_file(&monitor);
         }
-        // Only where this machine makes them: one in the guest's directory may be
-        // another machine's, and in use.
-        let _ = std::fs::remove_file(self.layout.socket(instance, INCOMING_MONITOR));
-        let _ = std::fs::remove_file(self.migrate_socket(instance));
+        self.forget_receiver_sockets(instance);
         Ok(())
     }
 
@@ -2764,6 +2768,42 @@ mod tests {
         std::fs::write(vmm.layout.socket(guest, INCOMING_MONITOR), b"").unwrap();
         assert!(!vmm.is_elsewhere(guest, Some(&none)));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two machines share the directories of their guests. The end of a receiver
+    /// on one of them takes nothing the other one listens on.
+    #[test]
+    fn the_end_of_a_receiver_leaves_another_machines_sockets_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let on = |machine: &str| {
+            QemuVmm::new(Layout {
+                run_dir: root.path().join("shared"),
+                sockets_dir: Some(root.path().join(machine)),
+                ..Default::default()
+            })
+        };
+        let (here, there) = (on("here"), on("there"));
+        let guest = "projects/p1/instances/i1";
+        let shared = here.layout.dir(guest);
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut others = Vec::new();
+        for name in [INCOMING_MONITOR, MIGRATE] {
+            // Of an agent from before the sockets were made on the machine itself.
+            others.push(shared.join(name));
+            others.push(there.layout.socket(guest, name));
+        }
+        let own = [INCOMING_MONITOR, MIGRATE].map(|name| here.layout.socket(guest, name));
+        for vmm in [&here, &there] {
+            vmm.layout.make_sockets_dir(guest).unwrap();
+        }
+        for socket in others.iter().chain(&own) {
+            std::fs::write(socket, b"").unwrap();
+        }
+
+        here.forget_receiver_sockets(guest);
+
+        assert!(own.iter().all(|socket| !socket.exists()));
+        assert!(others.iter().all(|socket| socket.exists()), "{others:?}");
     }
 
     /// A kill leaves nothing for the next observation to find.

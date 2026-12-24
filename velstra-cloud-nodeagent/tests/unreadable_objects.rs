@@ -568,13 +568,14 @@ async fn a_node_was_heard_from_when_its_heartbeat_says_so() {
 #[tokio::test]
 async fn a_heartbeat_nobody_kept_is_not_one() {
     let cell = a_fencing_cell().await;
+    cell.may_be_recovered(GUEST).await;
     let agent = cell.agent();
     settle(&agent).await;
     cell.flaky.cut();
     agent.pretend_last_report_was(Duration::from_secs(50));
     agent.resync().await;
     assert!(cell.vmm.is_running(GUEST), "stopped before its deadline");
-    agent.pretend_last_report_was(Duration::from_secs(61));
+    agent.pretend_time_passed(Duration::from_secs(16));
     agent.resync().await;
     assert!(!cell.vmm.is_running(GUEST), "ran on past its deadline");
 }

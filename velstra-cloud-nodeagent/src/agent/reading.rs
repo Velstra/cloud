@@ -463,6 +463,11 @@ impl CellView {
         self.unread_instances.values()
     }
 
+    /// Whether what is known of this guest is what it once was.
+    pub fn is_stale_guest(&self, name: &str) -> bool {
+        self.stale_instances.contains(name)
+    }
+
     pub fn is_unread_guest(&self, name: &str) -> bool {
         self.unread_instances.contains_key(name)
     }

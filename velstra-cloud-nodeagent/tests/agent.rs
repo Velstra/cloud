@@ -1886,6 +1886,10 @@ async fn a_gateway_announces_what_the_cell_claims_and_a_settled_one_is_quiet() {
 #[tokio::test]
 async fn a_node_that_cannot_read_the_world_still_fences_itself() {
     let (store, vmm, datapath, agent) = one_instance_on("node-a").await;
+    edit_instance(&store, I1, |spec| {
+        spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart
+    })
+    .await;
 
     // A running guest, and a node that has been told to fence after a minute.
     assert_eq!(agent.resync().await.failures, 0);

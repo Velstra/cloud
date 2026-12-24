@@ -250,6 +250,7 @@ async fn a_node_that_still_reports_does_not_stop_its_guests_over_a_list() {
         .update(&node, &Writer::controller("test"))
         .await
         .unwrap();
+    cell.may_be_recovered(GUEST).await;
     let agent = cell.agent();
     agent.resync().await;
 

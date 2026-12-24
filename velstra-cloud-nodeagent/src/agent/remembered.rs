@@ -37,6 +37,10 @@ pub(super) struct Doubt {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Record {
+    /// The cell and the node this is about. A machine that was made from a copy
+    /// of another one's disk has that one's file, which says nothing about it.
+    pub cell: String,
+    pub node: String,
     /// The last heartbeat the cell has taken. 0 is none.
     pub heartbeat: Timestamp,
     pub fence_after_s: u32,
@@ -54,8 +58,8 @@ pub(super) struct Remembered {
 }
 
 impl Remembered {
-    pub fn open(file: Option<PathBuf>) -> Self {
-        let record = file.as_ref().and_then(|path| {
+    pub fn open(file: Option<PathBuf>, cell: &str, node: &str) -> Self {
+        let record: Option<Record> = file.as_ref().and_then(|path| {
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -70,9 +74,21 @@ impl Remembered {
                 })
                 .ok()
         });
+        let ours = |record: &Record| record.cell == cell && record.node == node;
+        if let Some(other) = record.as_ref().filter(|record| !ours(record)) {
+            tracing::warn!(
+                cell = %other.cell, node = %other.node,
+                "what is kept here about guests is another node's; it is not used"
+            );
+        }
+        let record = record.filter(ours).unwrap_or_else(|| Record {
+            cell: cell.to_string(),
+            node: node.to_string(),
+            ..Default::default()
+        });
         Self {
             file,
-            record: Mutex::new(record.unwrap_or_default()),
+            record: Mutex::new(record),
         }
     }
 
@@ -113,15 +129,21 @@ mod tests {
     fn a_record_outlives_the_agent_and_a_broken_one_says_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("guests.json");
-        let known = Remembered::open(Some(file.clone()));
-        assert_eq!(known.get(), Record::default());
+        let open = |cell, node| Remembered::open(Some(file.clone()), cell, node);
+        let known = open("cell-1", "node-a");
+        assert_eq!(known.get().heartbeat, Timestamp(0));
         known.change(|r| {
             r.fence_after_s = 60;
             r.guests.insert("g".into(), false);
         });
-        assert_eq!(Remembered::open(Some(file.clone())).get(), known.get());
+        assert_eq!(open("cell-1", "node-a").get(), known.get());
+        // The disk was copied to another machine, or into another cell.
+        for (cell, node) in [("cell-1", "node-b"), ("cell-2", "node-a")] {
+            let other = open(cell, node).get();
+            assert_eq!((other.fence_after_s, other.guests.len()), (0, 0));
+        }
 
         std::fs::write(&file, b"{\"guests\":").unwrap();
-        assert_eq!(Remembered::open(Some(file)).get(), Record::default());
+        assert_eq!(open("cell-1", "node-a").get().fence_after_s, 0);
     }
 }

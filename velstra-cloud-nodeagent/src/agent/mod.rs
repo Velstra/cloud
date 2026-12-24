@@ -93,6 +93,9 @@ use status::{
 /// otherwise spin forever; hitting it is a fault on the object, not a retry.
 const ROUNDS: usize = 4;
 
+/// How soon an agent that was started after its fencing deadline asks again.
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(4);
+
 /// What one pass did. Counters rather than a log, so a test can state a
 /// property ("a converged node does nothing") as an assertion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -548,6 +551,11 @@ pub struct Agent {
     /// and giving it a grace period from startup is what stops a control plane
     /// that is merely slow to come up from taking every guest down with it.
     last_report: AtomicU64,
+    /// Whether the guests here are about to be stopped and this agent has only
+    /// just begun. Then it asks again at once. See [`ha::may_try_again`].
+    ///
+    /// [`ha::may_try_again`]: velstra_cloud_model::ha::may_try_again
+    try_again: AtomicBool,
     /// The cell's names, refreshed every pass and read by the resolver.
     names: crate::dns::Names,
     /// The balancer listeners this node is holding open, by the socket they
@@ -619,7 +627,7 @@ impl Agent {
         reader: Arc<dyn CellReader>,
     ) -> Self {
         let cell = config.placement.cell.clone();
-        let returned = returned::Returned::new(config.guests_file.clone());
+        let returned = returned::Returned::new(config.guests_file.clone(), &cell, &config.node);
         Self {
             writer: Writer::agent(&config.node),
             balancing: std::sync::Mutex::new(BTreeMap::new()),
@@ -657,6 +665,7 @@ impl Agent {
             sent_at: std::sync::Mutex::new(BTreeMap::new()),
             transfer_open: AtomicBool::new(false),
             last_report: AtomicU64::new(returned.last_heard().0),
+            try_again: AtomicBool::new(false),
             names: crate::dns::Names::new(),
             fence_after_s: AtomicU32::new(returned.remembered().fence_after_s),
             returned,
@@ -864,6 +873,8 @@ impl Agent {
                 _ = ticker.tick() => Next::Tick,
                 _ = tokio::time::sleep(self.config.transfer_poll),
                     if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
+                _ = tokio::time::sleep(TRY_AGAIN_AFTER),
+                    if self.try_again.load(Ordering::Relaxed) => Next::Woken,
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
                 }
@@ -1004,7 +1015,8 @@ impl Agent {
         Ok(Some(mine.spec.at.clone()))
     }
 
-    /// Stop every guest on this machine, because nobody has heard from it.
+    /// Stop the guests that can be started on another machine, because nobody has
+    /// heard from this one.
     ///
     /// The mechanism the whole of recovery rests on. A node that has gone quiet
     /// is not a node that has stopped — it may be unreachable and still running
@@ -1035,6 +1047,28 @@ impl Agent {
     #[doc(hidden)]
     pub fn pretend_doubted_for(&self, ago: std::time::Duration) {
         self.returned.pretend_doubted_for(ago);
+    }
+
+    /// Pretend that everything this agent remembers a moment for was this much
+    /// longer ago. For tests, which move what is stored by as much.
+    #[doc(hidden)]
+    pub fn pretend_time_passed(&self, by: std::time::Duration) {
+        let by = by.as_millis() as u64;
+        let last = self.last_report.load(Ordering::Relaxed);
+        self.last_report
+            .store(last.saturating_sub(by), Ordering::Relaxed);
+        for at in self.asked_at.lock().unwrap().values_mut() {
+            at.0 = at.0.saturating_sub(by);
+        }
+        self.returned.pretend_time_passed(by);
+    }
+
+    /// Pretend this node was last heard while its clock was this much ahead of
+    /// where it is now. For tests.
+    #[doc(hidden)]
+    pub fn pretend_the_clock_was_ahead(&self, by: std::time::Duration) {
+        let then = velstra_cloud_model::meta::Timestamp::now().0 + by.as_millis() as u64;
+        self.last_report.store(then, Ordering::Relaxed);
     }
 
     /// When this node was last heard from, as it counts it. For tests.
@@ -1086,14 +1120,40 @@ impl Agent {
         let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
         let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
         let now = velstra_cloud_model::meta::Timestamp::now();
-        let unheard = velstra_cloud_model::ha::should_self_fence(fence_after_s, last, now);
+        let mut unheard = velstra_cloud_model::ha::should_self_fence(fence_after_s, last, now);
+        let again = unheard && self.returned.may_try_again(fence_after_s, last, now);
+        self.try_again.store(again, Ordering::Relaxed);
+        if again {
+            tracing::warn!(
+                node = %self.config.node,
+                quiet_s = (now.0.saturating_sub(last.0)) / 1000,
+                fence_after_s,
+                "this agent was started after its fencing deadline and has not been heard yet; \
+                 it tries again for a moment before it stops guests"
+            );
+            unheard = false;
+        }
         // A guest that may be another node's by now is stopped by the same
-        // deadline, though this node is heard: see [`returned`].
-        let running: Vec<String> = returned::running_here(host)
+        // deadline, though this node is heard: see [`returned`]. Only one that
+        // can run on another node, in both cases.
+        //
+        // And one that is still on its way here. The source may reach this node
+        // where the cell does not, and the guest would start to run here after
+        // everybody has been told that nothing does. Ended before it has arrived,
+        // it goes on running where it is.
+        let is_due =
+            |guest: &String| unheard || self.returned.is_overdue(guest, fence_after_s, now);
+        let running: BTreeSet<String> = returned::running_here(host)
             .into_iter()
-            .filter(|guest| unheard || self.returned.is_overdue(guest, fence_after_s, now))
+            .filter(|guest| is_due(guest) && self.returned.can_run_elsewhere(guest))
             .collect();
-        if running.is_empty() {
+        let arriving: BTreeSet<String> = host
+            .receivers
+            .keys()
+            .filter(|guest| is_due(guest) && !running.contains(*guest))
+            .cloned()
+            .collect();
+        if running.is_empty() && arriving.is_empty() {
             return;
         }
 
@@ -1105,33 +1165,60 @@ impl Agent {
             quiet_s = (now.0.saturating_sub(last.0)) / 1000,
             fence_after_s,
             guests = running.len(),
+            arriving = arriving.len(),
             unheard,
             "this node has not been heard from for longer than its fencing deadline, or could \
              not read for as long whose its guests are after it was away; stopping them so \
              they cannot run twice"
         );
-        for instance in running {
-            if let Err(e) = self.vmm.kill(&instance).await {
+        for instance in running.iter().chain(&arriving) {
+            if let Err(e) = self.vmm.kill(instance).await {
                 // Reported and carried on. A guest that will not stop is worse
                 // than one that will, and the remaining ones are still worth
                 // stopping — leaving them running because a neighbour was
                 // stubborn would be the wrong half of a bad situation.
                 tracing::error!(instance = %instance, error = %e, "could not stop a guest while fencing");
                 pass.failures += 1;
-            } else if !unheard {
-                self.returned.was_stopped(&instance);
+            } else if !unheard && running.contains(instance) {
+                self.returned.was_stopped(instance);
             }
         }
     }
 
-    /// Say on a guest that was stopped while nothing may be done to it that it
-    /// does not run, and why.
-    async fn say_stopped(&self, stored: &Instance, pass: &mut Pass) {
-        let Some(why) = self.returned.why_stopped(&stored.meta.name.to_string()) else {
-            return;
+    /// Say on a guest nothing may be done to that it does not run, and why:
+    /// because this node stopped it, or because it ended by itself and may not be
+    /// started again. In the second case it may also have left with a migration
+    /// nobody can read.
+    async fn say_it_does_not_run(
+        &self,
+        stored: &Instance,
+        host: &HostState,
+        cell: &CellView,
+        untouchable: &str,
+        pass: &mut Pass,
+    ) {
+        use velstra_cloud_model::resources::{DesiredState, InstanceState};
+
+        let name = stored.meta.name.to_string();
+        let is_here = host.unanswered.contains(&name)
+            || host.sending.contains(&name)
+            || host.runs(&name)
+            || host.receivers.contains_key(&name);
+        let (state, why) = match self.returned.why_stopped(&name) {
+            Some(why) => (InstanceState::Stopped, why.to_string()),
+            None if !is_here
+                && !cell.is_stale_guest(&name)
+                && stored.spec.desired_state == DesiredState::Running =>
+            {
+                (
+                    InstanceState::Unknown,
+                    format!("this guest does not run here and is not started: {untouchable}"),
+                )
+            }
+            None => return,
         };
         let mut next = stored.clone();
-        next.status.state = velstra_cloud_model::resources::InstanceState::Stopped;
+        next.status.state = state;
         next.status.vmm_pid = None;
         next.status.started_at = None;
         for kind in ["Ready", "HostActions"] {
@@ -1141,7 +1228,7 @@ impl Agent {
                     kind,
                     velstra_cloud_model::meta::ConditionStatus::False,
                     velstra_cloud_model::ha::OWNERSHIP_UNKNOWN,
-                    why,
+                    &why,
                     stored.meta.generation,
                 ),
             );
@@ -1363,8 +1450,12 @@ impl Agent {
         // Before anything is done or said: whether this node was away for so long
         // that its guests may be another one's by now.
         let own = self.own_node().await;
-        self.returned.begin(returned::running_here(&host));
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        self.returned.begin(returned::running_here(&host), now);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
+        // The clock was put back, which has been judged by now. Counted from the
+        // future, the deadline would be that much longer.
+        self.last_report.fetch_min(now.0, Ordering::Relaxed);
         let baseline = self.baseline_of(own);
         Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
@@ -1495,7 +1586,8 @@ impl Agent {
             if let Some(why) = cell.untouchable(&instance.meta.name.to_string()) {
                 tracing::warn!(instance = %instance.meta.name, "left as it is: {why}");
                 if ownership == Ownership::Mine {
-                    self.say_stopped(instance, pass).await;
+                    self.say_it_does_not_run(instance, &host, &cell, &why, pass)
+                        .await;
                     left_alone.push(instance);
                 }
                 continue;

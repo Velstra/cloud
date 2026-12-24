@@ -88,6 +88,14 @@ impl Cell {
         )
     }
 
+    /// Recovery starts this guest on another node if this one is lost.
+    pub async fn may_be_recovered(&self, guest: &str) {
+        edit_instance(&self.store, guest, |spec| {
+            spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart
+        })
+        .await;
+    }
+
     pub async fn add_second_guest(&self) {
         create_port_in_groups(&self.store, OTHER_PORT, "10.0.0.6/24", NODE, &[GROUP]).await;
         create_instance(&self.store, OTHER, Some(NODE), Some(NODE), &[OTHER_PORT]).await;
