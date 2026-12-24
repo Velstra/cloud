@@ -87,6 +87,9 @@ allow = ["AGPL-3.0-or-later"]
 name = "velstra-cloud-fabric"
 allow = ["AGPL-3.0-or-later"]
 [[licenses.exceptions]]
+name = "velstra-cloud-fetch"
+allow = ["AGPL-3.0-or-later"]
+[[licenses.exceptions]]
 name = "velstra-cloud-model"
 allow = ["AGPL-3.0-or-later"]
 [[licenses.exceptions]]
