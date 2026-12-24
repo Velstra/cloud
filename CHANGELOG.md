@@ -133,6 +133,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A document sent to the API has named fields everywhere.** `spec`, `meta`,
+  `meta.labels` and a reported `status` have to be objects, and so does every
+  part of a spec that has fields, inside a list too. Anything else is refused
+  with the place it sits, on a create and on a change.
 - **A guest that has its root disk starts without its image.** The node fetched
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has

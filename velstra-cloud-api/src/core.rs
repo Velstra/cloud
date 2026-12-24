@@ -3462,6 +3462,7 @@ impl Api {
         // one check that knows which field it was.
         collection.check_spec(&spec)?;
         if let Some(sent) = body.get("spec") {
+            collection.check_shape(&collection.empty_spec(), sent)?;
             collection.check_known(sent)?;
         }
         // Before the references are judged, because `families/debian-13` is not
@@ -5060,6 +5061,18 @@ impl Api {
             Verb::Operate
         };
         self.authorize(who, verb, name).await?;
+        if name.collection() == "usage" {
+            return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
+        }
+        let collection = self.collection(name.collection())?;
+        // Every rule below asks for a field by its name, so first of all the
+        // document has the shape in which a field has one.
+        refuse_unwritable(body)?;
+        if let Some(sent) = body.get("spec")
+            && let Some(stored) = collection.get(&name.to_string()).await?
+        {
+            collection.check_shape(&stored["spec"], sent)?;
+        }
         // A project's quota is the cell operator's to set, and a project admin
         // may not raise their own. It lives in `spec.quota` only because a
         // project is where a quota applies — changing it is a change to the cell,
@@ -5086,11 +5099,6 @@ impl Api {
             )
             .at("spec.policy"));
         }
-        if name.collection() == "usage" {
-            return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
-        }
-        let collection = self.collection(name.collection())?;
-        refuse_unwritable(body)?;
         let mut patch = Patch {
             spec: body.get("spec").cloned(),
             labels: body.get("meta").and_then(|m| m.get("labels")).cloned(),
@@ -5558,6 +5566,7 @@ impl Api {
         let Some(status) = body.get("status") else {
             return Err(ApiError::invalid("a status report carries a status").at("status"));
         };
+        crate::shape::an_object(Some(status), "status")?;
         let collection = self.collection(name.collection())?;
         let writer = velstra_cloud_model::Writer::agent(node);
         let document = collection
@@ -11416,7 +11425,10 @@ fn refuse_unwritable(body: &Value) -> ApiResult<()> {
         )
         .at("status"));
     }
+    crate::shape::an_object(body.get("spec"), "spec")?;
+    crate::shape::an_object(body.get("meta"), "meta")?;
     if let Some(Value::Object(meta)) = body.get("meta") {
+        crate::shape::an_object(meta.get("labels"), "meta.labels")?;
         for key in meta.keys() {
             if key != "labels" && key != "name" {
                 return Err(ApiError::invalid(format!(
