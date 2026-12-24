@@ -14,7 +14,8 @@
 //! permits a controller to write `status` **only while no agent owns the
 //! object**. There is still exactly one writer per field at any moment, and the
 //! handover — an agent taking ownership — is itself a compare-and-swap, so
-//! there is no window where both could write.
+//! there is no window where both could write. An agent whose node was fenced
+//! owns the object no longer, for this writer as for the agent that claims it.
 //!
 //! It re-checks the other half of the rule too: a write through here that also
 //! touched `spec` or metadata is refused before the store ever sees it, so this
@@ -24,6 +25,7 @@ use std::{marker::PhantomData, sync::Arc};
 
 use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
+    ha,
     meta::Revision,
     reconcile::controller_may_write_status,
     resources::{Assigned, Observed, Resource},
@@ -92,7 +94,11 @@ where
                 self.who, next.meta.name
             )));
         }
-        let owner = previous.status.owner();
+        // A node that was fenced owns nothing any more, and it is the one entry
+        // that nobody is left to take away: see `ha::FENCED_FROM_LABEL`.
+        let owner = previous.status.owner().filter(|owner| {
+            !ha::taken_from(&previous.meta.labels, previous.spec.assigned_owner(), owner)
+        });
         if !controller_may_write_status(owner) {
             return Err(Error::Refused(format!(
                 "{} wrote the status of {}, which the agent on {} owns",

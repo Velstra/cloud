@@ -921,4 +921,50 @@ mod tests {
                 .contains("web")
         );
     }
+
+    /// A guest that ran on a node which was lost, as recovery leaves it.
+    async fn recovered(f: &Fixture, memory_mib: u64) -> String {
+        let mut lost = f.instance("i1", memory_mib).await;
+        lost.status.node = Some("node-a".into());
+        lost.status.conditions.push(Condition::new(
+            "Ready",
+            ConditionStatus::True,
+            "Ready",
+            "",
+            lost.meta.generation,
+        ));
+        velstra_cloud_model::ha::mark_fenced_from(&mut lost.meta.labels, "node-a");
+        let name = lost.meta.name.to_string();
+        let key = velstra_cloud_store::key_for("cell-1", "instances", &name);
+        let bytes = serde_json::to_vec(&lost).unwrap();
+        f.raw
+            .put(&key, bytes, velstra_cloud_store::Expect::Any)
+            .await
+            .unwrap();
+        name
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_was_taken_from_a_lost_node_is_placed() {
+        let f = fixture();
+        f.node("node-b", 8192, true).await;
+        let name = recovered(&f, 1024).await;
+        let guest = f.instances.get(&name).await.unwrap().unwrap();
+        f.scheduler().reconcile(&name, Some(&guest)).await.unwrap();
+        let placed = f.instances.get(&name).await.unwrap().unwrap();
+        assert_eq!(placed.spec.node.as_deref(), Some("node-b"));
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_was_taken_from_a_lost_node_says_why_it_fits_nowhere() {
+        let f = fixture();
+        f.node("node-b", 512, true).await;
+        let name = recovered(&f, 1024).await;
+        let guest = f.instances.get(&name).await.unwrap().unwrap();
+        f.scheduler().reconcile(&name, Some(&guest)).await.unwrap();
+        let left = f.instances.get(&name).await.unwrap().unwrap();
+        assert_eq!(left.spec.node, None);
+        let ready = condition(&left.status.conditions, "Ready").unwrap();
+        assert_eq!(ready.reason, "NoValidHost");
+    }
 }
