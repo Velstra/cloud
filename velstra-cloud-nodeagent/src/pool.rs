@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Condition, ConditionStatus, Placement, Timestamp, set_condition},
-    references::stranger_in,
+    references::{NOT_OF_THIS_PROJECT, stranger_in},
     resources::{
         ImageFormat, POOL_RELEASE_FINALIZER, Pool, PoolBackend, PoolSpec, PoolStatus, Snapshot,
         SnapshotSpec, SnapshotStatus, Volume, VolumeSpec, VolumeStatus,
@@ -41,10 +41,6 @@ use crate::{
     hostfs::ImageSource,
     reporting,
 };
-
-/// Why nothing is copied for an object that names a volume, a snapshot or a
-/// backup of another project.
-const NOT_OF_THIS_PROJECT: &str = "NotOfThisProject";
 
 /// What a pool looks like from outside, right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

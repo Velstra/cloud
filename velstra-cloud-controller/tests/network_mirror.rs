@@ -15,7 +15,7 @@ use std::{path::PathBuf, process::Child, sync::Arc, time::Duration};
 use velstra_cloud_controller::{network::NetworkController, sweep};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
-    meta::{Meta, Placement, ResourceName},
+    meta::{Condition, Meta, Placement, ResourceName, condition},
     resources::{NetworkSpec, NetworkStatus, Resource, SubnetSpec, SubnetStatus},
 };
 use velstra_cloud_store::{MemoryStore, Store, TypedStore};
@@ -64,9 +64,10 @@ fn port_is_free(port: u16) -> bool {
 }
 
 impl Fabric {
-    async fn start(binary: &PathBuf) -> Option<Self> {
-        // Its own ports, so this fixture and the node agent's can both exist.
-        let (listen, admin, raft) = (20961, 20962, 20963);
+    /// On three ports from `first`, so that this fixture, another test's and the
+    /// node agent's can all exist.
+    async fn start(binary: &PathBuf, first: u16) -> Option<Self> {
+        let (listen, admin, raft) = (first, first + 1, first + 2);
         for port in [listen, admin, raft] {
             assert!(
                 port_is_free(port),
@@ -125,7 +126,7 @@ async fn a_tenant_network_reaches_the_fabric_without_anybody_declaring_it() {
         eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
         return;
     };
-    let Some(fabric) = Fabric::start(&binary).await else {
+    let Some(fabric) = Fabric::start(&binary, 20961).await else {
         eprintln!("skipped: the fabric controller would not start here");
         return;
     };
@@ -304,4 +305,111 @@ async fn a_tenant_network_reaches_the_fabric_without_anybody_declaring_it() {
         .await
         .expect_err("Fabric still held a network after Cloud deleted it");
     assert!(refusal.message().contains("unknown network"));
+}
+
+/// The number was two networks' before, and the younger one was on the fabric
+/// with it. What it left there goes also when the older one cannot be put there
+/// itself, and the older one says so while it stays.
+#[tokio::test]
+async fn an_old_subnet_under_the_number_goes_when_the_network_has_two_of_its_own() {
+    let Some(binary) = controller_binary() else {
+        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        return;
+    };
+    let Some(fabric) = Fabric::start(&binary, 20965).await else {
+        eprintln!("skipped: the fabric controller would not start here");
+        return;
+    };
+    let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let networks: TypedStore<NetworkSpec, NetworkStatus> =
+        TypedStore::new(raw.clone(), CELL, "networks");
+    let subnets: TypedStore<SubnetSpec, SubnetStatus> =
+        TypedStore::new(raw.clone(), CELL, "subnets");
+    let writer = velstra_cloud_model::access::Writer::controller("test");
+    let network = NetworkSpec {
+        vni: VNI,
+        mtu: 1500,
+        ..Default::default()
+    };
+    let network = Resource::new(meta(NETWORK), network, NetworkStatus::default());
+    networks.create(&network, &writer).await.unwrap();
+    for (name, range) in [("s1", "10.20.0"), ("s2", "10.21.0")] {
+        let subnet = SubnetSpec {
+            network: NETWORK.into(),
+            cidr: format!("{range}.0/24"),
+            gateway: format!("{range}.1"),
+            ..Default::default()
+        };
+        let name = meta(&format!("projects/p1/subnets/{name}"));
+        let subnet = Resource::new(name, subnet, SubnetStatus::default());
+        subnets.create(&subnet, &writer).await.unwrap();
+    }
+
+    let mut client = velstra_cloud_fabric::connect(&fabric.admin).await.unwrap();
+    let theirs = "projects/p2/subnets/s";
+    client
+        .add_network(pb::NetworkSpec {
+            vni: VNI,
+            name: "projects/p2/networks/red".into(),
+            subnet: "10.30.0.0/24".into(),
+            default_action: pb::Action::Drop as i32,
+            drop_icmp: false,
+        })
+        .await
+        .unwrap();
+    // One of its own is there as well, from when it was the only one.
+    for (id, range) in [(theirs, "10.30.0"), ("projects/p1/subnets/s1", "10.20.0")] {
+        client
+            .add_subnet(pb::SubnetSpec {
+                id: id.into(),
+                vni: VNI,
+                cidr: format!("{range}.0/24"),
+                gateway: format!("{range}.1"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let held = client
+        .allocate_address(pb::AllocateAddressRequest {
+            subnet_id: theirs.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let controller = NetworkController::new(raw, CELL, subnets, Some(fabric.admin.clone()));
+    sweep(&controller, &networks).await.unwrap(); // install release guard
+    sweep(&controller, &networks).await.unwrap();
+    let said = why_not_mirrored(&networks).await;
+    assert_eq!(said.reason, "CleanupFailed", "{said:?}");
+    assert!(
+        said.message
+            .contains("another subnet under this network's number")
+    );
+    assert!(said.message.contains("2 subnets"), "{said:?}");
+    assert!(!said.message.contains("p2"), "{said:?}");
+
+    client
+        .release_address(pb::ReleaseAddressRequest {
+            subnet_id: theirs.into(),
+            addr: held.addr,
+        })
+        .await
+        .unwrap();
+    sweep(&controller, &networks).await.unwrap();
+    let said = why_not_mirrored(&networks).await;
+    assert_eq!(said.reason, "Unmirrorable", "{said:?}");
+    let left = client.list_subnets(pb::ListSubnetsRequest {}).await;
+    let left = left.unwrap().into_inner().subnets;
+    let left: Vec<_> = left.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(left, ["projects/p1/subnets/s1"]);
+}
+
+async fn why_not_mirrored(networks: &TypedStore<NetworkSpec, NetworkStatus>) -> Condition {
+    let network = networks.get(NETWORK).await.unwrap().unwrap();
+    condition(&network.status.conditions, "Mirrored")
+        .unwrap()
+        .clone()
 }

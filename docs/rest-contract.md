@@ -1145,8 +1145,13 @@ it names. It says so in `status.conditions`:
   "message": "`projects/p2/ports/a` is not one of the ports of projects/p1, so …" }
 ```
 
-Change the field, or delete the object. What was on a node or on the fabric before
-stays there until then.
+A node does not go by it either. The port gets no wire, and one that is there is
+taken out; its `Ready` has the same reason. The guest is not started and not
+received from another node, and one that runs goes on. The disk is not opened. A
+floating IP or a load balancer counts as if it were not there.
+
+Change the field, or delete the object. What is on the fabric already, and a guest
+that runs, stay until then.
 
 ### Withdrawing an image
 

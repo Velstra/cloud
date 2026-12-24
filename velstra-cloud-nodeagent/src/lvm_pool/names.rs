@@ -53,7 +53,7 @@ fn earlier_lv_name(volume: &str) -> String {
 }
 
 /// The volume a logical volume is, if its name says so for certain.
-fn volume_of(lv: &str) -> Option<String> {
+pub fn volume_of(lv: &str) -> Option<String> {
     if let Some(name) = lv.strip_prefix(VOLUME) {
         return Some(name.replace('+', "/"));
     }

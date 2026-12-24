@@ -1,0 +1,217 @@
+//! Guests here that have a disk open which is not their volume's own.
+//!
+//! A node opens a volume only at the volume's own place; see [`crate::places`].
+//! What is open already is another matter: a disk that is taken from a running
+//! guest is data lost, and one that is left may be somebody else's. So it is
+//! left, and said: on the guest, on the attachment, and on the node, where the
+//! alert `disk-out-of-place` reads it. The operator decides. The guest is not
+//! started again with it and not sent to another node.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use velstra_cloud_model::{
+    meta::{Condition, ConditionStatus, ResourceName, set_condition},
+    resources::{Attachment, Instance, Node},
+    storage::DISKS_IN_PLACE,
+};
+
+use super::{Agent, Pass};
+use crate::{
+    host::{HostState, OpenDisk},
+    places,
+};
+
+pub(super) const WRONG_PLACE: &str = "WrongPlace";
+/// So many are named on the node. The rest is counted.
+const NAMED: usize = 5;
+
+/// A disk that is open where none of the guest's volumes is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wrong {
+    /// The volume it is open as. Where the hypervisor does not say, those of the
+    /// guest that are open nowhere else.
+    volumes: Vec<String>,
+    place: String,
+}
+
+/// What of it there is on this machine, by guest.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Misplaced {
+    wrong: BTreeMap<String, Vec<Wrong>>,
+    /// Guests with a disk nobody can tell anything of this time. What was said
+    /// of them stays.
+    unsure: BTreeSet<String>,
+}
+
+impl Misplaced {
+    fn judge(&mut self, instance: &str, disks: &[OpenDisk], its: &BTreeSet<String>) {
+        let elsewhere = |volume: &&String| {
+            let is_there = |d: &OpenDisk| places::volume_at(&d.place).as_ref() == Some(volume);
+            !disks.iter().any(is_there)
+        };
+        for disk in disks {
+            let volumes = match &disk.volume {
+                Some(volume) if places::may_open(instance, volume, &disk.place).is_ok() => continue,
+                Some(volume) => vec![volume.clone()],
+                None => match places::volume_at(&disk.place) {
+                    Some(volume) if are_beside(instance, &volume) => {
+                        // Of the guest's own project, and perhaps attached to it
+                        // by an object that is not this node's yet: a guest that
+                        // has just arrived has its disks before that.
+                        if !its.contains(&volume) {
+                            self.unsure.insert(instance.to_string());
+                        }
+                        continue;
+                    }
+                    _ => its.iter().filter(elsewhere).cloned().collect(),
+                },
+            };
+            let wrong = Wrong {
+                volumes,
+                place: disk.place.clone(),
+            };
+            tracing::error!(%instance, volumes = ?wrong.volumes, place = %wrong.place,
+                "a guest has a disk open at a place that is not its volume's; it is left as it is");
+            self.wrong
+                .entry(instance.to_string())
+                .or_default()
+                .push(wrong);
+        }
+    }
+
+    /// Whether `volume` is what is open at the wrong place, or may be.
+    pub fn is_out_of_place(&self, instance: &str, volume: &str) -> bool {
+        let wrong = self.wrong.get(instance).into_iter().flatten();
+        wrong.flat_map(|w| &w.volumes).any(|v| v == volume)
+    }
+
+    /// What is wrong with the disks of a guest, in words for its owner: where
+    /// the disk is, is not theirs to know.
+    pub fn of(&self, instance: &str) -> Option<String> {
+        let wrong = self.wrong.get(instance)?;
+        let volumes: BTreeSet<&str> = wrong
+            .iter()
+            .flat_map(|w| w.volumes.iter().map(String::as_str))
+            .collect();
+        let what = match volumes.is_empty() {
+            true => "a disk of this guest".to_string(),
+            false => volumes.into_iter().collect::<Vec<_>>().join(", "),
+        };
+        Some(format!(
+            "{what}: open at a place that is not the volume's own. It is left as it is, and the \
+             guest is not moved with it. The operator of this cell decides what is done"
+        ))
+    }
+
+    /// On the guest: from the first time something is wrong, and from then on
+    /// both ways.
+    pub fn say_on_guest(&self, next: &mut Instance) {
+        let name = next.meta.name.to_string();
+        let said_before = next
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.kind == DISKS_IN_PLACE);
+        let said = self.of(&name);
+        if said.is_none() && (!said_before || self.unsure.contains(&name)) {
+            return;
+        }
+        let condition = in_place(said, next.meta.generation);
+        set_condition(&mut next.status.conditions, condition);
+    }
+
+    /// On the node, where only operators read: with the places.
+    pub fn say_on_node(&self, node: &mut Node) {
+        let said_before = node
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.kind == DISKS_IN_PLACE);
+        let all: Vec<String> = self
+            .wrong
+            .iter()
+            .flat_map(|(guest, wrong)| wrong.iter().map(move |w| (guest, w)))
+            .map(|(guest, wrong)| match wrong.volumes.is_empty() {
+                true => format!("{guest} has a disk open at {}", wrong.place),
+                false => format!(
+                    "{guest} has {} open at {}",
+                    wrong.volumes.join(" or "),
+                    wrong.place
+                ),
+            })
+            .collect();
+        if all.is_empty() && (!said_before || !self.unsure.is_empty()) {
+            return;
+        }
+        let said = (!all.is_empty()).then(|| {
+            let more = all.len().saturating_sub(NAMED);
+            let named = all[..all.len().min(NAMED)].join("; ");
+            match more {
+                0 => named,
+                more => format!("{named}; and {more} more"),
+            }
+        });
+        let condition = in_place(said, node.meta.generation);
+        set_condition(&mut node.status.conditions, condition);
+    }
+}
+
+fn in_place(wrong: Option<String>, at_generation: u64) -> Condition {
+    let (status, reason) = match wrong {
+        Some(_) => (ConditionStatus::False, WRONG_PLACE),
+        None => (ConditionStatus::True, "InPlace"),
+    };
+    let message = wrong.unwrap_or_default();
+    Condition::new(DISKS_IN_PLACE, status, reason, &message, at_generation)
+}
+
+fn are_beside(instance: &str, volume: &str) -> bool {
+    match (ResourceName::parse(instance), ResourceName::parse(volume)) {
+        (Ok(instance), Ok(volume)) => instance.is_beside(&volume),
+        _ => false,
+    }
+}
+
+/// The volumes `instance` is to have open, as far as this node is told.
+fn its(instance: &str, guests: &[Instance], attachments: &[Attachment]) -> BTreeSet<String> {
+    let guest = guests.iter().find(|g| g.meta.name.to_string() == instance);
+    let boots_from = guest.map(|g| g.spec.boot_volume.clone());
+    let attached = attachments.iter().filter(|a| a.spec.instance == instance);
+    boots_from
+        .into_iter()
+        .filter(|volume| !volume.is_empty())
+        .chain(attached.map(|a| a.spec.volume.clone()))
+        .collect()
+}
+
+impl Agent {
+    /// Every disk on this machine that is open at a place that is not its own.
+    ///
+    /// The attachments are read only where a hypervisor does not say which
+    /// volume a disk was opened as.
+    pub(super) async fn out_of_place(
+        &self,
+        host: &HostState,
+        guests: &[Instance],
+        pass: &mut Pass,
+    ) -> Misplaced {
+        let mut disks = host.open_disks.values().flatten();
+        let attachments = match disks.any(|disk| disk.volume.is_none()) {
+            false => Vec::new(),
+            true => match self.cell.attachments().await {
+                Ok(attachments) => attachments.items,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not list attachments");
+                    pass.failures += 1;
+                    Vec::new()
+                }
+            },
+        };
+        let mut misplaced = Misplaced::default();
+        for (instance, disks) in &host.open_disks {
+            let its = its(instance, guests, &attachments);
+            misplaced.judge(instance, disks, &its);
+        }
+        misplaced
+    }
+}

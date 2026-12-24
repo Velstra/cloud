@@ -57,6 +57,10 @@ use crate::{
     resources::{Snapshot, Volume, VolumeSpec},
 };
 
+/// The condition, on a guest and on its node, that says whether every disk a
+/// guest has open is at its volume's own place.
+pub const DISKS_IN_PLACE: &str = "DisksInPlace";
+
 /// Where a volume's bytes come from at the moment it is created.
 ///
 /// One value rather than two optional names, because a volume comes from

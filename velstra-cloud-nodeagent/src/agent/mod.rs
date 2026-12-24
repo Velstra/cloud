@@ -46,6 +46,7 @@ use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, Placement, set_condition},
     migration::{MigrationSpec, MigrationStatus},
     reconcile::{Action, instance_condition, reconcile_attachment, reconcile_instance},
+    references::stranger_in,
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
@@ -65,13 +66,14 @@ mod firewall;
 mod guarding;
 mod known;
 mod migrate;
+mod open_disks;
 mod reading;
 mod room;
 mod status;
 mod writing;
 
 use migrate::Moving;
-use reading::{CellView, Known};
+use reading::{CellView, Known, NoWire};
 use status::{attachment_condition, host_condition, observe_instance, release_condition};
 
 /// How often a single object may be pushed forward within one pass.
@@ -914,6 +916,7 @@ impl Agent {
                 mine.spec.volume, instance.spec.boot_volume
             ));
         }
+        crate::places::may_attach(&mine)?;
         Ok(Some(mine.spec.at.clone()))
     }
 
@@ -1229,13 +1232,14 @@ impl Agent {
 
         let carried = programmed.keys().cloned().collect();
         let held = host.vms.keys().cloned().collect();
-        let Some(cell) = self.read_cell(&carried, &held, pass).await else {
+        let Some(mut cell) = self.read_cell(&carried, &held, pass).await else {
             // Still here, and still able to say so: what did not answer is said
             // on the node, and a node that is heard from has no reason to stop
             // its guests.
             self.touch_heartbeat().await;
             return;
         };
+        cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
         let CellView {
             ports,
             networks,
@@ -1364,7 +1368,9 @@ impl Agent {
                         attachment.status.node.as_deref(),
                         Some(attachment.spec.node.as_str()),
                     ) {
-                        Ownership::Mine => self.attachment_pass(attachment, &host, pass).await,
+                        Ownership::Mine => {
+                            self.attachment_pass(attachment, &host, &cell, pass).await
+                        }
                         Ownership::Claim => {
                             let me = self.config.node.clone();
                             self.claim(
@@ -1437,9 +1443,13 @@ impl Agent {
         for (port_name, _tap) in taps.clone() {
             // Without the instance record we cannot identify its ports.
             // Preserve the wire as well until the inventory is reconciled.
-            if has_unknown_guest
-                || in_my_share.contains(port_name.as_str())
-                || cell.may_be_in_use(&port_name)
+            // One that names another project's network, or one without a number of
+            // its own, is taken out all the same, whoever's guest is on it.
+            let is_wireless = cell.is_wireless(&port_name);
+            if !is_wireless
+                && (has_unknown_guest
+                    || in_my_share.contains(port_name.as_str())
+                    || cell.may_be_in_use(&port_name))
             {
                 continue;
             }
@@ -1449,8 +1459,8 @@ impl Agent {
             if ports.get(&port_name).is_some_and(|p| p.meta.is_deleting()) {
                 continue;
             }
-            tracing::info!(port = %port_name,
-                "tearing down a tap for a port no guest of this node's uses");
+            tracing::info!(port = %port_name, is_wireless,
+                "tearing down a tap for a port that gets none here");
             if let Err(e) = self.datapath.unprogram(&port_name).await {
                 tracing::warn!(port = %port_name, error = %e, "the leftover tap would not go");
                 pass.failures += 1;
@@ -1526,6 +1536,7 @@ impl Agent {
                         dropped: turned_away.get(name.as_str()).copied(),
                         same_segment,
                         range_in_use: range_in_use.get(name.as_str()),
+                        no_wire: cell.no_wire(port),
                         has_rules,
                         network_mtu,
                         uplink: uplink.as_ref(),
@@ -1821,6 +1832,7 @@ impl Agent {
             let ready = instance_condition(&next);
             set_condition(&mut next.status.conditions, ready);
         }
+        cell.misplaced.say_on_guest(&mut next);
         set_condition(
             &mut next.status.conditions,
             release_condition(released, stored.meta.is_deleting(), acted_on),
@@ -1869,7 +1881,8 @@ impl Agent {
         // choose PCI devices, which is a question about the hardware here.
         host: &crate::host::HostState,
     ) -> Result<(), String> {
-        let (ports, networks) = (&cell.ports, &cell.networks);
+        let ports = &cell.ports;
+        may_be_given(action, instance)?;
         let result = match action {
             // Resolved from the cell, exactly as ProgramPort resolves its port:
             // the decision names what must be present, the agent looks up what
@@ -1921,30 +1934,22 @@ impl Agent {
                     // Said out loud rather than guessed at: a datapath that
                     // programmed the port without knowing its segment would be
                     // putting a tenant's frames somewhere nobody chose.
-                    match networks.get(&p.spec.network) {
-                        Some(network) => {
-                            self.may_wire(cell, taps, port)?;
-                            let rules = match self.rules_to_program(cell, port, &p.spec) {
-                                Ok(rules) => rules,
-                                // A port that has never been made begins with
-                                // no allowances, where that means closed. One
-                                // that has been is not here at all: what it was
-                                // given stands.
-                                Err(why) if self.datapath.denies_by_default() => {
-                                    tracing::warn!(%port, "made with no allowances for now: {why}");
-                                    Vec::new()
-                                }
-                                Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
-                            };
-                            match self.datapath.program(port, &p.spec, network, &rules).await {
-                                Ok(_) => return self.far_end(cell, port).await,
-                                Err(e) => Err(e),
-                            }
+                    let network = cell.network_for(p)?;
+                    self.may_wire(cell, taps, port)?;
+                    let rules = match self.rules_to_program(cell, port, &p.spec) {
+                        Ok(rules) => rules,
+                        // A port that has never been made begins with no
+                        // allowances, where that means closed. One that has been
+                        // is not here at all: what it was given stands.
+                        Err(why) if self.datapath.denies_by_default() => {
+                            tracing::warn!(%port, "made with no allowances for now: {why}");
+                            Vec::new()
                         }
-                        None => Err(crate::host::HostError::failed(format!(
-                            "{} is on {}, which is not in the store yet",
-                            port, p.spec.network
-                        ))),
+                        Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
+                    };
+                    match self.datapath.program(port, &p.spec, network, &rules).await {
+                        Ok(_) => return self.far_end(cell, port).await,
+                        Err(e) => Err(e),
                     }
                 }
                 // The port object has not reached this cell's store yet. Not an
@@ -2179,6 +2184,14 @@ impl Agent {
         targets: &[velstra_cloud_model::resources::BackupTarget],
         pass: &mut Pass,
     ) {
+        if let Err(why) =
+            velstra_cloud_model::capture::is_of_its_own(&capture.meta.name, &capture.spec.instance)
+        {
+            let (no, why) = (ConditionStatus::False, why.to_string());
+            return self
+                .say_about_capture(capture, no, "Refused", &why, pass)
+                .await;
+        }
         let name = capture.meta.name.to_string();
         let guest = mine
             .iter()
@@ -2333,7 +2346,13 @@ impl Agent {
         self.report(&self.captures, capture, next, pass).await;
     }
 
-    async fn attachment_pass(&self, stored: &Attachment, host: &HostState, pass: &mut Pass) {
+    async fn attachment_pass(
+        &self,
+        stored: &Attachment,
+        host: &HostState,
+        cell: &CellView,
+        pass: &mut Pass,
+    ) {
         if stored.spec.node != self.config.node {
             let volume = &stored.spec.volume;
             if host.volumes.contains_key(volume) {
@@ -2355,10 +2374,22 @@ impl Agent {
         let acted_on = stored.meta.generation;
         let volume = stored.spec.volume.clone();
         let mut host = host.clone();
-        let mut outcome = Ok(());
+        // Left as it is until somebody asks for the volume to be let go of.
+        let misplaced = cell
+            .misplaced
+            .of(&stored.spec.instance)
+            .filter(|_| !stored.meta.is_deleting())
+            .filter(|_| {
+                cell.misplaced
+                    .is_out_of_place(&stored.spec.instance, &volume)
+            });
+        let mut outcome = misplaced.clone().map_or(Ok(()), Err);
         let mut previous: Option<Vec<Action>> = None;
 
         for round in 0..=ROUNDS {
+            if misplaced.is_some() {
+                break;
+            }
             let mut observed = stored.clone();
             observed.status.attached = host.volumes.contains_key(&volume);
 
@@ -2427,7 +2458,13 @@ impl Agent {
         next.status.observed_generation = acted_on;
         next.status.attached = host.volumes.contains_key(&volume);
         next.status.device = host.volumes.get(&volume).cloned();
-        let ready = attachment_condition(&next);
+        let ready = match &misplaced {
+            Some(why) => {
+                let (no, reason) = (ConditionStatus::False, open_disks::WRONG_PLACE);
+                Condition::new("Ready", no, reason, why, acted_on)
+            }
+            None => attachment_condition(&next),
+        };
         set_condition(&mut next.status.conditions, ready);
         set_condition(
             &mut next.status.conditions,
@@ -2462,6 +2499,7 @@ impl Agent {
                         "{volume} has not been placed by its pool yet, so there is nothing to open"
                     ));
                 }
+                crate::places::may_attach(attachment)?;
                 self.vmm
                     .open_volume(
                         instance,
@@ -2921,6 +2959,14 @@ impl Agent {
                 &message,
                 stored.meta.generation,
             )
+        } else if let Some(NoWire { reason, why }) = &facts.no_wire {
+            Condition::new(
+                "Ready",
+                ConditionStatus::False,
+                reason,
+                why,
+                stored.meta.generation,
+            )
         } else if next.status.programmed {
             Condition::ready(stored.meta.generation)
         } else {
@@ -3020,6 +3066,8 @@ struct PortFacts<'a> {
     /// `Some` when the local datapath refused this port a segment because its
     /// range overlaps one already on this node.
     range_in_use: Option<&'a crate::localnet::InUse>,
+    /// `Some` when this port gets none, whatever its guest is.
+    no_wire: Option<NoWire>,
     /// Whether the port carries any security-group rule at all.
     has_rules: bool,
     /// The network's declared MTU, or 0 when unknown.
@@ -3027,6 +3075,23 @@ struct PortFacts<'a> {
     /// The interface this node's default route leaves through and its MTU,
     /// when this node is the guest's first hop.
     uplink: Option<&'a (String, u32)>,
+}
+
+/// Whether a guest gets this from its node. One that names something of another
+/// project is given nothing. What it has is still taken down when it is asked for.
+fn may_be_given(action: &Action, instance: &Instance) -> Result<(), String> {
+    let is_given = matches!(
+        action,
+        Action::PullImage { .. }
+            | Action::CreateDisk { .. }
+            | Action::ProgramPort { .. }
+            | Action::StartVm { .. }
+            | Action::RestartCrashedVm { .. }
+    );
+    match stranger_in(instance).filter(|_| is_given) {
+        Some(stranger) => Err(stranger.to_string()),
+        None => Ok(()),
+    }
 }
 
 fn is_release(action: &Action) -> bool {

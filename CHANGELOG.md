@@ -176,6 +176,17 @@ is. A tag makes that revision a real one instead of `dirty`.
 - The affinity and anti-affinity groups of guests, and the members of a security
   group, are counted within one project.
 - A pool with volumes, snapshots or backups in it cannot be deleted.
+- **A node checks what it opens and wires.** It opens a volume only at the place its
+  pool named after it, for an attachment, for the disk a guest boots from and for a
+  guest that arrives. A disk that is open elsewhere stays open, is said in
+  `DisksInPlace` on the guest and the node, raises the alert `disk-out-of-place`, and
+  keeps the guest from being moved. A port on a network whose number is an older
+  network's gets no wire on the fabric and says `NumberTaken`. A capture of another
+  project's guest is refused. What names something of another project is given
+  nothing by a node: no wire, no start, no place for a guest that arrives.
+  `docs/operating.md` says what to do.
+- An old subnet under a network's number is taken off the fabric also when the
+  network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
 - **A guest that has its root disk starts without its image.** The node fetched
