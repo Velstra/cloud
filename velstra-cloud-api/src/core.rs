@@ -860,6 +860,7 @@ impl Api {
         cell: &str,
         verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
+        let store: Arc<dyn Store> = Arc::new(crate::written::Noting(store));
         macro_rules! collection {
             ($kind:literal, $spec:ty, $status:ty) => {
                 (
@@ -3299,6 +3300,9 @@ impl Api {
         // both do it. Written against exactly what was read, so the loser of
         // the race is told to come back rather than making a second object.
         let cut_off = left.is_some();
+        if let Some(target) = &left {
+            self.may_finish(target, parent, kind, who).await?;
+        }
         let target = match left {
             Some(target) => target,
             None => half_done::own_name(kind, body, &self.name_for(parent, kind, body)?),
@@ -3336,7 +3340,7 @@ impl Api {
         let created = match self.create_from(begun, parent, kind, body, who).await {
             Ok(created) => created,
             Err(e) => {
-                self.give_back(&store_key, &claim).await;
+                self.give_back(&store_key, &claim, &e).await;
                 return Err(e);
             }
         };
@@ -3377,6 +3381,46 @@ impl Api {
             .await
     }
 
+    /// Whether `who` may make a thing of this kind there, and the project that
+    /// governs it.
+    ///
+    /// Authorised on the **parent**, because the object does not exist yet and has
+    /// no bindings of its own. Creating inside a project is a write to that
+    /// project; creating without one is a write to the cell.
+    async fn may_create(
+        &self,
+        parent: &str,
+        kind: &str,
+        who: &Identity,
+    ) -> ApiResult<Option<String>> {
+        if parent.is_empty() {
+            if !self.is_operator(who) {
+                return Err(ApiError::forbidden(
+                    "creating a project, a node or a pool is a change to the cell; only a cell \
+                     operator may make one",
+                ));
+            }
+            return Ok(None);
+        }
+        let name = ResourceName::parse(parent).map_err(ApiError::from)?;
+        self.authorize(who, Verb::Write, &name).await?;
+        // Moving a guest between machines is running the *cell*, not the
+        // project: the object names two hosts, and its whole point is which
+        // hardware runs what. A tenant has no hosts to choose between and no way
+        // to see them — a migration they created would be an ask about machines
+        // they cannot name. Refused here even though the object lives under the
+        // project, because that is where the record of the move belongs, not
+        // where the decision does.
+        if kind == "migrations" && !self.is_operator(who) {
+            return Err(ApiError::forbidden(
+                "moving a guest between machines is a cell operator's decision — a migration \
+                 names hosts, and hosts are the cell's. The guest itself is unaffected by who \
+                 moves it.",
+            ));
+        }
+        Ok(governing_project(&name))
+    }
+
     /// One attempt at a create, judged against the cell as it is now.
     async fn create_once(
         &self,
@@ -3391,22 +3435,7 @@ impl Api {
             &self.inner.placement.cell,
         )
         .await?;
-        // Authorised on the **parent**, because the object does not exist yet
-        // and has no bindings of its own. Creating inside a project is a write
-        // to that project; creating without one is a write to the cell.
-        let home = if parent.is_empty() {
-            if !self.is_operator(who) {
-                return Err(ApiError::forbidden(
-                    "creating a project, a node or a pool is a change to the cell; only a cell \
-                     operator may make one",
-                ));
-            }
-            None
-        } else {
-            let name = ResourceName::parse(parent).map_err(ApiError::from)?;
-            self.authorize(who, Verb::Write, &name).await?;
-            governing_project(&name)
-        };
+        let home = self.may_create(parent, kind, who).await?;
         if kind == "operations" {
             return Err(ApiError::invalid(
                 "operations are minted by the API when it accepts a change, never created directly",
@@ -3570,20 +3599,6 @@ impl Api {
             }
         }
         if kind == "migrations" {
-            // Moving a guest between machines is running the *cell*, not the
-            // project: the object names two hosts, and its whole point is which
-            // hardware runs what. A tenant has no hosts to choose between and no
-            // way to see them — a migration they created would be an ask about
-            // machines they cannot name. Refused here even though the object
-            // lives under the project, because that is where the record of the
-            // move belongs, not where the decision does.
-            if !self.is_operator(who) {
-                return Err(ApiError::forbidden(
-                    "moving a guest between machines is a cell operator's decision — a \
-                     migration names hosts, and hosts are the cell's. The guest itself is \
-                     unaffected by who moves it.",
-                ));
-            }
             self.settle_migration(&mut spec).await?;
         }
         if kind == "snapshots" {
@@ -5643,7 +5658,16 @@ impl Api {
             ));
         }
         let collection = self.collection(name.collection())?;
-        let deleted = collection.delete(&name.to_string(), expect).await?;
+        let deleted = match collection.delete(&name.to_string(), expect).await {
+            // Gone already, and perhaps by a delete that could not take the
+            // password and the sessions with it. This one does.
+            Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
+                self.inner.identity.forget(name.id()).await?;
+                return Err(e);
+            }
+            deleted => deleted?,
+        };
+        let mut left = None;
         // A deleted user's password and live sessions go with them. Leaving
         // either behind would mean the account is gone from every listing and
         // still opens the door: the credential outlives its user, and a token
@@ -5655,13 +5679,11 @@ impl Api {
         if name.collection() == "users" {
             self.unbind_everywhere(name.id()).await;
             if let Err(e) = self.inner.identity.forget(name.id()).await {
-                // Loud, and not fatal. The user is gone either way; what is left
-                // is a credential nobody can reach through a route that exists,
-                // and a person has to know to clean it up.
                 tracing::error!(
                     user = name.id(),
                     "deleted the user but could not remove their credential or sessions: {e}"
                 );
+                left = Some(half_done::still_signed_in(e, name));
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
@@ -5680,6 +5702,7 @@ impl Api {
                     kind = name.collection(),
                     "deleted the object but could not remove its agent credential: {e}"
                 );
+                left = Some(half_done::credential_left(e, name));
             }
         }
         // Recorded whether the object went now or is waiting on a finalizer:
@@ -5691,6 +5714,11 @@ impl Api {
             deleted.resource["passed_over"] = json!(possible);
         } else {
             self.record_change(who, "delete", name).await;
+        }
+        // The object is gone, and a way in that went with it may not be. That is
+        // the half whoever deletes an account or a machine relies on.
+        if let Some(left) = left {
+            return Err(left);
         }
         // Same reason as a patch: a delete that is waiting on a finalizer is
         // work in progress, and "did my volume actually go" had no handle. An

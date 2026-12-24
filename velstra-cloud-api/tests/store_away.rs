@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use velstra_cloud_api::{
-    Api, ApiError, Code, Identity, StaticTokenVerifier, TokenVerifier,
+    Api, ApiError, Code, Identity, StaticTokenVerifier, TokenVerifier, noting,
     sessions::{IdentityStore, StoreTokenVerifier},
 };
 use velstra_cloud_model::{
@@ -18,15 +18,53 @@ use velstra_cloud_store::{
     Admission, Entry, Event, Expect, MemoryStore, Page, Result, Store, StoreError,
 };
 
+type Part = Mutex<Option<&'static str>>;
+
 /// A store that is away for some keys: every call, or the writes alone.
 #[derive(Default)]
 struct Away {
     inner: MemoryStore,
-    unread: Mutex<Option<&'static str>>,
-    unwritten: Mutex<Option<&'static str>>,
+    unread: Part,
+    unwritten: Part,
+    /// Writes it answers with an error of its own, although it is there.
+    broken: Part,
+    /// Writes it takes and never answers. They are made when the test says so.
+    unanswered: Part,
+    late: Mutex<Vec<(String, Vec<u8>, Expect)>>,
 }
 
-fn away(what: &Mutex<Option<&'static str>>, key: &str) -> Result<()> {
+impl Away {
+    fn refuse(&self, key: &str) -> Result<()> {
+        away(&self.unwritten, key)?;
+        match self.broken.lock().unwrap().is_some_and(|p| key.contains(p)) {
+            true => Err(StoreError::Backend("unexpected answer".into())),
+            false => Ok(()),
+        }
+    }
+
+    fn take_for_later(&self, key: &str, value: &[u8], expect: Expect) -> Result<()> {
+        let unanswered = *self.unanswered.lock().unwrap();
+        if !unanswered.is_some_and(|part| key.contains(part)) {
+            return Ok(());
+        }
+        let write = (key.to_string(), value.to_vec(), expect);
+        self.late.lock().unwrap().push(write);
+        Err(StoreError::Unavailable {
+            may_be_done: true,
+            why: "no answer".into(),
+        })
+    }
+
+    async fn make_the_late_writes(&self) {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        assert!(!late.is_empty(), "nothing was sent");
+        for (key, value, expect) in late {
+            self.inner.put(&key, value, expect).await.unwrap();
+        }
+    }
+}
+
+fn away(what: &Part, key: &str) -> Result<()> {
     if what.lock().unwrap().is_some_and(|part| key.contains(part)) {
         return Err(StoreError::Unavailable {
             may_be_done: false,
@@ -55,7 +93,8 @@ impl Store for Away {
         self.inner.list_page(prefix, after, limit).await
     }
     async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision> {
-        away(&self.unwritten, key)?;
+        self.refuse(key)?;
+        self.take_for_later(key, &value, expect)?;
         self.inner.put(key, value, expect).await
     }
     async fn put_admitted(
@@ -65,11 +104,12 @@ impl Store for Away {
         expect: Expect,
         admission: &Admission,
     ) -> Result<Revision> {
-        away(&self.unwritten, key)?;
+        self.refuse(key)?;
+        self.take_for_later(key, &value, expect)?;
         self.inner.put_admitted(key, value, expect, admission).await
     }
     async fn delete(&self, key: &str, expect: Expect) -> Result<Revision> {
-        away(&self.unwritten, key)?;
+        self.refuse(key)?;
         self.inner.delete(key, expect).await
     }
     fn watch(&self, prefix: &str, from: Option<Revision>) -> mpsc::Receiver<Event> {
@@ -272,9 +312,195 @@ async fn a_create_that_made_nothing_gives_the_key_back() {
     let who = ops();
     let create = || api.create_with_key("projects/p1", "security-groups", &body, &who, Some("k"));
     *store.unwritten.lock().unwrap() = Some("/security-groups/");
-    let error = create().await.err().unwrap();
+    let error = noting(create()).await.err().unwrap();
     assert!(error.message.contains("not carried out"), "{error}");
     *store.unwritten.lock().unwrap() = None;
     assert!(!create().await.unwrap().1);
     assert_eq!(names(&store, "security-groups").await.len(), 1);
+}
+
+/// The store took the write and nobody saw the answer. A read that finds nothing
+/// yet is then no proof that nothing comes.
+#[tokio::test]
+async fn a_create_that_is_made_after_its_answer_was_lost_is_made_once() {
+    let (store, api) = cell().await;
+    let body = json!({"spec": {"rules": []}});
+    let who = ops();
+    let create = || api.create_with_key("projects/p1", "security-groups", &body, &who, Some("k"));
+    *store.unanswered.lock().unwrap() = Some("/security-groups/");
+    let error = noting(create()).await.err().unwrap();
+    assert!(error.message.contains("may have been made"), "{error}");
+    *store.unanswered.lock().unwrap() = None;
+
+    let early = create().await.err().expect("nobody knows yet");
+    assert_eq!(early.code, Code::Aborted, "{early}");
+    store.make_the_late_writes().await;
+    let_the_claim_age(&store).await;
+    let (created, replayed) = create().await.unwrap();
+    assert!(replayed);
+    assert_eq!(
+        names(&store, "security-groups").await,
+        [format!("/cell-1/security-groups/{}", created.target)]
+    );
+}
+
+/// The two attempts can be hours apart, and a right that was taken away in
+/// between is not to be had with an old key.
+#[tokio::test]
+async fn a_retry_with_the_key_needs_the_right_it_needs_now() {
+    let (store, api) = cell().await;
+    let project = "projects/p1".parse().unwrap();
+    let eve = Identity::new("eve");
+    let member = async |members: Value| {
+        let bindings = json!([{"role": "admin", "members": members}]);
+        let patch = json!({"spec": {"bindings": bindings}});
+        api.patch(&project, &patch, None, &ops()).await.unwrap();
+    };
+    member(json!(["eve"])).await;
+    let body = json!({"spec": {"rules": []}});
+    let create = || api.create_with_key("projects/p1", "security-groups", &body, &eve, Some("k"));
+    let operations = async || names(&store, "operations").await.len();
+    *store.unwritten.lock().unwrap() = Some("/operations/");
+    create().await.err().expect("no operation can be made");
+    *store.unwritten.lock().unwrap() = None;
+    let_the_claim_age(&store).await;
+
+    member(json!(["bob"])).await;
+    let before = operations().await;
+    let refused = create().await.err().expect("eve is no member any more");
+    assert_eq!(refused.code, Code::PermissionDenied, "{refused}");
+    assert_eq!(operations().await, before);
+
+    // And the refusal cost the key nothing.
+    member(json!(["eve"])).await;
+    assert!(create().await.unwrap().1);
+    assert_eq!(names(&store, "security-groups").await.len(), 1);
+}
+
+/// A guest brings its port, and in a new project the network and the subnet too.
+#[tokio::test]
+async fn a_guest_that_fails_after_its_port_says_what_was_made() {
+    let (store, api) = cell().await;
+    let guest = json!({"id": "g1", "spec": {"vcpus": 1, "memory_mib": 512,
+        "image": "projects/p1/images/debian", "root_disk_gib": 1}});
+    let create = async |api: &Api| {
+        noting(api.create("projects/p1", "instances", &guest, &ops()))
+            .await
+            .err()
+            .unwrap()
+    };
+    *store.unwritten.lock().unwrap() = Some("/networks/");
+    let error = create(&api).await;
+    assert!(error.message.contains("not carried out"), "{error}");
+    for part in [&store.unwritten, &store.broken] {
+        *store.unwritten.lock().unwrap() = None;
+        *part.lock().unwrap() = Some("/instances/");
+        let error = create(&api).await;
+        let ports = names(&store, "ports").await;
+        let is_named = |key: &String| error.message.contains(key.rsplit('/').next().unwrap());
+        assert_eq!(ports.iter().filter(|p| is_named(p)).count(), 1, "{error}");
+        assert!(error.message.contains("only in part"), "{error}");
+        assert!(!error.message.contains("not carried out"), "{error}");
+    }
+}
+
+/// The same through the door that clients use.
+#[tokio::test]
+async fn both_answers_reach_a_client() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (store, api) = cell().await;
+    let router = velstra_cloud_api::server(api.with_cell_admins(vec!["t".into(), "dev".into()]));
+    let post = |id: &str| {
+        let body = json!({"id": id, "spec": {"vcpus": 1, "memoryMib": 512,
+            "image": "projects/p1/images/debian", "rootDiskGib": 1}});
+        Request::post("/api/v1/projects/p1/instances")
+            .header("authorization", "Bearer t")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for (part, says) in [
+        ("/networks/", "not carried out"),
+        ("/instances/", "only in part"),
+    ] {
+        *store.unwritten.lock().unwrap() = Some(part);
+        let answer = router.clone().oneshot(post("g1")).await.unwrap();
+        assert_eq!(answer.status(), 503);
+        let bytes = axum::body::to_bytes(answer.into_body(), 1 << 16).await;
+        let said = String::from_utf8(bytes.unwrap().to_vec()).unwrap();
+        assert!(said.contains(says), "{said}");
+    }
+}
+
+/// "Stopped answering" is said of a store that did.
+#[tokio::test]
+async fn an_answer_names_the_error_there_was() {
+    let (store, api) = cell().await;
+    *store.broken.lock().unwrap() = Some("/operations/");
+    let body = json!({"id": "web", "spec": {"rules": []}});
+    let error = api
+        .create("projects/p1", "security-groups", &body, &ops())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, Code::Internal, "{error}");
+    assert!(error.message.contains("security-groups/web exists now"));
+    assert!(!error.message.contains("stopped answering"), "{error}");
+}
+
+/// Whoever ends sessions relies on it, whatever the store's error was.
+#[tokio::test]
+async fn a_session_that_may_be_open_is_not_reported_as_ended() {
+    let store = Arc::new(Away::default());
+    let identity = IdentityStore::new(store.clone(), "eu", "cell-1");
+    let password = "correct horse battery";
+    identity.bootstrap_admin("ada", password).await.unwrap();
+    let ada = identity.sign_in("ada", password).await.unwrap();
+    identity.sign_in("ada", password).await.unwrap();
+
+    *store.broken.lock().unwrap() = Some("/sessions/");
+    let new = "staple correct horse";
+    let error = identity.set_password("ada", new).await.unwrap_err();
+    assert_eq!(error.code, Code::Internal, "{error}");
+    assert!(error.message.contains("may still be good"), "{error}");
+    assert!(!error.message.contains("stopped answering"), "{error}");
+    identity.revoke_all("ada").await.unwrap_err();
+    identity.sign_out(&ada.token).await.unwrap_err();
+    identity.forget("ada").await.unwrap_err();
+    assert_eq!(names(&store, "sessions").await.len(), 2);
+    // What could be taken away is.
+    assert!(names(&store, "credentials").await.is_empty());
+
+    *store.broken.lock().unwrap() = None;
+    assert_eq!(identity.revoke_all("ada").await.unwrap(), 2);
+    identity.sign_out(&ada.token).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_account_or_machine_that_leaves_a_way_in_says_so() {
+    let (store, api) = cell().await;
+    let body = json!({"id": "ada", "spec": {}});
+    api.create("", "users", &body, &ops()).await.unwrap();
+    let password = "correct horse battery";
+    api.identity().set_password("ada", password).await.unwrap();
+    api.identity().sign_in("ada", password).await.unwrap();
+    let ada = "users/ada".parse().unwrap();
+    *store.broken.lock().unwrap() = Some("/sessions/");
+    let error = api.delete(&ada, None, &ops()).await.err().unwrap();
+    assert!(error.message.contains("Send the delete again"), "{error}");
+    assert!(names(&store, "users").await.is_empty());
+    assert_eq!(names(&store, "sessions").await.len(), 1);
+    *store.broken.lock().unwrap() = None;
+    let gone = api.delete(&ada, None, &ops()).await.err().unwrap();
+    assert_eq!(gone.code, Code::NotFound, "{gone}");
+    assert!(names(&store, "sessions").await.is_empty());
+
+    let body = json!({"id": "n1", "spec": {}});
+    api.create("", "nodes", &body, &ops()).await.unwrap();
+    *store.broken.lock().unwrap() = Some("/node-credentials/");
+    let node = "nodes/n1".parse().unwrap();
+    let error = api.delete(&node, None, &ops()).await.err().unwrap();
+    assert!(error.message.contains("nodes/n1/credentials"), "{error}");
+    assert_eq!(names(&store, "node-credentials").await.len(), 1);
 }

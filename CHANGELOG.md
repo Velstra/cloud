@@ -229,9 +229,16 @@ is. A tag makes that revision a real one instead of `dirty`.
   whose object is stored and whose operation is not says that the object exists
   now, and for a node or a pool where to get its credential. A create with an
   `Idempotency-Key` that was cut off there is finished by the next attempt with
-  the key, two minutes later, and makes no second object. The lookup of the
-  caller's token answers `503` like everything else. *Upgrading:* nothing to do;
-  the sentence for a request that had no effect now reads "was not carried out".
+  the key, two minutes later, and makes no second object; it needs the rights
+  that the create needs. "Was not carried out" is said only when nothing was
+  written, and otherwise the answer names what was. The lookup of the caller's
+  token answers `503` like everything else. *Upgrading:* nothing to do.
+- **Ending sessions reports what the store could not do.** A password change, a
+  sign-out, a revoked token and the delete of a user, a node or a pool answer
+  with an error when a session or a credential may be left, and say how to remove
+  it. *Upgrading:* a client that deletes one of these can get `503` or `500`
+  although the object is gone; the message says so. The delete of a user can be
+  sent again.
 - A guest that is refused because its name is taken no longer leaves a port
   behind.
 - An API that listens on a name takes the address other machines reach when the

@@ -23,7 +23,10 @@ pub(super) fn made_without(error: ApiError, name: &ResourceName) -> ApiError {
     };
     ApiError::new(
         error.code,
-        format!("{name} exists now, but the cloud state service stopped answering and {left}."),
+        format!(
+            "{name} exists now, but {} and {left}.",
+            error.of_the_store()
+        ),
     )
 }
 
@@ -32,8 +35,34 @@ pub(super) fn changed_unread(error: ApiError, name: &ResourceName) -> ApiError {
     ApiError::new(
         error.code,
         format!(
-            "{name} is changed, but the cloud state service stopped answering before it could \
-             be read back. Read it again before you send the change once more."
+            "{name} is changed, but it could not be read back, because {}. Read it again before \
+             you send the change once more.",
+            error.of_the_store()
+        ),
+    )
+}
+
+/// To the delete of a user whose password or sessions may still be stored.
+pub(super) fn still_signed_in(error: ApiError, name: &ResourceName) -> ApiError {
+    ApiError::new(
+        error.code,
+        format!(
+            "The delete of {name} is carried out, but the password and the sessions under that \
+             name may still be stored, because {}. Send the delete again before the name is \
+             given to anybody else.",
+            error.of_the_store()
+        ),
+    )
+}
+
+/// To the delete of a node or a pool whose credential may still be good.
+pub(super) fn credential_left(error: ApiError, name: &ResourceName) -> ApiError {
+    ApiError::new(
+        error.code,
+        format!(
+            "The delete of {name} is carried out, but a credential of it may still be good, \
+             because {}. See GET /api/v1/{name}/credentials, and delete there what is left.",
+            error.of_the_store()
         ),
     )
 }
@@ -60,6 +89,25 @@ impl Begun {
 }
 
 impl Api {
+    /// Whether `who` may still have what a cut-off create under this key made.
+    ///
+    /// Asked with the rights of now, like the create itself: the two are minutes
+    /// or hours apart, and what the caller could do then is no answer.
+    pub(super) async fn may_finish(
+        &self,
+        target: &str,
+        parent: &str,
+        kind: &str,
+        who: &Identity,
+    ) -> ApiResult<()> {
+        let home = self.may_create(parent, kind, who).await?;
+        let Some(object) = self.made_by(target).await? else {
+            return Ok(());
+        };
+        self.authorize_references(who, kind, &object["spec"], home.as_deref())
+            .await
+    }
+
     /// The answer to a create that an earlier attempt with the same key made and
     /// never got to answer. `None` when it made nothing.
     pub(super) async fn finish(
@@ -95,11 +143,12 @@ impl Api {
     /// Give a key back after a create that failed, so that a corrected request
     /// may use it.
     ///
-    /// Not when the object is there after all, and not when nobody can say: the
-    /// next attempt with the key then finds the claim and goes on with it, and
-    /// makes no second object.
-    pub(super) async fn give_back(&self, key: &str, claim: &Replay) {
-        if !matches!(self.made_by(&claim.target).await, Ok(None)) {
+    /// Not when the object is there after all, and not when nobody can say. That
+    /// is so after a write whose answer was lost, whatever a read finds: the store
+    /// may still be about to make it. The next attempt with the key then finds the
+    /// claim and goes on with it, and makes no second object.
+    pub(super) async fn give_back(&self, key: &str, claim: &Replay, error: &ApiError) {
+        if error.may_be_done || !matches!(self.made_by(&claim.target).await, Ok(None)) {
             return;
         }
         // Best effort: the caller has their error, and a claim nobody comes back

@@ -32,6 +32,7 @@ pub mod rest;
 pub mod served;
 pub mod sessions;
 mod turns;
+mod written;
 
 pub use core::{Api, COLLECTIONS, Filter, WatchEvent};
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub use auth::{Identity, StaticTokenVerifier, TokenVerifier};
 use axum::Router;
 pub use error::{ApiError, ApiResult, Code};
 use velstra_cloud_store::Store;
+pub use written::noting;
 
 /// Everything this process serves, on one listener: the JSON gateway under
 /// `/api/v1/` and the gRPC services at their own paths.
@@ -47,7 +49,13 @@ use velstra_cloud_store::Store;
 /// One port rather than two because they are one API. A client that has to be
 /// told which port speaks which dialect will eventually be told wrong.
 pub fn server(api: Api) -> Router {
-    grpc::services(api.clone()).merge(rest::router(api))
+    grpc::services(api.clone())
+        .merge(rest::router(api))
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| {
+                noting(next.run(request))
+            },
+        ))
 }
 
 /// The same server, with a routing hop in front of it.

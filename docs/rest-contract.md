@@ -1378,7 +1378,8 @@ same create, and:
 - a create that **failed** does not spend the key, so the corrected retry may
   reuse it. When the state store went away during the create, the key is held
   for two minutes, and the next attempt after that is answered with what the
-  first one made, if it made something.
+  first one made, if it made something. That attempt needs the same rights as
+  the create, at the time it is made.
 
 Keys are remembered for a day and are scoped to the caller **and to what was
 being made** — the project and the collection the create was aimed at. Two
@@ -2176,16 +2177,20 @@ needs no retry of its own in the ordinary case.
 `UNAVAILABLE` is also what a request gets when the state store cannot be reached
 or stops answering. The API tries the other members of the store itself, and
 repeats a write only when it is certain that nobody received it. The message
-says which of three cases is left:
+says which of these cases is left:
 
 - the request was not carried out, and can be sent again;
 - the answer was lost and the change may have been made, so read the object first;
+- the request was carried out in part: the message names what was written, such as
+  the port of a guest that was not made. Read that before you send it again;
 - the change is made and something that goes with it is not. A create says that
   the object exists now and has no operation to follow or, for a node or a pool,
-  no credential; `:issueCredential` gives it one.
+  no credential; `:issueCredential` gives it one. The delete of a user, a node or
+  a pool says that a session or a credential of it may be left, and how to remove
+  it.
 
 Sending the same change again with the revision you had (`If-Match`), or the same
-create with its `id`, is safe in all three: if the first one was made, the second
+create with its `id`, is safe in all of them: if the first one was made, the second
 is refused.
 
 ## Explain

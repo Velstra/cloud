@@ -33,8 +33,9 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
+    Observed,
     identity::{
         AgentKind, Credential, CredentialSpec, CredentialStatus, NodeCredential,
         NodeCredentialSpec, NodeCredentialStatus, SESSION_LIFETIME_MS, SessionSpec, SessionStatus,
@@ -395,14 +396,7 @@ impl IdentityStore {
             .await
             .map_err(store_error)?;
         if let Some(session) = existing {
-            self.sessions
-                .delete(
-                    &stored("sessions", &digest),
-                    session.meta.revision,
-                    &velstra_cloud_model::access::Writer::controller("sessions"),
-                )
-                .await
-                .map_err(store_error)?;
+            take_away(&self.sessions, &session.meta).await?;
             tracing::info!(user = session.spec.subject, "signed out");
         }
         Ok(())
@@ -522,14 +516,7 @@ impl IdentityStore {
                 "there is no such credential for this machine",
             ));
         }
-        self.node_credentials
-            .delete(
-                &key,
-                credential.meta.revision,
-                &velstra_cloud_model::Writer::controller("sessions"),
-            )
-            .await
-            .map_err(store_error)?;
+        take_away(&self.node_credentials, &credential.meta).await?;
         tracing::info!(agent, "revoked an agent credential");
         Ok(())
     }
@@ -602,14 +589,7 @@ impl IdentityStore {
                 "there is no such token for this account",
             ));
         }
-        self.service_credentials
-            .delete(
-                &key,
-                credential.meta.revision,
-                &velstra_cloud_model::Writer::controller("sessions"),
-            )
-            .await
-            .map_err(store_error)?;
+        take_away(&self.service_credentials, &credential.meta).await?;
         tracing::info!(user, purpose = %credential.spec.purpose, "revoked a service account token");
         Ok(())
     }
@@ -700,16 +680,8 @@ impl IdentityStore {
     /// of keying by digest for a fast verify. There is normally one.
     pub async fn forget_node(&self, node: &str) -> ApiResult<()> {
         let all = self.node_credentials.list().await.map_err(store_error)?;
-        for credential in all.iter().filter(|c| c.spec.node == node) {
-            let _ = self
-                .node_credentials
-                .delete(
-                    &credential.meta.name.to_string(),
-                    credential.meta.revision,
-                    &velstra_cloud_model::Writer::controller("forget-node"),
-                )
-                .await;
-        }
+        let of_the_node = all.iter().filter(|c| c.spec.node == node);
+        take_all_away(&self.node_credentials, of_the_node.map(|c| &c.meta)).await?;
         Ok(())
     }
 
@@ -778,33 +750,15 @@ impl IdentityStore {
     pub async fn revoke_all_except(&self, subject: &str, keep: Option<&str>) -> ApiResult<usize> {
         let spare = keep.map(token_digest);
         let sessions = self.sessions.list().await.map_err(store_error)?;
-        let mut revoked = 0;
-        let mut left = None;
-        for session in sessions
+        let theirs = sessions
             .iter()
             .filter(|s| s.spec.subject == subject)
-            .filter(|s| Some(s.meta.name.id()) != spare.as_deref())
-        {
-            let ended = self
-                .sessions
-                .delete(
-                    &session.meta.name.to_string(),
-                    session.meta.revision,
-                    &velstra_cloud_model::access::Writer::controller("sessions"),
-                )
-                .await;
-            match ended {
-                Ok(_) => revoked += 1,
-                Err(away @ TypedError::Store(StoreError::Unavailable { .. })) => left = Some(away),
-                // Ended by somebody else in the meantime.
-                Err(_) => {}
-            }
-        }
+            .filter(|s| Some(s.meta.name.id()) != spare.as_deref());
+        let revoked = take_all_away(&self.sessions, theirs.map(|s| &s.meta)).await?;
         if revoked > 0 {
             tracing::info!(user = subject, revoked, "revoked sessions");
         }
-        // One that may still be good is not to be reported as ended.
-        left.map_or(Ok(revoked), |away| Err(store_error(away)))
+        Ok(revoked)
     }
 
     /// Set (or replace) a user's password, ending every session it replaces.
@@ -874,9 +828,11 @@ impl IdentityStore {
         // The new password is not in force for anyone still holding a token
         // issued under the old one, unless those tokens stop working.
         self.revoke_all_except(username, keep).await.map_err(|e| {
-            let what = "The password is changed, but sessions opened under the old one may still \
-                        be good, because the cloud state service stopped answering. Set it again \
-                        to end them.";
+            let why = e.of_the_store();
+            let what = format!(
+                "The password is changed, but sessions opened under the old one may still be \
+                 good, because {why}. Set it again to end them."
+            );
             ApiError::new(e.code, what)
         })?;
         tracing::info!(user = username, "password changed");
@@ -884,23 +840,19 @@ impl IdentityStore {
     }
 
     /// Remove a user's credential and sessions. Called when the user is deleted.
+    ///
+    /// Both are tried, whatever becomes of the other.
     pub async fn forget(&self, username: &str) -> ApiResult<()> {
-        if let Some(credential) = self
-            .credentials
-            .get(&stored("credentials", username))
-            .await
-            .map_err(store_error)?
-        {
-            let _ = self
-                .credentials
-                .delete(
-                    &stored("credentials", username),
-                    credential.meta.revision,
-                    &velstra_cloud_model::access::Writer::controller("sessions"),
-                )
-                .await;
-        }
+        let password = self.forget_password(username).await;
         self.revoke_all(username).await?;
+        password
+    }
+
+    async fn forget_password(&self, username: &str) -> ApiResult<()> {
+        let key = stored("credentials", username);
+        if let Some(credential) = self.credentials.get(&key).await.map_err(store_error)? {
+            take_away(&self.credentials, &credential.meta).await?;
+        }
         Ok(())
     }
 
@@ -1077,6 +1029,55 @@ fn name_of(kind: &str, id: &str) -> ApiResult<velstra_cloud_model::meta::Resourc
 /// The store name of a user, a credential or a session.
 fn stored(kind: &str, id: &str) -> String {
     format!("{kind}/{id}")
+}
+
+/// How often a delete is tried again because its object was written in between.
+const OVERTAKEN: usize = 3;
+
+/// Take a session or a credential out of use, and say whether it was this call
+/// that did.
+///
+/// `Ok` means that it is gone. Everything else is an error, because whoever ends
+/// one relies on it: an object that changed meanwhile is still there, and so may
+/// be one the store could not answer about.
+async fn take_away<S, T>(from: &TypedStore<S, T>, meta: &Meta) -> ApiResult<bool>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync,
+    T: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
+{
+    let writer = velstra_cloud_model::access::Writer::controller("sessions");
+    let mut revision = meta.revision;
+    for _ in 0..OVERTAKEN {
+        match from.delete(&meta.name.to_string(), revision, &writer).await {
+            Ok(_) => return Ok(true),
+            Err(TypedError::Missing(_) | TypedError::Store(StoreError::Missing { .. })) => {
+                return Ok(false);
+            }
+            Err(TypedError::Store(StoreError::Conflict { actual, .. })) => revision = actual,
+            Err(e) => return Err(store_error(e)),
+        }
+    }
+    Err(ApiError::conflict(revision))
+}
+
+/// The same for several. One that fails does not keep the others in use.
+async fn take_all_away<'a, S, T>(
+    from: &TypedStore<S, T>,
+    metas: impl Iterator<Item = &'a Meta>,
+) -> ApiResult<usize>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Send + Sync,
+    T: Serialize + DeserializeOwned + PartialEq + Observed + Send + Sync,
+{
+    let mut taken = 0;
+    let mut left = None;
+    for meta in metas {
+        match take_away(from, meta).await {
+            Ok(ours) => taken += usize::from(ours),
+            Err(e) => left = Some(e),
+        }
+    }
+    left.map_or(Ok(taken), Err)
 }
 
 /// A store that is away or full is the same answer here as everywhere else, and

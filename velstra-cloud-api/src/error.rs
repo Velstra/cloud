@@ -15,6 +15,8 @@ use serde::Serialize;
 use velstra_cloud_model::{access::WriteRefused, meta::Revision};
 use velstra_cloud_store::{StoreError, typed::TypedError};
 
+use crate::written::{SoFar, so_far};
+
 /// The codes in `docs/rest-contract.md`, and no others. They are the gRPC
 /// canonical codes, which is why the two transports can share them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +105,9 @@ pub struct ApiError {
     /// against: other changes to the cell came first. Judged again, this one may
     /// well be admitted.
     pub(crate) outpaced: bool,
+    /// Whether the write this is about may have been made, or may still be: it
+    /// was sent, and nobody saw the answer.
+    pub(crate) may_be_done: bool,
 }
 
 impl ApiError {
@@ -114,6 +119,7 @@ impl ApiError {
             revision: None,
             retry_after_ms: None,
             outpaced: false,
+            may_be_done: false,
         }
     }
 
@@ -150,14 +156,28 @@ impl ApiError {
 
     pub fn conflict(current: Revision) -> Self {
         Self {
-            code: Code::Aborted,
-            message: format!(
-                "the object has moved on: it is at revision {current}, and the write named a different one"
-            ),
             field: Some("meta.revision".into()),
             revision: Some(current),
-            retry_after_ms: None,
-            outpaced: false,
+            ..Self::new(
+                Code::Aborted,
+                format!(
+                    "the object has moved on: it is at revision {current}, and the write named a different one"
+                ),
+            )
+        }
+    }
+}
+
+impl ApiError {
+    /// Why the rest of a request that is half done failed, as part of a sentence.
+    ///
+    /// The message of this error is about one write. What it advises is about the
+    /// whole request, which is not true of one that has made something.
+    pub(crate) fn of_the_store(&self) -> &'static str {
+        match self.code {
+            Code::Unavailable => "the cloud state service stopped answering",
+            Code::FailedPrecondition => "the cloud state service did not accept the rest",
+            _ => "the cloud state service could not complete the rest",
         }
     }
 }
@@ -253,6 +273,45 @@ fn named(key: &str) -> String {
     }
 }
 
+/// What became of a request when a write of it certainly was not made: `whole` if
+/// nothing else was written either, and otherwise what was.
+fn so_the_request(whole: &str) -> String {
+    match so_far() {
+        SoFar::Some(written) => format!(
+            "Your request was carried out only in part, and this was written before: {written}. \
+             Read that before you send the request again."
+        ),
+        _ => whole.to_string(),
+    }
+}
+
+/// The answer to a request the store went away under.
+fn store_away(may_be_done: bool) -> ApiError {
+    let message = if may_be_done {
+        let before = match so_far() {
+            SoFar::Some(written) => format!(" This was written before: {written}."),
+            _ => String::new(),
+        };
+        format!(
+            "The cloud state service stopped answering during this request. A change you asked \
+             for may have been made: read the object before you retry.{before}"
+        )
+    } else {
+        let whole = match so_far() {
+            SoFar::Unknown => "Retry shortly.",
+            _ => "Your request was not carried out; retry shortly.",
+        };
+        format!(
+            "The cloud state service is not available. {}",
+            so_the_request(whole)
+        )
+    };
+    ApiError {
+        may_be_done,
+        ..ApiError::new(Code::Unavailable, message)
+    }
+}
+
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
@@ -268,8 +327,11 @@ impl From<StoreError> for ApiError {
                 outpaced: true,
                 ..ApiError::new(
                     Code::Aborted,
-                    "Too many changes were made to this cell at once, and this one was never \
-                     judged in time. It was not carried out; retry shortly.",
+                    format!(
+                        "Too many changes were made to this cell at once, and this one was never \
+                         judged in time. {}",
+                        so_the_request("It was not carried out; retry shortly.")
+                    ),
                 )
                 .retry_after(1000)
             },
@@ -295,23 +357,16 @@ impl From<StoreError> for ApiError {
             // different things: this one passes, and a client may try again.
             StoreError::Unavailable { may_be_done, why } => {
                 tracing::error!(error = %why, may_be_done, "the cloud state store is not available");
-                ApiError::new(
-                    Code::Unavailable,
-                    if may_be_done {
-                        "The cloud state service stopped answering during this request. A change \
-                         you asked for may have been made: read the object before you retry."
-                    } else {
-                        "The cloud state service is not available. Your request was not carried \
-                         out; retry shortly."
-                    },
-                )
+                store_away(may_be_done)
             }
             StoreError::Backend(m) => {
                 tracing::error!(error = %m, "cloud state backend request failed");
-                ApiError::internal(
-                    "The cloud state service could not complete this request. \
-                     Retry shortly; contact a cloud administrator if the problem continues.",
-                )
+                ApiError::internal(format!(
+                    "The cloud state service could not complete this request. {}",
+                    so_the_request(
+                        "Retry shortly; contact a cloud administrator if the problem continues."
+                    )
+                ))
             }
         }
     }
