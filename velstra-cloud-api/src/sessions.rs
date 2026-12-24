@@ -36,6 +36,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
     Observed,
+    assignment::Assignee,
     identity::{
         AgentKind, Credential, CredentialSpec, CredentialStatus, NodeCredential,
         NodeCredentialSpec, NodeCredentialStatus, SESSION_LIFETIME_MS, SessionSpec, SessionStatus,
@@ -67,13 +68,19 @@ pub fn is_cell_admin(who: &Identity) -> bool {
     who.scopes.iter().any(|s| s == CELL_ADMIN_SCOPE)
 }
 
-/// The prefix of the scope a per-node agent token carries: `agent:node-a`.
+/// The prefix of the scope a node agent's token carries: `agent:node-a`.
 ///
 /// A node token is not a cell operator and not a project subject — it is *the
 /// agent for one node*, and that is the only thing it may act as. Carrying the
 /// node in the scope, resolved once at authentication, is what lets the write
 /// path build `Writer::agent(node)` without a second store read.
-pub const AGENT_SCOPE_PREFIX: &str = "agent:";
+const NODE_SCOPE_PREFIX: &str = "agent:";
+
+/// The same for the agent of a storage pool: `pool-agent:nvme`.
+///
+/// A scope of its own, because a pool and a node may have the same name and are
+/// two machines' work: neither reports on what is the other's.
+const POOL_SCOPE_PREFIX: &str = "pool-agent:";
 
 /// The prefix of the scope a console ticket carries: `console:projects/p/instances/i`.
 ///
@@ -98,15 +105,41 @@ pub fn console_instance(who: &Identity) -> Option<&str> {
         .find_map(|s| s.strip_prefix(CONSOLE_SCOPE_PREFIX))
 }
 
-/// The node an identity is the agent for, if it authenticated with a node token.
+/// The node or the pool an identity is the agent for, if it authenticated with the
+/// token of one.
 ///
 /// `None` for a person, a service account or an operator — none of which may
 /// write status, and all of which read `None` here so the status path refuses
 /// them by construction rather than by a second check.
-pub fn agent_node(who: &Identity) -> Option<&str> {
-    who.scopes
-        .iter()
-        .find_map(|s| s.strip_prefix(AGENT_SCOPE_PREFIX))
+pub fn agent(who: &Identity) -> Option<Assignee> {
+    who.scopes.iter().find_map(|scope| {
+        let node = scope.strip_prefix(NODE_SCOPE_PREFIX);
+        let pool = scope.strip_prefix(POOL_SCOPE_PREFIX);
+        node.map(|id| Assignee::Node(id.to_string()))
+            .or_else(|| pool.map(|id| Assignee::Pool(id.to_string())))
+    })
+}
+
+/// Whether an identity is an agent of either kind.
+pub fn is_agent(who: &Identity) -> bool {
+    agent(who).is_some()
+}
+
+/// Which kind of agent this is the name of.
+fn kind_of(agent: &CellName) -> ApiResult<AgentKind> {
+    [AgentKind::Node, AgentKind::Pool]
+        .into_iter()
+        .find(|kind| kind.collection() == agent.kind())
+        .ok_or_else(|| ApiError::invalid(format!("{agent} has no agent")))
+}
+
+/// The scope of the agent a credential was made for.
+fn scope_of(credential: &NodeCredentialSpec) -> String {
+    let prefix = match credential.kind {
+        AgentKind::Node => NODE_SCOPE_PREFIX,
+        AgentKind::Pool => POOL_SCOPE_PREFIX,
+    };
+    format!("{prefix}{}", credential.node)
 }
 
 /// What a successful sign-in hands back.
@@ -143,6 +176,8 @@ pub struct IdentityStore {
         velstra_cloud_model::identity::ServiceCredentialSpec,
         velstra_cloud_model::identity::ServiceCredentialStatus,
     >,
+    /// To look up whom an agent's token was made for.
+    store: Arc<dyn Store>,
     placement: Placement,
     /// Failed sign-ins, per username, for the throttle below. Behind an `Arc`
     /// because this store is cloned per request and the throttle has to be one
@@ -192,7 +227,8 @@ impl IdentityStore {
             credentials: TypedStore::new(store.clone(), cell, "credentials"),
             sessions: TypedStore::new(store.clone(), cell, "sessions"),
             node_credentials: TypedStore::new(store.clone(), cell, "node-credentials"),
-            service_credentials: TypedStore::new(store, cell, "service-credentials"),
+            service_credentials: TypedStore::new(store.clone(), cell, "service-credentials"),
+            store,
             placement: Placement::new(region, cell),
             attempts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
@@ -424,8 +460,7 @@ impl IdentityStore {
     /// itself may never write, in a collection with no route — which is what
     /// makes it a credential the node cannot rotate.
     pub async fn mint_node_credential(&self, node: &CellName) -> ApiResult<String> {
-        self.mint_agent_credential(node, AgentKind::Node, None, "")
-            .await
+        self.mint_agent_credential(node, None, "").await
     }
 
     /// The same, for a storage pool.
@@ -436,17 +471,19 @@ impl IdentityStore {
     /// write to. Reading through the API it already did; authenticating is what
     /// was missing.
     pub async fn mint_pool_credential(&self, pool: &CellName) -> ApiResult<String> {
-        self.mint_agent_credential(pool, AgentKind::Pool, None, "")
-            .await
+        self.mint_agent_credential(pool, None, "").await
     }
 
     async fn mint_agent_credential(
         &self,
-        node: &CellName,
-        kind: AgentKind,
+        agent: &CellName,
         expires_at: Option<Timestamp>,
         purpose: &str,
     ) -> ApiResult<String> {
+        let kind = kind_of(agent)?;
+        let Some(machine) = self.machine_named(kind, agent.id()).await? else {
+            return Err(ApiError::not_found(agent));
+        };
         let token = new_node_token();
         let now = Self::now();
         let credential = NodeCredential {
@@ -455,7 +492,8 @@ impl IdentityStore {
                 self.placement.clone(),
             ),
             spec: NodeCredentialSpec {
-                node: node.id().to_string(),
+                node: agent.id().to_string(),
+                agent_uid: machine.uid,
                 kind,
                 issued_at: now,
                 expires_at,
@@ -471,7 +509,7 @@ impl IdentityStore {
             .await
             .map_err(store_error)?;
         tracing::info!(
-            agent = node.id(),
+            agent = agent.id(),
             kind = kind.subject_prefix(),
             "minted a per-agent token"
         );
@@ -486,12 +524,39 @@ impl IdentityStore {
     pub async fn mint_agent_credential_for(
         &self,
         agent: &CellName,
-        kind: AgentKind,
         expires_at: Option<Timestamp>,
         purpose: &str,
     ) -> ApiResult<String> {
-        self.mint_agent_credential(agent, kind, expires_at, purpose)
+        self.mint_agent_credential(agent, expires_at, purpose).await
+    }
+
+    /// What names the node or the pool a credential was made for, as it is now.
+    async fn machine(&self, credential: &NodeCredentialSpec) -> ApiResult<Option<Meta>> {
+        self.machine_named(credential.kind, &credential.node).await
+    }
+
+    /// Only the `meta` is asked for, so an agent whose object has a `spec` this
+    /// version cannot read is still the agent of it.
+    async fn machine_named(&self, kind: AgentKind, id: &str) -> ApiResult<Option<Meta>> {
+        #[derive(Deserialize)]
+        struct Named {
+            meta: Meta,
+        }
+        let name = stored(kind.collection(), id);
+        let key = velstra_cloud_store::key_for(&self.placement.cell, kind.collection(), &name);
+        let entry = self
+            .store
+            .get(&key)
             .await
+            .map_err(|e| store_error(e.into()))?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let named: Named = serde_json::from_slice(&entry.value).map_err(|error| {
+            tracing::error!(name, %error, "whose agent this is cannot be read");
+            ApiError::internal(format!("{name} cannot be read"))
+        })?;
+        Ok(Some(named.meta))
     }
 
     /// Every credential an agent holds, without the tokens.
@@ -501,10 +566,14 @@ impl IdentityStore {
     /// three had three live ways in and no way to see or remove two of them.
     pub async fn agent_credentials_for(
         &self,
-        agent: &str,
+        agent: &CellName,
     ) -> ApiResult<Vec<velstra_cloud_model::identity::NodeCredential>> {
+        let kind = kind_of(agent)?;
         let all = self.node_credentials.list().await.map_err(store_error)?;
-        let mut mine: Vec<_> = all.into_iter().filter(|c| c.spec.node == agent).collect();
+        let mut mine: Vec<_> = all
+            .into_iter()
+            .filter(|c| c.spec.speaks_for(kind, agent.id()))
+            .collect();
         mine.sort_by_key(|c| c.spec.issued_at.0);
         Ok(mine)
     }
@@ -515,19 +584,20 @@ impl IdentityStore {
     /// only for the agent it belongs to, so an operator revoking one machine's
     /// credential cannot name another's by accident. Already gone is not an
     /// error: a revocation whose answer was lost has to be safe to repeat.
-    pub async fn revoke_agent_credential(&self, agent: &str, id: &str) -> ApiResult<()> {
+    pub async fn revoke_agent_credential(&self, agent: &CellName, id: &str) -> ApiResult<()> {
+        let kind = kind_of(agent)?;
         let key = stored("node-credentials", id);
         let Some(credential) = self.node_credentials.get(&key).await.map_err(store_error)? else {
             return Ok(());
         };
-        if credential.spec.node != agent {
+        if !credential.spec.speaks_for(kind, agent.id()) {
             return Err(ApiError::new(
                 Code::NotFound,
                 "there is no such credential for this machine",
             ));
         }
         take_away(&self.node_credentials, &credential.meta).await?;
-        tracing::info!(agent, "revoked an agent credential");
+        tracing::info!(%agent, "revoked an agent credential");
         Ok(())
     }
 
@@ -677,26 +747,33 @@ impl IdentityStore {
                 "the bearer token was not accepted",
             ));
         }
-        let node = credential.spec.node;
-        // `node:` or `pool:` — the same machinery either way (an agent writes
-        // what it owns, and ownership is by name), but a refusal in a log should
-        // say which kind was refused.
-        let mut identity =
-            Identity::new(format!("{}:{node}", credential.spec.kind.subject_prefix()));
-        identity.scopes.push(format!("{AGENT_SCOPE_PREFIX}{node}"));
+        let machine = self.machine(&credential.spec).await?;
+        if !machine.is_some_and(|machine| credential.spec.is_for(&machine)) {
+            return Err(ApiError::new(
+                Code::Unauthenticated,
+                "the bearer token was not accepted",
+            ));
+        }
+        // `node:` or `pool:`, so that a refusal in a log says which kind was
+        // refused.
+        let mut identity = Identity::new(format!(
+            "{}:{}",
+            credential.spec.kind.subject_prefix(),
+            credential.spec.node
+        ));
+        identity.scopes.push(scope_of(&credential.spec));
         Ok(identity)
     }
 
-    /// Remove a node's credentials. Called when the node is deleted, so a token
-    /// keeps working no longer than the node it speaks for.
+    /// Remove the credentials of a node or of a pool. Called when it is deleted, so a
+    /// token keeps working no longer than what it speaks for.
     ///
     /// Listed and filtered by node rather than keyed, because the store key is
     /// the token digest and a deletion names the node — the rare, deliberate cost
     /// of keying by digest for a fast verify. There is normally one.
-    pub async fn forget_node(&self, node: &CellName) -> ApiResult<()> {
-        let all = self.node_credentials.list().await.map_err(store_error)?;
-        let of_the_node = all.iter().filter(|c| c.spec.node == node.id());
-        take_all_away(&self.node_credentials, of_the_node.map(|c| &c.meta)).await?;
+    pub async fn forget_node(&self, agent: &CellName) -> ApiResult<()> {
+        let its = self.agent_credentials_for(agent).await?;
+        take_all_away(&self.node_credentials, its.iter().map(|c| &c.meta)).await?;
         Ok(())
     }
 

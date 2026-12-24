@@ -140,6 +140,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   later under the same name starts without them. *Upgrading:* tokens of service accounts
   and sessions made before this version are refused. Mint new tokens
   (`POST /api/v1/users/{id}/tokens`), and sign in again. Passwords stay good.
+- **The token of an agent is good for one node or one pool.** It does not speak for
+  another machine that has the same name, or gets it later, and a node's agent does not
+  report on volumes, nor a pool's on guests. *Upgrading:* nothing to do. A pool agent
+  that was given the token of a node needs one of its own
+  (`POST /api/v1/pools/{id}:issueCredential`).
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is

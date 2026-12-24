@@ -216,6 +216,11 @@ pub struct NodeCredentialSpec {
     /// field is.
     #[serde(default)]
     pub kind: AgentKind,
+    /// The `meta.uid` of the node or the pool it was made for. A name can be given
+    /// again. Empty on one that was stored before this was; see
+    /// `NodeCredentialSpec::is_for`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_uid: String,
     /// When it was issued, so an operator can see a credential's age.
     #[serde(default)]
     pub issued_at: Timestamp,
@@ -246,6 +251,24 @@ pub struct NodeCredentialSpec {
 }
 
 impl NodeCredentialSpec {
+    /// Whether it is one of the agent of this name. A node and a pool may have the
+    /// same.
+    pub fn speaks_for(&self, kind: AgentKind, id: &str) -> bool {
+        self.kind == kind && self.node == id
+    }
+
+    /// Whether it was made for this very node or pool, and not for one that had the
+    /// name before.
+    ///
+    /// One that does not say counts if it is not older than the machine. Refusing it
+    /// would cut every agent of an upgraded cell off.
+    pub fn is_for(&self, machine: &Meta) -> bool {
+        match self.agent_uid.is_empty() {
+            true => self.issued_at >= machine.created_at,
+            false => self.agent_uid == machine.uid,
+        }
+    }
+
     /// Whether this credential still opens the door at `now`.
     pub fn live_at(&self, now: Timestamp) -> bool {
         self.expires_at.is_none_or(|end| now.0 < end.0)
@@ -262,6 +285,14 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    /// The kind of object that has such an agent.
+    pub fn collection(self) -> &'static str {
+        match self {
+            AgentKind::Node => "nodes",
+            AgentKind::Pool => "pools",
+        }
+    }
+
     /// The prefix a subject carries, so a log line says which kind refused.
     pub fn subject_prefix(self) -> &'static str {
         match self {
