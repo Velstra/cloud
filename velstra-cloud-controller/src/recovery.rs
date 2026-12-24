@@ -1,7 +1,7 @@
 //! Bringing guests back from a node that stopped answering.
 //!
 //! This controller does exactly one thing: it clears `spec.node` on a guest
-//! whose node has exceeded its quiet deadline and has confirmed external fencing.
+//! whose node has exceeded its quiet deadline and is confirmed to be off.
 //! The scheduler then does what it always does with an unplaced guest, and the
 //! destination's agent starts it.
 //!
@@ -13,9 +13,9 @@
 //! ## What makes it safe
 //!
 //! Silence alone does not authorize recovery. The node's deadline and margin
-//! must have elapsed and an operator must have confirmed external fencing for
-//! this exact last heartbeat. The agent's own process may be dead while its
-//! guests continue running, so its best-effort self-fence cannot prove safety.
+//! must have elapsed and an operator must have confirmed, for this exact last
+//! heartbeat, that the machine is off. The agent's own process may be dead while
+//! its guests continue running, so that it ends them by itself proves nothing.
 //!
 //! ## Where the reasons are, and why they are not here
 //!

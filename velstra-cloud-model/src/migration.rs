@@ -1030,9 +1030,9 @@ fn handover_condition(
             "WaitingForDestination",
             format!(
                 "the guest does not run on {from} any more and {to} has not said whether it \
-                 arrived; it is started nowhere until it does. If {to} is down for good, fence \
-                 it and record {} on it",
-                crate::ha::FENCED_HEARTBEAT_LABEL
+                 arrived; it is started nowhere until it does. If {to} is down for good, switch \
+                 it off and confirm that. {}",
+                crate::ha::what_a_confirmation_says(to)
             ),
         ));
     }
@@ -1052,9 +1052,9 @@ fn cancelling(
         ConditionStatus::Unknown,
         "Cancelling",
         format!(
-            "waiting for {node} to say what became of the transfer. If it is down for good, \
-             fence it and record {} on it",
-            crate::ha::FENCED_HEARTBEAT_LABEL
+            "waiting for {node} to say what became of the transfer. If it is down for good, switch \
+             it off and confirm that. {}",
+            crate::ha::what_a_confirmation_says(node)
         ),
     ))
 }

@@ -18,7 +18,7 @@
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
 //! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
-//! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point at which its guests are certainly stopped ([`velstra_cloud_model::ha::is_fenced`]) |
+//! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point from which its guests may be started elsewhere once somebody confirms that the machine is off ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
 //! | `quota-exhausted` | a project has used every unit of some quota dimension, so its next create is refused |
@@ -106,7 +106,7 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     allowance::dimensions,
     filtering::GUESTS_FILTERED,
-    ha::{NodeView, is_fenced},
+    ha::{NodeView, is_fenced, what_a_confirmation_says},
     meta::{ConditionStatus, Timestamp, condition},
     resources::{NodeSpec, NodeStatus, PoolSpec, PoolStatus, ProjectSpec, ProjectStatus, Resource},
     storage::DISKS_IN_PLACE,
@@ -449,9 +449,12 @@ pub fn evaluate(
                 rule: "node-silent",
                 subject: view.name.clone(),
                 message: format!(
-                    "{} has not reported for {quiet} s, past its fencing deadline of {} s; \
-                     its guests are stopped and recovery may move them",
-                    view.name, node.spec.fence_after_s
+                    "{} has not reported for {quiet} s, past its fencing deadline of {} s; if \
+                     it does not come back, switch it off and confirm that, and recovery starts \
+                     its guests elsewhere if they allow it. {}",
+                    view.name,
+                    node.spec.fence_after_s,
+                    what_a_confirmation_says(&view.name)
                 ),
             });
         }

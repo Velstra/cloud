@@ -1943,8 +1943,10 @@ const INSTANCE_FIELDS: &[Field] = &[
         help: "Only for an instance whose storage every node can reach. One on \
                local storage that is started elsewhere is an empty machine \
                wearing a familiar name. Recovery requires a fencing deadline \
-               and an operator's confirmation that the host was independently \
-               fenced. Silence alone never proves that its guests stopped.",
+               and an operator's confirmation that the machine is switched off \
+               or its power is cut, not only unreachable; if it still runs, the \
+               guest can run twice and damage its disk. Silence alone never \
+               proves that its guests stopped.",
         when_empty: "",
         derived: false,
         at_creation: false,
@@ -4118,10 +4120,7 @@ const MIGRATION_FIELDS: &[Field] = &[
         key: "mode",
         label: "Mode",
         kind: Kind::Choice {
-            options: &[
-                choice("Live", "Live"),
-                choice("Reboot", "Reboot"),
-            ],
+            options: &[choice("Live", "Live"), choice("Reboot", "Reboot")],
         },
         required: false,
         advanced: false,

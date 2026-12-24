@@ -64,7 +64,7 @@
 //!
 //! Silence is not proof: an unreachable node may be running the guest. Nothing
 //! is started elsewhere and the migration says whom it waits for. An operator
-//! ends the wait by fencing the machine and recording it
+//! ends the wait by switching the machine off and recording it
 //! ([`crate::ha::FENCED_HEARTBEAT_LABEL`]); the controller copies that onto the
 //! migration, and the other side takes it for the missing answer.
 

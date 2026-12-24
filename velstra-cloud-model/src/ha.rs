@@ -11,11 +11,12 @@
 //!
 //! The agent attempts to stop its guests on loss of contact, but its own
 //! process may be dead. Silence therefore never proves a successful fence.
-//! Recovery additionally requires an operator to fence the machine externally
-//! and set `velstra.io/fenced-heartbeat` to its last reported heartbeat in
-//! milliseconds. The confirmation expires as soon as another heartbeat lands.
-//! Keep the machine powered off or isolated until its old workloads are
-//! reconciled. The deadline and margin remain minimum waiting periods.
+//! Recovery additionally requires an operator to switch the machine off and to
+//! set `velstra.io/fenced-heartbeat` to its last reported heartbeat in
+//! milliseconds. That label has one meaning: the machine is off. That a node ends
+//! its guests by itself is a second barrier, for the case that this is wrong, and
+//! never a reason to set it. The confirmation expires as soon as another
+//! heartbeat lands. The deadline and margin remain minimum waiting periods.
 //!
 //! ## Why this is not the scheduler re-placing things
 //!
@@ -98,10 +99,22 @@ pub fn unmark_fenced_from(labels: &mut std::collections::BTreeMap<String, String
 /// How much longer than the node's own deadline the control plane waits.
 ///
 /// Additional time for delayed reports and reconciliation. Elapsed time is
-/// not proof that guests stopped; independent fencing confirmation is required.
+/// not proof that guests stopped; somebody has to confirm that the machine is off.
 pub const RECOVERY_MARGIN_S: u32 = 60;
 
+/// On a node: the last heartbeat of a machine that is off. An operator's word,
+/// which the cell cannot check.
 pub const FENCED_HEARTBEAT_LABEL: &str = "velstra.io/fenced-heartbeat";
+
+/// What somebody asserts who puts [`FENCED_HEARTBEAT_LABEL`] on `node`. Said
+/// wherever they are asked to, in the same words.
+pub fn what_a_confirmation_says(node: &str) -> String {
+    format!(
+        "By setting {FENCED_HEARTBEAT_LABEL} on {node} to its last heartbeat you confirm that \
+         {node} is switched off or its power is cut, and not only that it is unreachable; if it \
+         still runs, a guest can run twice and damage its disk"
+    )
+}
 
 /// Only a cell operator can edit node metadata. A fresh report invalidates
 /// the confirmation; a timestamp from a previous outage cannot authorize this one.
@@ -145,7 +158,7 @@ pub enum NotRecoverable {
     PolicyIsLeave,
     /// The minimum quiet period has not elapsed.
     #[error(
-        "{node} was last heard from {quiet_s}s ago; recovery requires at least {need_s}s of silence and external fencing confirmation"
+        "{node} was last heard from {quiet_s}s ago; recovery requires at least {need_s}s of silence and a confirmation that the machine is off"
     )]
     NotQuietLongEnough {
         node: String,
@@ -154,8 +167,8 @@ pub enum NotRecoverable {
     },
     /// Recovery was not enabled by configuring a fencing deadline.
     #[error(
-        "{node} has no fencing deadline configured; enable one and confirm independent fencing \
-         before recovery, or move this guest by hand after fencing the machine"
+        "{node} has no fencing deadline configured; set one and confirm that the machine is off \
+         before recovery, or move this guest by hand once it is"
     )]
     NodeDoesNotFence { node: String },
     /// It holds hardware that only exists on that machine.
@@ -165,7 +178,8 @@ pub enum NotRecoverable {
     #[error("it is not running")]
     NotRunning,
     #[error(
-        "{node} has no external fencing confirmation for its last heartbeat; fence the host and set velstra.io/fenced-heartbeat before recovery"
+        "nobody has confirmed that {node} is off since its last heartbeat. {}",
+        what_a_confirmation_says(node)
     )]
     FenceNotConfirmed { node: String },
 }
@@ -504,6 +518,22 @@ mod tests {
         }
     }
 
+    /// Whoever is asked for it reads which machine it is about and what they
+    /// answer for.
+    #[test]
+    fn asking_for_the_confirmation_says_what_it_asserts() {
+        let node = "nodes/node-b".to_string();
+        let said = NotRecoverable::FenceNotConfirmed { node }.to_string();
+        for part in [
+            "nodes/node-b is switched off or its power is cut",
+            "not only that it is unreachable",
+            "run twice and damage its disk",
+            FENCED_HEARTBEAT_LABEL,
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+    }
+
     /// A guest holding hardware cannot be recovered, and the refusal says what
     /// it holds.
     ///
@@ -554,7 +584,7 @@ mod tests {
     /// An agent that has just reported does not fence itself.
     #[test]
     fn an_agent_that_is_being_heard_keeps_its_guests() {
-        assert!(!should_self_fence(60, 0 * S));
+        assert!(!should_self_fence(60, 0));
         assert!(!should_self_fence(60, 59 * S));
         assert!(should_self_fence(60, 60 * S));
         // Fencing off means never.
