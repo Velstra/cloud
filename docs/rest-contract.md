@@ -3249,6 +3249,12 @@ with a `poolToken`, and its agent presents it exactly as a node agent presents a
 `nodeToken`. A registration answers with **one** of the two, and which one says
 what was registered.
 
+A token is good for the one node or the one pool it was made for. A pool may have
+the name of a node: the node's agent reports on the node, instances, ports,
+attachments, migrations, captures, console sessions and BGP peers, the pool's on the
+pool, volumes, snapshots, backups and backup targets, and everything else is refused `403
+PERMISSION_DENIED`. A node made again under the same name needs its own token.
+
 **A machine that already exists can be issued a fresh credential**, with
 `:issueCredential`. Minting only at registration is the right shape for a secret
 and the wrong shape for the only way to get one: a machine whose token was lost,

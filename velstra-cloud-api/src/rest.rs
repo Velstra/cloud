@@ -29,6 +29,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use velstra_cloud_model::{
     meta::{ResourceName, Revision, Timestamp},
+    place::CellName,
     unread::Unread,
 };
 
@@ -252,7 +253,7 @@ async fn directory(
     State(api): State<Api>,
     Extension(who): Extension<Identity>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if crate::sessions::agent_node(&who).is_none() && !api.is_operator(&who) {
+    if !crate::sessions::is_agent(&who) && !api.is_operator(&who) {
         return Err(ApiError::forbidden(
             "the directory is what a node's resolver answers from; it is not a tenant's view",
         ));
@@ -576,11 +577,18 @@ async fn revoke_pool_credential(
     revoke_agent_credential(api, who, "pools", id, credential).await
 }
 
+/// The node or the pool of this id.
+fn the_agent(kind: &str, id: &str) -> ApiResult<CellName> {
+    let name = ResourceName::parse(&format!("{kind}/{id}"))?;
+    CellName::of(kind, &name)
+        .ok_or_else(|| ApiError::invalid(format!("{name} is not a name in the cell")))
+}
+
 /// Every credential a machine holds, without the tokens.
 async fn list_agent_credentials(
     State(api): State<Api>,
     Extension(who): Extension<Identity>,
-    _kind: &'static str,
+    kind: &'static str,
     id: String,
 ) -> ApiResult<Json<serde_json::Value>> {
     // The same rung as issuing one. Knowing how many keys exist for a machine
@@ -590,7 +598,8 @@ async fn list_agent_credentials(
             "a machine's credentials are a way into this cell; only a cell operator may list them",
         ));
     }
-    let held = api.identity().agent_credentials_for(&id).await?;
+    let agent = the_agent(kind, &id)?;
+    let held = api.identity().agent_credentials_for(&agent).await?;
     Ok(Json(serde_json::json!({
         "items": held
             .iter()
@@ -617,16 +626,11 @@ async fn revoke_agent_credential(
             "revoking a credential is a change to who can reach this cell; only a cell operator              may",
         ));
     }
+    let agent = the_agent(kind, &id)?;
     api.identity()
-        .revoke_agent_credential(&id, &credential)
+        .revoke_agent_credential(&agent, &credential)
         .await?;
-    api.record_change(
-        &who,
-        "delete",
-        &velstra_cloud_model::meta::ResourceName::parse(&format!("{kind}/{id}"))
-            .map_err(|e| ApiError::invalid(e.to_string()))?,
-    )
-    .await;
+    api.record_change(&who, "delete", agent.name()).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1159,7 +1159,7 @@ impl Api {
                 return Err(self.refuse_a_read(who, name).await);
             }
             let mut document = document;
-            if crate::sessions::agent_node(who).is_none() {
+            if !crate::sessions::is_agent(who) {
                 self.answer(&mut document, &mut Scratch::default()).await?;
             }
             self.redact_for(who, name.collection(), &mut document);
@@ -1173,7 +1173,7 @@ impl Api {
         // Raw for a machine, for the reason `Gate::Machine` gives: an agent
         // that reads a decorated object writes its own undecorated one back,
         // every pass, for ever.
-        if crate::sessions::agent_node(who).is_none() {
+        if !crate::sessions::is_agent(who) {
             self.answer(&mut document, &mut Scratch::default()).await?;
         } else if name.collection() == membership::GROUPS {
             document = self.membership().await?.tell(document).map_err(|name| {
@@ -1197,7 +1197,7 @@ impl Api {
     /// learned precisely what the redaction exists to withhold, so the two
     /// halves now ask the same question in the same place.
     fn may_see_machines(&self, who: &Identity) -> bool {
-        self.is_operator(who) || crate::sessions::agent_node(who).is_some()
+        self.is_operator(who) || crate::sessions::is_agent(who)
     }
 
     /// Take the cell's machine names off an answer that is leaving for a tenant.
@@ -1427,7 +1427,7 @@ impl Api {
         let Some(rate) = self.inner.write_rate else {
             return Ok(());
         };
-        if crate::sessions::agent_node(who).is_some() {
+        if crate::sessions::is_agent(who) {
             return Ok(());
         }
         let now = velstra_cloud_model::meta::Timestamp::now();
@@ -1850,7 +1850,7 @@ impl Api {
         // in `judge` rather than by a project binding. So a node's `Read` is
         // granted and its `Write`/`Administer` fall through to the ordinary rules
         // below, which refuse it — a node holds no binding anywhere.
-        if verb == Verb::Read && crate::sessions::agent_node(who).is_some() {
+        if verb == Verb::Read && crate::sessions::is_agent(who) {
             if velstra_cloud_model::authz::a_machine_may_read(kind) {
                 return Ok(());
             }
@@ -2677,7 +2677,7 @@ impl Api {
             self.authorize_for(who, Verb::Read, &name, kind).await?;
             // Raw for a machine here too — a project-scoped list is the same
             // pass an agent builds its view from. See `Gate::Machine`.
-            let gate = if crate::sessions::agent_node(who).is_some() {
+            let gate = if crate::sessions::is_agent(who) {
                 Gate::Machine
             } else {
                 Gate::Everything
@@ -2710,7 +2710,7 @@ impl Api {
         // and this refusal cut it off from its own object. The refusal was
         // written for the customer's seat and applied to every seat that is not
         // an operator's, which is one seat too many.
-        let a_machine = crate::sessions::agent_node(who).is_some();
+        let a_machine = crate::sessions::is_agent(who);
         let its_own_pass = a_machine && velstra_cloud_model::authz::a_node_reads_the_cells(kind);
         if !self.is_operator(who)
             && !its_own_pass
@@ -4580,12 +4580,7 @@ impl Api {
         let token = self
             .inner
             .identity
-            .mint_agent_credential_for(
-                &places::of_the_cell("nodes", &node)?,
-                velstra_cloud_model::identity::AgentKind::Node,
-                None,
-                "enrolment",
-            )
+            .mint_agent_credential_for(&places::of_the_cell("nodes", &node)?, None, "enrolment")
             .await?;
         let join = self
             .join_token(&node_id, Some(&token), None)
@@ -4659,7 +4654,6 @@ impl Api {
             .identity
             .mint_agent_credential_for(
                 &node,
-                velstra_cloud_model::identity::AgentKind::Node,
                 None,
                 // Said in the credential list, so an operator looking at three
                 // of them can tell which one went out on a stick.
@@ -4834,11 +4828,7 @@ impl Api {
     ) -> ApiResult<std::path::PathBuf> {
         use velstra_cloud_model::release::{ReleaseSpec, ReleaseStatus, safe_file_name};
 
-        let agent = who
-            .scopes
-            .iter()
-            .any(|s| s.starts_with(crate::sessions::AGENT_SCOPE_PREFIX));
-        if !agent && !self.is_operator(who) {
+        if !crate::sessions::is_agent(who) && !self.is_operator(who) {
             return Err(ApiError::forbidden(
                 "a release's files are for the cell's machines and its operators",
             ));
@@ -4932,15 +4922,10 @@ impl Api {
         }
         let mut body = Map::new();
         body.insert("target".into(), Value::String(name.to_string()));
-        let agent_kind = if kind == "nodes" {
-            velstra_cloud_model::identity::AgentKind::Node
-        } else {
-            velstra_cloud_model::identity::AgentKind::Pool
-        };
         let token = self
             .inner
             .identity
-            .mint_agent_credential_for(&agent, agent_kind, expires_at, &purpose)
+            .mint_agent_credential_for(&agent, expires_at, &purpose)
             .await?;
         let field = if kind == "nodes" {
             "nodeToken"
@@ -5486,7 +5471,7 @@ impl Api {
         expect: Option<Revision>,
         who: &Identity,
     ) -> ApiResult<Value> {
-        let Some(node) = crate::sessions::agent_node(who) else {
+        let Some(agent) = crate::sessions::agent(who) else {
             return Err(ApiError::forbidden(
                 "status is written by the node agent that owns the object; this token is not a \
                  node agent",
@@ -5497,8 +5482,17 @@ impl Api {
         };
         crate::shape::an_object(Some(status), "status")?;
         places::in_place(name)?;
+        // A node and a pool may have one name, and what is the one's is not the
+        // other's.
+        if !velstra_cloud_model::assignment::reports_on(&agent, name.collection()) {
+            return Err(ApiError::forbidden(format!(
+                "{} reports on no {}",
+                who.subject,
+                name.collection()
+            )));
+        }
         let collection = self.collection(name.collection())?;
-        let writer = velstra_cloud_model::Writer::agent(node);
+        let writer = velstra_cloud_model::Writer::agent(agent.id());
         let document = collection
             .report_status(&name.to_string(), status, expect, &writer)
             .await?;
@@ -5867,7 +5861,7 @@ impl Api {
         filter: Filter,
         who: &Identity,
     ) -> ApiResult<impl Stream<Item = WatchEvent> + Send + use<>> {
-        let a_machine = crate::sessions::agent_node(who).is_some();
+        let a_machine = crate::sessions::is_agent(who);
         // The same refusal the equivalent list gives, and for the same reason.
         // `GET /api/v1/nodes` answers "these are the cell's own, and reading
         // them is a cell operator's — this is not an empty list"; the same
