@@ -1321,6 +1321,19 @@ booted before.
 Creating outside a project is a cell operator's, so publishing is too. Anybody
 may boot from the catalogue; only the cell may put something in it.
 
+### Where the bytes come from
+
+`spec.sourceUrl` is read by the controller first, which holds the bytes against
+`digest`, `sizeBytes` and `format`. Nodes and pools fetch and use an image only
+once that is done and `Ready` is `True`, and again after the record was changed. A
+guest or a volume that names an image before then waits, and says for what.
+
+An `http` or `https` source has to be at a public address, or on a server the
+operator of the cell allows; so does everything it redirects to. `https` does not
+go on as `http`. The image may be as large as `sizeBytes` says, and without it as
+large as the cell takes. Whatever is wrong with the server, the answer is the
+same: the source could not be fetched. The operator finds the reason in the log.
+
 ### Signed images
 
 `spec.signature` is an Ed25519 signature over the **digest line** — the string

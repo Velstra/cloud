@@ -222,6 +222,26 @@ Set the backup target’s `verifyEveryHours` to enable periodic read-back. Its d
 
 To change a volume's backing pool, take a backup to a different target, create a volume in the new pool using `spec.sourceBackup`, then test the restored data before switching attachments. Retain the original volume until the owner confirms the new one.
 
+## Say where images may come from
+
+The controller reads an image once and verifies it. Nodes and pools fetch it afterwards from the same source, and use it only as it was verified. All three connect to public addresses only, for a name that leads elsewhere and for every redirect as well. A source that starts with `https` does not go on as `http`. Proxy settings of the machine are not used.
+
+If images are on a server inside your network, name it in `node.env` on every control plane, node and pool, and restart the services there:
+
+```sh
+VELSTRA_IMAGE_SERVERS=images.example.internal,10.0.0.5:8080
+```
+
+The name has to be the one in the image's URL. Without a port, 80 and 443 are meant. Everybody who may create an image can then have files of that server fetched, so name only servers whose files all projects may read.
+
+| Setting | On | Says |
+| --- | --- | --- |
+| `VELSTRA_IMAGE_SERVERS` | control planes, nodes, pools | the servers that need no public address |
+| `VELSTRA_LARGEST_IMAGE_GIB` | control planes | the largest image the cell takes, 100 without it |
+| `VELSTRA_IMAGE_RESERVE_GIB` | nodes, pools | what stays free on the disk of the images, 5 without it |
+
+If a source cannot be fetched, the image and the guest say only that. Why is in the log of the machine that tried, the leading controller's first.
+
 ## Know what an image signature covers
 
 A tenant image may carry an Ed25519 signature over the digest string. Configure trusted image signing keys on the API and node agents, and require signed images on nodes where unsigned guest images must be refused. This policy covers guest images; node release channels have separate verification rules. [Signed images](rest-contract.md#signed-images) · [Node rollouts](upgrading.md)

@@ -15,6 +15,17 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **Images are fetched from public addresses, or from servers you allow.** That
+  holds for the controller, the nodes and the pools, and for redirects.
+  `VELSTRA_IMAGE_SERVERS` names the servers inside your network. The cell takes
+  images of up to 100 GiB (`VELSTRA_LARGEST_IMAGE_GIB`), and nodes and pools keep
+  5 GiB free beside them (`VELSTRA_IMAGE_RESERVE_GIB`). See *Say where images may
+  come from* in `docs/operating.md`. *Upgrading:* if images are on a server
+  without a public address, set `VELSTRA_IMAGE_SERVERS` first, on every control
+  plane, node and pool. Proxy settings of a machine are not used for images.
+- **Nodes and pools use an image only once the controller has verified it.** A
+  guest that names one before then waits, and says so. *Upgrading:* nothing to do
+  for images that are `Ready`.
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
