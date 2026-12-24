@@ -45,7 +45,7 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     disk_image,
-    guest_failures::{Failures, unit_failure, with_reason},
+    guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
@@ -56,8 +56,9 @@ use crate::{
 /// A guest's unit, and the unit of one that arrived by migration.
 const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
 
-/// How long to wait for a VMM that was just started to answer.
-const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long to wait for a receiver that was just started to answer. Its address
+/// is given out next.
+const RECEIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct QemuVmm {
     layout: Layout,
@@ -345,9 +346,7 @@ impl QemuVmm {
             }
             idle.push(unit);
         }
-        for monitor in &silent {
-            self.silences.missed(monitor, self.layout.patience)?;
-        }
+        self.silences.all_missed(&silent, self.layout.patience)?;
         guest_units::end(self.layout.scope, &idle).await?;
         for monitor in &silent {
             self.silences.heard(monitor);
@@ -358,17 +357,16 @@ impl QemuVmm {
     /// Wait until a VMM that was just started answers. An error with the reason
     /// when it failed; one that takes long is not over, and is asked again by the
     /// next pass.
-    async fn come_up(&self, unit: &str, monitor: &Path) -> Result<()> {
-        let deadline = std::time::Instant::now() + START_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            if self.run_state_at(monitor).await.is_some()
-                || self.failures.is_over(self.layout.scope, unit).await?
+    async fn come_up(&self, unit: &str, monitor: &Path, within: std::time::Duration) -> Result<()> {
+        let up = async {
+            while self.run_state_at(monitor).await.is_none()
+                && !self.failures.is_over(self.layout.scope, unit).await?
             {
-                break;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        Ok(())
+            Ok(())
+        };
+        tokio::time::timeout(within, up).await.unwrap_or(Ok(()))
     }
 
     /// What is listening here for that guest, if anything.
@@ -627,7 +625,9 @@ impl Vmm for QemuVmm {
                             .to_string(),
                     )
                 } else {
-                    unit_failure(self.layout.scope, &self.unit(&instance)).await
+                    self.failures
+                        .seen(self.layout.scope, &self.unit(&instance))
+                        .await
                 };
                 if let Some(why) = failure {
                     host.vms.insert(
@@ -665,7 +665,7 @@ impl Vmm for QemuVmm {
                 // it, or it is busy. A failure, not a stop — the two want
                 // different things done about them.
                 let (unit, _) = self.live(&instance).await;
-                let why = unit_failure(self.layout.scope, &unit).await;
+                let why = self.failures.seen(self.layout.scope, &unit).await;
                 host.vms.insert(
                     instance,
                     VmObservation {
@@ -855,7 +855,8 @@ impl Vmm for QemuVmm {
             &qemu_args(&self.layout, request, &monitor, None)?,
         )
         .await?;
-        self.come_up(&unit, &monitor).await
+        self.come_up(&unit, &monitor, guest_units::FAILS_WITHIN)
+            .await
     }
 
     /// **Untested:** ACPI power button, the graceful stop. A guest that ignores
@@ -1048,7 +1049,7 @@ impl Vmm for QemuVmm {
             &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
         )
         .await?;
-        if let Err(why) = self.come_up(&unit, &monitor).await {
+        if let Err(why) = self.come_up(&unit, &monitor, RECEIVER_TIMEOUT).await {
             // The reason is known, and nobody comes back for this unit when the
             // migration is given up.
             hostfs::forget_failure(self.layout.scope, &unit).await;

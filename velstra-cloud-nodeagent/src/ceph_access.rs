@@ -201,7 +201,7 @@ impl CephAccess {
             Err(HostError::failed(
                 "This compute host's QEMU build has no Ceph RBD support; install a QEMU build with the RBD driver.",
             ))
-        } else if stderr.contains("error parsing file") || stderr.contains("malformed input") {
+        } else if may_carry_a_key(&stderr) {
             Err(HostError::failed(
                 "The compute host's Ceph client cannot read the cluster keyring. Check client compatibility and keyring format.",
             ))
@@ -216,6 +216,27 @@ impl CephAccess {
             ))
         }
     }
+}
+
+/// librados repeats the line of a keyring it cannot read, and the key is in it.
+fn may_carry_a_key(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    said.contains("error parsing file")
+        || said.contains("malformed input")
+        || said
+            .split("key")
+            .skip(1)
+            .any(|after| after.trim_start().starts_with(['=', ':']))
+}
+
+/// What a program said that may have used Ceph, fit for a log.
+pub fn without_keys(said: &str) -> String {
+    if may_carry_a_key(said) {
+        return "it could not read the Ceph keyring (its own words are left out, because they \
+                may contain the key)"
+            .into();
+    }
+    said.to_string()
 }
 
 /// `client.velstra` and `velstra` both mean the same client to Ceph, and both

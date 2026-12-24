@@ -17,15 +17,17 @@ use velstra_cloud_nodeagent::{
     hostfs::{unit_property, unit_slug},
 };
 
-/// What each is started with that it does not know, and what it says then.
+/// What each is started with that it does not know, and what the guest's owner
+/// reads then. The option itself is only for the operator.
 const HYPERVISORS: [(&str, &str, &str); 2] = [
-    ("cloud-hypervisor", "--no-such-option", "--no-such-option"),
+    ("cloud-hypervisor", "--no-such-option", OTHER),
     (
         "qemu-system-x86_64",
         "-cpu no-such-model",
-        "unable to find CPU model 'no-such-model'",
+        "does not know the guest's CPU model",
     ),
 ];
+const OTHER: &str = "the hypervisor ended; the operator sees the details";
 const IMAGE: &str = "projects/p1/images/i";
 
 /// The guest to start, if this machine can start one.
@@ -204,6 +206,10 @@ async fn a_guest_that_cannot_start_says_why_and_is_not_tried_all_the_time() {
             assert!(why.contains(reason), "{hypervisor}: {why}");
             let shown = node.until(InstanceState::Failed).await;
             assert!(shown.contains(reason), "{hypervisor}: {shown:?}");
+            assert!(
+                !(why + &shown).contains("no-such"),
+                "{hypervisor}: {shown:?}"
+            );
         }
 
         let started = "ExecMainStartTimestampMonotonic";
@@ -263,7 +269,7 @@ async fn a_receiver_that_does_not_listen_is_none() {
     std::fs::create_dir_all(taken.join("full")).unwrap();
     let asked = Instant::now();
     let why = node.receive().await;
-    assert!(why.contains("Address in use"), "{why}");
+    assert_eq!(why, OTHER);
     // Its VMM has no guest to be careful with.
     assert!(asked.elapsed() < Duration::from_secs(10));
     let seen = node.vmm.observe().await.unwrap();
@@ -291,7 +297,7 @@ async fn a_guest_that_was_killed_is_started_again_at_once() {
         node.until(InstanceState::Running).await;
         node.kill_it();
         let shown = node.until(InstanceState::Failed).await;
-        assert!(shown.contains("signal, status 9"), "{hypervisor}: {shown}");
+        assert!(shown.contains(OTHER), "{hypervisor}: {shown}");
         node.vmm.start(&node.request).await.unwrap();
         node.until(InstanceState::Running).await;
         node.vmm.delete(node.instance()).await.unwrap();

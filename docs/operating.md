@@ -34,6 +34,21 @@ One run of the default cell returned this placement report after `web-1` started
 | A required device class or affinity rule excludes every host | Compare the instance request to host inventory and existing group membership. |
 | Request rejected at admission | Inspect project quota and permissions. Such a request may never reach the scheduler. |
 
+## When a guest's hypervisor fails
+
+The instance is `Failed`, and `HostActions` on it names the cause in plain words:
+the CPU model, a disk, memory or a device. What the hypervisor said itself can
+name paths, pools and users of the node, so it is only in the node agent's log,
+once for each attempt, with the instance's name:
+
+```sh
+journalctl -u velstra-cloud-nodeagent | grep 'hypervisor of a guest failed'
+```
+
+The agent tries again at once, then after 10 seconds, and then after twice as long
+each time, up to 5 minutes. Stop and start the instance to try again without
+waiting.
+
 ## Before maintenance
 
 ```sh

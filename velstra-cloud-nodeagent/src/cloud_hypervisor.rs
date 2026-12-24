@@ -74,7 +74,7 @@ use velstra_cloud_model::{
 pub use crate::hostfs::Layout;
 use crate::{
     disk_image,
-    guest_failures::{Failures, unit_failure, with_reason},
+    guest_failures::{Failures, with_reason},
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL, SENT},
     guest_units::{self, Silences},
     host::{HostError, HostState, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm},
@@ -283,9 +283,7 @@ impl CloudHypervisorVmm {
             }
             idle.push(unit);
         }
-        for socket in &silent {
-            self.silences.missed(socket, self.layout.patience)?;
-        }
+        self.silences.all_missed(&silent, self.layout.patience)?;
         guest_units::end(self.layout.scope, &idle).await?;
         for socket in &silent {
             self.silences.heard(socket);
@@ -399,7 +397,9 @@ impl CloudHypervisorVmm {
         }
         // Nothing listens for the guest any more.
         let scope = self.layout.scope;
-        if unit_failure(scope, &self.receive_unit(instance))
+        if self
+            .failures
+            .seen(scope, &self.receive_unit(instance))
             .await
             .is_some()
         {
@@ -463,16 +463,17 @@ impl CloudHypervisorVmm {
     /// reason when it failed; one that takes long is not over, and is asked again
     /// by the next pass.
     async fn come_up(&self, unit: &str, socket: &Path) -> Result<()> {
-        let deadline = std::time::Instant::now() + SOCKET_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            if matches!(self.ask(socket).await, Answer::Guest(_))
-                || self.failures.is_over(self.layout.scope, unit).await?
+        let up = async {
+            while !matches!(self.ask(socket).await, Answer::Guest(_))
+                && !self.failures.is_over(self.layout.scope, unit).await?
             {
-                break;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Ok(())
+            Ok(())
+        };
+        tokio::time::timeout(guest_units::FAILS_WITHIN, up)
+            .await
+            .unwrap_or(Ok(()))
     }
 
     /// Before a receiver is made: end the VMM of one that listens no more.
@@ -612,7 +613,7 @@ impl Vmm for CloudHypervisorVmm {
             let why = match answer {
                 Answer::Guest(_) => None,
                 _ if was_sent => None,
-                _ => unit_failure(self.layout.scope, &unit).await,
+                _ => self.failures.seen(self.layout.scope, &unit).await,
             };
             if !socket.exists() && why.is_none() {
                 // No socket: nothing of this guest is running. The disk stays,

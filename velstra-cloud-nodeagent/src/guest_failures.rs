@@ -9,27 +9,71 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use crate::{
+    ceph_access::without_keys,
     host::{HostError, Result},
     hostfs::{self, Scope},
 };
+
+/// Why a VMM ended, in words for whoever owns the guest. What it said itself
+/// names paths, pools and users of this node, and is for the node's log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    CpuModel,
+    Disk,
+    Memory,
+    Device,
+    Other,
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CpuModel => "the hypervisor of this node does not know the guest's CPU model",
+            Self::Disk => "a disk of the guest could not be opened on this node",
+            Self::Memory => "this node does not have enough memory for the guest",
+            Self::Device => "a device the guest needs is not available on this node",
+            Self::Other => "the hypervisor ended; the operator sees the details",
+        })
+    }
+}
+
+impl Cause {
+    fn of(result: &str, said: Option<&str>) -> Self {
+        let said = said.unwrap_or_default().to_ascii_lowercase();
+        let is_about = |words: &[&str]| words.iter().any(|word| said.contains(word));
+        if result == "oom-kill"
+            || is_about(&["cannot allocate memory", "cannot set up guest memory"])
+        {
+            Self::Memory
+        } else if result != "exit-code" {
+            // Ended from outside. What it said before may be about something else.
+            Self::Other
+        } else if is_about(&["unable to find cpu model"]) {
+            Self::CpuModel
+        } else if is_about(&["vfio", "vhost", "/dev/kvm", "/dev/net/tun", "tap"]) {
+            Self::Device
+        } else if is_about(&["-drive ", "-blockdev ", "could not open '", "disk"]) {
+            Self::Disk
+        } else {
+            Self::Other
+        }
+    }
+}
 
 /// How a unit failed.
 struct Failure {
     /// Which run of the unit it was, as systemd names it.
     run: String,
     lasted: Duration,
-    why: String,
-}
-
-/// Why the VMM in `unit` failed. `None` when it did not, when there is no such
-/// unit, and when systemd cannot be asked: none of them is a failure.
-pub async fn unit_failure(scope: Scope, unit: &str) -> Option<String> {
-    Some(failure_of(scope, unit).await?.why)
+    cause: Cause,
+    /// For the operator.
+    details: String,
 }
 
 async fn failure_of(scope: Scope, unit: &str) -> Option<Failure> {
@@ -59,7 +103,8 @@ async fn failure_of(scope: Scope, unit: &str) -> Option<Failure> {
     Some(Failure {
         run,
         lasted: Duration::from_micros(ended.saturating_sub(started)),
-        why: reason(of.get("Result")?, of.get("ExecMainStatus")?, &said),
+        cause: Cause::of(of.get("Result")?, last_words(&said).as_deref()),
+        details: details(of.get("Result")?, of.get("ExecMainStatus")?, &said),
     })
 }
 
@@ -77,8 +122,8 @@ async fn what_it_said(scope: Scope, unit: &str, start: &str) -> String {
 
 /// A VMM that gave up said why. One that was ended from outside did not, and
 /// what it said before may be about something else.
-fn reason(result: &str, status: &str, said: &str) -> String {
-    match last_words(said) {
+fn details(result: &str, status: &str, said: &str) -> String {
+    match last_words(said).map(|words| without_keys(&words)) {
         Some(words) if result == "exit-code" => words,
         Some(words) => {
             format!("the hypervisor ended ({result}, status {status}) and last said: {words}")
@@ -162,10 +207,18 @@ struct Series {
     run: String,
     failures: u32,
     seen: Instant,
-    why: String,
+    cause: Cause,
 }
 
 impl Failures {
+    /// Why the VMM in `unit` failed. `None` when it did not, when there is no
+    /// such unit, and when systemd cannot be asked: none of them is a failure.
+    pub async fn seen(&self, scope: Scope, unit: &str) -> Option<String> {
+        let failure = failure_of(scope, unit).await?;
+        self.note(unit, &failure, Instant::now());
+        Some(failure.cause.to_string())
+    }
+
     /// Before `unit` is started. An error, with the reason, while it is too
     /// early for the next attempt.
     pub async fn may_start(&self, scope: Scope, unit: &str) -> Result<()> {
@@ -184,7 +237,7 @@ impl Failures {
         match failure_of(scope, unit).await {
             Some(failure) => {
                 self.note(unit, &failure, Instant::now());
-                Err(HostError::failed(failure.why))
+                Err(HostError::failed(failure.cause))
             }
             None => Ok(state == "inactive"),
         }
@@ -198,6 +251,7 @@ impl Failures {
         }
     }
 
+    /// Each run once, in the log as well.
     fn note(&self, unit: &str, failure: &Failure, now: Instant) {
         let mut series = self.0.lock().unwrap();
         let before = series.get(unit);
@@ -212,8 +266,15 @@ impl Failures {
             run: failure.run.clone(),
             failures,
             seen: now,
-            why: failure.why.clone(),
+            cause: failure.cause,
         };
+        tracing::warn!(
+            instance = %instance_of(unit),
+            unit,
+            failures,
+            details = %failure.details,
+            "the hypervisor of a guest failed"
+        );
         series.insert(unit.to_string(), next);
     }
 
@@ -228,11 +289,17 @@ impl Failures {
         // The same for as long as it waits: a status is written when it changes.
         Err(HostError::failed(format!(
             "{} (failed {} times in a row; the next attempt is {} s after the last)",
-            last.why,
+            last.cause,
             last.failures,
             wait.as_secs()
         )))
     }
+}
+
+/// Whose unit it is: `velstra-<what>-<the instance's name>`.
+fn instance_of(unit: &str) -> String {
+    let name = unit.splitn(3, '-').nth(2).unwrap_or(unit);
+    hostfs::from_unit_slug(name)
 }
 
 /// What a guest that has failed is shown with: what it wrote, and why its VMM
@@ -280,7 +347,7 @@ mod tests {
             ),
         ] {
             assert_eq!(last_words(output).as_deref(), Some(shown));
-            assert_eq!(reason("exit-code", "1", output), shown);
+            assert_eq!(details("exit-code", "1", output), shown);
         }
         assert_eq!(last_words(" \n\n"), None);
     }
@@ -288,18 +355,96 @@ mod tests {
     #[test]
     fn one_that_was_ended_from_outside_says_so() {
         assert_eq!(
-            reason("signal", "9", ""),
+            details("signal", "9", ""),
             "the hypervisor ended (signal, status 9) without saying why"
         );
-        let why = reason("oom-kill", "9", "qemu-system-x86_64: hello\n");
+        let why = details("oom-kill", "9", "qemu-system-x86_64: hello\n");
         assert!(why.contains("oom-kill") && why.ends_with("last said: qemu-system-x86_64: hello"));
+    }
+
+    /// Its owner reads one of a few sentences, whatever the hypervisor said.
+    #[test]
+    fn the_owner_of_a_guest_is_told_the_cause_and_nothing_of_the_node() {
+        for (result, said, cause) in [
+            (
+                "exit-code",
+                "qemu-system-x86_64: unable to find CPU model 'EPYC-v9'",
+                Cause::CpuModel,
+            ),
+            (
+                "exit-code",
+                "qemu-system-x86_64: -drive file.driver=rbd,file.pool=volumes,file.user=velstra: error connecting: Input/output error",
+                Cause::Disk,
+            ),
+            (
+                "exit-code",
+                "qemu-system-x86_64: -blockdev driver=host_device,filename=/dev/vg0/root: Failed to get \"write\" lock",
+                Cause::Disk,
+            ),
+            (
+                "exit-code",
+                "Error booting VM: Cannot open disk path: No such file or directory (os error 2)",
+                Cause::Disk,
+            ),
+            (
+                "exit-code",
+                "qemu-system-x86_64: cannot set up guest memory 'pc.ram': Cannot allocate memory",
+                Cause::Memory,
+            ),
+            ("oom-kill", "", Cause::Memory),
+            (
+                "exit-code",
+                "qemu-system-x86_64: -device vhost-vsock-pci: Could not open '/dev/vhost-vsock': Permission denied",
+                Cause::Device,
+            ),
+            (
+                "exit-code",
+                "Error booting VM: Cannot open kernel file: No such file",
+                Cause::Other,
+            ),
+            ("exit-code", "", Cause::Other),
+            (
+                "signal",
+                "qemu-system-x86_64: -drive file=/srv/x: slow",
+                Cause::Other,
+            ),
+        ] {
+            assert_eq!(
+                Cause::of(result, last_words(said).as_deref()),
+                cause,
+                "{said}"
+            );
+            let shown = cause.to_string();
+            assert!(!shown.contains('/') && !shown.contains("qemu"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_cluster_is_not_repeated_to_the_operator_either() {
+        for said in [
+            "error parsing file /etc/ceph/ceph.client.velstra.keyring: 'key = c2VjcmV0' line 2",
+            "2026-12-24T01:02:03 auth: key=c2VjcmV0",
+        ] {
+            let why = details("exit-code", "1", said);
+            assert!(!why.contains("c2VjcmV0"), "{why}");
+            assert!(why.contains("keyring"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_unit_names_its_instance() {
+        for what in ["vm", "in", "recv"] {
+            let unit = format!("velstra-{what}-projects_p-1_instances_web-1");
+            assert_eq!(instance_of(&unit), "projects/p-1/instances/web-1");
+        }
     }
 
     fn failure(run: u64, lasted: u64) -> Failure {
         Failure {
             run: run.to_string(),
             lasted: Duration::from_secs(lasted),
-            why: "no such model".into(),
+            cause: Cause::CpuModel,
+            details: "no such model".into(),
         }
     }
 
@@ -320,7 +465,7 @@ mod tests {
         // Seen once more, and still the same one.
         failures.note("u", &failure(2, 0), after(5));
         let why = failures.is_due("u", after(9)).unwrap_err().to_string();
-        assert!(why.contains("no such model (failed 2 times"), "{why}");
+        assert!(why.contains("CPU model (failed 2 times"), "{why}");
         assert_eq!(why, failures.is_due("u", start).unwrap_err().to_string());
         assert!(failures.is_due("u", after(10)).is_ok());
         assert!(failures.is_due("another", start).is_ok());
