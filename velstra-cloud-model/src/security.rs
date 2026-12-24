@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    meta::{Condition, ConditionStatus},
+    meta::{Condition, ConditionStatus, ResourceName},
     resources::{Assigned, Observed, PortSpec, Resource},
 };
 
@@ -441,6 +441,8 @@ pub fn effective_rules_with(
                         remote: range.range(),
                     });
                 }
+                // A group of another project is not this one's to admit.
+                Remote::Group(remote) if is_elsewhere(name, remote) => {}
                 Remote::Group(remote) => {
                     // Every address currently held by a port in that group. A
                     // group with no members yields nothing, which is an empty
@@ -462,6 +464,14 @@ pub fn effective_rules_with(
         rules: rules.into_iter().collect(),
         restricted,
         unknown_groups: unknown,
+    }
+}
+
+/// Whether two groups are of two projects.
+fn is_elsewhere(group: &str, other: &str) -> bool {
+    match (ResourceName::parse(group), ResourceName::parse(other)) {
+        (Ok(group), Ok(other)) => group.project() != other.project(),
+        _ => false,
     }
 }
 
@@ -623,6 +633,31 @@ mod tests {
         let e = effective_rules(&port("10.0.0.20", &["db"]), &groups, &ports);
         let remotes: Vec<&str> = e.rules.iter().map(|r| r.remote.as_str()).collect();
         assert_eq!(remotes, vec!["10.0.0.5/32", "10.0.0.6/32"]);
+    }
+
+    /// What it was written for stays closed, and nobody is let in by it.
+    #[test]
+    fn a_group_of_another_project_is_not_admitted() {
+        let (own, theirs) = (
+            "projects/p1/security-groups/web",
+            "projects/p2/security-groups/web",
+        );
+        let admits = |remote: &str| {
+            let spec = SecurityGroupSpec {
+                rules: vec![rule(
+                    Direction::Ingress,
+                    Protocol::Any,
+                    None,
+                    Remote::Group(remote.into()),
+                )],
+            };
+            let groups = BTreeMap::from([(own.to_string(), spec)]);
+            let everybody = |_: &str| vec!["10.0.0.9".to_string()];
+            effective_rules_with(&port("10.0.0.5", &[own]), &groups, &everybody)
+        };
+        assert_eq!(admits(own).rules.len(), 1);
+        assert!(admits(theirs).rules.is_empty());
+        assert!(admits(theirs).restricted.contains(&Direction::Ingress));
     }
 
     #[test]

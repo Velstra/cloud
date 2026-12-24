@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
     access::Writer,
-    meta::{Condition, ConditionStatus, condition, set_condition},
+    meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
     reconcile::{FinalizerStep, finalizer_step},
     resources::{
         FABRIC_RELEASE_FINALIZER, Network, NetworkSpec, NetworkStatus, Subnet, SubnetSpec,
@@ -72,6 +72,12 @@ pub struct NetworkController {
     fabric: Option<Arc<str>>,
 }
 
+/// Whether a subnet can be one of this network's: they are in one project, or
+/// both are the cell's.
+fn is_of(network: &str, subnet: &ResourceName) -> bool {
+    ResourceName::parse(network).is_ok_and(|network| network.project() == subnet.project())
+}
+
 impl NetworkController {
     /// The networks themselves are not held here: the runner reads them and
     /// hands each one to `reconcile`, so a second handle would be a second way
@@ -113,7 +119,7 @@ impl NetworkController {
             .unreadable
             .iter()
             .find(|s| match s.text("spec/network") {
-                Told::Is(of) => of == network,
+                Told::Is(of) => of == network && s.is_beside(network),
                 Told::Nothing => false,
                 Told::Unknown => s.is_beside(network),
             });
@@ -126,7 +132,7 @@ impl NetworkController {
         let mut found: Vec<Subnet> = read
             .objects
             .into_iter()
-            .filter(|s| s.spec.network == network)
+            .filter(|s| s.spec.network == network && is_of(network, &s.meta.name))
             .collect();
         found.sort_by_key(|s| s.meta.name.to_string());
         Ok(match found.len() {
@@ -617,6 +623,33 @@ mod tests {
             .await
             .unwrap()
             .expect("a network with one subnet was not mirrorable");
+        assert_eq!(picked.spec.cidr, "10.20.0.0/24");
+    }
+
+    /// A subnet of another project that names this network is none of its own, and
+    /// neither takes its range nor stands in the way of the one it has.
+    #[tokio::test]
+    async fn a_subnet_of_another_project_does_not_count() {
+        let (raw, _networks, subnets) = stores();
+        let network = "projects/p1/networks/n1";
+        let theirs = SubnetSpec {
+            network: network.into(),
+            cidr: "10.99.0.0/24".into(),
+            ..Default::default()
+        };
+        let named = meta("projects/p2/subnets/s");
+        subnets
+            .create(
+                &Resource::new(named, theirs, SubnetStatus::default()),
+                &velstra_cloud_model::access::Writer::controller("network"),
+            )
+            .await
+            .unwrap();
+        let c = NetworkController::new(raw, CELL, subnets.clone(), None);
+        assert!(c.subnet_for(network).await.unwrap().is_err());
+
+        add_subnet(&subnets, "s1", network, "10.20.0.0/24").await;
+        let picked = c.subnet_for(network).await.unwrap().expect("its own one");
         assert_eq!(picked.spec.cidr, "10.20.0.0/24");
     }
 

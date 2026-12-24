@@ -157,6 +157,11 @@ impl Reconciler for VolumeController {
         "volume"
     }
 
+    /// Only its guards are kept here.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     fn related(&self) -> Vec<Related> {
         // A snapshot appearing or going is what changes the answer to "may this
         // volume be deleted", and it is a write to a *different* object. The

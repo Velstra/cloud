@@ -6121,7 +6121,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "erste", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2
             }}),
         )
@@ -6162,7 +6162,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "zweite", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2
             }}),
         )
@@ -6180,7 +6180,7 @@ async fn one_machine_is_one_request() {
         .post(
             "projects/p2/instances",
             json!({ "id": "allein", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 // Saying nothing and saying "none" are different requests.
                 "ports": []
@@ -6234,7 +6234,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "vage", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/networks/twin"]
             }}),
@@ -6255,7 +6255,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "genau", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/subnets/back"]
             }}),
@@ -6277,7 +6277,7 @@ async fn a_guest_is_put_on_a_network_or_on_one_of_its_subnets() {
         .post(
             "projects/p2/instances",
             json!({ "id": "geist", "spec": {
-                "image": "projects/p1/images/sha256-abc",
+                "image": "projects/p2/images/sha256-abc",
                 "vcpus": 1, "memoryMib": 512, "rootDiskGib": 2,
                 "networks": ["projects/p2/subnets/gibtsnicht"]
             }}),
@@ -7814,7 +7814,7 @@ async fn a_boot_volume_is_refused_when_something_else_holds_it() {
         refused.body["error"]["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("its own project"),
+            .contains("is not one of the volumes of projects/p1"),
         "{:?}",
         refused.body
     );

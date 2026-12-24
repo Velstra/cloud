@@ -106,6 +106,12 @@ pub fn attachment_name(instance: &str, volume: &str) -> Option<String> {
     Some(format!("{}/attachments/{}-{}", i.parent()?, i.id(), v.id()))
 }
 
+/// Whether an attachment is in the project of the guest it names. The label and
+/// the field are both written by people too, and neither reaches further.
+fn is_beside(attachment: &Attachment, guest: &str) -> bool {
+    ResourceName::parse(guest).is_ok_and(|guest| guest.is_beside(&attachment.meta.name))
+}
+
 impl DiskController {
     /// The attachments this controller made for one guest.
     async fn mine(&self, instance: &str) -> Result<Vec<Attachment>> {
@@ -115,6 +121,7 @@ impl DiskController {
             .await?
             .into_iter()
             .filter(|a| a.meta.labels.get(MINTED_FOR).is_some_and(|f| f == instance))
+            .filter(|a| is_beside(a, instance))
             .collect())
     }
 
@@ -133,7 +140,10 @@ impl DiskController {
             let Some(guest) = attachment.meta.labels.get(MINTED_FOR) else {
                 continue;
             };
-            if attachment.meta.is_deleting() || gone.contains(guest) {
+            if attachment.meta.is_deleting()
+                || gone.contains(guest)
+                || !is_beside(&attachment, guest)
+            {
                 continue;
             }
             // Whether it is there, not whether it can be read: another guest's
@@ -182,6 +192,11 @@ impl Reconciler for DiskController {
 
     fn name(&self) -> &'static str {
         WHO
+    }
+
+    /// The other disks of the guest are looked after. See [`boot_first`].
+    fn asks_what_it_names(&self) -> bool {
+        true
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Instance>) -> Result<()> {
@@ -296,7 +311,7 @@ impl Reconciler for DiskController {
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.spec.instance == name)
+            .filter(|a| a.spec.instance == name && is_beside(a, name))
         {
             if !attachment.meta.is_deleting() && attachment.spec.node != node {
                 let mut next = attachment.clone();

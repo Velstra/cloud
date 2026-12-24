@@ -57,6 +57,7 @@ mod fields;
 mod half_done;
 mod maintenance;
 mod places;
+mod references;
 mod segments;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
@@ -3515,6 +3516,11 @@ impl Api {
         // the authorisation that means something: may this caller boot that.
         if kind == "instances" {
             self.settle_image_family(parent, &mut spec).await?;
+            // Before anything is said about the image that it names.
+            crate::refs::check(kind, &spec)?;
+            self.authorize_references(who, kind, &spec, home.as_deref())
+                .await?;
+            self.refuse_a_stranger(&name, &spec).await?;
             // Straight after the family is resolved to a concrete image, and
             // before anything is *made*: `settle_default_network` mints a port
             // for a guest that has none, so a refusal after it left a wire
@@ -3546,7 +3552,7 @@ impl Api {
         // reason and learns nothing about whether it is there.
         self.authorize_references(who, kind, &spec, home.as_deref())
             .await?;
-        self.refuse_what_is_not_beside_it(kind, &spec, home.as_deref(), who)?;
+        self.refuse_a_stranger(&name, &spec).await?;
         self.require_schedule_source(&name, &spec).await?;
         check_rules(kind, &spec, Document::Whole)?;
         if kind == "bgp-peers" {
@@ -3779,6 +3785,8 @@ impl Api {
             self.refuse_a_window_that_would_do_nothing(&name, &spec)
                 .await?;
         }
+        // Once more on what is written: names were filled in since.
+        self.refuse_a_stranger(&name, &spec).await?;
         self.check_cell(&name, kind).await?;
         self.check_quota(&name, kind, &spec, None).await?;
 
@@ -5135,8 +5143,7 @@ impl Api {
                 governing_project(name).as_deref(),
             )
             .await?;
-            let home = governing_project(name);
-            self.refuse_what_is_not_beside_it(name.collection(), spec, home.as_deref(), who)?;
+            self.refuse_a_stranger(name, spec).await?;
             self.require_schedule_source(name, spec).await?;
             if name.collection() == "backup-schedules"
                 && (spec.get("volume").is_some() || spec.get("target").is_some())
@@ -5396,6 +5403,8 @@ impl Api {
                     .to_string();
                 self.settle_node(spec, Some(&instance)).await?;
             }
+            // Once more on what is written: names were filled in since.
+            self.refuse_a_stranger(name, spec).await?;
         }
         if patch.is_empty() {
             return Err(ApiError::invalid(
@@ -6217,6 +6226,7 @@ impl Api {
         let occupied: Vec<(String, String)> = instances
             .iter()
             .filter(|other| other.meta.name != instance.meta.name)
+            .filter(|other| other.meta.name.is_beside(&instance.meta.name))
             .filter_map(|other| {
                 let group = other.spec.placement_policy.anti_affinity_group.clone()?;
                 let node = other.spec.node.clone()?;
@@ -6241,6 +6251,7 @@ impl Api {
         let with_group: Vec<(String, String)> = instances
             .iter()
             .filter(|other| other.meta.name != instance.meta.name)
+            .filter(|other| other.meta.name.is_beside(&instance.meta.name))
             .filter_map(|i| {
                 Some((
                     i.spec.placement_policy.affinity_group.clone()?,
@@ -6321,7 +6332,9 @@ impl Api {
         self.answer_subnet(document, scratch).await?;
         answer_instance(document);
         answer_node(document);
-        self.answer_image(document, scratch).await
+        self.answer_image(document, scratch).await?;
+        references::answer(document);
+        Ok(())
     }
 
     /// Fill in how full a subnet is, from the ports on it.
@@ -6420,6 +6433,9 @@ impl Api {
         };
         let generation = document["meta"]["generation"].as_u64().unwrap_or(0);
         let (carried, referenced) = self.ports_using(&name, scratch).await?;
+        let project = ResourceName::parse(&name)
+            .ok()
+            .and_then(|name| name.parent());
         // The addresses in this group, so a node can expand a rule that names it
         // without reading every port in the cell to find out who is in it.
         // Computed here for the same reason as everything else on a group: no
@@ -6428,6 +6444,8 @@ impl Api {
         let specs: std::collections::BTreeMap<String, velstra_cloud_model::resources::PortSpec> =
             ports
                 .iter()
+                // A port of another project is in no group of this one.
+                .filter(|p| p.meta.name.parent() == project)
                 .map(|p| (p.meta.name.to_string(), p.spec.clone()))
                 .collect();
         document["status"]["members"] =
@@ -9720,6 +9738,7 @@ impl Api {
         let public: Vec<String> = networks
             .iter()
             .filter(|n| n.spec.external && n.meta.deleted_at.is_none())
+            .filter(|n| n.meta.name.project().is_none())
             .map(|n| n.meta.name.to_string())
             .collect();
         let subnets: Vec<velstra_cloud_model::resources::Subnet> =

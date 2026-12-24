@@ -80,6 +80,11 @@ impl Reconciler for InstanceController {
         "instance"
     }
 
+    /// Only its guard is kept here.
+    fn asks_what_it_names(&self) -> bool {
+        true
+    }
+
     async fn reconcile(&self, name: &str, object: Option<&Instance>) -> Result<()> {
         let Some(instance) = object else {
             return Ok(());

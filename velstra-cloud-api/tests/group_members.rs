@@ -152,6 +152,15 @@ async fn a_node_is_told_the_members_of_a_group_wherever_they_run() {
     assert_eq!(one["status"]["conditions"], json!([]));
 }
 
+/// What a port of another project says does not open this one to it.
+#[tokio::test]
+async fn a_port_of_another_project_is_no_member() {
+    let cell = Cell::new().await;
+    cell.port("projects/p2/ports/x", "node-b", "10.0.0.99", &[WEB])
+        .await;
+    assert_eq!(cell.members(WEB).await, json!(["10.0.0.7", "10.0.0.6"]));
+}
+
 /// An IPv6 guest sends from the address it makes out of its MAC, and a rule that
 /// admits its group has to admit that one.
 #[tokio::test]

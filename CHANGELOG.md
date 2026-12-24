@@ -164,8 +164,18 @@ is. A tag makes that revision a real one instead of `dirty`.
   deleted. *Upgrading:* make such a network again without a `vni`.
 - A MAC address chosen for a port has to be free on its network and stays with the
   port.
-- A guest opens disks of its own project, and a capture is of a guest of its own
-  project.
+- **What an object names is of its own project.** That holds for every field that
+  names another object: ports, networks, subnets, security groups, volumes,
+  copies, guests and the members of a balancer. An image may also be the cell's or
+  one that is shared, and the network of a floating IP or a balancer the cell's if
+  it is external. It is asked on every create and change, for an operator too, and
+  again before a controller or a pool acts. An object that is stored with another
+  name is left alone by them and says so in the condition `References`. The table
+  is in `docs/rest-contract.md`, *What a field may name*. *Upgrading:* a copy is
+  restored into the project it was taken in, also by an operator.
+- The affinity and anti-affinity groups of guests, and the members of a security
+  group, are counted within one project.
+- A pool with volumes, snapshots or backups in it cannot be deleted.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
 - **A guest that has its root disk starts without its image.** The node fetched

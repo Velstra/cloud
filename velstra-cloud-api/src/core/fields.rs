@@ -228,83 +228,7 @@ fn is_same(before: Option<&Value>, after: Option<&Value>) -> bool {
     before == after || (is_nothing(before) && is_nothing(after))
 }
 
-/// A disk, or the guest that has one, that is named from outside.
-struct Held {
-    by: &'static str,
-    field: &'static str,
-    kind: &'static str,
-    /// Whether an operator may name one of another project, as for a copy that is
-    /// brought back somewhere else.
-    is_moved_by_operators: bool,
-}
-
-const fn opened(by: &'static str, field: &'static str, kind: &'static str) -> Held {
-    Held {
-        by,
-        field,
-        kind,
-        is_moved_by_operators: false,
-    }
-}
-
-const fn copied(by: &'static str, field: &'static str, kind: &'static str) -> Held {
-    Held {
-        by,
-        field,
-        kind,
-        is_moved_by_operators: true,
-    }
-}
-
-/// What is opened or copied is of the same project: a disk is not somebody's to
-/// use because they may read that it is there. An image is what is shared.
-const HELD: &[Held] = &[
-    opened("attachments", "instance", "instances"),
-    opened("attachments", "volume", "volumes"),
-    opened("captures", "instance", "instances"),
-    opened("instances", "volumes", "volumes"),
-    copied("backup-schedules", "volume", "volumes"),
-    copied("backups", "volume", "volumes"),
-    copied("snapshot-schedules", "volume", "volumes"),
-    copied("volumes", "source_backup", "backups"),
-    copied("volumes", "source_snapshot", "volumes"),
-];
-
 impl Api {
-    /// Whether what this spec says is of its own project, where it has to be.
-    pub(super) fn refuse_what_is_not_beside_it(
-        &self,
-        kind: &str,
-        spec: &Value,
-        project: Option<&str>,
-        who: &Identity,
-    ) -> ApiResult<()> {
-        let project = project.unwrap_or_default();
-        let is_operator = self.is_operator(who);
-        for held in HELD.iter().filter(|held| held.by == kind) {
-            if is_operator && held.is_moved_by_operators {
-                continue;
-            }
-            let said = spec.get(held.field).unwrap_or(&Value::Null);
-            let names = said
-                .as_array()
-                .map_or(std::slice::from_ref(said), Vec::as_slice);
-            let its = format!("{project}/{}/", held.kind);
-            let elsewhere = names
-                .iter()
-                .filter_map(Value::as_str)
-                // What is no name of anything is said to be none by its shape.
-                .filter(|name| ResourceName::parse(name).is_ok())
-                .find(|name| !name.starts_with(&its));
-            if let Some(name) = elsewhere {
-                let why = format!("`{name}` is not one of the {} of {project}", held.kind);
-                let at = format!("spec.{}", crate::json::to_camel(held.field));
-                return Err(ApiError::invalid(why).at(at));
-            }
-        }
-        Ok(())
-    }
-
     /// Whether an image is offered to every project, by somebody who has one.
     pub(super) async fn refuse_to_share_with_everybody(
         &self,
@@ -435,11 +359,43 @@ impl Api {
 mod tests {
     use std::sync::Arc;
 
-    use velstra_cloud_model::place::{KINDS, Maker as MadeBy, Place};
+    use velstra_cloud_model::{
+        place::{KINDS, Maker as MadeBy, Place},
+        references::{self, NAMES_NOTHING},
+    };
     use velstra_cloud_store::MemoryStore;
 
     use super::*;
     use crate::StaticTokenVerifier;
+
+    /// The same for what a field names.
+    #[test]
+    fn every_field_there_is_names_something_or_nothing() {
+        let verifier = Arc::new(StaticTokenVerifier::single("t"));
+        let api = Api::new(Arc::new(MemoryStore::new()), "eu", "cell-1", verifier);
+        let mut wrong = Vec::new();
+        for kind in KINDS {
+            let has = api.collection(kind.name).unwrap().spec_fields();
+            let names = references::of(kind.name).map(|r| r.field.split('/').next().unwrap());
+            let names_nothing = NAMES_NOTHING
+                .iter()
+                .filter(|(listed, _)| *listed == kind.name)
+                .flat_map(|(_, fields)| fields.iter().copied());
+            let listed: Vec<&str> = names.chain(names_nothing).collect();
+            for field in has.iter().filter(|f| !listed.contains(f)) {
+                wrong.push(format!("{}.{field} is on neither list", kind.name));
+            }
+            for field in listed.iter().filter(|f| !has.contains(f)) {
+                wrong.push(format!("{}.{field} is on a list only", kind.name));
+            }
+            for (at, field) in listed.iter().enumerate() {
+                if listed[..at].contains(field) {
+                    wrong.push(format!("{}.{field} is listed twice", kind.name));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
 
     /// Kinds no member of a project writes at all, which is judged by their place
     /// or for the kind as a whole.

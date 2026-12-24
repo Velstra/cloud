@@ -914,7 +914,12 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
         for port in self.all_ports().await {
             if let Some(address) = port.spec.address.as_deref() {
                 let groups = port.spec.security_groups.iter().map(String::as_str);
-                members.add(address, port.spec.mac.as_deref(), groups);
+                members.add(
+                    &port.meta.name.to_string(),
+                    address,
+                    port.spec.mac.as_deref(),
+                    groups,
+                );
             }
         }
         let mut groups = self.groups.list().await.unwrap_or_default();
