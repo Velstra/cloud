@@ -136,6 +136,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A backup schedule counts and expires its own copies only.** They are those of its
+  volume that carry its uid in the new `spec.scheduleUid`, and not those with its name.
+  *Upgrading:* copies made before carry no uid. The youngest still says when the next one
+  is due, but no schedule deletes them any more, so the target needs room for them beside
+  the new ones. The `Ready` condition of a schedule says how many there are. Delete them
+  when you no longer need them.
 - **A subnet no longer takes the range of a network its node uses.** On a node that is
   its guests' first hop, a new segment is not set up when its range overlaps an address
   or a directly connected route of the node, or holds an address the node has to reach
