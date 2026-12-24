@@ -1171,8 +1171,16 @@ impl Agent {
              not read for as long whose its guests are after it was away; stopping them so \
              they cannot run twice"
         );
-        for instance in running.iter().chain(&arriving) {
-            if let Err(e) = self.vmm.kill(instance).await {
+        // All at once. Ending one that hangs takes a minute and a half, and the
+        // others would have to wait for it while recovery does not.
+        let ended = futures::future::join_all(
+            running
+                .iter()
+                .chain(&arriving)
+                .map(|instance| async move { (instance, self.vmm.kill(instance).await) }),
+        );
+        for (instance, ended) in ended.await {
+            if let Err(e) = ended {
                 // Reported and carried on. A guest that will not stop is worse
                 // than one that will, and the remaining ones are still worth
                 // stopping — leaving them running because a neighbour was

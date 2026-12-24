@@ -731,6 +731,27 @@ async fn an_outage_stops_only_what_can_run_elsewhere() {
     }
 }
 
+/// Ending a hypervisor that hangs takes a minute and a half. Recovery waits for
+/// one minute longer than the deadline, however many guests there are.
+#[tokio::test]
+async fn guests_are_stopped_all_at_once() {
+    let cell = away_for(1).await;
+    let agent = cell.agent();
+    agent.resync().await;
+    cell.may_be_recovered(GUEST).await;
+    cell.may_be_recovered(OTHER).await;
+    agent.resync().await;
+    cell.flaky.cut();
+    agent.pretend_last_report_was(Duration::from_secs(600));
+    let hangs = Duration::from_secs(1);
+    cell.vmm.ending_takes(hangs);
+    let began = std::time::Instant::now();
+    agent.resync().await;
+    assert!(!cell.vmm.is_running(GUEST) && !cell.vmm.is_running(OTHER));
+    let took = began.elapsed();
+    assert!(took >= hangs && took < hangs * 2, "{took:?}");
+}
+
 /// The spec of a migration can be changed by an older API after it was taken up.
 /// Which guest it moves is what it was then.
 #[tokio::test]

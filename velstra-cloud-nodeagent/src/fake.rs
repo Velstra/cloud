@@ -90,6 +90,8 @@ struct Machine {
     arrived: BTreeSet<String>,
     /// Hypervisors that are there and answer nothing.
     silent: BTreeSet<String>,
+    /// How long ending any of them takes.
+    ending_takes: std::time::Duration,
     /// Guests that arrive in the moment their receiver is closed, in a
     /// hypervisor that then says nothing.
     arriving_unheard: BTreeSet<String>,
@@ -705,6 +707,11 @@ impl FakeVmm {
             .insert(instance.to_string());
     }
 
+    /// Every hypervisor here hangs for so long when it is to end.
+    pub fn ending_takes(&self, long: std::time::Duration) {
+        self.machine.lock().unwrap().ending_takes = long;
+    }
+
     /// Everything that runs here was started this much longer ago.
     pub fn pretend_time_passed(&self, by: std::time::Duration) {
         let mut m = self.machine.lock().unwrap();
@@ -1054,6 +1061,10 @@ impl Vmm for FakeVmm {
     }
 
     async fn kill(&self, instance: &str) -> Result<()> {
+        let hangs = self.machine.lock().unwrap().ending_takes;
+        if !hangs.is_zero() {
+            tokio::time::sleep(hangs).await;
+        }
         // The plug, not the button: a fake that asked politely would let a
         // test about escalation pass while the escalation did nothing.
         let mut m = self.machine.lock().unwrap();
