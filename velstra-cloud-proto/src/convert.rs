@@ -1234,10 +1234,7 @@ impl From<&resources::InstanceSpec> for v1::InstanceSpec {
             console: s.console,
             start_order: s.start_order,
             start_delay_s: s.start_delay_s,
-            on_node_loss: match s.on_node_loss {
-                velstra_cloud_model::ha::OnNodeLoss::Restart => "restart".to_string(),
-                velstra_cloud_model::ha::OnNodeLoss::Leave => "leave".to_string(),
-            },
+            on_node_loss: on_node_loss_out(s.on_node_loss),
         }
     }
 }
@@ -1278,6 +1275,13 @@ impl From<&v1::InstanceSpec> for resources::InstanceSpec {
     }
 }
 
+fn on_node_loss_out(policy: velstra_cloud_model::ha::OnNodeLoss) -> String {
+    match policy {
+        velstra_cloud_model::ha::OnNodeLoss::Restart => "restart".to_string(),
+        velstra_cloud_model::ha::OnNodeLoss::Leave => "leave".to_string(),
+    }
+}
+
 impl From<&resources::InstanceStatus> for v1::InstanceStatus {
     fn from(s: &resources::InstanceStatus) -> Self {
         Self {
@@ -1298,6 +1302,7 @@ impl From<&resources::InstanceStatus> for v1::InstanceStatus {
                 state: format!("{:?}", t.state),
                 since: t.since.0,
             }),
+            on_node_loss: s.on_node_loss.map(on_node_loss_out).unwrap_or_default(),
             stop_requested_at: s.stop_requested_at.map(|t| t.0 as i64).unwrap_or(0),
             usage: s.usage.as_ref().map(Into::into),
         }
@@ -1325,6 +1330,13 @@ impl From<&v1::InstanceStatus> for resources::InstanceStatus {
                     since: meta::Timestamp(t.since),
                 }
             }),
+            // A word this build does not know is not an answer: recovery then asks
+            // for the machine to be off.
+            on_node_loss: match s.on_node_loss.as_str() {
+                "restart" => Some(velstra_cloud_model::ha::OnNodeLoss::Restart),
+                "leave" => Some(velstra_cloud_model::ha::OnNodeLoss::Leave),
+                _ => None,
+            },
             stop_requested_at: (s.stop_requested_at != 0).then_some(
                 velstra_cloud_model::meta::Timestamp(s.stop_requested_at as u64),
             ),
@@ -2249,6 +2261,7 @@ mod tests {
             InstanceStatus {
                 running_size: None,
                 stop_requested_at: None,
+                on_node_loss: None,
                 usage: None,
                 console_tail: String::new(),
                 console_bytes: 0,

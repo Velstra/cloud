@@ -907,6 +907,7 @@ impl Agent {
         next.status.vmm_pid = None;
         next.status.started_at = None;
         next.status.transfer = None;
+        next.status.on_node_loss = None;
         next.status.addresses = Vec::new();
         next.status.observed_generation = stored.meta.generation;
         set_condition(

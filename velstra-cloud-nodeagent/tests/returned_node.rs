@@ -11,10 +11,10 @@ use std::time::Duration;
 use common::{scene::*, *};
 use velstra_cloud_model::{
     access::Writer,
-    ha,
+    ha::{self, OnNodeLoss},
     meta::{Condition, ConditionStatus, Timestamp, condition},
     migration::{MigrationMode, MigrationStatus},
-    resources::InstanceState,
+    resources::{InstanceSpec, InstanceState},
 };
 use velstra_cloud_nodeagent::{Agent, Fault};
 
@@ -750,6 +750,58 @@ async fn guests_are_stopped_all_at_once() {
     assert!(!cell.vmm.is_running(GUEST) && !cell.vmm.is_running(OTHER));
     let took = began.elapsed();
     assert!(took >= hangs && took < hangs * 2, "{took:?}");
+}
+
+/// What the node has said is what it does, and not what it read last.
+#[tokio::test]
+async fn a_guest_is_left_alone_only_once_the_cell_knows_that() {
+    let policy = |policy| move |spec: &mut InstanceSpec| spec.on_node_loss = policy;
+    for told in [false, true] {
+        let cell = away_for(1).await;
+        cell.may_be_recovered(GUEST).await;
+        let agent = cell.agent_with_disk();
+        for _ in 0..2 {
+            agent.resync().await;
+        }
+        let said = || async { read_instance(&cell.store, GUEST).await.status.on_node_loss };
+        assert_eq!(said().await, Some(OnNodeLoss::Restart));
+
+        edit_instance(&cell.store, GUEST, policy(OnNodeLoss::Leave)).await;
+        agent.resync().await;
+        assert_eq!(said().await, Some(OnNodeLoss::Leave));
+        if told {
+            agent.resync().await;
+        }
+        cell.flaky.cut();
+        agent.pretend_last_report_was(Duration::from_secs(600));
+        agent.resync().await;
+        // It has written that, and does not know yet whether it was taken.
+        assert_eq!(cell.vmm.is_running(GUEST), told);
+    }
+}
+
+/// It has told the cell that it stops the guest, and then reads the guest as it
+/// was before.
+#[tokio::test]
+async fn an_old_list_does_not_take_back_what_the_cell_was_told() {
+    let cell = away_for(1).await;
+    let agent = cell.agent_with_disk();
+    for _ in 0..2 {
+        agent.resync().await;
+    }
+    let key = velstra_cloud_store::key_for(CELL, "instances", GUEST);
+    let earlier = cell.store.get(&key).await.unwrap().unwrap();
+    cell.may_be_recovered(GUEST).await;
+    agent.resync().await;
+    let told = read_instance(&cell.store, GUEST).await.status.on_node_loss;
+    assert_eq!(told, Some(OnNodeLoss::Restart));
+
+    cell.flaky.list_as(earlier);
+    agent.resync().await;
+    cell.flaky.cut();
+    agent.pretend_last_report_was(Duration::from_secs(600));
+    agent.resync().await;
+    assert!(!cell.vmm.is_running(GUEST), "may run twice, and runs on");
 }
 
 /// The spec of a migration can be changed by an older API after it was taken up.

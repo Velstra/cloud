@@ -290,8 +290,15 @@ impl Returned {
     /// is away: those recovery may start, and those that are being moved, which
     /// may have arrived whatever recovery may do. What cannot be read now stays
     /// as it was.
+    ///
+    /// Whoever looks at the guest sees what this node has said that it does, and
+    /// may rely on it. So a guest is only left alone once the cell has taken that from this node, and what it says
+    /// of the opposite is kept here before it is said: this runs before anything
+    /// is reported. An answer from an old copy does not take it back, nor does
+    /// anything that is read while nobody hears this node.
     fn remember_guests(&self, cell: &CellView, me: &str) {
         let running = self.running();
+        let heard = self.is_heard();
         self.remembered.change(|record| {
             let mut guests = std::mem::take(&mut record.guests);
             guests.retain(|name, _| {
@@ -311,9 +318,20 @@ impl Returned {
                     .migrations
                     .iter()
                     .any(|m| m.guest() == name && velstra_cloud_model::handover::is_open(m));
-                let restarted = instance.spec.on_node_loss == OnNodeLoss::Restart;
-                guests.insert(name, restarted || moving);
+                let left = instance.spec.on_node_loss == OnNodeLoss::Leave
+                    && ha::policy_on_the_node(instance) == Some(OnNodeLoss::Leave);
+                let at = instance.meta.revision;
+                if moving || !left {
+                    record.elsewhere_at.insert(name.clone(), at);
+                    guests.insert(name, true);
+                } else if heard && record.elsewhere_at.get(&name).is_none_or(|then| at > *then) {
+                    record.elsewhere_at.remove(&name);
+                    guests.insert(name, false);
+                }
             }
+            record
+                .elsewhere_at
+                .retain(|name, _| guests.contains_key(name));
             record.guests = guests;
         });
     }
@@ -548,8 +566,9 @@ impl Agent {
             }
             self.touch_heartbeat().await;
             if !self.returned.is_heard() {
-                // The pass goes on: what is here is still looked after, and
-                // nothing is started.
+                // The pass goes on: what is here is still looked after and
+                // reported, and nothing is started.
+                self.returned.remember_guests(cell, &self.config.node);
                 return true;
             }
         }

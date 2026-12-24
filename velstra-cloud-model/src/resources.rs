@@ -2014,6 +2014,10 @@ pub struct InstanceStatus {
     /// See [`crate::handover`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<crate::handover::GuestTransfer>,
+    /// The `onNodeLoss` this node goes by when it loses contact. It may be an
+    /// older one than the spec has. See [`crate::ha::policy_on_the_node`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_node_loss: Option<crate::ha::OnNodeLoss>,
     /// The size the running guest actually has.
     ///
     /// Recorded when it starts, by the agent that asked the VMM for it, and

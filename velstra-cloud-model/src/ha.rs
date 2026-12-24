@@ -27,7 +27,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::Timestamp;
+use crate::{
+    meta::{ConditionStatus, Timestamp, condition},
+    resources::{Instance, Node},
+};
 
 /// How long a node may fail to report before it stops its own guests.
 ///
@@ -183,6 +186,19 @@ pub struct NodeView {
     pub fenced_heartbeat: Option<Timestamp>,
 }
 
+impl NodeView {
+    pub fn of(node: &Node) -> Self {
+        Self {
+            name: node.meta.name.to_string(),
+            last_heartbeat: node.status.last_heartbeat,
+            fence_after_s: node.spec.fence_after_s,
+            ready: condition(&node.status.conditions, "Ready")
+                .is_some_and(|c| c.status == ConditionStatus::True),
+            fenced_heartbeat: confirmed_heartbeat(&node.meta.labels),
+        }
+    }
+}
+
 /// One guest, as this decision sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestView {
@@ -193,6 +209,22 @@ pub struct GuestView {
     /// PCI addresses it holds, which exist only on the machine it is on.
     pub devices: Vec<String>,
     pub deleting: bool,
+}
+
+/// What the node of this guest does with it when it loses contact, as far as it
+/// has said so. `None` if it has not.
+///
+/// Not what the spec says: that can have been changed since the node last read
+/// it. Recovery does not ask for it, because the machine is off by then. It is
+/// what somebody can see before they rely on a node that ends its guests by
+/// itself. So a node says that it leaves a guest running before it does, and that
+/// it stops one only once it has kept that for itself.
+pub fn policy_on_the_node(instance: &Instance) -> Option<OnNodeLoss> {
+    if instance.status.node != instance.spec.node {
+        // It has not taken it yet, and stops what it knows nothing about.
+        return Some(OnNodeLoss::Restart);
+    }
+    instance.status.on_node_loss
 }
 
 /// Whether this guest may be brought back somewhere else.

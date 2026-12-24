@@ -415,14 +415,7 @@ pub fn evaluate(
     }
 
     for node in nodes {
-        let view = NodeView {
-            name: node.meta.name.to_string(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == velstra_cloud_model::meta::ConditionStatus::True),
-        };
+        let view = NodeView::of(node);
         // A machine that has never reported is a machine being registered,
         // not one that fell silent; nothing is stopped on it yet.
         if node.status.last_heartbeat == Timestamp(0) {

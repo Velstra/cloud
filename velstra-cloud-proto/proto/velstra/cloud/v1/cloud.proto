@@ -981,6 +981,9 @@ message InstanceStatus {
   GuestUsage usage = 14;
   // What this node says about a transfer of this guest to another node.
   GuestTransfer transfer = 16;
+  // The `on_node_loss` this node goes by when it loses contact, which may be an
+  // older one than the spec has. Empty: it has not said.
+  string on_node_loss = 17;
 }
 
 // The source's half of a live migration, on the instance because the

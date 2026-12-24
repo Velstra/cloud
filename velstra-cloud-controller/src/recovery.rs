@@ -44,7 +44,7 @@ use velstra_cloud_model::{
     access::Writer,
     ha::{self, GuestView, NodeView, OnNodeLoss},
     handover::{HANDED_OVER_LABEL, holds_back_recovery, may_hand_back, proven_dead, unsettled},
-    meta::{ConditionStatus, Timestamp},
+    meta::Timestamp,
     migration::{Migration, MigrationSpec, MigrationStatus},
     resources::{Instance, InstanceSpec, InstanceState, InstanceStatus, NodeSpec, NodeStatus},
 };
@@ -191,11 +191,7 @@ impl Reconciler for RecoveryController {
         };
         let view = NodeView {
             name: node_name.clone(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == ConditionStatus::True),
+            ..NodeView::of(&node)
         };
 
         match ha::may_recover(&guest, &view, (self.now)(), self.margin_s) {
@@ -336,6 +332,7 @@ mod tests {
             InstanceStatus {
                 state: InstanceState::Running,
                 node: Some("node-b".into()),
+                on_node_loss: Some(policy),
                 ..Default::default()
             },
         );
@@ -412,13 +409,7 @@ mod tests {
                     devices: i.status.devices.clone(),
                     deleting: i.meta.is_deleting(),
                 },
-                &NodeView {
-                    name: n.meta.name.to_string(),
-                    last_heartbeat: n.status.last_heartbeat,
-                    fenced_heartbeat: ha::confirmed_heartbeat(&n.meta.labels),
-                    fence_after_s: n.spec.fence_after_s,
-                    ready: true,
-                },
+                &NodeView::of(&n),
                 Timestamp(self.now.load(Ordering::Relaxed)),
                 60,
             )
@@ -527,6 +518,26 @@ mod tests {
             after.meta.revision, before,
             "a guest nobody asked to recover was written about anyway"
         );
+    }
+
+    /// The machine is off, so it does not matter that its node had read that the
+    /// guest stays where it is.
+    #[tokio::test]
+    async fn a_policy_set_after_the_node_was_lost_counts() {
+        let f = fixture(60, OnNodeLoss::Leave).await;
+        let mut i = f.instances.get(GUEST).await.unwrap().unwrap();
+        i.spec.on_node_loss = OnNodeLoss::Restart;
+        i.meta.generation += 1;
+        let test = Writer::controller("test");
+        f.instances.update(&i, &test).await.unwrap();
+        f.quiet_for(130);
+        f.confirm(None).await;
+        f.pass().await;
+        assert_eq!(f.placed_on().await.as_deref(), Some("node-b"));
+
+        f.confirm(Some(&f.heard.to_string())).await;
+        f.pass().await;
+        assert_eq!(f.placed_on().await, None);
     }
 
     /// Once unplaced, this controller has nothing more to say.

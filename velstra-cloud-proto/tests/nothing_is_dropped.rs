@@ -645,6 +645,7 @@ survives_the_wire!(
     v1::InstanceStatus,
     resources::InstanceStatus {
         stop_requested_at: Some(velstra_cloud_model::meta::Timestamp(1_700_000_000_123)),
+        on_node_loss: Some(velstra_cloud_model::ha::OnNodeLoss::Leave),
         running_size: Some(velstra_cloud_model::resources::RunningSize {
             vcpus: 4,
             memory_mib: 8192,
@@ -690,6 +691,7 @@ survives_the_wire!(
     {
         observed_generation, conditions, state, node, addresses, vmm_pid, started_at, transfer,
         cpu, devices, console_tail, console_bytes, running_size, stop_requested_at, usage,
+        on_node_loss,
     }
 );
 
@@ -1337,6 +1339,7 @@ whole_object_survives!(
     },
     resources::InstanceStatus {
         stop_requested_at: None,
+        on_node_loss: None,
         running_size: None,
         console_tail: String::new(),
         console_bytes: 0,

@@ -10333,11 +10333,7 @@ impl Api {
         };
         let view = velstra_cloud_model::ha::NodeView {
             name: node_name.clone(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == velstra_cloud_model::meta::ConditionStatus::True),
+            ..velstra_cloud_model::ha::NodeView::of(&node)
         };
 
         let verdict = velstra_cloud_model::ha::may_recover(

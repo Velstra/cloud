@@ -720,6 +720,12 @@ impl Brittle {
         self.frozen.lock().unwrap().insert(key, entry);
     }
 
+    /// The same with an object as it once was.
+    pub fn list_as(&self, earlier: Entry) {
+        let key = earlier.key.clone();
+        self.frozen.lock().unwrap().insert(key, earlier);
+    }
+
     pub fn catch_up(&self) {
         self.behind_on.lock().unwrap().clear();
         self.frozen.lock().unwrap().clear();

@@ -864,6 +864,7 @@ mod settled {
         InstanceStatus {
             running_size: None,
             stop_requested_at: None,
+            on_node_loss: Some(Default::default()),
             console_tail: String::new(),
             console_bytes: 0,
             devices: Vec::new(),

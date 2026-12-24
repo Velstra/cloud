@@ -17,7 +17,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use velstra_cloud_model::meta::Timestamp;
+use velstra_cloud_model::meta::{Revision, Timestamp};
 
 use crate::guest_sockets::make_private;
 
@@ -49,6 +49,9 @@ pub(super) struct Record {
     /// Each guest that is this node's, and whether it can be started on another
     /// one while this one is away.
     pub guests: BTreeMap<String, bool>,
+    /// For those that can, the revision at which that was read. Only something
+    /// newer can say that it is over.
+    pub elsewhere_at: BTreeMap<String, Revision>,
     pub doubt: Option<Doubt>,
     /// The guests that were stopped because of the doubt.
     pub stopped: BTreeSet<String>,

@@ -1620,6 +1620,7 @@ impl Agent {
                         instance,
                         |status| {
                             status.node = Some(me);
+                            status.on_node_loss = Some(instance.spec.on_node_loss);
                             // What the last holder said about moving it.
                             status.transfer = None;
                         },
@@ -2138,6 +2139,7 @@ impl Agent {
         let mut next = stored.clone();
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
+        next.status.on_node_loss = Some(stored.spec.on_node_loss);
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as
         // somebody is waiting on a shutdown.
