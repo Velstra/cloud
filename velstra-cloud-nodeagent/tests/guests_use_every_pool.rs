@@ -15,11 +15,16 @@
 //!   `client.admin`.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 use velstra_cloud_model::{
     hypervisor::{self, GuestHypervisor},
     migration::MigrationMode,
@@ -143,29 +148,83 @@ impl Machine {
         }
     }
 
+    async fn volumes(&self) -> BTreeMap<String, String> {
+        self.vmm.observe().await.unwrap().volumes
+    }
+
     /// Take a volume from the running guest, and wait until its process has let
     /// go of it. The one it boots from stays.
     async fn gives_back(&self, instance: &str, volume: &str, stays: &str) -> Result<(), String> {
-        let has = async || self.vmm.observe().await.unwrap().volumes;
-        let before = has().await;
-        if !before.contains_key(volume) || !before.contains_key(stays) {
-            return Err(format!("it has {volume} and {stays}, and says {before:?}"));
-        }
-        let closed = self.vmm.close_volume(instance, volume).await;
-        closed.map_err(|e| format!("detaching: {e}"))?;
         let started = Instant::now();
         let mut held = String::new();
         while started.elapsed() < patience() {
-            let after = has().await;
-            let let_go = self.vmm.cleanup_detached_volume(instance, volume).await;
-            if let Err(why) = let_go {
-                held = why.to_string();
-            } else if after.contains_key(stays) && !after.contains_key(volume) {
-                return Ok(());
+            // Once more, like the agent does in each pass.
+            let done = match self.volumes().await.contains_key(volume) {
+                true => self.vmm.close_volume(instance, volume).await,
+                false => self.vmm.cleanup_detached_volume(instance, volume).await,
+            };
+            let after = self.volumes().await;
+            match done {
+                Err(why) => held = why.to_string(),
+                Ok(()) if !after.contains_key(stays) => return Err(format!("{stays} is gone")),
+                Ok(()) if !after.contains_key(volume) => return Ok(()),
+                Ok(()) => {}
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Err(format!("{volume} is still held: {held}"))
+    }
+
+    /// A guest that stands still lets nothing go. Asked to, it keeps the volume,
+    /// and the agent says so until the guest goes on.
+    async fn keeps_while_it_stands(&self, instance: &str, volume: &str) -> Result<(), String> {
+        let before = self.volumes().await;
+        if !before.contains_key(volume) {
+            return Err(format!("it has {volume}, and says {before:?}"));
+        }
+        self.stand_still(instance, true).await;
+        let mut is_held = true;
+        for _ in 0..2 {
+            // Refused by one hypervisor and only noted by the other.
+            let _ = self.vmm.close_volume(instance, volume).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            is_held &= self.volumes().await.contains_key(volume);
+        }
+        self.stand_still(instance, false).await;
+        match is_held {
+            true => Ok(()),
+            false => Err(format!("{volume} counts as released while it is open")),
+        }
+    }
+
+    /// Stop the guest's processor, or let it go on. The agent has no such call.
+    async fn stand_still(&self, instance: &str, still: bool) {
+        let (socket, said) = match self.vmm.vmm_name() {
+            "cloud-hypervisor" => {
+                let call = if still { "pause" } else { "resume" };
+                let asked = format!(
+                    "PUT /api/v1/vm.{call} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                );
+                ("api.sock", asked)
+            }
+            _ => {
+                let call = if still { "stop" } else { "cont" };
+                let hello = r#"{"execute":"qmp_capabilities"}"#;
+                ("qmp.sock", format!("{hello}\n{{\"execute\":\"{call}\"}}\n"))
+            }
+        };
+        let mut stream = UnixStream::connect(self.layout.socket(instance, socket))
+            .await
+            .unwrap();
+        stream.write_all(said.as_bytes()).await.unwrap();
+        // Long enough to be carried out, and the answer read.
+        let mut answer = vec![0; 4096];
+        for _ in 0..4 {
+            let wait = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut answer));
+            if !matches!(wait.await, Ok(Ok(read)) if read > 0) {
+                break;
+            }
+        }
     }
 
     /// Wait for the guest to say it reads the mark on this disk.
@@ -251,6 +310,9 @@ async fn one_case(
     }
     if read.is_ok() {
         read = machine.has_open(instance, &[data, root]).await;
+    }
+    if read.is_ok() {
+        read = machine.keeps_while_it_stands(instance, data).await;
     }
     if read.is_ok() {
         read = machine.gives_back(instance, data, root).await;
