@@ -268,6 +268,10 @@ impl Agent {
                     "this guest is not moved: the migration is another project's");
                 continue;
             }
+            if handover::waits_for_the_destination(migration, &current) {
+                // Until then it is a guest like any other.
+                continue;
+            }
             let running_here = host
                 .vms
                 .get(&name)
@@ -998,6 +1002,16 @@ impl Agent {
         };
 
         for migration in mine.into_iter().filter(|m| !cell.is_stale(m)) {
+            let name = migration.guest().to_string();
+            let instance = match self.cell.instance(&name).await {
+                Ok(instance) => instance,
+                Err(e) => {
+                    tracing::error!(error = %e, instance = %name, "could not read the instance being moved here");
+                    pass.failures += 1;
+                    continue;
+                }
+            };
+            let transfer = handover::is_transfer(migration);
             match self.ownership(
                 migration.status.node.as_deref(),
                 Some(migration.destination()),
@@ -1007,6 +1021,16 @@ impl Agent {
                 // would make the controller wait for this node as well.
                 Ownership::Claim if migration.meta.is_deleting() => continue,
                 Ownership::Claim => {
+                    if !transfer {
+                        let absent = self.destination_view(&host, &name).await.absent;
+                        let here = instance.as_ref();
+                        if !handover::may_take_up_a_cold_move(migration, here, absent) {
+                            tracing::warn!(instance = %name, migration = %migration.meta.name,
+                                "a hypervisor of this guest is still here from before; it is not \
+                                 moved here until that has ended");
+                            continue;
+                        }
+                    }
                     let me = self.config.node.clone();
                     let taken_up = migration.as_taken_up();
                     // Nothing on the machine happens first. A receiver started
@@ -1027,16 +1051,6 @@ impl Agent {
                 Ownership::Skip => continue,
             }
 
-            let name = migration.guest().to_string();
-            let instance = match self.cell.instance(&name).await {
-                Ok(instance) => instance,
-                Err(e) => {
-                    tracing::error!(error = %e, instance = %name, "could not read the instance being moved here");
-                    pass.failures += 1;
-                    continue;
-                }
-            };
-            let transfer = handover::is_transfer(migration);
             let step = if transfer {
                 let here = DestinationView {
                     asked_for_ms: self.asked_for_ms(migration, instance.as_ref()),

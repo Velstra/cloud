@@ -872,6 +872,15 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             );
         }
         let (reason, message) = match instance.status.node.as_deref() {
+            _ if handover::waits_for_the_destination(migration, instance) => (
+                "WaitingForDestination",
+                format!(
+                    "the guest was taken from {to} when that node was fenced; it is stopped on {} \
+                     once {to} has said that nothing of it is left there",
+                    migration.source(),
+                    to = migration.destination(),
+                ),
+            ),
             Some(node) if node == migration.source() => (
                 "StoppingSource",
                 format!("stopping on {} before the handover", migration.source()),
@@ -1066,6 +1075,7 @@ pub fn should_reassign(migration: &Migration, instance: &Instance) -> bool {
         && migration.status.completed_at.is_none()
         // Not to a node the guest is not on.
         && !handover::destination_is_out(migration)
+        && !handover::waits_for_the_destination(migration, instance)
         && instance.status.node.is_none()
         && instance.spec.node.as_deref() == Some(migration.source())
 }

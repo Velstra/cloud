@@ -240,6 +240,30 @@ pub fn is_free_of_the_old_copy(migration: &Migration, instance: &Instance) -> bo
         && is_marked_at_the_destination(migration, instance)
 }
 
+/// Whether a cold move has to wait before the guest is stopped where it runs.
+///
+/// Its destination may still run the old copy, which writes to the same disk. A
+/// cold move has no receiver that would say that nothing old is left. There, the
+/// destination says so by taking up the migration: see
+/// [`may_take_up_a_cold_move`].
+pub fn waits_for_the_destination(migration: &Migration, instance: &Instance) -> bool {
+    !is_transfer(migration)
+        && migration.status.completed_at.is_none()
+        && migration.status.node.as_deref() != Some(migration.destination())
+        && is_marked_at_the_destination(migration, instance)
+}
+
+/// Whether the destination of a cold move may take it up. Not beside a hypervisor
+/// of the guest from before: once the guest is assigned to this node, what runs
+/// here is taken for the guest.
+pub fn may_take_up_a_cold_move(
+    migration: &Migration,
+    instance: Option<&Instance>,
+    absent: bool,
+) -> bool {
+    absent || was_given(migration, instance)
+}
+
 fn source_fenced(migration: &Migration) -> bool {
     migration.meta.labels.contains_key(SOURCE_FENCED_LABEL)
 }
