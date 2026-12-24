@@ -57,6 +57,9 @@ pub(super) struct Returned {
     /// The guests that ran here when this pass looked, for what is said about
     /// them. Nothing until the first one has.
     running: Mutex<Option<BTreeSet<String>>>,
+    /// Those of them that were not found where they would be ended at the
+    /// deadline, and since the pass before.
+    unfound: Mutex<(BTreeSet<String>, BTreeSet<String>)>,
     /// And those that something here was waiting for, or taking in.
     arriving: Mutex<BTreeSet<String>>,
 }
@@ -68,6 +71,7 @@ impl Returned {
             remembered: Remembered::open(file, cell, node),
             started: Mutex::new(Moment::now()),
             running: Mutex::default(),
+            unfound: Mutex::default(),
             arriving: Mutex::default(),
         }
     }
@@ -148,6 +152,28 @@ impl Returned {
                 guests: None,
                 ..doubt
             }));
+        }
+    }
+
+    /// Hold the guests that run here against those the deadline would find, both
+    /// as they are now. One that ends in between looks like one that is not found,
+    /// so it takes two passes.
+    pub fn compare(&self, host: &HostState, found: &[String]) {
+        let running = host.vms.iter();
+        let running = running.filter(|(_, vm)| vm.state == InstanceState::Running);
+        let now: BTreeSet<String> = running
+            .map(|(name, _)| name.clone())
+            .filter(|name| !found.contains(name))
+            .collect();
+        let mut unfound = self.unfound.lock().expect("the sets are never poisoned");
+        let twice = unfound.0.intersection(&now).cloned().collect();
+        *unfound = (now, twice);
+        if !unfound.1.is_empty() {
+            tracing::error!(
+                guests = %listing(&unfound.1),
+                "these guests run and are not found among the control groups of this node's \
+                 guests; they would not be ended at the fencing deadline"
+            );
         }
     }
 
@@ -469,6 +495,33 @@ impl Returned {
             let since = Moment::now().earlier_by(ago.as_millis() as u64);
             self.becomes(Standing::Doubted(Doubt { since, ..doubt }));
         }
+    }
+
+    /// Put on the node whether it would find its guests at the deadline, once it
+    /// did not.
+    pub fn say_whether_they_can_be_ended(&self, node: &mut Node) {
+        let unfound = self.unfound.lock().expect("the sets are never poisoned");
+        let was_said = condition(&node.status.conditions, ha::GUESTS_CAN_BE_ENDED).is_some();
+        let (status, reason, message) = match unfound.1.is_empty() {
+            true if !was_said => return,
+            true => (
+                ConditionStatus::True,
+                "Found",
+                "every guest that runs here is found".to_string(),
+            ),
+            false => (
+                ConditionStatus::False,
+                "NotFound",
+                format!(
+                    "these guests run and are not found among the control groups of this node's \
+                     guests, so they would not be ended at the fencing deadline: {}",
+                    listing(&unfound.1)
+                ),
+            ),
+        };
+        let at = node.meta.generation;
+        let said = Condition::new(ha::GUESTS_CAN_BE_ENDED, status, reason, &message, at);
+        set_condition(&mut node.status.conditions, said);
     }
 
     /// Put on the node whether it knows whose its guests are: once there was a

@@ -10,6 +10,7 @@ use std::{
 use common::{scene::*, *};
 use velstra_cloud_model::{
     access::Writer,
+    ha::GUESTS_CAN_BE_ENDED,
     meta::{ConditionStatus, condition},
 };
 use velstra_cloud_nodeagent::{Agent, AgentConfig, Deadline, FakeVmm, Fault, clock::Moment};
@@ -170,6 +171,28 @@ async fn a_node_whose_pass_hangs_says_so_until_it_goes_on() {
     assert!(stuck.message.contains(new), "{}", stuck.message);
     assert!(cell.vmm.is_running(GUEST));
     assert_eq!(ready().await.status, ConditionStatus::True);
+}
+
+/// Nobody would notice before the day it counts.
+#[tokio::test]
+async fn a_node_that_would_not_find_its_guests_at_the_deadline_says_so() {
+    let (cell, agent) = watched().await;
+    let said = async || {
+        let node = read_node(&cell.store, NODE).await;
+        condition(&node.status.conditions, GUESTS_CAN_BE_ENDED).cloned()
+    };
+    assert_eq!(said().await, None);
+    cell.vmm.hide_guests(true);
+    agent.resync().await;
+    assert_eq!(said().await, None, "it may have ended just now");
+    agent.resync().await;
+    let why = said().await.unwrap();
+    assert_eq!(why.status, ConditionStatus::False);
+    assert!(why.message.contains(GUEST), "{}", why.message);
+
+    cell.vmm.hide_guests(false);
+    agent.resync().await;
+    assert_eq!(said().await.unwrap().status, ConditionStatus::True);
 }
 
 /// However many of them there are.

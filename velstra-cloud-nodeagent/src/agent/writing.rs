@@ -218,6 +218,7 @@ impl Agent {
 
         self.say_what_cannot_be_read(&mut next);
         self.returned.say(&mut next);
+        self.returned.say_whether_they_can_be_ended(&mut next);
         self.say_what_is_not_filtered(&mut next);
         cell.misplaced.say_on_node(&mut next);
 

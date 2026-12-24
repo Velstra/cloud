@@ -121,6 +121,8 @@ struct Machine {
     disks_looked_at: BTreeSet<String>,
     /// Those whose storage does not answer.
     stuck_disks: BTreeSet<String>,
+    /// The kernel shows none of the guests, as from a wrong slice.
+    hidden: bool,
     /// Reading the whole machine takes this long.
     observing_takes: std::time::Duration,
     /// For how long the first question about one of them is waited for.
@@ -727,6 +729,11 @@ impl FakeVmm {
         }
     }
 
+    /// The guests run where nobody looks for them at the deadline.
+    pub fn hide_guests(&self, are: bool) {
+        self.machine.lock().unwrap().hidden = are;
+    }
+
     /// Looking at this machine takes this long, as with many guests that do not
     /// answer.
     pub fn observing_takes(&self, long: std::time::Duration) {
@@ -1122,6 +1129,9 @@ impl Vmm for FakeVmm {
 
     fn guests_alive(&self) -> Vec<String> {
         let m = self.machine.lock().unwrap();
+        if m.hidden {
+            return Vec::new();
+        }
         let runs = m
             .vms
             .iter()

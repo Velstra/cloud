@@ -331,6 +331,10 @@ pub fn may_try_again(fence_after_s: u32, quiet_ms: u64, started_ms_ago: u64) -> 
 pub const GUESTS_KNOWN: &str = "GuestsKnown";
 pub const OWNERSHIP_UNKNOWN: &str = "OwnershipUnknown";
 
+/// The condition of a node that cannot end its guests at the deadline, because it
+/// does not find where they run.
+pub const GUESTS_CAN_BE_ENDED: &str = "GuestsCanBeEnded";
+
 /// Whether a node that was not heard from for this long may have lost guests to
 /// another node.
 ///

@@ -790,6 +790,7 @@ impl Agent {
         next.status.last_heartbeat = clock::time_of_day();
         self.say_what_cannot_be_read(&mut next);
         self.returned.say(&mut next);
+        self.returned.say_whether_they_can_be_ended(&mut next);
         self.say_what_is_not_filtered(&mut next);
         self.say_whether_it_is_stuck(&mut next);
         if let Some(sink) = &self.sink {
@@ -1543,6 +1544,7 @@ impl Agent {
         // Before anything is done or said: whether this node was away for so long
         // that its guests may be another one's by now.
         let own = self.own_node().await;
+        self.returned.compare(&host, &self.vmm.guests_alive());
         self.returned.begin(&host);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
         let baseline = self.baseline_of(own);
