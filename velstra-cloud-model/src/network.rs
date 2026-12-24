@@ -46,7 +46,13 @@ impl Cidr {
     pub fn parse(s: &str) -> Result<Self, CidrError> {
         let (address, prefix) = s.split_once('/').ok_or(CidrError::NotCidr)?;
         let address: IpAddr = address.trim().parse().map_err(|_| CidrError::BadAddress)?;
-        let prefix_len: u8 = prefix.trim().parse().map_err(|_| CidrError::NotCidr)?;
+        // Digits, because Rust reads `+8` as a number and other readers of the
+        // same text do not.
+        let prefix = prefix.trim();
+        if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CidrError::NotCidr);
+        }
+        let prefix_len: u8 = prefix.parse().map_err(|_| CidrError::NotCidr)?;
         let max = Self::max_prefix(&address);
         if prefix_len > max {
             return Err(CidrError::BadPrefix { max });
@@ -55,6 +61,22 @@ impl Cidr {
             address,
             prefix_len,
         })
+    }
+
+    /// The range as this platform writes it: `10.0.0.0/8` for `10.1.2.3/8`.
+    ///
+    /// What is handed to another program is this and never the text somebody
+    /// wrote, so that program cannot read it differently.
+    pub fn range(&self) -> String {
+        format!("{}/{}", self.network(), self.prefix_len)
+    }
+
+    /// The range that holds this address and nothing else.
+    pub fn host(address: IpAddr) -> Self {
+        Self {
+            address,
+            prefix_len: Self::max_prefix(&address),
+        }
     }
 
     fn max_prefix(address: &IpAddr) -> u8 {
@@ -114,6 +136,44 @@ impl Cidr {
         self.contains(other.network()) || other.contains(self.network())
     }
 
+    /// What is in this range that no machine can have as an address of its own, if
+    /// anything is.
+    pub fn no_hosts_address(&self) -> Option<&'static str> {
+        const V4: [(Cidr, &str); 4] = [
+            (Cidr::v4([0, 0, 0, 0], 8), "the unspecified address"),
+            (Cidr::v4([127, 0, 0, 0], 8), "loopback addresses"),
+            (Cidr::v4([224, 0, 0, 0], 4), "multicast addresses"),
+            (Cidr::v4([255; 4], 32), "the broadcast address"),
+        ];
+        const V6: [(Cidr, &str); 3] = [
+            (
+                Cidr::v6(Ipv6Addr::UNSPECIFIED, 128),
+                "the unspecified address",
+            ),
+            (Cidr::v6(Ipv6Addr::LOCALHOST, 128), "the loopback address"),
+            (
+                Cidr::v6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+                "multicast addresses",
+            ),
+        ];
+        let within = |(range, what): &(Cidr, &'static str)| self.overlaps(range).then_some(*what);
+        V4.iter().chain(&V6).find_map(within)
+    }
+
+    const fn v4([a, b, c, d]: [u8; 4], prefix_len: u8) -> Self {
+        Self {
+            address: IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+            prefix_len,
+        }
+    }
+
+    const fn v6(address: Ipv6Addr, prefix_len: u8) -> Self {
+        Self {
+            address: IpAddr::V6(address),
+            prefix_len,
+        }
+    }
+
     /// How many addresses a guest could be given here, saturating at `u64::MAX`
     /// because an IPv6 subnet's size is not a number anybody needs exactly.
     pub fn usable(&self) -> u64 {
@@ -163,6 +223,28 @@ fn mask128(prefix_len: u8) -> u128 {
     } else {
         u128::MAX << (128 - prefix_len)
     }
+}
+
+/// The address a port holds, which may be written with the length of its subnet:
+/// `10.0.0.5` or `10.0.0.5/24`. Nothing if it is neither.
+pub fn host_address(s: &str) -> Option<IpAddr> {
+    match s.contains('/') {
+        true => Cidr::parse(s).ok().map(|c| c.address),
+        false => s.trim().parse().ok(),
+    }
+}
+
+/// The address a guest on an IPv6 `/64` makes for itself, out of the prefix its
+/// node advertises and its MAC (EUI-64). Nothing else tells such a guest its
+/// address, so this one is as much its own as `given`, which has the prefix.
+pub fn self_made(given: IpAddr, mac: &[u8; 6]) -> Option<IpAddr> {
+    let IpAddr::V6(given) = given else {
+        return None;
+    };
+    let [a, b, c, d, e, f] = *mac;
+    let mut octets = given.octets();
+    octets[8..].copy_from_slice(&[a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
+    Some(IpAddr::V6(octets.into()))
 }
 
 /// The lowest address in `cidr` that nothing has taken.
@@ -229,7 +311,8 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut parts = s.split([':', '-']);
     for slot in &mut mac {
         let part = parts.next()?;
-        if part.len() != 2 {
+        // Digits, because Rust reads `+2` as a number.
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         *slot = u8::from_str_radix(part, 16).ok()?;
@@ -266,6 +349,64 @@ mod tests {
         assert!(c("2001:db8::/48").overlaps(&c("2001:db8:0:1::/64")));
         // The same bits in two families are two different addresses.
         assert!(!c("0.0.0.0/0").overlaps(&c("::/0")));
+    }
+
+    #[test]
+    fn a_range_with_an_address_no_machine_can_have_is_told_apart() {
+        let what = |s: &str| Cidr::parse(s).unwrap().no_hosts_address();
+        for (range, named) in [
+            ("127.0.0.0/8", "loopback"),
+            ("127.1.0.0/24", "loopback"),
+            ("::1/128", "loopback"),
+            ("224.0.0.0/24", "multicast"),
+            ("239.1.2.3/32", "multicast"),
+            ("ff05::/64", "multicast"),
+            ("0.0.0.0/8", "unspecified"),
+            ("0.0.0.0/32", "unspecified"),
+            ("::/64", "unspecified"),
+            ("255.255.255.0/24", "broadcast"),
+        ] {
+            assert!(what(range).is_some_and(|w| w.contains(named)), "{range}");
+        }
+        for range in [
+            "10.0.0.0/8",
+            "126.0.0.0/8",
+            "223.255.255.0/24",
+            "fd00::/16",
+            "fe80::/64",
+        ] {
+            assert_eq!(what(range), None, "{range}");
+        }
+    }
+
+    /// `+8` is a number to Rust and an error to `nft`.
+    #[test]
+    fn a_prefix_length_is_digits_and_a_range_is_written_one_way() {
+        for text in ["10.0.0.0/+8", "10.0.0.0/-8", "10.0.0.0/", "10.0.0.0/8 8"] {
+            assert!(Cidr::parse(text).is_err(), "{text}");
+        }
+        let range = |s: &str| Cidr::parse(s).unwrap().range();
+        assert_eq!(range("10.1.2.3/08"), "10.0.0.0/8");
+        assert_eq!(range(" 10.0.0.0/8 "), "10.0.0.0/8");
+        assert_eq!(range("FD00:0::1/64"), "fd00::/64");
+        assert_eq!(Cidr::host(ip("fd00::1")).range(), "fd00::1/128");
+    }
+
+    #[test]
+    fn the_address_of_a_port_is_read_with_and_without_its_subnet() {
+        assert_eq!(host_address("10.0.0.5/24"), Some(ip("10.0.0.5")));
+        assert_eq!(host_address("10.0.0.5"), Some(ip("10.0.0.5")));
+        assert_eq!(host_address("10.0.0.5, 10.0.0.6"), None);
+        assert_eq!(host_address("10.0.0.5/+24"), None);
+    }
+
+    #[test]
+    fn an_ipv6_guest_makes_itself_one_address_and_an_ipv4_guest_none() {
+        let mac = parse_mac("52:54:00:12:34:56").unwrap();
+        let made = ip("fd00:10::5054:ff:fe12:3456");
+        assert_eq!(self_made(ip("fd00:10::5"), &mac), Some(made));
+        assert_eq!(self_made(made, &mac), Some(made));
+        assert_eq!(self_made(ip("10.0.0.5"), &mac), None);
     }
 
     #[test]
@@ -388,5 +529,7 @@ mod tests {
         assert_eq!(parse_mac("52:54:00:12:34:56:78"), None);
         assert_eq!(parse_mac("52:54:00:12:34:5"), None);
         assert_eq!(parse_mac("gg:54:00:12:34:56"), None);
+        assert_eq!(parse_mac("+2:54:00:12:34:56"), None);
+        assert_eq!(parse_mac("52:54:00:12:34:56,x=y"), None);
     }
 }

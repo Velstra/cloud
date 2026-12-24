@@ -71,7 +71,9 @@ Set `VELSTRA_ADVERTISE_ADDRESSES` before the first certificate is made, or pass 
 
 ## Connect tenant networking
 
-For a small single-host evaluation, the local gateway option connects its guests to the host. For tenant networks spanning hosts, configure Fabric.
+For a small single-host evaluation, the local gateway option (`VELSTRA_LOCAL_NETWORK=1`) makes the machine the gateway of its guests. Each subnet is a segment of its own, and security groups are enforced. For tenant networks spanning hosts, configure Fabric.
+
+With the local gateway, guests also reach the network the machine's default route leads through, with the machine's address as their source. They do not reach the other networks the machine is on, or the machines of the cell. List what else they must not reach in `VELSTRA_GUEST_DENY_NETWORKS`. [What a guest reaches of its node](rest-contract.md#what-a-guest-reaches-of-its-node)
 
 | Setting | Consumer | Purpose |
 | --- | --- | --- |
@@ -79,6 +81,17 @@ For a small single-host evaluation, the local gateway option connects its guests
 | `VELSTRA_FABRIC_CONTROL` | Fabric agent | Receive configuration for this host |
 
 Use the endpoint and TLS identity that belong to each service. Swapping endpoints can yield an `unimplemented` response even when both are reachable. Verify registration in Fabric and connectivity between disposable tenant endpoints that should be able to communicate. [Fabric documentation](https://velstra.github.io/fabric/)
+
+## Keep the cell's ports among its machines
+
+| Port | Who has to reach it |
+| --- | --- |
+| 8443 | The API: people, nodes and other cells |
+| 8447 | Guest consoles: the machines the API runs on |
+| 4900 to 4950 | Live migration: the nodes of the cell, and nobody else |
+| 2379, 2380 | etcd: the control planes, and nobody else |
+
+The Debian package brings no firewall: close the cell's internal ports to everybody else yourself. The Nix image opens 8443, 8447 and 22 to every network the machine is on. Neither needs a rule against the machine's own guests, which the node agent keeps away by itself.
 
 ## Multiple cells or control-plane replicas
 

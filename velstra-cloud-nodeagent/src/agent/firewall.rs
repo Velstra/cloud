@@ -12,20 +12,26 @@
 //! * it cannot, and it has nothing: it is **closed**. A guest that has not
 //!   started yet does not start; see [`Agent::may_wire`].
 //!
+//! A tap whose port the cell does not have is closed as well, unless a guest of
+//! this node names the port. Then it may be on its way here, and is held.
+//!
 //! Never "no rules", which is what a port has that needs none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     members::Members,
+    network::{format_mac, host_address, parse_mac, self_made},
     public::Delivery,
     resources::{FloatingIp, Port, PortSpec},
-    security::{Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with},
+    security::{
+        Allowed, Remote, ResolvedRule, SecurityGroup, SecurityGroupSpec, effective_rules_with,
+    },
     unread::{Told, Unread},
 };
 
-use super::{Agent, known::Reading, reading::CellView};
-use crate::nftfilter::Guarded;
+use super::{Agent, known::Reading, reading::CellView, taps_of};
+use crate::{host::ProgrammedPort, nftfilter::Guarded};
 
 /// The security groups of one pass and who is in them, worked out once.
 #[derive(Clone, Debug, Default)]
@@ -62,6 +68,7 @@ impl Rulebook {
             if let Some(address) = port.spec.address.as_deref() {
                 counted.add(
                     address,
+                    port.spec.mac.as_deref(),
                     port.spec.security_groups.iter().map(String::as_str),
                 );
             }
@@ -113,8 +120,14 @@ impl Rulebook {
     /// An error is not "no rules". No rules is what a port has that names no
     /// group or whose groups allow nothing, and it is programmed as that.
     pub fn rules_for(&self, spec: &PortSpec) -> Result<Vec<ResolvedRule>, String> {
+        self.allowed_for(spec).map(|allowed| allowed.rules)
+    }
+
+    /// The same, with the directions those rules are the whole of — for whoever
+    /// decides what happens to everything else.
+    pub fn allowed_for(&self, spec: &PortSpec) -> Result<Allowed, String> {
         if spec.security_groups.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Allowed::default());
         }
         if !self.known {
             return Err("this cell's security groups cannot be read".to_string());
@@ -133,7 +146,10 @@ impl Rulebook {
                 effective.unknown_groups.join(", ")
             );
         }
-        Ok(effective.rules)
+        Ok(Allowed {
+            rules: effective.rules,
+            restricted: effective.restricted,
+        })
     }
 
     /// The first group this port's rules depend on that nobody can tell enough
@@ -158,6 +174,9 @@ impl Rulebook {
             .next()
     }
 }
+
+/// Why a port keeps what it had although this node can read all there is.
+const NOT_LISTED: &str = "a guest here names it, and there is no such port";
 
 /// Every wire on this machine and what may cross it.
 #[derive(Debug, Default)]
@@ -228,13 +247,27 @@ pub(super) fn doubted_address<'a>(
 /// the model gives it (a dual-stack guest gets a second port), plus every routed
 /// public address bound to it: the guest holds those too, so the anti-spoof
 /// table has to let it claim them and the filter has to judge traffic to them.
+/// And on IPv6 the one the guest makes for itself, which is the one it uses where
+/// nothing told it the other.
+///
+/// Each is one address and written the one way this platform writes them. A text
+/// that is none is left out, and a port left with none has nothing it may claim.
 fn held_addresses(name: &str, port: &Port, floating: &[FloatingIp]) -> Vec<String> {
-    let mut addresses: Vec<String> = port.spec.address.iter().cloned().collect();
+    let given = port.spec.address.as_deref().and_then(host_address);
+    let mac = port.spec.mac.as_deref().and_then(parse_mac);
+    let made = given
+        .zip(mac)
+        .and_then(|(given, mac)| self_made(given, &mac));
+    let mut addresses: Vec<String> = given
+        .into_iter()
+        .chain(made.filter(|made| Some(*made) != given))
+        .map(|a| a.to_string())
+        .collect();
     for fip in floating {
         if fip.spec.delivery == Delivery::Routed
             && fip.spec.port == name
-            && let Some(a) = fip.spec.address.as_deref().filter(|a| !a.is_empty())
-            && !addresses.iter().any(|held| held == a)
+            && let Some(a) = fip.spec.address.as_deref().and_then(host_address)
+            && !addresses.contains(&a.to_string())
         {
             addresses.push(a.to_string());
         }
@@ -265,22 +298,40 @@ fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, Stri
     {
         return Err(format!("it is on {unread}, which cannot be read"));
     }
+    let network = cell.networks.get(&port.spec.network);
+    let foreign = network.is_some_and(|n| !n.host_bridge.is_empty());
     Ok(Some(Guarded {
+        foreign,
+        range: cell
+            .subnets
+            .get(&port.spec.subnet)
+            .filter(|_| !foreign)
+            .and_then(|subnet| crate::localnet::choosing_in(&subnet.spec.cidr)),
         port: name.to_string(),
         tap: tap.to_string(),
         addresses: held_addresses(name, port, &cell.floating_for_ports()),
-        mac: port.spec.mac.clone(),
-        rules: cell.rules.rules_for(&port.spec)?,
+        // What is not one binds nothing. No guest is started with it, and one
+        // that is running keeps being held to its addresses.
+        mac: port
+            .spec
+            .mac
+            .as_deref()
+            .and_then(parse_mac)
+            .map(|mac| format_mac(&mac)),
+        allowed: cell.rules.allowed_for(&port.spec)?,
         closed: false,
     }))
 }
 
-fn closed(port: &str, tap: &str) -> Guarded {
-    Guarded {
-        port: port.to_string(),
-        tap: tap.to_string(),
-        closed: true,
-        ..Default::default()
+/// The MAC a hypervisor is given for this port, written the one way this
+/// platform writes them. Nothing for a text that is anything else.
+pub(super) fn mac_of(name: &str, port: &Port) -> Result<Option<String>, String> {
+    let Some(text) = port.spec.mac.as_deref() else {
+        return Ok(None);
+    };
+    match parse_mac(text) {
+        Some(mac) => Ok(Some(format_mac(&mac))),
+        None => Err(format!("the MAC address of {name} is not one")),
     }
 }
 
@@ -299,7 +350,7 @@ fn still_its_own(held: Guarded, taken: &BTreeSet<&str>) -> Guarded {
         .cloned()
         .collect();
     if addresses.is_empty() && !held.addresses.is_empty() {
-        return closed(&held.port, &held.tap);
+        return Guarded::closed(&held.port, &held.tap);
     }
     Guarded { addresses, ..held }
 }
@@ -325,7 +376,19 @@ impl Agent {
         for (name, tap) in taps {
             match judge(cell, name, tap) {
                 Ok(Some(guarded)) => judged.guarded.push(guarded),
-                Ok(None) => {}
+                Ok(None) => {
+                    let before = recorded.as_ref().and_then(|r| r.guarded(name));
+                    match before.filter(|_| cell.is_named_by_a_guest(name)) {
+                        Some(before) => {
+                            judged.held.push(Guarded {
+                                tap: tap.clone(),
+                                ..before.clone()
+                            });
+                            judged.why.insert(name.clone(), NOT_LISTED.to_string());
+                        }
+                        None => judged.guarded.push(Guarded::closed(name, tap)),
+                    }
+                }
                 Err(why) => {
                     let Some(recorded) = &recorded else {
                         return Err(format!("{name}: {why}"));
@@ -335,7 +398,7 @@ impl Agent {
                             tap: tap.clone(),
                             ..before.clone()
                         },
-                        None => closed(name, tap),
+                        None => Guarded::closed(name, tap),
                     });
                     judged.why.insert(name.clone(), why);
                 }
@@ -379,5 +442,101 @@ impl Agent {
                     "{port} gets no wire yet, because nothing could be put in front of it: {why}"
                 )
             })
+    }
+
+    /// What a port is to be programmed with, if the datapath can hold it.
+    pub(super) fn rules_to_program(
+        &self,
+        cell: &CellView,
+        name: &str,
+        spec: &PortSpec,
+    ) -> Result<Vec<ResolvedRule>, String> {
+        let allowed = cell.rules.allowed_for(spec)?;
+        self.can_hold(name, &allowed)?;
+        Ok(allowed.rules)
+    }
+
+    /// Whether the datapath can put this into force at all. Asked where the
+    /// rules of a port come to nothing.
+    fn can_hold(&self, name: &str, allowed: &Allowed) -> Result<(), String> {
+        if allowed.restricted.is_empty() || !allowed.rules.is_empty() {
+            return Ok(());
+        }
+        self.datapath.can_close(name).map_err(|e| e.to_string())
+    }
+
+    /// Whether the datapath holds what this port is allowed.
+    ///
+    /// Asked of the datapath rather than compared here: the fabric holds the
+    /// rules in its own shape and a comparison in this one can never come out
+    /// equal. Rules that cannot be worked out are not rules it disagrees with:
+    /// what it has stays.
+    pub(super) fn in_force(
+        &self,
+        cell: &CellView,
+        name: &str,
+        have: &ProgrammedPort,
+        spec: &PortSpec,
+    ) -> bool {
+        cell.rules.allowed_for(spec).map_or(true, |allowed| {
+            self.can_hold(name, &allowed).is_ok()
+                && self.datapath.agrees(name, have, &allowed.rules)
+        })
+    }
+
+    /// Make the far end of a wire that was just programmed, and answer whether
+    /// what may cross it is in force.
+    ///
+    /// In the same list of actions as the start of its guest. Waiting for the
+    /// next pass means waiting past the whole of a stock image's cloud-init.
+    pub(super) async fn far_end(&self, cell: &CellView, port: &str) -> Result<(), String> {
+        if self.localnet.is_none() {
+            return self.host_is_guarded();
+        }
+        let now = self.datapath.observe().await.map_err(|e| e.to_string())?;
+        let taps = taps_of(&now);
+        self.ensure_first_hop(cell, &taps).await;
+        self.filtered(cell, port, &taps)
+    }
+
+    /// Whether every one of these ports has its rules in force, or why not.
+    ///
+    /// Asked before a guest starts, which waits for them however long that
+    /// takes.
+    pub(super) fn all_filtered(
+        &self,
+        cell: &CellView,
+        ports: &[String],
+        taps: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        ports
+            .iter()
+            .try_for_each(|port| self.filtered(cell, port, taps))
+    }
+
+    fn filtered(
+        &self,
+        cell: &CellView,
+        name: &str,
+        taps: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.host_is_guarded()?;
+        let Some(localnet) = &self.localnet else {
+            return Ok(());
+        };
+        let Some(tap) = taps.get(name) else {
+            return Err(format!("{name} is not programmed on this node"));
+        };
+        judge(cell, name, tap)
+            .and_then(|judged| judged.ok_or_else(|| "it is not in the store yet".to_string()))
+            .and_then(|guarded| match localnet.filters_same_segment() {
+                false if guarded.is_restricted() => Err(
+                    "nf_conntrack_bridge is not loaded, and without it nothing between two \
+                     guests on one segment can be judged"
+                        .to_string(),
+                ),
+                _ => localnet.enforces(&guarded),
+            })
+            .map_err(|why| format!("the rules of {name} are not in force: {why}"))
     }
 }

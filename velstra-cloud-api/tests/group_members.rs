@@ -84,10 +84,22 @@ impl Cell {
     }
 
     async fn port(&self, name: &str, node: &str, address: &str, groups: &[&str]) {
+        self.port_with_mac(name, node, address, None, groups).await
+    }
+
+    async fn port_with_mac(
+        &self,
+        name: &str,
+        node: &str,
+        address: &str,
+        mac: Option<&str>,
+        groups: &[&str],
+    ) {
         let ports: TypedStore<PortSpec, PortStatus> =
             TypedStore::new(self.store.clone(), CELL, "ports");
         let spec = PortSpec {
             address: Some(address.into()),
+            mac: mac.map(str::to_string),
             node: Some(node.into()),
             security_groups: groups.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
@@ -138,6 +150,25 @@ async fn a_node_is_told_the_members_of_a_group_wherever_they_run() {
     assert_eq!(one["status"]["members"], json!(["10.0.0.7", "10.0.0.6"]));
     // And nothing else is made up for a machine.
     assert_eq!(one["status"]["conditions"], json!([]));
+}
+
+/// An IPv6 guest sends from the address it makes out of its MAC, and a rule that
+/// admits its group has to admit that one.
+#[tokio::test]
+async fn a_node_is_told_the_address_an_ipv6_member_makes_for_itself() {
+    let cell = Cell::new().await;
+    let other = "projects/p2/security-groups/other";
+    let mac = Some("52:54:00:12:34:56");
+    cell.port_with_mac(
+        "projects/p2/ports/v6",
+        "node-b",
+        "fd00:10::5",
+        mac,
+        &[other],
+    )
+    .await;
+    let both = json!(["fd00:10::5", "fd00:10::5054:ff:fe12:3456"]);
+    assert_eq!(cell.members(other).await, both);
 }
 
 impl Cell {

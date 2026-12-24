@@ -209,6 +209,7 @@ impl Agent {
         );
 
         self.say_what_cannot_be_read(&mut next);
+        self.say_what_is_not_filtered(&mut next);
 
         // Beside `Ready` and not instead of it: this agent is answering and the
         // guests it has keep running, and `Ready` is what recovery reads before
@@ -379,14 +380,20 @@ impl Agent {
                 .collect();
             &carried
         };
-        self.guests.replace(guests::derive(
+        let mut guests = guests::derive(
             mine,
             ports,
             &cell.subnets,
             &cell.network_objects,
             taps,
             &public,
-        ));
+        );
+        let gateways = self.localnet.as_ref().map(|l| l.gateways_in_force());
+        let gateways = gateways.unwrap_or_default();
+        for nic in guests.iter_mut().flat_map(|g| &mut g.interfaces) {
+            nic.gateway_until_then = gateways.get(&nic.subnet).copied();
+        }
+        self.guests.replace(guests);
     }
 
     /// Put on the node whether it can read the cell — once there was a time it

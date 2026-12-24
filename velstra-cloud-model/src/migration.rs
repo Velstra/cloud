@@ -176,6 +176,12 @@ pub enum Refusal {
     /// The same.
     #[error("{node} has not reported for {quiet_s} seconds")]
     DestinationUnreachable { node: String, quiet_s: u64 },
+    /// The node there would not start it. See [`crate::filtering`].
+    #[error("{node} takes no such guest: {why}")]
+    DestinationCannotFilter {
+        node: String,
+        why: crate::filtering::CannotFilter,
+    },
     #[error("{node} has {free} free, it needs {want}")]
     DestinationTooSmall {
         node: String,
@@ -312,6 +318,12 @@ pub fn may_migrate(
     if to.status.starts_no_guests() {
         return Err(Refusal::DestinationStartsNoGuests {
             node: to_id.to_string(),
+        });
+    }
+    if let Some(why) = crate::filtering::cannot_take(to, footprint.has_rules) {
+        return Err(Refusal::DestinationCannotFilter {
+            node: to_id.to_string(),
+            why,
         });
     }
     if let Some(range) = footprint.clash_on(to) {
@@ -1603,6 +1615,7 @@ mod tests {
         crate::reconcile::Footprint {
             wants: vec![range("projects/p1/subnets/s")],
             held: vec![(node.into(), range("projects/p2/subnets/s"))],
+            has_rules: false,
         }
     }
 
@@ -1647,6 +1660,52 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    /// A guest is not moved to a node that would not start it, and an evacuation
+    /// takes the next one.
+    #[test]
+    fn a_guest_is_not_moved_to_a_node_that_cannot_filter() {
+        use crate::filtering::{CannotFilter, GUESTS_FILTERED};
+        let guest = instance(InstanceState::Running, Some("node-a"));
+        let from = first_hop("node-a", 16384);
+        let mut roomy = first_hop("node-c", 65536);
+        let tight = first_hop("node-b", 16384);
+        roomy.status.conditions.push(crate::meta::Condition::new(
+            GUESTS_FILTERED,
+            crate::meta::ConditionStatus::False,
+            "ModuleMissing",
+            "",
+            1,
+        ));
+        let cached: Vec<String> = ["node-a", "node-b", "node-c"].map(String::from).to_vec();
+        let footprint = |has_rules: bool| crate::reconcile::Footprint {
+            has_rules,
+            ..Default::default()
+        };
+        let verdict = |has_rules: bool| {
+            let mode = MigrationMode::Live;
+            may_migrate(&guest, &from, &roomy, &cached, mode, &footprint(has_rules))
+        };
+        assert_eq!(verdict(false), Ok(()));
+        assert_eq!(
+            verdict(true),
+            Err(Refusal::DestinationCannotFilter {
+                node: "node-c".into(),
+                why: CannotFilter::ModuleMissing,
+            })
+        );
+        let (going, stuck) = evacuate(
+            &from,
+            &[&guest],
+            &[&roomy, &tight],
+            &|_| cached.clone(),
+            &[],
+            &|_| footprint(true),
+            &|_| None,
+        );
+        assert!(stuck.is_empty(), "{stuck:?}");
+        assert_eq!(going[0].to_node, "node-b");
     }
 
     /// And an evacuation chooses past it, however much emptier it is.

@@ -8070,3 +8070,58 @@ async fn backup_restore_inherits_size_before_capacity_and_quota_checks() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Six bytes in hexadecimal, and nothing besides.
+#[tokio::test]
+async fn the_mac_of_a_port_has_to_be_one() {
+    let h = Harness::new();
+    let port = |id: &str, mac: &str| {
+        json!({ "id": id, "spec": {
+            "network": "projects/p1/networks/n1", "subnet": "projects/p1/subnets/s1",
+            "mac": mac
+        } })
+    };
+    let bad = [
+        "52:54:00:12:34:56,x=y",
+        "52:54:00:12:34",
+        "+2:54:00:12:34:56",
+        "",
+    ];
+    for mac in bad {
+        let refused = h.post("projects/p1/ports", port("bad", mac)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{mac:?}");
+        assert_eq!(refused.field(), "spec.mac");
+    }
+    let made = h
+        .post("projects/p1/ports", port("web0", "52-54-00-AB-CD-EF"))
+        .await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
+    for mac in bad {
+        let change = json!({ "spec": { "mac": mac } });
+        let refused = h.patch("projects/p1/ports/web0", change).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{mac:?}");
+    }
+}
+
+/// `+8` is a number in one language and an error in another.
+#[tokio::test]
+async fn a_prefix_length_that_is_not_digits_is_refused() {
+    let h = Harness::new();
+    let rules = |cidr: &str| {
+        json!({ "rules": [{
+            "direction": "ingress", "protocol": "tcp",
+            "ports": { "from": 22, "to": 22 }, "remote": { "cidr": cidr }
+        }] })
+    };
+    let bad = json!({ "id": "bad", "spec": rules("10.0.0.0/+8") });
+    let refused = h.post("projects/p1/security-groups", bad).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.field(), "spec.rules[0]", "{:?}", refused.body);
+
+    let good = json!({ "id": "good", "spec": rules("10.0.0.0/8") });
+    let made = h.post("projects/p1/security-groups", good).await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
+    let change = json!({ "spec": rules("10.0.0.0/+8") });
+    let refused = h.patch("projects/p1/security-groups/good", change).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+}

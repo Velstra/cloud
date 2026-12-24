@@ -542,6 +542,13 @@ pub trait Datapath: Send + Sync + 'static {
         true
     }
 
+    /// Whether this datapath can keep a port shut, or why not. Asked for a port
+    /// whose rules come to nothing.
+    fn can_close(&self, port: &str) -> Result<()> {
+        let _ = port;
+        Ok(())
+    }
+
     /// Program a port and return its tap device. Idempotent: the fabric takes a
     /// desired map, not a delta, so asking twice is asking once.
     ///

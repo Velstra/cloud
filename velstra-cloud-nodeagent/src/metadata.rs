@@ -602,6 +602,7 @@ mod tests {
                 mac: parse_mac("52:54:00:12:34:56"),
                 cidr: Some(Cidr::parse("10.20.0.10/24").unwrap()),
                 gateway: Some("10.20.0.1".parse().unwrap()),
+                gateway_until_then: None,
                 dns: vec!["10.20.0.1".parse().unwrap()],
                 mtu: Some(1450),
                 tap: Some("vt-port-a".into()),

@@ -1125,7 +1125,8 @@
                 # agent does — a stub that exited would make "the unit is
                 # active" untestable.
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
-                  echo "$@" > /run/fabric-agent-argv
+                  echo "$@" > /run/fabric-agent-argv.new
+                  mv /run/fabric-agent-argv.new /run/fabric-agent-argv
                   exec sleep infinity
                 '';
               };
@@ -1173,6 +1174,8 @@
                 node.wait_for_unit("velstra-fabric-agent.service")
 
             with subtest("it watches the agent-facing service, under the cell's node id"):
+                # The unit is active before the stub has written its first line.
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
                 argv = node.succeed("cat /run/fabric-agent-argv").strip()
                 # The config service, NOT the orchestrator on :50052. They are
                 # different services on different ports with different amounts
@@ -1195,8 +1198,12 @@
                     "VELSTRA_FABRIC_AGENT_KEY=/run/fabric-node.key\n'"
                     " > /var/lib/velstra/node.env"
                 )
+                # Or the wait below finds what the start before has left.
+                node.succeed("rm /run/fabric-agent-argv")
                 node.succeed("systemctl restart velstra-fabric-agent.service")
                 node.wait_for_unit("velstra-fabric-agent.service")
+                # The unit is active before the stub has written its first line.
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
                 argv = node.succeed("cat /run/fabric-agent-argv").strip()
                 assert "--controller https://fab:50051" in argv, argv
                 assert "--tls-ca /run/fabric-ca.pem" in argv, argv
@@ -1358,6 +1365,10 @@
             testScript = ''
               machine.wait_for_unit("multi-user.target")
               machine.succeed("${setup}")
+              # A slow machine may take a while to answer, or lose the first
+              # question. What must not get through is given longer than that needs.
+              def answers(ping):
+                  machine.wait_until_succeeds(ping, timeout=60)
               drops = "grep -E 'counter packets [1-9][0-9]* bytes [0-9]+ drop'"
 
               with subtest("without the separation, one tenant reaches the other: the bug"):
@@ -1365,7 +1376,7 @@
                   # in front of the forward hook while no port carried a rule.
                   machine.succeed("nft -f ${fixtures}/local-isolation-antispoof.nft")
                   machine.succeed("nft -f ${fixtures}/local-isolation-nat.nft")
-                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.2.0.10")
+                  answers("ip netns exec a ping -c 1 -W 2 10.2.0.10")
 
               with subtest("the agent's firewall loads"):
                   machine.succeed("nft -f ${fixtures}/local-isolation-filter.nft")
@@ -1373,21 +1384,21 @@
               with subtest("a guest cannot reach another segment's private address"):
                   # `b` admits ICMP from anywhere, so this drop is the
                   # separation's and not `b`'s own rules'.
-                  machine.fail("ip netns exec a ping -c 2 -W 1 10.2.0.10")
-                  machine.fail("ip netns exec b ping -c 2 -W 1 10.1.0.10")
+                  machine.fail("ip netns exec a ping -c 2 -W 5 10.2.0.10")
+                  machine.fail("ip netns exec b ping -c 2 -W 5 10.1.0.10")
                   machine.succeed(
                       f"nft list chain inet velstra-filter cross-segment | {drops}"
                   )
 
               with subtest("its own segment and its own gateway are untouched"):
-                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.11")
-                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.1")
+                  answers("ip netns exec a ping -c 1 -W 2 10.1.0.11")
+                  answers("ip netns exec a ping -c 1 -W 2 10.1.0.1")
 
               with subtest("a routed public address on another segment answers"):
-                  machine.succeed("ip netns exec a ping -c 1 -W 2 203.0.113.10")
+                  answers("ip netns exec a ping -c 1 -W 2 203.0.113.10")
 
               with subtest("holding a public address opens no way into another segment"):
-                  machine.fail("ip netns exec b ping -c 2 -W 1 -I 203.0.113.10 10.1.0.10")
+                  machine.fail("ip netns exec b ping -c 2 -W 5 -I 203.0.113.10 10.1.0.10")
 
               with subtest("the hairpin arrives untranslated, and b's own rules judge it"):
                   for port in ("5353", "6000"):
@@ -1450,8 +1461,8 @@
                   # bridge as both ends; the separation must let them be.
                   machine.succeed("modprobe br_netfilter")
                   machine.succeed("sysctl -w net.bridge.bridge-nf-call-iptables=1")
-                  machine.succeed("ip netns exec a ping -c 1 -W 2 10.1.0.11")
-                  machine.fail("ip netns exec a ping -c 2 -W 1 10.2.0.10")
+                  answers("ip netns exec a ping -c 1 -W 2 10.1.0.11")
+                  machine.fail("ip netns exec a ping -c 2 -W 5 10.2.0.10")
             '';
           };
 
