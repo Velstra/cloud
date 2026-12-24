@@ -1,0 +1,171 @@
+//! A node that is cut off ends its guests in time, whatever else hangs.
+
+mod common;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use common::{scene::*, *};
+use velstra_cloud_model::{access::Writer, meta::Timestamp};
+use velstra_cloud_nodeagent::{Agent, Deadline, FakeVmm, Fault};
+
+const FENCE_AFTER_S: u32 = 2;
+
+/// A cell whose node runs both guests, of which only the first may be started on
+/// another node, and an agent whose deadline is being watched.
+async fn watched() -> (Cell, Agent) {
+    let cell = Cell::new().await;
+    cell.add_second_guest().await;
+    cell.may_be_recovered(GUEST).await;
+    let mut node = read_node(&cell.store, NODE).await;
+    node.spec.fence_after_s = FENCE_AFTER_S;
+    node.meta.generation += 1;
+    nodes(&cell.store)
+        .update(&node, &Writer::controller("test"))
+        .await
+        .unwrap();
+    let deadline = deadline(&cell);
+    let agent = cell.agent().with_deadline(deadline.clone());
+    deadline.watch(Arc::new(cell.vmm.clone())).unwrap();
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    assert!(cell.vmm.is_running(GUEST) && cell.vmm.is_running(OTHER));
+    (cell, agent)
+}
+
+fn deadline(cell: &Cell) -> Arc<Deadline> {
+    let file = cell.disk.path().join("guests.json");
+    Arc::new(Deadline::open(Some(file), CELL, NODE))
+}
+
+async fn ends(vmm: &FakeVmm, guest: &str) -> Timestamp {
+    let began = Instant::now();
+    while vmm.is_running(guest) {
+        assert!(began.elapsed() < Duration::from_secs(20), "{guest} runs on");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Timestamp::now()
+}
+
+/// Nothing of the agent runs any more after the last heartbeat, as when a pass
+/// waits for storage that does not answer. And the hypervisor would not end by
+/// being asked.
+#[tokio::test]
+async fn a_guest_is_ended_by_the_deadline_although_no_pass_comes_to_its_end() {
+    let (cell, agent) = watched().await;
+    cell.vmm.ending_takes(Duration::from_secs(3600));
+    let last = agent.last_heard();
+    let ended = ends(&cell.vmm, GUEST).await;
+    let after = ended.0 - last.0;
+    let deadline = u64::from(FENCE_AFTER_S) * 1000;
+    assert!((deadline..deadline + 500).contains(&after), "{after} ms");
+    assert!(cell.vmm.is_running(OTHER), "nobody starts it elsewhere");
+}
+
+/// The step that starts a guest can have been begun in time.
+#[tokio::test]
+async fn a_guest_that_appears_after_the_deadline_is_ended_too() {
+    let (cell, _agent) = watched().await;
+    ends(&cell.vmm, GUEST).await;
+    cell.vmm.start_detached(GUEST);
+    assert!(cell.vmm.is_running(GUEST));
+    ends(&cell.vmm, GUEST).await;
+}
+
+/// The kernel ended the process, and its unit and its sockets are still there.
+#[tokio::test]
+async fn the_next_pass_clears_up_after_it() {
+    let (cell, agent) = watched().await;
+    ends(&cell.vmm, GUEST).await;
+    let ended = || cell.vmm.count(Fault::Stop, GUEST);
+    assert_eq!(ended(), 1);
+    cell.flaky.cut();
+    agent.resync().await;
+    assert_eq!(ended(), 2);
+    agent.resync().await;
+    assert_eq!(ended(), 2);
+}
+
+/// It is started again and again because it finds no store, and never comes to
+/// its first pass.
+#[tokio::test]
+async fn an_agent_that_does_not_get_to_a_pass_ends_guests_as_well() {
+    let (cell, agent) = watched().await;
+    drop(agent);
+    // Held up for longer than a new agent gets to be heard.
+    let vmm = FakeVmm::new();
+    for guest in [GUEST, OTHER] {
+        vmm.start_detached(guest);
+    }
+    let file = cell.disk.path().join("guests.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["heartbeat"] = (Timestamp::now().0 - 60_000).into();
+    std::fs::write(&file, record.to_string()).unwrap();
+    deadline(&cell).watch(Arc::new(vmm.clone())).unwrap();
+    assert!(!vmm.is_running(GUEST) && vmm.is_running(OTHER));
+}
+
+/// Ending guests for a silence of its own making would be an outage for nothing.
+#[tokio::test]
+async fn a_node_that_is_busy_for_longer_than_its_deadline_is_still_heard() {
+    let (cell, agent) = watched().await;
+    let new = "projects/p1/instances/new";
+    let long = Duration::from_secs(u64::from(FENCE_AFTER_S) * 2);
+    cell.vmm.making_a_disk_takes(long);
+    create_instance(&cell.store, new, Some(NODE), Some(NODE), &[]).await;
+    let began = Instant::now();
+    agent.resync().await;
+    assert!(began.elapsed() >= long, "it was not busy");
+    assert!(cell.vmm.is_running(new));
+    assert!(cell.vmm.is_running(GUEST));
+}
+
+/// The guests run on without the controller of the datapath, and the cell can
+/// still be told so.
+#[tokio::test]
+async fn a_node_whose_datapath_cannot_be_read_is_still_heard() {
+    let (cell, agent) = watched().await;
+    cell.datapath.fail_observe("no controller answers");
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(u64::from(FENCE_AFTER_S) * 2) {
+        agent.resync().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(cell.vmm.is_running(GUEST));
+}
+
+/// The rest of this node is looked after, and it is not silent.
+#[tokio::test]
+async fn one_disk_that_does_not_answer_holds_up_only_its_guest() {
+    let (cell, agent) = watched().await;
+    let new = "projects/p1/instances/new";
+    create_instance(&cell.store, new, Some(NODE), Some(NODE), &[]).await;
+    cell.vmm.disk_answers(new, false);
+    agent.resync().await;
+    assert!(!cell.vmm.is_running(new));
+    let said = read_instance(&cell.store, new).await.status.conditions;
+    assert!(said.iter().any(|c| c.message.contains("does not answer")));
+    assert!(cell.vmm.is_running(GUEST));
+
+    cell.vmm.disk_answers(new, true);
+    agent.resync().await;
+    assert!(cell.vmm.is_running(new));
+}
+
+/// Another node's guest is not looked at. Its disk is what does not answer when
+/// that node is lost.
+#[tokio::test]
+async fn another_nodes_disk_is_not_asked_about() {
+    let (cell, agent) = watched().await;
+    let foreign = "projects/p1/instances/foreign";
+    create_instance(&cell.store, foreign, Some("node-b"), Some("node-b"), &[]).await;
+    cell.vmm.disk_answers(foreign, false);
+    let pass = agent.resync().await;
+    assert_eq!(pass.failures, 0);
+    assert!(cell.vmm.was_disk_looked_at(GUEST));
+    assert!(!cell.vmm.was_disk_looked_at(foreign));
+}

@@ -42,6 +42,10 @@ fn machine_of(memory_mib: u64) -> Capacity {
     }
 }
 
+async fn has_disk(vmm: &FakeVmm, guest: &str) -> bool {
+    vmm.root_disk_gib(guest).await.unwrap().is_some()
+}
+
 /// Two nodes on one wire, a guest running on the first of them, and a migration
 /// asking for it to be on the second.
 struct Cell {
@@ -162,7 +166,7 @@ async fn the_destination_publishes_a_url_before_the_source_does_anything_at_all(
     // resumes into and not the tap its configuration names.
     let host = cell.destination_vmm.observe().await.unwrap();
     assert!(
-        host.disks.contains(I1),
+        has_disk(&cell.destination_vmm, I1).await,
         "the guest would arrive with no disk"
     );
     assert!(
@@ -819,9 +823,9 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
         )
         .await
         .unwrap();
-    assert!(cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(has_disk(&cell.source_vmm, I1).await);
     cell.source.resync().await;
-    assert!(cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(has_disk(&cell.source_vmm, I1).await);
     let mut completed = read_migration(&cell.store, M1).await;
     completed.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
     migrations(&cell.store)
@@ -832,7 +836,7 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
         .await
         .unwrap();
     cell.source.resync().await;
-    assert!(!cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(!has_disk(&cell.source_vmm, I1).await);
     assert!(cell.destination_vmm.is_running(I1));
 }
 

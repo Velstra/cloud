@@ -160,9 +160,8 @@ impl Node {
             let _ = std::fs::remove_file(self.layout.socket(self.instance(), socket));
         }
         systemd_run(
-            Scope::System,
+            &self.layout,
             &self.unit("velstra-in-"),
-            &self.layout.slice,
             &self.layout.dir(self.instance()),
             &self.layout.binary,
             &args,
@@ -192,6 +191,35 @@ async fn a_deleted_guest_has_ended_however_it_came_here() {
         assert!(!left, "{hypervisor}: deleted, and it still runs");
         assert!(!node.layout.dir(node.instance()).exists());
         eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// What a node does at its fencing deadline. It asks nobody.
+#[tokio::test]
+async fn a_silent_guest_can_be_killed_at_once() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for hypervisor in HYPERVISORS {
+        for arrived in [false, true] {
+            let node = Node::with(hypervisor, "quiet-4", &guest).await;
+            let mut prefix = "velstra-vm-";
+            if arrived {
+                node.has_it_arrive().await;
+                prefix = "velstra-in-";
+            }
+            node.systemctl(&["kill", "--signal=STOP"], prefix);
+            assert_eq!(node.vmm.guests_alive(), [node.instance()]);
+            let started = Instant::now();
+            node.vmm.pull_the_plug(node.instance()).unwrap();
+            while !node.vmm.guests_alive().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5), "{hypervisor}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            node.vmm.delete(node.instance()).await.unwrap();
+            eprintln!("ok: {hypervisor}, arrived: {arrived}");
+        }
     }
 }
 

@@ -295,8 +295,7 @@ impl Agent {
     /// be started elsewhere (see [`velstra_cloud_model::ha`]). Counted from any
     /// other, the two deadlines would be apart by however long the write took.
     pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node) {
-        self.last_report
-            .store(node.status.last_heartbeat.0, Ordering::Relaxed);
+        self.lease.heard_at(node.status.last_heartbeat);
         self.returned.was_heard(node.status.last_heartbeat);
     }
 

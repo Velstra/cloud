@@ -54,6 +54,8 @@ pub(super) struct Returned {
     /// The guests that ran here when this pass looked, for what is said about
     /// them.
     running: Mutex<BTreeSet<String>>,
+    /// And those that something here was waiting for, or taking in.
+    arriving: Mutex<BTreeSet<String>>,
 }
 
 impl Returned {
@@ -62,7 +64,8 @@ impl Returned {
             standing: Mutex::new(Standing::Unasked),
             remembered: Remembered::open(file, cell, node),
             started: Mutex::new(Timestamp::now()),
-            running: Mutex::new(BTreeSet::new()),
+            running: Mutex::default(),
+            arriving: Mutex::default(),
         }
     }
 
@@ -111,10 +114,29 @@ impl Returned {
             .clone()
     }
 
-    /// A pass begins, and these guests run here. What an earlier pass had read
+    pub fn arriving(&self) -> BTreeSet<String> {
+        self.arriving
+            .lock()
+            .expect("the set is never poisoned")
+            .clone()
+    }
+
+    pub fn is_in_doubt(&self) -> bool {
+        matches!(self.standing(), Standing::Doubted(_))
+    }
+
+    /// Write down what is not written yet.
+    pub fn keep(&self) {
+        self.remembered.keep();
+    }
+
+    /// A pass begins, and this is what is here. What an earlier pass had read
     /// before the node was heard does not count for this one.
-    pub fn begin(&self, running: BTreeSet<String>, now: Timestamp) {
+    pub fn begin(&self, host: &HostState, now: Timestamp) {
+        let running = running_here(host);
+        *self.arriving.lock().expect("the set is never poisoned") = arriving_here(host);
         *self.running.lock().expect("the set is never poisoned") = running;
+        self.keep();
         // The clock was put back. A doubt that begins in the future would put its
         // deadline off by as much.
         if let Standing::Doubted(doubt) = self.standing()
@@ -384,9 +406,10 @@ impl Returned {
             && ha::should_self_fence(fence_after_s, since, now)
     }
 
+    /// Only noted. Whoever calls this has more guests to end.
     pub fn was_stopped(&self, guest: &str) {
-        if matches!(self.standing(), Standing::Doubted(_)) {
-            self.remembered.change(|record| {
+        if self.is_in_doubt() {
+            self.remembered.note(|record| {
                 record.stopped.insert(guest.to_string());
             });
         }
@@ -514,6 +537,15 @@ pub(super) fn running_here(host: &HostState) -> BTreeSet<String> {
         .map(|(name, _)| name.clone())
         // Not answering is not being stopped.
         .chain(host.unanswered.iter().cloned())
+        .collect()
+}
+
+pub(super) fn arriving_here(host: &HostState) -> BTreeSet<String> {
+    let running = running_here(host);
+    let arriving = host.receivers.keys();
+    arriving
+        .filter(|guest| !running.contains(*guest))
+        .cloned()
         .collect()
 }
 

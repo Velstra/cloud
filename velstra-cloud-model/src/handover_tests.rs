@@ -618,6 +618,31 @@ fn a_hypervisor_that_does_not_answer_has_said_nothing() {
     assert_eq!(source_step(&m, &i, SILENT, NOW), SourceStep::LetGo);
 }
 
+/// A source says nothing for a moment, and for the final copy it is paused. In
+/// the middle of a transfer both are no reason to end it.
+#[test]
+fn a_silent_or_a_paused_source_is_not_ended_before_the_guest_has_arrived() {
+    use ReceiverState::*;
+    let paused = SourceView {
+        running: false,
+        ..SENDING
+    };
+    for receiver in [Unreported, Preparing, Waiting, Receiving, Closed] {
+        for word in [TransferState::Sending, TransferState::Gone] {
+            // The last one does not say that it is sending.
+            for seen in [SILENT, paused, EMPTY] {
+                for m in [migration(receiver), deleted(migration(receiver))] {
+                    let step = source_step(&m, &said(&m, word), seen, NOW);
+                    assert!(
+                        !matches!(step, SourceStep::End | SourceStep::LetGo),
+                        "{receiver:?} {word:?} {seen:?}: {step:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn post_copy_keeps_the_source_until_its_hypervisor_is_done() {
     let mut m = migration(ReceiverState::Holding);

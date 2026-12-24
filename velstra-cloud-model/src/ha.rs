@@ -299,6 +299,10 @@ pub fn should_self_fence(fence_after_s: u32, last_report: Timestamp, now: Timest
     fence_after_s > 0 && now.0.saturating_sub(last_report.0) >= u64::from(fence_after_s) * 1000
 }
 
+/// How often a node looks whether its deadline is over, besides at the deadline
+/// itself. Also how long a guest can run that appears later than that.
+pub const DEADLINE_CHECK_MS: u64 = 500;
+
 /// How long an agent that was started after its node's deadline had passed gets
 /// to be heard.
 pub const START_GRACE_MS: u64 = 15_000;
@@ -317,7 +321,10 @@ pub fn may_try_again(
     now: Timestamp,
 ) -> bool {
     let until = u64::from(fence_after_s) * 1000 + u64::from(RECOVERY_MARGIN_S) * 1000 / 2;
-    now.0.saturating_sub(last_report.0) < until && now.0.saturating_sub(started.0) < START_GRACE_MS
+    // One that was heard since it was started has had that moment.
+    started > last_report
+        && now.0.saturating_sub(last_report.0) < until
+        && now.0.saturating_sub(started.0) < START_GRACE_MS
 }
 
 /// The condition a node puts on itself while it does not know whether its
@@ -363,6 +370,35 @@ mod tests {
         assert!(!again(89, 90), "too close to what the control plane may do");
         assert!(!again(600, 600));
         assert!(!again(0, 61), "it has been trying all the time");
+        let heard = Timestamp(HEARD);
+        assert!(
+            !may_try_again(5, heard, heard, now_after(5)),
+            "it was heard"
+        );
+    }
+
+    /// Everything between the deadline and the end of the last guest, at its
+    /// longest: an agent that is started again just before its last moment to be
+    /// heard, and only then looks and kills.
+    #[test]
+    fn the_last_guest_has_ended_well_before_the_margin_has() {
+        // `RestartSec` of the agent's unit.
+        const RESTART_MS: u64 = 5_000;
+        // A killed process gives back the memory of its guest before it is gone.
+        const KILLED_MS: u64 = 10_000;
+        // Two clocks that are kept in step differ by far less.
+        const CLOCKS_MS: u64 = 10_000;
+
+        let margin_ms = u64::from(RECOVERY_MARGIN_S) * S;
+        let last_try_ms = (0..=margin_ms)
+            .rev()
+            .find(|late| {
+                let now = Timestamp(HEARD + 60 * S + late);
+                may_try_again(60, Timestamp(HEARD), now, now)
+            })
+            .unwrap();
+        let worst_ms = last_try_ms + RESTART_MS + DEADLINE_CHECK_MS + KILLED_MS;
+        assert!(worst_ms + CLOCKS_MS <= margin_ms, "{worst_ms} ms");
     }
 
     #[test]

@@ -46,6 +46,7 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     disk_image,
+    guest_cgroups::GuestCgroups,
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{
@@ -61,6 +62,7 @@ const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
 
 pub struct QemuVmm {
     layout: Layout,
+    cgroups: GuestCgroups,
     /// Ceph's tools, held rather than built per observation.
     ///
     /// Held for two reasons. It keeps whatever binaries this node was
@@ -77,6 +79,7 @@ impl QemuVmm {
     /// node — and `layout.firmware` is what it boots.
     pub fn new(layout: Layout) -> Self {
         Self {
+            cgroups: GuestCgroups::new(layout.scope, &layout.slice),
             layout,
             cephadm: CephAdmin::default(),
             silences: Silences::default(),
@@ -590,12 +593,6 @@ impl Vmm for QemuVmm {
         for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
             let instance = unslug(&entry);
             let dir = self.layout.run_dir.join(&entry);
-            let disk = dir.join("root.raw");
-            if disk.exists() {
-                host.disks.insert(instance.clone());
-                host.disk_gib
-                    .insert(instance.clone(), hostfs::disk_gib(&disk));
-            }
             if self.is_elsewhere(&instance, units.as_ref()) {
                 continue;
             }
@@ -748,15 +745,18 @@ impl Vmm for QemuVmm {
             if self.live(&instance).await.0 == self.incoming_unit(&instance) {
                 host.arrived.insert(instance.clone());
             }
+            let command = hostfs::unit_command(self.layout.scope, &self.unit(&instance))
+                .await
+                .unwrap_or_default();
+            // Unreported when its storage does not answer.
+            let disk_gib = self.root_disk_gib(&instance).await;
+            let size = disk_gib
+                .ok()
+                .and_then(|gib| running_size(&command, gib.unwrap_or(0)));
             host.vms.insert(
                 instance.clone(),
                 VmObservation {
-                    size: running_size(
-                        &hostfs::unit_command(self.layout.scope, &self.unit(&instance))
-                            .await
-                            .unwrap_or_default(),
-                        hostfs::disk_gib(&self.layout.disk(&instance)),
-                    ),
+                    size,
                     console_tail,
                     console_bytes,
                     state: state_of(&state),
@@ -767,11 +767,7 @@ impl Vmm for QemuVmm {
                     // remembers nothing: a restarted agent recovers which
                     // guest holds which device from the machine, which is the
                     // rule this whole crate is built on.
-                    devices: passed_devices(
-                        &hostfs::unit_command(self.layout.scope, &self.unit(&instance))
-                            .await
-                            .unwrap_or_default(),
-                    ),
+                    devices: passed_devices(&command),
                 },
             );
         }
@@ -833,6 +829,18 @@ impl Vmm for QemuVmm {
     async fn grow_disk(&self, instance: &str, gib: u64) -> Result<()> {
         hostfs::grow_disk(&self.layout, instance, gib).await
     }
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
+        hostfs::root_disk_gib(&self.layout.disk(instance)).await
+    }
+
+    fn guests_alive(&self) -> Vec<String> {
+        self.cgroups.alive()
+    }
+
+    fn pull_the_plug(&self, instance: &str) -> Result<()> {
+        self.cgroups.kill(instance)
+    }
+
     async fn forget_image(&self, stored_as: &str) -> Result<()> {
         hostfs::forget_image(&self.layout, stored_as)
     }
@@ -874,9 +882,8 @@ impl Vmm for QemuVmm {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.unit(&request.instance),
-            &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, None)?,
@@ -1073,9 +1080,8 @@ impl Vmm for QemuVmm {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.incoming_unit(&request.instance),
-            &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,

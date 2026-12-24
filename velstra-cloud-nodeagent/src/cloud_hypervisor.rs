@@ -75,6 +75,7 @@ use velstra_cloud_model::{
 pub use crate::hostfs::Layout;
 use crate::{
     disk_image,
+    guest_cgroups::GuestCgroups,
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL},
     guest_units::{self, Silences},
     host::{
@@ -101,6 +102,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct CloudHypervisorVmm {
     layout: Layout,
     release: ReleaseGate,
+    cgroups: GuestCgroups,
     silences: Silences,
 }
 
@@ -139,11 +141,11 @@ fn says_no_guest(raw: &[u8]) -> bool {
 
 impl CloudHypervisorVmm {
     pub fn new(layout: Layout) -> Self {
-        let release = ReleaseGate::new(&layout.binary);
         Self {
-            layout,
-            release,
+            release: ReleaseGate::new(&layout.binary),
+            cgroups: GuestCgroups::new(layout.scope, &layout.slice),
             silences: Silences::default(),
+            layout,
         }
     }
 
@@ -532,9 +534,8 @@ impl CloudHypervisorVmm {
         let socket = self.layout.socket(instance, INCOMING_API);
         let _ = std::fs::remove_file(&socket);
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.incoming_unit(instance),
-            &self.layout.slice,
             dir,
             &self.layout.binary,
             &[OsString::from("--api-socket"), socket.clone().into()],
@@ -543,9 +544,8 @@ impl CloudHypervisorVmm {
         self.await_socket(&socket).await?;
         // Then the receiver, which listens until the guest arrives.
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.receive_unit(instance),
-            &self.layout.slice,
             dir,
             "ch-remote",
             &receive_args(&self.layout, &socket, url)?,
@@ -670,12 +670,6 @@ impl Vmm for CloudHypervisorVmm {
         for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
             let instance = unslug(&entry);
             let dir = self.layout.run_dir.join(&entry);
-            let disk = dir.join("root.raw");
-            if disk.exists() {
-                host.disks.insert(instance.clone());
-                host.disk_gib
-                    .insert(instance.clone(), hostfs::disk_gib(&disk));
-            }
             if self.is_elsewhere(&instance, units.as_ref()) {
                 continue;
             }
@@ -761,11 +755,15 @@ impl Vmm for CloudHypervisorVmm {
                             host.silent_on_disks.insert(instance.clone());
                         }
                     }
+                    let disk_gib = self.root_disk_gib(&instance).await;
                     VmObservation {
                         // Out of the VMM's own view of itself, which `vm.info`
                         // carries beside the state — so this costs no extra call
-                        // and needs no memory of what was asked for.
-                        size: size_of(&body, hostfs::disk_gib(&self.layout.disk(&instance))),
+                        // and needs no memory of what was asked for. Unreported
+                        // when the storage of its disk does not answer.
+                        size: disk_gib
+                            .ok()
+                            .and_then(|gib| size_of(&body, gib.unwrap_or(0))),
                         console_tail: console_tail.clone(),
                         console_bytes,
                         // Cloud Hypervisor passthrough is not in this phase: the
@@ -863,6 +861,18 @@ impl Vmm for CloudHypervisorVmm {
     async fn grow_disk(&self, instance: &str, gib: u64) -> Result<()> {
         hostfs::grow_disk(&self.layout, instance, gib).await
     }
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
+        hostfs::root_disk_gib(&self.layout.disk(instance)).await
+    }
+
+    fn guests_alive(&self) -> Vec<String> {
+        self.cgroups.alive()
+    }
+
+    fn pull_the_plug(&self, instance: &str) -> Result<()> {
+        self.cgroups.kill(instance)
+    }
+
     async fn forget_image(&self, stored_as: &str) -> Result<()> {
         hostfs::forget_image(&self.layout, stored_as)
     }
@@ -928,9 +938,8 @@ impl Vmm for CloudHypervisorVmm {
         let socket = self.layout.socket(&request.instance, API);
 
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.unit(&request.instance),
-            &self.layout.slice,
             &dir,
             &self.layout.binary,
             &vmm_args(&self.layout, request, &socket)?,
@@ -1156,9 +1165,8 @@ impl Vmm for CloudHypervisorVmm {
         let (_, socket) = self.live(&transfer.instance).await;
         let args = send_args(&self.layout, transfer, &socket)?;
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &self.send_unit(&transfer.instance),
-            &self.layout.slice,
             &self.dir(&transfer.instance),
             "ch-remote",
             &args,
@@ -2019,7 +2027,11 @@ mod tests {
         .await
         .unwrap();
         let host = vmm.observe().await.unwrap();
-        assert!(host.disks.contains("projects/p1/instances/i1"));
+        let disk_of = |guest| vmm.root_disk_gib(guest);
+        let there = disk_of("projects/p1/instances/i1").await.unwrap();
+        assert_eq!(there, Some(1));
+        let none = disk_of("projects/p1/instances/i2").await.unwrap();
+        assert_eq!(none, None);
         // No socket, so nothing is running — and that is a fact read off the
         // machine, not a memory of never having started it.
         assert!(host.vms.is_empty());

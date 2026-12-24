@@ -36,11 +36,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
+pub use deadline::Deadline;
 use velstra_cloud_model::{
     access::Writer,
     meta::{Condition, ConditionStatus, Placement, set_condition},
@@ -59,10 +60,12 @@ use crate::{
     guests,
     guests::GuestRegistry,
     host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
+    lease::Lease,
 };
 
 mod asked;
 mod ceph;
+mod deadline;
 mod firewall;
 mod guarding;
 mod known;
@@ -485,7 +488,7 @@ pub struct Agent {
     /// them does not answer. See [`known`].
     known: Known,
     /// Whether the guests here are still this node's, after it was away.
-    returned: returned::Returned,
+    returned: Arc<returned::Returned>,
     /// The CPU baseline this node's own object last declared; `None` until it
     /// has been read once.
     baseline: std::sync::Mutex<Option<Option<velstra_cloud_model::cpu::CpuLevel>>>,
@@ -550,7 +553,7 @@ pub struct Agent {
     /// managed to report is one that has not been trusted with anything yet,
     /// and giving it a grace period from startup is what stops a control plane
     /// that is merely slow to come up from taking every guest down with it.
-    last_report: AtomicU64,
+    lease: Lease,
     /// Whether the guests here are about to be stopped and this agent has only
     /// just begun. Then it asks again at once. See [`ha::may_try_again`].
     ///
@@ -585,12 +588,8 @@ pub struct Agent {
     /// Whether a live transfer involves this node, and the next pass should not
     /// wait for an event: a hypervisor that is done does not write to the cell.
     transfer_open: AtomicBool,
-    /// This node's fencing deadline, as last read from its own object.
-    ///
-    /// Cached rather than read when it is needed, and that is the whole design:
-    /// the moment fencing matters is the moment this agent cannot read
-    /// anything. A deadline it has to fetch is a deadline it will never get.
-    fence_after_s: AtomicU32,
+    /// Which guests it is over for, and what ends them.
+    deadline: Arc<Deadline>,
     /// The half of the host that speaks BGP, when it has one. `None` — the
     /// default, and every test's — makes the whole pass a no-op: a machine
     /// with no routing daemon must never be asked to reload one.
@@ -627,7 +626,11 @@ impl Agent {
         reader: Arc<dyn CellReader>,
     ) -> Self {
         let cell = config.placement.cell.clone();
-        let returned = returned::Returned::new(config.guests_file.clone(), &cell, &config.node);
+        let deadline = Arc::new(Deadline::open(
+            config.guests_file.clone(),
+            &cell,
+            &config.node,
+        ));
         Self {
             writer: Writer::agent(&config.node),
             balancing: std::sync::Mutex::new(BTreeMap::new()),
@@ -664,14 +667,22 @@ impl Agent {
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
             sent_at: std::sync::Mutex::new(BTreeMap::new()),
             transfer_open: AtomicBool::new(false),
-            last_report: AtomicU64::new(returned.last_heard().0),
+            lease: deadline.lease(),
             try_again: AtomicBool::new(false),
             names: crate::dns::Names::new(),
-            fence_after_s: AtomicU32::new(returned.remembered().fence_after_s),
-            returned,
+            returned: deadline.returned.clone(),
+            deadline,
             bgp: None,
             bgp_applied: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Take the deadline that is being watched already, instead of one of its own.
+    pub fn with_deadline(mut self, deadline: Arc<Deadline>) -> Self {
+        self.lease = deadline.lease();
+        self.returned = deadline.returned.clone();
+        self.deadline = deadline;
+        self
     }
 
     /// Give this agent a routing daemon to keep honest. Production hands it
@@ -733,7 +744,12 @@ impl Agent {
     pub fn heartbeat_interval(&self) -> std::time::Duration {
         let longest =
             std::time::Duration::from_millis(velstra_cloud_model::ceph::longest_useful_resync_ms());
-        self.config.resync.min(longest)
+        let wanted = self.config.resync.min(longest);
+        match self.lease.fence_after_s() {
+            0 => wanted,
+            // A few of them have to be missed before guests are ended for it.
+            fence_after_s => wanted.min(Duration::from_secs(fence_after_s.into()) / 4),
+        }
     }
 
     /// Say this node is still here, and nothing else.
@@ -856,9 +872,10 @@ impl Agent {
         // elapsed. One task and one writer for this node's object — a second
         // timer writing it concurrently would be two writers of one object,
         // which is the thing this platform does not do.
-        let tick = self.heartbeat_interval();
-        let mut ticker = tokio::time::interval(tick);
-        ticker.tick().await; // the first tick is immediate, and we just swept
+        //
+        // Asked for anew each time: the node's deadline is part of it.
+        let mut tick = self.heartbeat_interval();
+        let mut next_tick = std::pin::pin!(tokio::time::sleep(tick));
         let mut since_swept = std::time::Duration::ZERO;
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -870,7 +887,7 @@ impl Agent {
             }
             let next = tokio::select! {
                 _ = &mut shutdown => return,
-                _ = ticker.tick() => Next::Tick,
+                _ = &mut next_tick => Next::Tick,
                 _ = tokio::time::sleep(self.config.transfer_poll),
                     if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
                 _ = tokio::time::sleep(TRY_AGAIN_AFTER),
@@ -900,7 +917,12 @@ impl Agent {
                         self.touch_heartbeat().await;
                     }
                 }
-                Next::Nothing => {}
+                Next::Nothing => continue,
+            }
+            // Also when a deadline was set that this wait is too long for.
+            if next_tick.is_elapsed() || self.heartbeat_interval() < tick {
+                tick = self.heartbeat_interval();
+                next_tick.as_mut().reset(tokio::time::Instant::now() + tick);
             }
         }
     }
@@ -1040,7 +1062,8 @@ impl Agent {
         let then = velstra_cloud_model::meta::Timestamp::now()
             .0
             .saturating_sub(ago.as_millis() as u64);
-        self.last_report.store(then, Ordering::Relaxed);
+        self.lease
+            .heard_at(velstra_cloud_model::meta::Timestamp(then));
     }
 
     /// Move the beginning of a doubt into the past. For tests.
@@ -1054,9 +1077,10 @@ impl Agent {
     #[doc(hidden)]
     pub fn pretend_time_passed(&self, by: std::time::Duration) {
         let by = by.as_millis() as u64;
-        let last = self.last_report.load(Ordering::Relaxed);
-        self.last_report
-            .store(last.saturating_sub(by), Ordering::Relaxed);
+        let last = self.lease.last_heard();
+        self.lease.heard_at(velstra_cloud_model::meta::Timestamp(
+            last.0.saturating_sub(by),
+        ));
         for at in self.asked_at.lock().unwrap().values_mut() {
             at.0 = at.0.saturating_sub(by);
         }
@@ -1068,13 +1092,14 @@ impl Agent {
     #[doc(hidden)]
     pub fn pretend_the_clock_was_ahead(&self, by: std::time::Duration) {
         let then = velstra_cloud_model::meta::Timestamp::now().0 + by.as_millis() as u64;
-        self.last_report.store(then, Ordering::Relaxed);
+        self.lease
+            .heard_at(velstra_cloud_model::meta::Timestamp(then));
     }
 
     /// When this node was last heard from, as it counts it. For tests.
     #[doc(hidden)]
     pub fn last_heard(&self) -> velstra_cloud_model::meta::Timestamp {
-        velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed))
+        self.lease.last_heard()
     }
 
     /// Pretend every object missing from a list has been asked for by name for
@@ -1087,22 +1112,21 @@ impl Agent {
     /// See [`returned`]. From this node's own object, or from what is known
     /// without it.
     fn look_back(&self, own: Result<Option<&velstra_cloud_model::resources::Node>, ()>) {
-        let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
+        let last = self.lease.last_heard();
         let now = velstra_cloud_model::meta::Timestamp::now();
         match own {
             Ok(node) => {
                 if let Some(node) = node {
-                    self.fence_after_s
-                        .store(node.spec.fence_after_s, Ordering::Relaxed);
+                    self.lease.lasts(node.spec.fence_after_s, now);
                     self.returned.remember_deadline(node.spec.fence_after_s);
                 }
                 if let Some(heard) = self.returned.judge(node, last, now) {
-                    self.last_report.store(heard.0, Ordering::Relaxed);
+                    self.lease.heard_at(heard);
                 }
             }
             Err(()) => {
-                let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
-                self.returned.judge_unread(fence_after_s, last, now);
+                self.returned
+                    .judge_unread(self.lease.fence_after_s(), last, now);
             }
         }
     }
@@ -1116,70 +1140,40 @@ impl Agent {
         }
     }
 
+    /// End the guests this node may have lost, as [`Deadline`] does it in time
+    /// whatever this pass is held up by, and clean up after them.
     async fn self_fence_pass(&self, host: &crate::host::HostState, pass: &mut Pass) {
-        let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
-        let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
         let now = velstra_cloud_model::meta::Timestamp::now();
-        let mut unheard = velstra_cloud_model::ha::should_self_fence(fence_after_s, last, now);
-        let again = unheard && self.returned.may_try_again(fence_after_s, last, now);
+        let again = self.deadline.may_try_again(now);
         self.try_again.store(again, Ordering::Relaxed);
         if again {
             tracing::warn!(
                 node = %self.config.node,
-                quiet_s = (now.0.saturating_sub(last.0)) / 1000,
-                fence_after_s,
+                quiet_s = now.0.saturating_sub(self.lease.last_heard().0) / 1000,
+                fence_after_s = self.lease.fence_after_s(),
                 "this agent was started after its fencing deadline and has not been heard yet; \
                  it tries again for a moment before it stops guests"
             );
-            unheard = false;
         }
-        // A guest that may be another node's by now is stopped by the same
-        // deadline, though this node is heard: see [`returned`]. Only one that
-        // can run on another node, in both cases.
-        //
-        // And one that is still on its way here. The source may reach this node
-        // where the cell does not, and the guest would start to run here after
-        // everybody has been told that nothing does. Ended before it has arrived,
-        // it goes on running where it is.
-        let is_due =
-            |guest: &String| unheard || self.returned.is_overdue(guest, fence_after_s, now);
-        let running: BTreeSet<String> = returned::running_here(host)
-            .into_iter()
-            .filter(|guest| is_due(guest) && self.returned.can_run_elsewhere(guest))
+        self.deadline.enforce(&*self.vmm);
+        self.returned.keep();
+        // Asked of the machine as well, for a guest the kernel does not show.
+        let due = self.deadline.due(now);
+        let running = returned::running_here(host);
+        let arriving = returned::arriving_here(host);
+        let ended: Vec<(&String, bool)> = running
+            .iter()
+            .map(|guest| (guest, false))
+            .chain(arriving.iter().map(|guest| (guest, true)))
+            .filter(|(guest, is_arriving)| due.includes(guest, *is_arriving))
             .collect();
-        let arriving: BTreeSet<String> = host
-            .receivers
-            .keys()
-            .filter(|guest| is_due(guest) && !running.contains(*guest))
-            .cloned()
-            .collect();
-        if running.is_empty() && arriving.is_empty() {
-            return;
-        }
-
-        // Said loudly and every time, unlike the once-per-spell warnings
-        // elsewhere. This is the agent taking somebody's guests down, and a
-        // line per occurrence is the record of why they went.
-        tracing::error!(
-            node = %self.config.node,
-            quiet_s = (now.0.saturating_sub(last.0)) / 1000,
-            fence_after_s,
-            guests = running.len(),
-            arriving = arriving.len(),
-            unheard,
-            "this node has not been heard from for longer than its fencing deadline, or could \
-             not read for as long whose its guests are after it was away; stopping them so \
-             they cannot run twice"
-        );
         // All at once. Ending one that hangs takes a minute and a half, and the
         // others would have to wait for it while recovery does not.
-        let ended = futures::future::join_all(
-            running
-                .iter()
-                .chain(&arriving)
-                .map(|instance| async move { (instance, self.vmm.kill(instance).await) }),
-        );
-        for (instance, ended) in ended.await {
+        let ended =
+            futures::future::join_all(ended.into_iter().map(|(guest, arriving)| async move {
+                (guest, arriving, self.vmm.kill(guest).await)
+            }));
+        for (instance, is_arriving, ended) in ended.await {
             if let Err(e) = ended {
                 // Reported and carried on. A guest that will not stop is worse
                 // than one that will, and the remaining ones are still worth
@@ -1187,8 +1181,37 @@ impl Agent {
                 // stubborn would be the wrong half of a bad situation.
                 tracing::error!(instance = %instance, error = %e, "could not stop a guest while fencing");
                 pass.failures += 1;
-            } else if !unheard && running.contains(instance) {
+            } else if !due.unheard && !is_arriving {
                 self.returned.was_stopped(instance);
+            }
+        }
+        self.returned.keep();
+    }
+
+    /// What a killed guest leaves behind: a unit that failed, and sockets nobody
+    /// answers on.
+    async fn clean_up_after_the_deadline(&self, pass: &mut Pass) {
+        for guest in self.deadline.take_ended(&*self.vmm) {
+            if let Err(e) = self.vmm.kill(&guest).await {
+                tracing::warn!(instance = %guest, error = %e, "could not clean up after a guest that was killed");
+                pass.failures += 1;
+            }
+        }
+    }
+
+    /// Do `work`, and keep saying that this node is there for as long as it
+    /// takes. A pass can make a disk or fetch an image for minutes, and a node
+    /// that is silent for its deadline ends guests.
+    ///
+    /// In one task with the pass, so there is still one writer of this node's
+    /// object. The report at the end of a pass reads it again.
+    async fn while_heard<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            let next = tokio::time::sleep(self.heartbeat_interval());
+            tokio::select! {
+                done = &mut work => return done,
+                _ = next => self.touch_heartbeat().await,
             }
         }
     }
@@ -1443,6 +1466,7 @@ impl Agent {
         if !self.guard_host().await {
             pass.failures += 1;
         }
+        self.clean_up_after_the_deadline(&mut pass).await;
         self.look_at_what_it_needs().await;
 
         let mut host = match self.vmm.observe().await {
@@ -1452,6 +1476,7 @@ impl Agent {
                 // do: acting blind is how two copies of a guest happen.
                 tracing::error!(error = %e, "could not read this machine; skipping the pass");
                 pass.failures += 1;
+                self.touch_heartbeat().await;
                 return pass;
             }
         };
@@ -1459,11 +1484,11 @@ impl Agent {
         // that its guests may be another one's by now.
         let own = self.own_node().await;
         let now = velstra_cloud_model::meta::Timestamp::now();
-        self.returned.begin(returned::running_here(&host), now);
+        self.returned.begin(&host, now);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
         // The clock was put back, which has been judged by now. Counted from the
         // future, the deadline would be that much longer.
-        self.last_report.fetch_min(now.0, Ordering::Relaxed);
+        self.lease.not_later_than(now);
         let baseline = self.baseline_of(own);
         Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
@@ -1471,6 +1496,15 @@ impl Agent {
         // an early exit. One clone per pass, against the cost of not fencing.
         let seen = host.clone();
         self.reconcile_pass(host, &mut pass).await;
+        // A pass that could not go on, as without the controller of the datapath,
+        // has said nothing. This node is there all the same.
+        let quiet = self
+            .lease
+            .last_heard()
+            .age(velstra_cloud_model::meta::Timestamp::now());
+        if quiet >= self.heartbeat_interval() {
+            self.touch_heartbeat().await;
+        }
         // Last, and unconditionally. If the report inside landed, the deadline
         // has just been pushed out and nothing here fires; if it did not — or
         // if the pass never got that far — this is what notices.
@@ -1504,13 +1538,26 @@ impl Agent {
             return;
         }
         cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
+        // Only from here on: a heartbeat decides whether what was read above
+        // counts.
+        self.while_heard(self.work_through(host, programmed, &cell, pass))
+            .await;
+    }
+
+    async fn work_through(
+        &self,
+        host: crate::host::HostState,
+        programmed: BTreeMap<String, ProgrammedPort>,
+        cell: &CellView,
+        pass: &mut Pass,
+    ) {
         let CellView {
             ports,
             networks,
             instances,
             migrations,
             ..
-        } = &cell;
+        } = cell;
         self.transfer_open.store(
             migrations.iter().any(|m| {
                 let me = self.config.node.as_str();
@@ -1527,7 +1574,7 @@ impl Agent {
         // what the instance loop below is looking at: the guest is gone from
         // this machine, and the only right thing to do about that is to report
         // it, not to start it again.
-        let mut moving = self.source_pass(&cell, &host, pass).await;
+        let mut moving = self.source_pass(cell, &host, pass).await;
         // Both halves of "leave this instance alone", in one place and before
         // any instance is acted on: what this node is giving up, and what is on
         // its way here.
@@ -1546,19 +1593,19 @@ impl Agent {
         };
 
         let mut host = host;
-        room::mark_held_devices(&mut host, &cell, &self.config.node);
+        room::mark_held_devices(&mut host, cell, &self.config.node);
 
         // Before a single guest is acted on. A port programmed on an earlier
         // pass — after a restart, say — has a tap and no bridge until somebody
         // makes one, and the guest on it is already running.
         let taps_now = taps_of(&programmed);
-        if !self.ensure_first_hop(&cell, &taps_now).await {
+        if !self.ensure_first_hop(cell, &taps_now).await {
             pass.failures += 1;
         }
         // And the listeners in front of them, once the addresses are held. What a
         // guest may reach on this node follows from the listeners there are.
         let before = self.listening_on();
-        self.balance(&cell).await;
+        self.balance(cell).await;
         if self.listening_on() != before && !self.guard_host().await {
             pass.failures += 1;
         }
@@ -1594,7 +1641,7 @@ impl Agent {
             if let Some(why) = cell.untouchable(&instance.meta.name.to_string()) {
                 tracing::warn!(instance = %instance.meta.name, "left as it is: {why}");
                 if ownership == Ownership::Mine {
-                    self.say_it_does_not_run(instance, &host, &cell, &why, pass)
+                    self.say_it_does_not_run(instance, &host, cell, &why, pass)
                         .await;
                     left_alone.push(instance);
                 }
@@ -1609,7 +1656,7 @@ impl Agent {
             }
             match ownership {
                 Ownership::Mine => {
-                    self.instance_pass(instance, &host, &programmed, &cell, &moving, pass)
+                    self.instance_pass(instance, &host, &programmed, cell, &moving, pass)
                         .await;
                     mine.push(instance);
                 }
@@ -1795,7 +1842,7 @@ impl Agent {
         // What each port's firewall turned away, read once for the pass. Empty
         // on a datapath that does not filter here, which is what makes the
         // status absent rather than zero.
-        let guarded = self.guarded(&cell, &taps);
+        let guarded = self.guarded(cell, &taps);
         let turned_away = match &guarded {
             Ok(judged) => self.turned_away(&judged.guarded).await,
             Err(_) => BTreeMap::new(),
@@ -1857,23 +1904,23 @@ impl Agent {
 
         // The routing daemon, after the wires: what this cell announces is a
         // statement about addresses the passes above have just made true.
-        self.bgp_pass(&cell, pass).await;
+        self.bgp_pass(cell, pass).await;
 
         // Receiving comes last, so that on the pass where a guest arrives and
         // is claimed above, the receiver it came through is taken down in the
         // same sweep. A receiver left listening holds a memory reservation on a
         // node that is not running the guest.
-        self.destination_pass(&taps, &cell, &host, pass).await;
+        self.destination_pass(&taps, cell, &host, pass).await;
 
         // After the guests, because a capture is of a stopped guest and the
         // pass above is what stops one: asked for and acted on in the same
         // sweep rather than a resync later.
         self.capture_pass(&mine, pass).await;
 
-        self.refresh_guests(&held, &taps, &cell);
+        self.refresh_guests(&held, &taps, cell);
         // What this node keeps that nothing needs any more. After the guests,
         // because a guest that started this pass is what keeps its image.
-        self.forget_unneeded_images(&host, &cell, &held, pass).await;
+        self.forget_unneeded_images(&host, cell, &held, pass).await;
 
         // And the cell's names. Asked for separately from `instances`, which
         // is only what this node holds: a name is only useful if the machine
@@ -1890,9 +1937,9 @@ impl Agent {
         }
         // Before the node status is written, because the status is where this
         // node's Ceph report goes and the pass fills it in.
-        room::mark_held_devices(&mut host, &cell, &self.config.node);
+        room::mark_held_devices(&mut host, cell, &self.config.node);
         self.ceph_pass(&mut host, pass).await;
-        self.node_pass(&held, &cell, &host, pass).await;
+        self.node_pass(&held, cell, &host, pass).await;
     }
 
     fn ownership(&self, owner: Option<&str>, assigned: Option<&str>) -> Ownership {
@@ -1944,6 +1991,10 @@ impl Agent {
         tracing::error!(instance = %name,
             "this node was fenced and this guest given to another one, and it still runs here; \
              ending it. Check that fencing really stops this machine");
+        // It is one of two on one disk, and not asked to end.
+        if let Err(e) = self.vmm.pull_the_plug(&name) {
+            tracing::error!(error = %e, instance = %name, "could not kill it at once");
+        }
         match self.vmm.kill(&name).await {
             Ok(()) => pass.actions += 1,
             Err(e) => {
@@ -2014,6 +2065,17 @@ impl Agent {
                 self.config.usage_every_ms,
             );
 
+            let disk_gib = if stored.spec.boot_volume.is_empty() {
+                match self.vmm.root_disk_gib(&name).await {
+                    Ok(gib) => gib,
+                    Err(why) => {
+                        outcome = Err(why.to_string());
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
             let actions = reconcile_instance(
                 &observed,
                 // By digest, because that is what the bytes are stored under:
@@ -2040,10 +2102,10 @@ impl Agent {
                         (None, _) => false,
                     })
                     .collect::<Vec<_>>(),
-                !stored.spec.boot_volume.is_empty() || host.disks.contains(&name),
+                !stored.spec.boot_volume.is_empty() || disk_gib.is_some(),
                 // And how big it actually is, so a growth the API accepted and
                 // the quota charged for reaches the disk.
-                host.disk_gib.get(&name).copied(),
+                disk_gib,
                 // What else is on this machine, and how far along it is. The
                 // order is a property of the node rather than of any guest, so
                 // it can only be answered here — with the whole list in hand.

@@ -115,6 +115,12 @@ struct Machine {
     /// working because the fake always obeys.
     deaf: BTreeSet<String>,
     disks: BTreeSet<String>,
+    /// How long making a disk takes.
+    disk_takes: std::time::Duration,
+    /// Those anybody has asked about.
+    disks_looked_at: BTreeSet<String>,
+    /// Those whose storage does not answer.
+    stuck_disks: BTreeSet<String>,
     /// How big each root disk is, as the fake was asked to make it.
     disk_gib: BTreeMap<String, u64>,
     /// How old a test says a cached image is, in seconds.
@@ -707,6 +713,30 @@ impl FakeVmm {
             .insert(instance.to_string());
     }
 
+    /// Whether the storage of this guest's root disk answers.
+    pub fn disk_answers(&self, instance: &str, does: bool) {
+        let mut m = self.machine.lock().unwrap();
+        if does {
+            m.stuck_disks.remove(instance);
+        } else {
+            m.stuck_disks.insert(instance.to_string());
+        }
+    }
+
+    /// Whether anybody has asked about this guest's root disk.
+    pub fn was_disk_looked_at(&self, instance: &str) -> bool {
+        self.machine
+            .lock()
+            .unwrap()
+            .disks_looked_at
+            .contains(instance)
+    }
+
+    /// Making a disk takes this long, as copying a large image does.
+    pub fn making_a_disk_takes(&self, long: std::time::Duration) {
+        self.machine.lock().unwrap().disk_takes = long;
+    }
+
     /// Every hypervisor here hangs for so long when it is to end.
     pub fn ending_takes(&self, long: std::time::Duration) {
         self.machine.lock().unwrap().ending_takes = long;
@@ -890,8 +920,6 @@ impl Vmm for FakeVmm {
             // A fake machine was installed no way at all, and says so.
             installed: Default::default(),
             vms,
-            disks: m.disks.clone(),
-            disk_gib: m.disk_gib.clone(),
             images: m.images.clone(),
             fetching: m.fetching.clone(),
             volumes: {
@@ -964,6 +992,10 @@ impl Vmm for FakeVmm {
         _image: &str,
         _format: velstra_cloud_model::resources::ImageFormat,
     ) -> Result<()> {
+        let takes = self.machine.lock().unwrap().disk_takes;
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Disk, instance)?;
         m.disks.insert(instance.to_string());
@@ -1065,6 +1097,35 @@ impl Vmm for FakeVmm {
         if !hangs.is_zero() {
             tokio::time::sleep(hangs).await;
         }
+        self.pull_the_plug(instance)
+    }
+
+    fn guests_alive(&self) -> Vec<String> {
+        let m = self.machine.lock().unwrap();
+        let runs = m
+            .vms
+            .iter()
+            .filter(|(guest, vm)| vm.state == InstanceState::Running || m.silent.contains(*guest));
+        let guests: BTreeSet<&String> = runs
+            .map(|(guest, _)| guest)
+            .chain(m.receivers.keys())
+            .collect();
+        guests.into_iter().cloned().collect()
+    }
+
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
+        let mut m = self.machine.lock().unwrap();
+        m.disks_looked_at.insert(instance.to_string());
+        if m.stuck_disks.contains(instance) {
+            return Err(HostError::NoAnswer(format!(
+                "the storage of {instance} does not answer"
+            )));
+        }
+        let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
+        Ok(m.disks.contains(instance).then(size))
+    }
+
+    fn pull_the_plug(&self, instance: &str) -> Result<()> {
         // The plug, not the button: a fake that asked politely would let a
         // test about escalation pass while the escalation did nothing.
         let mut m = self.machine.lock().unwrap();

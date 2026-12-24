@@ -146,6 +146,8 @@ pub struct Layout {
     /// ordinary answer and means QEMU's own defaults, which is right on a
     /// machine where Ceph was installed the usual way.
     pub ceph: crate::ceph_access::CephAccess,
+    /// For how long guests may be started here. See [`crate::lease`].
+    pub lease: crate::lease::Lease,
     /// How long a VMM may say nothing before a guest that should run is taken
     /// out of it and started again. See [`crate::guest_units::Silences`].
     pub patience: std::time::Duration,
@@ -169,6 +171,7 @@ impl Default for Layout {
             migration_ports: 4900..4950,
             migration_tls_dir: None,
             ceph: crate::ceph_access::CephAccess::default(),
+            lease: crate::lease::Lease::default(),
             patience: std::time::Duration::from_secs(180),
         }
     }
@@ -213,16 +216,28 @@ impl Layout {
     }
 }
 
-/// How large a guest's disk file is, in whole gibibytes.
+/// How long a file may take to be looked at.
+const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How large a guest's disk file is, in whole gibibytes, or `None` when there is
+/// none. An error when its storage does not say.
 ///
 /// The apparent size, not what it occupies: a sparse or backing-file disk
 /// takes far less room than it presents, and what a guest sees is the number
 /// its spec is about.
-pub fn disk_gib(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .map(|m| m.len() / (1024 * 1024 * 1024))
-        .unwrap_or(0)
+pub async fn root_disk_gib(path: &Path) -> Result<Option<u64>> {
+    match tokio::time::timeout(LOOK_TAKES, tokio::fs::metadata(path)).await {
+        Ok(Ok(found)) => Ok(Some(found.len() / GIB)),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(Err(e)) => Err(HostError::failed(format!("{}: {e}", path.display()))),
+        Err(_) => Err(HostError::NoAnswer(format!(
+            "the storage of {} does not answer",
+            path.display()
+        ))),
+    }
 }
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 /// The last `cap` bytes a guest wrote to its console, and how much it wrote.
 ///
@@ -794,22 +809,29 @@ pub fn started_at(dir: &Path) -> Option<Timestamp> {
 /// Everything a node starts goes through here, and the reason is the same every
 /// time: the unit's parent is systemd, so restarting or upgrading the agent
 /// cannot take a tenant's workload — or a transfer half way through — with it.
+///
+/// Nothing is started once this node's time is over. What led here may have been
+/// held up for as long as that by the storage, and the guest be another node's.
 pub async fn systemd_run(
-    scope: Scope,
+    layout: &Layout,
     unit: &str,
-    slice: &str,
     dir: &Path,
     program: &str,
     args: &[OsString],
 ) -> Result<()> {
+    if layout.lease.is_over(Timestamp::now()) {
+        return Err(HostError::failed(format!(
+            "{unit} is not started: this node has not been heard from for its fencing deadline"
+        )));
+    }
     let mut command = tokio::process::Command::new("systemd-run");
-    if let Some(flag) = scope.flag() {
+    if let Some(flag) = layout.scope.flag() {
         command.arg(flag);
     }
     command
         .arg("--collect")
         .arg(format!("--unit={unit}"))
-        .arg(format!("--slice={slice}"))
+        .arg(format!("--slice={}", layout.slice))
         // The unit gets its own cgroup subtree, which is where a node's limits
         // for guests go — separate from the agent's own, so a busy node
         // throttles guests rather than the thing that manages them.
@@ -1710,6 +1732,35 @@ mod tests {
     fn a_url_gives_up_its_port() {
         assert_eq!(port_of("tcp:10.0.0.2:4901"), Some(4901));
         assert_eq!(port_of("unix:/tmp/sock"), None);
+    }
+
+    /// The step before this one can have waited for the storage for minutes.
+    #[tokio::test]
+    async fn nothing_is_started_once_this_nodes_time_is_over() {
+        let long_ago = Timestamp(Timestamp::now().0 - 31_000);
+        let layout = Layout {
+            scope: Scope::User,
+            lease: crate::lease::Lease::new(long_ago, 30),
+            ..Default::default()
+        };
+        let unit = "velstra-vm-never";
+        let refused = systemd_run(&layout, unit, Path::new("/"), "true", &[]).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("fencing deadline"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_is_not_there_is_not_an_error_and_one_nobody_can_look_at_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("root.raw");
+        assert_eq!(root_disk_gib(&disk).await.unwrap(), None);
+        std::fs::File::create(&disk)
+            .unwrap()
+            .set_len(3 * GIB)
+            .unwrap();
+        assert_eq!(root_disk_gib(&disk).await.unwrap(), Some(3));
+        // Below a file, where nothing can be.
+        assert!(root_disk_gib(&disk.join("root.raw")).await.is_err());
     }
 }
 

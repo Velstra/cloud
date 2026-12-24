@@ -134,17 +134,6 @@ pub struct OpenDisk {
 pub struct HostState {
     /// Keyed by instance resource name.
     pub vms: BTreeMap<String, VmObservation>,
-    /// Instance names that have a root disk.
-    pub disks: BTreeSet<String>,
-    /// How big each of those root disks actually is, in gibibytes, keyed the
-    /// same way. Beside `disks` rather than folded into it: existence and size
-    /// are different questions, and every reader of `disks` asks the first.
-    ///
-    /// It exists because a growth of the root disk was accepted by the API,
-    /// charged against the quota and shown in the console as pending — and
-    /// then nothing ever applied it, because "is there a disk" was the only
-    /// question anybody asked about one.
-    pub disk_gib: BTreeMap<String, u64>,
     /// Image digests present *and verified*. An unverified copy is not in here,
     /// because "cached" is what the agent boots from without asking again.
     pub images: BTreeSet<String>,
@@ -359,6 +348,24 @@ pub trait Vmm: Send + Sync + 'static {
     /// to a resize is the same as for vCPUs and memory: it takes effect on the
     /// next start, and the object says so.
     async fn grow_disk(&self, instance: &str, gib: u64) -> Result<()>;
+
+    /// How large this guest's root disk is, in whole gibibytes, or `None` if it
+    /// has none here.
+    ///
+    /// Asked about one guest and not read for all of them: the directory can be
+    /// every machine's, and a file another one had open when it was lost answers
+    /// nobody for a minute and a half. One that says nothing in time is an error
+    /// and not a guest without a disk.
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
+
+    /// Every guest that has a hypervisor process on this machine, arrived or
+    /// not. From the kernel, and without waiting for anything.
+    fn guests_alive(&self) -> Vec<String>;
+
+    /// Kill whatever process this guest has here, without asking it and without
+    /// waiting for the end or for anything else. What it leaves behind is for
+    /// [`Self::kill`].
+    fn pull_the_plug(&self, instance: &str) -> Result<()>;
 
     /// Remove a cached image from this machine, by the name its bytes are
     /// filed under. Already gone is not a failure.

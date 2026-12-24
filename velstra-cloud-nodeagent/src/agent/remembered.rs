@@ -60,6 +60,9 @@ pub(super) struct Record {
 pub(super) struct Remembered {
     file: Option<PathBuf>,
     record: Mutex<Record>,
+    /// What the file says, as far as this agent knows. Held while it is written,
+    /// and `record` is not: whoever ends guests reads that one.
+    kept: Mutex<Record>,
 }
 
 impl Remembered {
@@ -93,6 +96,7 @@ impl Remembered {
         });
         Self {
             file,
+            kept: Mutex::new(record.clone()),
             record: Mutex::new(record),
         }
     }
@@ -105,27 +109,41 @@ impl Remembered {
     }
 
     pub fn change(&self, with: impl FnOnce(&mut Record)) {
-        let mut record = self.record.lock().expect("the record is never poisoned");
-        let before = record.clone();
-        with(&mut record);
-        if *record == before {
-            return;
-        }
+        self.note(with);
+        self.keep();
+    }
+
+    /// Without writing it down, for a moment that has no time for it. Whatever
+    /// comes to [`Self::keep`] next does that.
+    pub fn note(&self, with: impl FnOnce(&mut Record)) {
+        with(&mut self.record.lock().expect("the record is never poisoned"));
+    }
+
+    /// Write down what is not written yet, also what could not be the last time.
+    pub fn keep(&self) {
         let Some(file) = &self.file else {
             return;
         };
+        let mut kept = self.kept.lock().expect("the record is never poisoned");
+        let record = self.get();
+        if record == *kept {
+            return;
+        }
         // Beside it and then over it, so that a reader finds the old one or the
         // new one. Not flushed to the disk: after a power cut there are no
         // guests left that this could be about.
         let next = file.with_extension("next");
-        let bytes = serde_json::to_vec(&*record).expect("a record always serialises");
+        let bytes = serde_json::to_vec(&record).expect("a record always serialises");
         // The first to need the directory, on a machine that has had no guest.
         let made = file.parent().map_or(Ok(()), |dir| make_private(dir, true));
         let written = made
             .and_then(|()| std::fs::write(&next, bytes))
             .and_then(|()| std::fs::rename(&next, file));
-        if let Err(e) = written {
-            tracing::warn!(file = %file.display(), error = %e, "could not keep what this node knows about its guests");
+        match written {
+            Ok(()) => *kept = record,
+            Err(e) => {
+                tracing::warn!(file = %file.display(), error = %e, "could not keep what this node knows about its guests; it is tried again");
+            }
         }
     }
 }
@@ -154,5 +172,28 @@ mod tests {
 
         std::fs::write(&file, b"{\"guests\":").unwrap();
         assert_eq!(open("cell-1", "node-a").get().fence_after_s, 0);
+    }
+
+    /// The next pass may have nothing new to say, and the restart that needs the
+    /// file can come before anything has.
+    #[test]
+    fn what_could_not_be_written_is_written_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run/guests.json");
+        let open = || Remembered::open(Some(file.clone()), "cell-1", "node-a");
+        // Something is in the way of the directory.
+        std::fs::write(dir.path().join("run"), b"").unwrap();
+        let known = open();
+        known.change(|r| r.fence_after_s = 60);
+        assert_eq!(open().get().fence_after_s, 0);
+
+        std::fs::remove_file(dir.path().join("run")).unwrap();
+        known.keep();
+        assert_eq!(open().get().fence_after_s, 60);
+
+        known.note(|r| r.fence_after_s = 90);
+        assert_eq!(open().get().fence_after_s, 60);
+        known.keep();
+        assert_eq!(open().get().fence_after_s, 90);
     }
 }

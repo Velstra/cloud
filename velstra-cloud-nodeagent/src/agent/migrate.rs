@@ -169,11 +169,11 @@ impl Agent {
                 && migration.mode() == MigrationMode::Reboot
                 && !self.config.shared_state
                 && migration.status.completed_at.is_some()
-                && host.disks.contains(migration.guest())
                 && !host
                     .vms
                     .get(migration.guest())
                     .is_some_and(|vm| vm.state == InstanceState::Running)
+                && let Ok(Some(_)) = self.vmm.root_disk_gib(migration.guest()).await
                 && let Ok(Some(current)) = self.cell.instance(migration.guest()).await
                 && current
                     .status
@@ -1295,16 +1295,20 @@ impl Agent {
         }
         self.has_memory_for(instance, host, cell).await?;
 
+        // One that is there, on storage both machines mount, is all the guest
+        // needs. What does not answer may be there, and is not made again.
+        let has_disk = !instance.spec.boot_volume.is_empty()
+            || self
+                .vmm
+                .root_disk_gib(name)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
         let want = cell
             .image(&instance.spec.image)
             .ok()
             .and_then(|i| crate::hostfs::stored_as(&i.digest));
-        // Only for a disk that has to be made here. One that is there, on storage
-        // both machines mount, is all the guest needs.
-        if instance.spec.boot_volume.is_empty()
-            && !host.disks.contains(name)
-            && !want.is_some_and(|name| host.images.contains(&name))
-        {
+        if !has_disk && !want.is_some_and(|name| host.images.contains(&name)) {
             // The destination fetches from the registered source, the same way
             // an ordinary pass does. Finding out here that it cannot — before a
             // receiver is opened — is what keeps a half-prepared destination
@@ -1313,7 +1317,7 @@ impl Agent {
             let (source, digest) = (image.source_url.clone(), image.digest.clone());
             self.fetch(&instance.spec.image, &digest, &source).await?;
         }
-        if instance.spec.boot_volume.is_empty() && !host.disks.contains(name) {
+        if !has_disk {
             let image = cell.verified_image(&instance.spec.image)?;
             // By digest, which is what the bytes are filed under. By any other
             // name nothing is found, and the disk would be made empty.
