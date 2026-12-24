@@ -3,8 +3,9 @@
 //! A node goes on being heard while a pass takes long, or its guests would be
 //! ended for the copy of an image. So being heard does not say that anything is
 //! done here, and that is what this is for. Every step of a pass counts, and
-//! within a long one everything that is written. Nothing is broken off for it:
-//! see [`crate::Agent`] for what is said instead.
+//! within a long one everything that is written. Passes that all give up at the
+//! same place get no further either, however quickly each of them is over. Nothing
+//! is broken off for it: see [`crate::Agent`] for what is said instead.
 
 use std::{
     future::Future,
@@ -19,7 +20,15 @@ use crate::{clock::Moment, file_calls::on_file_within, hostfs::LOOK_TAKES};
 const LOOKED_AT_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default)]
-pub struct Progress(Arc<Mutex<Option<Last>>>);
+pub struct Progress(Arc<Mutex<State>>);
+
+#[derive(Debug, Default)]
+struct State {
+    /// Of the pass that is under way.
+    now: Option<Last>,
+    /// What the passes give up at, since the first of them that did.
+    gives_up: Option<Last>,
+}
 
 #[derive(Clone, Debug)]
 struct Last {
@@ -39,16 +48,18 @@ impl Progress {
         CURRENT.scope(self.clone(), work).await
     }
 
-    /// What the work has been doing for this long without getting further.
-    /// Nothing if there is none under way.
+    /// What the work has been doing for this long without getting further, or
+    /// what every pass has given up at for as long.
     pub fn stuck_at(&self, longest: Duration) -> Option<String> {
-        let last = self.lock().clone()?;
-        let quiet = Duration::from_millis(Moment::now().since(last.at));
-        (quiet >= longest).then_some(last.doing)
+        let state = self.lock();
+        let mut both = [&state.gives_up, &state.now].into_iter().flatten();
+        let quiet = |last: &Last| Duration::from_millis(Moment::now().since(last.at));
+        let last = both.find(|last| quiet(last) >= longest)?;
+        Some(last.doing.clone())
     }
 
     fn note(&self, doing: Option<&str>) {
-        let mut last = self.lock();
+        let last = &mut self.lock().now;
         let doing = doing
             .map(str::to_string)
             .or_else(|| last.take().map(|last| last.doing));
@@ -58,7 +69,7 @@ impl Progress {
         });
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Last>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -68,7 +79,7 @@ struct Over<'a>(&'a Progress);
 
 impl Drop for Over<'_> {
     fn drop(&mut self) {
-        *self.0.lock() = None;
+        self.0.lock().now = None;
     }
 }
 
@@ -76,6 +87,21 @@ impl Drop for Over<'_> {
 /// what it is stuck at.
 pub fn step(doing: &str) {
     let _ = CURRENT.try_with(|current| current.note(Some(doing)));
+}
+
+/// This pass ends here, because of `why`. The next one begins from the start, and
+/// may come no further.
+pub fn gave_up(why: String) {
+    let _ = CURRENT.try_with(|current| {
+        let gives_up = &mut current.lock().gives_up;
+        let at = gives_up.as_ref().map_or_else(Moment::now, |first| first.at);
+        *gives_up = Some(Last { at, doing: why });
+    });
+}
+
+/// This pass has come past everything that is given up at.
+pub fn goes_on() {
+    let _ = CURRENT.try_with(|current| current.lock().gives_up = None);
 }
 
 /// The step has got further.
@@ -151,7 +177,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("copy");
         let progress = Progress::default();
-        let noted = || progress.lock().clone().unwrap().at;
+        let noted = || progress.lock().now.clone().unwrap().at;
         progress
             .during(async {
                 step("copying");

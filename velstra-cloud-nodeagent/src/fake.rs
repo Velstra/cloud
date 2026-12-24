@@ -125,6 +125,9 @@ struct Machine {
     hidden: bool,
     /// Reading the whole machine takes this long.
     observing_takes: std::time::Duration,
+    observing_fails: bool,
+    /// Reading it takes the thread with it for this long.
+    observing_blocks: std::time::Duration,
     /// For how long the first question about one of them is waited for.
     stuck_disk_takes: std::time::Duration,
     /// How big each root disk is, as the fake was asked to make it.
@@ -740,6 +743,18 @@ impl FakeVmm {
         self.machine.lock().unwrap().observing_takes = long;
     }
 
+    /// This machine cannot be looked at, as when the directory of the images does
+    /// not answer.
+    pub fn observing_fails(&self, does: bool) {
+        self.machine.lock().unwrap().observing_fails = does;
+    }
+
+    /// Looking at this machine waits in the kernel for this long, as a call on
+    /// storage that hangs does.
+    pub fn observing_blocks(&self, long: std::time::Duration) {
+        self.machine.lock().unwrap().observing_blocks = long;
+    }
+
     /// The first question about a disk that does not answer takes this long. Those
     /// after it do not wait for one that is still open.
     pub fn a_stuck_disk_takes(&self, long: std::time::Duration) {
@@ -916,11 +931,16 @@ impl Vmm for FakeVmm {
     }
 
     async fn observe(&self) -> Result<HostState> {
+        let blocks = self.machine.lock().unwrap().observing_blocks;
+        std::thread::sleep(blocks);
         let takes = self.machine.lock().unwrap().observing_takes;
         if !takes.is_zero() {
             tokio::time::sleep(takes).await;
         }
         let m = self.machine.lock().unwrap();
+        if m.observing_fails {
+            return Err(HostError::failed("the storage does not answer"));
+        }
         // What the real ones show of a process that does not answer: a guest
         // that looks broken, no receiver, no transfer, and that it is there.
         let mut vms = m.vms.clone();

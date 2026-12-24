@@ -198,7 +198,7 @@ async fn main() {
         );
         let mut agent_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            agent
+            Arc::new(agent)
                 .run(async move {
                     let _ = agent_shutdown.changed().await;
                 })

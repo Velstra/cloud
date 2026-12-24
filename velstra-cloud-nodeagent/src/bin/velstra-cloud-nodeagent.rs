@@ -901,7 +901,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         forwarding_to = upstreams.len(), "agent up"
     );
 
-    agent
+    Arc::new(agent)
         .run(async {
             let signal = asked.await;
             tracing::info!(signal, "stopping; the guests keep running");

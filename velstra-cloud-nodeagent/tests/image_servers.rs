@@ -28,7 +28,7 @@ const ABC: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff
 struct Scene {
     store: Arc<dyn Store>,
     vmm: FakeVmm,
-    agent: Agent,
+    agent: Arc<Agent>,
     server: TcpListener,
     _disk: tempfile::TempDir,
 }
@@ -66,7 +66,12 @@ async fn scene(resync: Duration) -> Scene {
     let allowed = Fetcher::new(vec![at.to_string().parse().unwrap()]);
     config.fetching = Fetching::new(allowed, 0);
     let datapath = Arc::new(FakeDatapath::new());
-    let agent = Agent::new(store.clone(), config, Arc::new(vmm.clone()), datapath);
+    let agent = Arc::new(Agent::new(
+        store.clone(),
+        config,
+        Arc::new(vmm.clone()),
+        datapath,
+    ));
     Scene {
         store,
         vmm,
@@ -88,7 +93,7 @@ impl Scene {
     async fn while_it_runs(&self, story: impl Future<Output = ()>) {
         let story = tokio::time::timeout(Duration::from_secs(20), story);
         tokio::select! {
-            () = self.agent.run(std::future::pending()) => {}
+            () = self.agent.clone().run(std::future::pending()) => {}
             told = story => told.expect("it comes to its end"),
         }
     }

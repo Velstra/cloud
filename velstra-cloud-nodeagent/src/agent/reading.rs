@@ -623,6 +623,7 @@ impl Agent {
                     "without the {} there is no plan to make; skipping the pass",
                     stopped.0
                 );
+                crate::progress::gave_up(format!("reading the cell, without the {}", stopped.0));
                 return None;
             }
         }

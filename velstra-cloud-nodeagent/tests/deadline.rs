@@ -147,6 +147,35 @@ async fn a_node_that_takes_long_to_look_at_itself_is_still_heard() {
     assert!(cell.vmm.is_running(GUEST));
 }
 
+/// Storage that hangs holds up whoever asks it, with their thread. One thread is
+/// all this test has for the agent.
+#[tokio::test]
+async fn a_pass_that_blocks_its_thread_does_not_make_the_node_silent() {
+    let (cell, agent) = watched().await;
+    let long = Duration::from_secs(u64::from(FENCE_AFTER_S) * 2);
+    cell.vmm.observing_blocks(long);
+    let began = Instant::now();
+    let watching = async {
+        tokio::time::sleep(long * 3 / 4).await;
+        let after = began.elapsed();
+        assert!(after < long, "the thread was held up: {after:?}");
+        let node = read_node(&cell.store, NODE).await;
+        let ready = condition(&node.status.conditions, "Ready").unwrap().clone();
+        assert_eq!(ready.reason, "PassIsStuck");
+        cell.vmm.observing_blocks(Duration::ZERO);
+    };
+    let (over, is_over) = tokio::sync::oneshot::channel::<()>();
+    let running = Arc::new(agent).run(async {
+        let _ = is_over.await;
+    });
+    tokio::join!(running, async {
+        watching.await;
+        drop(over);
+    });
+    assert!(began.elapsed() >= long, "the pass was not waited for");
+    assert!(cell.vmm.is_running(GUEST));
+}
+
 /// A pass that hangs ends no guest, and nobody takes the node for a good one.
 #[tokio::test]
 async fn a_node_whose_pass_hangs_says_so_until_it_goes_on() {
@@ -171,6 +200,57 @@ async fn a_node_whose_pass_hangs_says_so_until_it_goes_on() {
     assert!(stuck.message.contains(new), "{}", stuck.message);
     assert!(cell.vmm.is_running(GUEST));
     assert_eq!(ready().await.status, ConditionStatus::True);
+}
+
+/// Each of these passes is over at once, and none has done anything.
+#[tokio::test]
+async fn a_node_whose_passes_all_give_up_says_so_until_one_goes_on() {
+    let (cell, agent) = watched().await;
+    let after = async |seconds: Duration| {
+        let began = Instant::now();
+        while began.elapsed() < seconds {
+            agent.resync().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let node = read_node(&cell.store, NODE).await;
+        let ready = condition(&node.status.conditions, "Ready").unwrap();
+        (ready.reason.clone(), ready.message.clone())
+    };
+    let long = Duration::from_secs(u64::from(FENCE_AFTER_S));
+    type Break = fn(&Cell, bool);
+    let breaks: [(Break, &str); 3] = [
+        (|cell, is| cell.vmm.observing_fails(is), "this machine"),
+        (
+            |cell, is| match is {
+                true => cell.datapath.fail_observe("no controller answers"),
+                false => cell.datapath.heal_observe(),
+            },
+            "the datapath",
+        ),
+        (
+            |cell, is| match is {
+                true => cell.flaky.stop_answering("instances"),
+                false => cell.flaky.answer_again(),
+            },
+            "the cell",
+        ),
+    ];
+    for (broken, what) in breaks {
+        broken(&cell, true);
+        assert_eq!(after(long / 5).await.0, "Ready", "{what}");
+        let (reason, message) = after(long).await;
+        assert_eq!(reason, "PassIsStuck", "{what}");
+        assert!(message.contains(what), "{message}");
+        assert!(cell.vmm.is_running(GUEST));
+        broken(&cell, false);
+        assert_eq!(
+            after(Duration::ZERO).await.0,
+            "PassIsStuck",
+            "nothing ran yet"
+        );
+        agent.resync().await;
+        assert_eq!(after(Duration::ZERO).await.0, "Ready", "{what}");
+    }
 }
 
 /// Nobody would notice before the day it counts.

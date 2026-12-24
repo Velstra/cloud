@@ -185,11 +185,12 @@ pub struct AgentConfig {
     /// three writes a second of traffic counters, waking every watcher in the
     /// cell. The reading is worth having and it is not worth that.
     pub usage_every_ms: u64,
+    /// How long a pass may be at one thing without getting further, or all of them
+    /// give up before they have done anything, until this node says that it is not
+    /// ready. See [`crate::progress`].
+    pub stuck_after: Duration,
     /// See [`velstra_cloud_model::resources::NodeStatus::reached_at`].
     pub reached_at: Vec<String>,
-    /// How long a pass may be at one thing without getting further before this
-    /// node says that it is not ready. See [`crate::progress`].
-    pub stuck_after: Duration,
 }
 
 impl AgentConfig {
@@ -813,8 +814,8 @@ impl Agent {
         }
     }
 
-    /// A pass that hangs leaves the guests as they are, and does nothing for them
-    /// or for new ones. So the node is not ready until it goes on. It is heard all
+    /// A pass that hangs or gives up leaves the guests as they are, and does nothing
+    /// for them or for new ones. So the node is not ready until it goes on. It is heard all
     /// the same: its guests run, and to end them would help nobody.
     fn say_whether_it_is_stuck(&self, node: &mut velstra_cloud_model::resources::Node) {
         let longest = self.config.stuck_after;
@@ -906,19 +907,18 @@ impl Agent {
     /// every event is answered with the same full pass a timer tick would run,
     /// so a missed event costs latency and nothing else. That is what lets the
     /// stream be a plain unreliable channel instead of a protocol.
-    pub async fn run(&self, shutdown: impl std::future::Future<Output = ()> + Send) {
+    pub async fn run(self: Arc<Self>, shutdown: impl std::future::Future<Output = ()> + Send) {
         // Watch first, then list. The other order has a gap in it exactly one
         // change wide, and that change is invisible until the next resync.
         let mut wake = self.cell.wake().await;
         tracing::info!(node = %self.config.node, reads = %self.cell.describe(), "watching");
 
-        self.resync().await;
+        self.resync_apart().await;
 
         // The ticker runs at the *heartbeat* cadence, which is the shorter of
         // the two, and a full pass happens when the reconcile interval has
-        // elapsed. One task and one writer for this node's object — a second
-        // timer writing it concurrently would be two writers of one object,
-        // which is the thing this platform does not do.
+        // elapsed. While a pass is under way it is that one which is waited for,
+        // and it sees to the heartbeats: see `while_heard`.
         //
         // Asked for anew each time: the node's deadline is part of it.
         let mut tick = self.heartbeat_interval();
@@ -949,13 +949,13 @@ impl Agent {
             while wake.try_recv().is_ok() {}
             match next {
                 Next::Woken => {
-                    self.resync().await;
+                    self.resync_apart().await;
                     since_swept = std::time::Duration::ZERO;
                 }
                 Next::Tick => {
                     since_swept += tick;
                     if since_swept >= self.config.resync {
-                        self.resync().await;
+                        self.resync_apart().await;
                         since_swept = std::time::Duration::ZERO;
                     } else {
                         // Between sweeps, say this node is still here. One read
@@ -1236,8 +1236,8 @@ impl Agent {
     /// takes. A pass can make a disk or fetch an image for minutes, and a node
     /// that is silent for its deadline ends guests.
     ///
-    /// In one task with the pass, so there is still one writer of this node's
-    /// object. The report at the end of a pass reads it again.
+    /// The pass writes this node's object as well. Whoever of the two has read it
+    /// before the other wrote is refused, and says it with the next one.
     async fn while_heard<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         let mut work = std::pin::pin!(work);
         let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
@@ -1498,13 +1498,34 @@ impl Agent {
     }
 
     pub async fn resync(&self) -> Pass {
+        self.while_heard(self.work_once()).await
+    }
+
+    /// The same on a thread of its own, with the heartbeats on this one.
+    ///
+    /// Much of what a pass does with files waits in the kernel when their storage
+    /// hangs, and takes the thread with it. A heartbeat in the same task would
+    /// wait as well, and the guests would be ended although nothing is wrong
+    /// between this node and the cell.
+    async fn resync_apart(self: &Arc<Self>) -> Pass {
+        let this = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let pass = tokio::task::spawn_blocking(move || runtime.block_on(this.work_once()));
+        match self.while_heard(pass).await {
+            Ok(pass) => pass,
+            // As if it had been done here.
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+
+    async fn work_once(&self) -> Pass {
         let mut pass = Pass::default();
         // What is read before a heartbeat and what is read after it are kept
         // apart where that matters, see [`Agent::settle_doubt`].
         //
         // On the heap: a pass is far too large for the stack of a thread.
-        let work = self.progress.during(Box::pin(self.one_pass(&mut pass)));
-        let seen = self.while_heard(work).await;
+        let work = Box::pin(self.one_pass(&mut pass));
+        let seen = self.progress.during(work).await;
         // A pass that could not go on, as without the controller of the datapath,
         // has said nothing. This node is there all the same.
         let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
@@ -1537,6 +1558,7 @@ impl Agent {
                 // Without a picture of the machine there is nothing honest to
                 // do: acting blind is how two copies of a guest happen.
                 tracing::error!(error = %e, "could not read this machine; skipping the pass");
+                progress::gave_up(format!("reading this machine: {e}"));
                 pass.failures += 1;
                 return None;
             }
@@ -1564,6 +1586,7 @@ impl Agent {
             Ok(programmed) => programmed,
             Err(e) => {
                 tracing::error!(error = %e, "could not read the datapath; skipping the pass");
+                progress::gave_up(format!("reading the datapath: {e}"));
                 pass.failures += 1;
                 return;
             }
@@ -1579,10 +1602,13 @@ impl Agent {
             return;
         };
         if !self.settle_doubt(&cell, &host).await {
+            progress::gave_up("finding out whose the guests here are".to_string());
             pass.failures += 1;
             self.touch_heartbeat().await;
             return;
         }
+        progress::goes_on();
+        progress::step("looking at where the disks of the guests are");
         cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
         Box::pin(self.work_through(host, programmed, &cell, pass)).await;
     }
