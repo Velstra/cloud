@@ -1127,6 +1127,7 @@ impl Agent {
             *at = at.earlier_by(by);
         }
         self.returned.pretend_time_passed(by);
+        self.progress.pretend_time_passed(by);
     }
 
     /// How long ago this node was last heard from, as it counts it. For tests.

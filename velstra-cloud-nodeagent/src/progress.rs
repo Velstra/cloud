@@ -58,6 +58,15 @@ impl Progress {
         Some(last.doing.clone())
     }
 
+    /// For tests, like the one of the agent.
+    pub(crate) fn pretend_time_passed(&self, by: u64) {
+        let mut state = self.lock();
+        let State { now, gives_up } = &mut *state;
+        for last in [now, gives_up].into_iter().flatten() {
+            last.at = last.at.earlier_by(by);
+        }
+    }
+
     fn note(&self, doing: Option<&str>) {
         let last = &mut self.lock().now;
         let doing = doing
