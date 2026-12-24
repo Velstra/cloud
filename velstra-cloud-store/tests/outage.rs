@@ -29,6 +29,9 @@ static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const WRITERS: usize = 8;
 
+/// What every write has in it.
+const VALUE: &[u8] = b"written as a whole or not at all";
+
 struct Member {
     child: Child,
     args: Vec<String>,
@@ -203,15 +206,6 @@ impl Cluster {
         true
     }
 
-    async fn leads(&self, member: usize) -> bool {
-        let endpoint = &self.members[member].endpoint;
-        let mut client = etcd_client::Client::connect([endpoint], None)
-            .await
-            .unwrap();
-        let status = client.status().await.unwrap();
-        status.header().unwrap().member_id() == status.leader()
-    }
-
     async fn store(&self) -> EtcdStore {
         let endpoints: Vec<&str> = self.members.iter().map(|m| m.endpoint.as_str()).collect();
         EtcdStore::connect(endpoints)
@@ -225,6 +219,21 @@ impl Cluster {
         assert!(sent.success(), "kill {signal} {pid}");
     }
 
+    /// Where another member is reached whose process is there.
+    fn running_beside(&mut self, member: usize) -> String {
+        let others = self.members.iter_mut().enumerate();
+        let mut others = others.filter(|(i, _)| *i != member).map(|(_, m)| m);
+        others
+            .find_map(|m| {
+                m.child
+                    .try_wait()
+                    .unwrap()
+                    .is_none()
+                    .then(|| m.endpoint.clone())
+            })
+            .expect("another member runs")
+    }
+
     /// Undo what `signal` did.
     async fn bring_back(&mut self, member: usize, signal: &str) {
         if signal == "-STOP" {
@@ -234,9 +243,7 @@ impl Cluster {
             member.child.wait().unwrap();
             member.child = run(&member.args, &member.log).unwrap();
         }
-        let beside = self.members[(member + 1) % self.members.len()]
-            .endpoint
-            .clone();
+        let beside = self.running_beside(member);
         let back = tokio::select! {
             back = self.members[member].answers() => back,
             () = keep_writing(beside) => unreachable!("it writes until it is dropped"),
@@ -262,12 +269,25 @@ impl Drop for Cluster {
 struct Written {
     made: Vec<String>,
     unsure: Vec<String>,
+    /// The most of those that one writer has.
+    unsure_of_one: usize,
     refused: Vec<String>,
     longest: Duration,
     /// When the last write that failed was begun.
     last_failed: Option<Instant>,
     /// How long after the member went that was.
     settled: Duration,
+}
+
+impl Written {
+    fn assert_open_at_most(&self, each: usize) {
+        assert!(
+            self.unsure_of_one <= each,
+            "one writer has {} open: {:?}",
+            self.unsure_of_one,
+            self.unsure
+        );
+    }
 }
 
 /// Write until told to stop, half of it with a compare and half without.
@@ -284,7 +304,7 @@ async fn write(store: EtcdStore, prefix: String, stop: Arc<AtomicBool>) -> Writt
             Expect::Any
         };
         let started = Instant::now();
-        let result = store.put(&key, b"x".to_vec(), expect).await;
+        let result = store.put(&key, VALUE.to_vec(), expect).await;
         written.longest = written.longest.max(started.elapsed());
         if result.is_err() {
             written.last_failed = Some(started);
@@ -406,6 +426,7 @@ async fn through(
     for writer in writers {
         let one = writer.await.unwrap();
         all.made.extend(one.made);
+        all.unsure_of_one = all.unsure_of_one.max(one.unsure.len());
         all.unsure.extend(one.unsure);
         all.refused.extend(one.refused);
         all.longest = all.longest.max(one.longest);
@@ -469,38 +490,44 @@ async fn history(
             if entry.key == end {
                 break 'watching;
             }
+            assert_eq!(entry.value, VALUE, "{} was written in part", entry.key);
             *times.entry(entry.key).or_insert(0) += 1;
         }
     }
     times
 }
 
-/// What one member's end may leave open, for each writer: the write that was on
-/// the connection, and when that member led, the next one, which another member
-/// passed on to a leader it did not yet know was gone. Nobody can tell what
+/// What a member that is gone at once may leave open, for each writer: the write
+/// that was on the connection, and when that member led, the next one, which another
+/// member passed on to a leader it did not yet know was gone. Nobody can tell what
 /// became of those. They are reported as such, and nothing after them.
-const LEFT_OPEN: usize = 2 * WRITERS;
+const LEFT_OPEN: usize = 2;
+
+/// And one that is stopped: the write that was on the connection.
+const LEFT_OPEN_WHEN_STOPPED: usize = 1;
 
 /// When nothing may fail any more: past etcd's election, which takes one to two
 /// seconds, and past giving up on a silent member, which takes three.
 const SETTLED: Duration = Duration::from_secs(5);
 
-/// A member that stops first finishes what it has, so nothing is lost with it.
-/// Except when it led: etcd drops what reaches it during the hand-over, and says
-/// so as "request timed out".
+/// A member that stops first finishes what it has, so hardly anything is left open.
+///
+/// One write of each writer may be. When that member led, etcd drops what reaches it
+/// during the hand-over and says so as "request timed out". When it did not, it may
+/// close the connection under a write that has just been sent, and whether that was
+/// still made cannot be told from here. "May be done" is then the true answer. What
+/// is not allowed is a second one, or one that is said to have failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_write_fails_while_one_member_is_stopped() {
+async fn a_member_that_is_stopped_leaves_one_write_of_each_writer_open_at_most() {
     let _alone = ALONE.lock().await;
     let Some(mut cluster) = Cluster::start().await else {
         return;
     };
     for member in 0..3 {
-        let led = cluster.leads(member).await;
         let written = alone_through(&mut cluster, "stopped", member, "-TERM", 8).await;
         assert!(written.made.len() > 100);
         assert_eq!(written.refused.len(), 0);
-        let may_be_open = if led { WRITERS } else { 0 };
-        assert!(written.unsure.len() <= may_be_open, "{:?}", written.unsure);
+        written.assert_open_at_most(LEFT_OPEN_WHEN_STOPPED);
         cluster.bring_back(member, "-TERM").await;
     }
 }
@@ -514,7 +541,7 @@ async fn a_member_that_is_killed_costs_no_more_than_the_writes_it_had() {
     };
     for member in 0..3 {
         let written = alone_through(&mut cluster, "killed", member, "-KILL", 10).await;
-        assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
+        written.assert_open_at_most(LEFT_OPEN);
         assert_eq!(written.refused.len(), 0);
         assert!(
             written.longest < Duration::from_secs(9),
@@ -534,7 +561,7 @@ async fn a_member_that_goes_silent_delays_a_write_and_does_not_hold_it() {
     };
     for member in 0..3 {
         let written = alone_through(&mut cluster, "paused", member, "-STOP", 12).await;
-        assert!(written.unsure.len() <= LEFT_OPEN, "{:?}", written.unsure);
+        written.assert_open_at_most(LEFT_OPEN);
         assert_eq!(written.refused.len(), 0);
         assert!(
             written.longest < Duration::from_secs(9),
