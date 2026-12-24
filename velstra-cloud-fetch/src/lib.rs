@@ -14,7 +14,12 @@ use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
-use reqwest::{Client, Response, Url, header::LOCATION, redirect::Policy};
+use reqwest::{
+    Client, Response, Url,
+    dns::{Addrs, Name, Resolving},
+    header::LOCATION,
+    redirect::Policy,
+};
 pub use servers::{InternalServer, internal_servers};
 use velstra_cloud_model::internet::is_public;
 
@@ -67,6 +72,17 @@ impl Failed {
 
 type Resolve =
     Arc<dyn Fn(String, u16) -> BoxFuture<'static, io::Result<Vec<SocketAddr>>> + Send + Sync>;
+
+/// The addresses that were judged, whatever is looked up. There is no other
+/// resolver behind it that could be asked instead.
+struct Judged(Vec<SocketAddr>);
+
+impl reqwest::dns::Resolve for Judged {
+    fn resolve(&self, _: Name) -> Resolving {
+        let addresses: Addrs = Box::new(self.0.clone().into_iter());
+        Box::pin(async { Ok(addresses) })
+    }
+}
 
 /// Opens URLs that somebody else has written.
 #[derive(Clone)]
@@ -166,7 +182,7 @@ impl Fetcher {
             .redirect(Policy::none())
             // A proxy would resolve the name once more, and connect from elsewhere.
             .no_proxy()
-            .resolve_to_addrs(host, &addresses)
+            .dns_resolver(Arc::new(Judged(addresses)))
             .user_agent(concat!("velstra-cloud/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| Failed::not_fetched(format!("no client: {}", whole(&e))))?;

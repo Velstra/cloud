@@ -1,6 +1,6 @@
 //! Verify image bytes as soon as an image is published.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use sha2::{Digest as _, Sha256, Sha512};
@@ -195,6 +195,8 @@ fn captured_size(image: &Image, captures: &[Capture], targets: &[BackupTarget]) 
     is_as_recorded.then_some(bytes)
 }
 
+const READ_WITHIN: Duration = Duration::from_secs(30 * 60);
+
 /// Reads an image from where its record says it is.
 #[derive(Clone)]
 pub struct HttpVerifier {
@@ -202,11 +204,17 @@ pub struct HttpVerifier {
     /// For an image whose record does not say how large it is, and the most that
     /// one may say.
     largest: u64,
+    /// For the whole of one image. The next one waits for it.
+    within: Duration,
 }
 
 impl HttpVerifier {
     pub fn new(fetcher: Fetcher, largest: u64) -> Self {
-        Self { fetcher, largest }
+        Self {
+            fetcher,
+            largest,
+            within: READ_WITHIN,
+        }
     }
 }
 
@@ -232,9 +240,18 @@ impl Verify for HttpVerifier {
             }
             declared => declared,
         };
-        let answer = self.fetcher.open(url, most).await;
-        let answer = answer.map_err(log).map_err(|e| e.to_string())?;
-        judge(answer.map_err(log), url, digest, size_bytes, format).await
+        let reading = async {
+            let answer = self.fetcher.open(url, most).await;
+            let answer = answer.map_err(log).map_err(|e| e.to_string())?;
+            judge(answer.map_err(log), url, digest, size_bytes, format).await
+        };
+        let read = tokio::time::timeout(self.within, reading).await;
+        read.unwrap_or_else(|_| {
+            let minutes = self.within.as_secs() / 60;
+            Err(format!(
+                "reading the image took longer than {minutes} minutes"
+            ))
+        })
     }
 }
 
@@ -424,6 +441,33 @@ mod tests {
                 .contains("the 5 bytes")
         );
         assert!(read(allowed(5), 6).await.unwrap_err().contains("up to 5"));
+    }
+
+    /// Images are read one after another, so a server that never comes to an end
+    /// is left some time. Each piece it sends is in time by itself.
+    #[tokio::test]
+    async fn a_server_that_goes_on_for_ever_does_not_hold_up_the_others() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut client, _) = server.accept().await.unwrap();
+            let _ = client.read(&mut [0u8; 1024]).await;
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            while client.write_all(b"a").await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        let fetcher = Fetcher::new(vec![at.to_string().parse().unwrap()]);
+        let mut verifier = HttpVerifier::new(fetcher, 1 << 30);
+        verifier.within = std::time::Duration::from_millis(300);
+        let digest = Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+        let url = format!("http://{at}/image");
+        let reading = verifier.verify(&url, &digest, 0, ImageFormat::Raw);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), reading).await;
+        let said = read.expect("it is left").unwrap_err();
+        assert!(said.contains("took longer"), "{said}");
     }
 
     struct Answer(std::result::Result<u64, String>);
