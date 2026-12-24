@@ -946,7 +946,7 @@ pub struct NodeSpec {
     /// A desired state, not a command — "there should be no guests here". A
     /// controller creates one migration per guest that can move, and a guest
     /// that cannot stays where it is with the reason answerable at
-    /// `:explainMigration`. Turning it off stops further moves; it does not
+    /// `:explainMaintenance`. Turning it off stops further moves; it does not
     /// bring anything back.
     #[serde(default)]
     pub evacuate: bool,

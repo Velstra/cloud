@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     meta::{Condition, ConditionStatus},
     resources::{Assigned, DesiredState, Instance, InstanceState, Node, Observed, Resource},
+    unread::{Told, Unread},
 };
 
 /// How the guest should be moved.
@@ -162,6 +163,19 @@ pub enum Refusal {
     DestinationDraining { node: String },
     #[error("{node} takes over no guest: its hypervisor is not one it starts guests with")]
     DestinationStartsNoGuests { node: String },
+    /// Only for a destination nobody named: see [`out_of_service`].
+    #[error("{node} is out of service for another {minutes_left} minutes: {note}")]
+    DestinationInMaintenance {
+        node: String,
+        minutes_left: u64,
+        note: String,
+    },
+    /// The same.
+    #[error("{node} is not ready")]
+    DestinationNotReady { node: String },
+    /// The same.
+    #[error("{node} has not reported for {quiet_s} seconds")]
+    DestinationUnreachable { node: String, quiet_s: u64 },
     /// The node there would not start it. See [`crate::filtering`].
     #[error("{node} takes no such guest: {why}")]
     DestinationCannotFilter {
@@ -462,6 +476,43 @@ pub struct Stranded {
     pub refusals: Vec<(String, Refusal)>,
 }
 
+/// Why this node is not one to choose for somebody else's guest right now, whatever
+/// it has room for: the rules placement goes by, for a move nobody named a
+/// destination for.
+///
+/// Not part of [`may_migrate`]. An operator who names a machine may want a guest on
+/// one that is in maintenance.
+pub fn out_of_service(
+    node: &Node,
+    closed: &[crate::maintenance::Closed],
+    now: crate::meta::Timestamp,
+) -> Option<Refusal> {
+    let id = node.meta.name.id();
+    let to = id.to_string();
+    // One that is being emptied itself would hand the guest on.
+    if node.spec.evacuate {
+        return Some(Refusal::DestinationDraining { node: to });
+    }
+    if let Some(window) = closed.iter().find(|c| c.node == id) {
+        return Some(Refusal::DestinationInMaintenance {
+            node: to,
+            minutes_left: window.minutes_left,
+            note: window.note.clone(),
+        });
+    }
+    let ready = crate::meta::condition(&node.status.conditions, "Ready")
+        .is_some_and(|c| c.status == crate::meta::ConditionStatus::True);
+    if !ready {
+        return Some(Refusal::DestinationNotReady { node: to });
+    }
+    // The last thing a machine said before it stopped is that it is ready.
+    let quiet_ms = node.status.last_heartbeat.age(now).as_millis() as u64;
+    (quiet_ms > crate::reconcile::NODE_SILENT_AFTER_MS).then_some(Refusal::DestinationUnreachable {
+        node: to,
+        quiet_s: quiet_ms / 1000,
+    })
+}
+
 /// Which guests on this node can be moved off it, and where each should go.
 ///
 /// Pure, and deliberately does not create anything: the caller turns each
@@ -472,6 +523,10 @@ pub struct Stranded {
 /// first-fit: an evacuation moves several guests at once, and first-fit puts
 /// them all on the same machine — which is how emptying one node fills
 /// another.
+///
+/// What one guest is given is gone for the next, and the largest is given its place
+/// first: the small ones fit around it. The room the nodes start with is the
+/// caller's to say, with [`crate::room::with_promises`].
 ///
 /// A guest that cannot move is *not* an error. Some never can — one holding a
 /// passed-through device is bound to that machine — and a node that refused to
@@ -486,9 +541,14 @@ pub fn evacuate(
     // Each guest's ranges against what every node already holds. See
     // [`crate::reconcile::Footprint`].
     footprint_of: &dyn Fn(&Instance) -> crate::reconcile::Footprint,
+    // See [`out_of_service`].
+    out: &dyn Fn(&Node) -> Option<Refusal>,
 ) -> (Vec<Handover>, Vec<Stranded>) {
     let mut going = Vec::new();
     let mut stuck = Vec::new();
+    let mut others: Vec<Node> = others.iter().map(|node| (*node).clone()).collect();
+    let mut guests = guests.to_vec();
+    guests.sort_by_key(|guest| std::cmp::Reverse(guest.spec.memory_mib));
 
     for guest in guests {
         let name = guest.meta.name.to_string();
@@ -502,23 +562,30 @@ pub fn evacuate(
         let footprint = footprint_of(guest);
 
         let mut refusals = Vec::new();
-        let mut best: Option<(&Node, u64)> = None;
-        for to in others {
-            match may_migrate(guest, from, to, &cached, MigrationMode::Live, &footprint) {
+        let mut best: Option<(usize, u64)> = None;
+        for (at, to) in others.iter().enumerate() {
+            let verdict = match out(to) {
+                Some(why) => Err(why),
+                None => may_migrate(guest, from, to, &cached, MigrationMode::Live, &footprint),
+            };
+            match verdict {
                 Err(why) => refusals.push((to.meta.name.id().to_string(), why)),
                 Ok(()) => {
                     let free = free_memory_mib(to);
                     if best.is_none_or(|(_, most)| free > most) {
-                        best = Some((to, free));
+                        best = Some((at, free));
                     }
                 }
             }
         }
         match best {
-            Some((to, _)) => going.push(Handover {
-                instance: name,
-                to_node: to.meta.name.id().to_string(),
-            }),
+            Some((at, _)) => {
+                crate::room::promise(&mut others[at], guest);
+                going.push(Handover {
+                    instance: name,
+                    to_node: others[at].meta.name.id().to_string(),
+                });
+            }
             None => stuck.push(Stranded {
                 instance: name,
                 refusals,
@@ -705,6 +772,18 @@ pub fn reconcile_source(migration: &Migration, here: bool) -> Vec<SourceAction> 
         timeout_s: migration.spec.timeout_s,
         connections: migration.spec.connections,
     }]
+}
+
+/// Whether this move is still to be seen through: not finished, and not given up.
+pub fn is_open(migration: &Migration) -> bool {
+    !migration.meta.is_deleting() && migration.status.completed_at.is_none()
+}
+
+/// The same of one nobody can read. Only what it says of an end is an end.
+pub fn may_be_open(migration: &Unread) -> bool {
+    ["meta/deleted_at", "status/completed_at"]
+        .iter()
+        .all(|end| !matches!(migration.number(end), Told::Is(_)))
 }
 
 /// Whether the move has happened — **computed**, like an operation's `done`.
@@ -1451,6 +1530,7 @@ mod tests {
             &cached,
             &[],
             &|_| Default::default(),
+            &|_| None,
         );
 
         assert!(stuck.is_empty(), "{stuck:?}");
@@ -1459,6 +1539,70 @@ mod tests {
             going.iter().all(|h| h.to_node == "node-c"),
             "guests went to the tighter node: {going:?}"
         );
+    }
+
+    /// What one guest is given is gone for the next: ten guests, and room for eight.
+    #[test]
+    fn an_evacuation_gives_no_room_out_twice() {
+        let from = node("node-a", 65536, "1.0.0");
+        let others = [("node-b", 16384), ("node-c", 12288), ("node-d", 4096)]
+            .map(|(id, memory)| node(id, memory, "1.0.0"));
+        let guests: Vec<Instance> = (0..10)
+            .map(|n| {
+                let mut guest = instance(InstanceState::Running, Some("node-a"));
+                let name = format!("projects/p1/instances/i{n}");
+                guest.meta.name = ResourceName::parse(&name).unwrap();
+                guest
+            })
+            .collect();
+        let cached = |_: &str| ["node-b", "node-c", "node-d"].map(String::from).to_vec();
+        let (going, stuck) = evacuate(
+            &from,
+            &guests.iter().collect::<Vec<_>>(),
+            &others.iter().collect::<Vec<_>>(),
+            &cached,
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
+        let sent = |id: &str| going.iter().filter(|h| h.to_node == id).count();
+        assert_eq!([sent("node-b"), sent("node-c"), sent("node-d")], [4, 3, 1]);
+        assert_eq!(stuck.len(), 2);
+        for guest in stuck {
+            assert_eq!(guest.refusals.len(), 3, "every node says why");
+            for (_, why) in guest.refusals {
+                assert!(matches!(why, Refusal::DestinationTooSmall { .. }), "{why}");
+            }
+        }
+    }
+
+    /// The largest guest is given a place first. The small ones fit around it, and the
+    /// other way round it would stay where it is for good.
+    #[test]
+    fn an_evacuation_finds_the_largest_guest_a_place_first() {
+        let from = node("node-a", 65536, "1.0.0");
+        let others = [
+            node("node-b", 16384, "1.0.0"),
+            node("node-c", 8192, "1.0.0"),
+        ];
+        let guests = [("i1", 4096), ("i2", 4096), ("i3", 16384)].map(|(id, memory)| {
+            let mut guest = instance(InstanceState::Running, Some("node-a"));
+            guest.meta.name = ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap();
+            guest.spec.memory_mib = memory;
+            guest
+        });
+        let (going, stuck) = evacuate(
+            &from,
+            &guests.iter().collect::<Vec<_>>(),
+            &others.iter().collect::<Vec<_>>(),
+            &|_| vec!["node-b".into(), "node-c".into()],
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
+        assert!(stuck.is_empty(), "{stuck:?}");
+        let to: Vec<&str> = going.iter().map(|h| h.to_node.as_str()).collect();
+        assert_eq!(to, ["node-c", "node-c", "node-b"]);
     }
 
     /// This guest on p1's `10.0.0.0/24`, and p2's subnet on the same range
@@ -1558,6 +1702,7 @@ mod tests {
             &|_| cached.clone(),
             &[],
             &|_| footprint(true),
+            &|_| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going[0].to_node, "node-b");
@@ -1577,9 +1722,15 @@ mod tests {
                 "node-c".to_string(),
             ]
         };
-        let (going, stuck) = evacuate(&from, &[&i], &[&roomy, &tight], &cached, &[], &|_| {
-            overlapping_on("node-c")
-        });
+        let (going, stuck) = evacuate(
+            &from,
+            &[&i],
+            &[&roomy, &tight],
+            &cached,
+            &[],
+            &|_| overlapping_on("node-c"),
+            &|_| None,
+        );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going.len(), 1);
         assert_eq!(going[0].to_node, "node-b");
@@ -1601,6 +1752,7 @@ mod tests {
             &cached,
             std::slice::from_ref(&name),
             &|_| Default::default(),
+            &|_| None,
         );
         assert!(
             going.is_empty(),
@@ -1608,7 +1760,15 @@ mod tests {
         );
 
         // Without that, it is offered.
-        let (going, _) = evacuate(&from, &[&i], &[&to], &cached, &[], &|_| Default::default());
+        let (going, _) = evacuate(
+            &from,
+            &[&i],
+            &[&to],
+            &cached,
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
         assert_eq!(going.len(), 1);
     }
 
@@ -1629,9 +1789,15 @@ mod tests {
         bound.status.devices = vec!["0000:41:00.0".into()];
 
         let cached = |_: &str| vec!["node-a".to_string(), "node-b".to_string()];
-        let (going, stuck) = evacuate(&from, &[&movable, &bound], &[&to], &cached, &[], &|_| {
-            Default::default()
-        });
+        let (going, stuck) = evacuate(
+            &from,
+            &[&movable, &bound],
+            &[&to],
+            &cached,
+            &[],
+            &|_| Default::default(),
+            &|_| None,
+        );
 
         assert_eq!(going.len(), 1, "{going:?}");
         assert_eq!(going[0].instance, "projects/p1/instances/i1");
@@ -1642,6 +1808,63 @@ mod tests {
             "the reason a guest is stranded was lost: {:?}",
             stuck[0].refusals
         );
+    }
+
+    /// The emptiest machine is the one that is preferred, and the one that is out of
+    /// service is often the emptiest.
+    #[test]
+    fn a_guest_is_not_sent_to_a_machine_that_is_out_of_service() {
+        use crate::meta::{Condition, Timestamp, set_condition};
+        let now = Timestamp(10_000_000);
+        let up = |id: &str, memory: u64| {
+            let mut n = node(id, memory, "1.0.0");
+            n.status.last_heartbeat = now;
+            set_condition(&mut n.status.conditions, Condition::ready(1));
+            n
+        };
+        let from = up("node-a", 16384);
+        let small = up("node-b", 16384);
+        let window = crate::maintenance::WindowView {
+            name: "maintenance-windows/w".into(),
+            node: "node-c".into(),
+            starts_at: Timestamp(now.0 - 60_000),
+            minutes: 60,
+            drain: false,
+            note: "a new fan".into(),
+        };
+        let closed = crate::maintenance::closed_now(&[window], now);
+        let guest = instance(InstanceState::Running, Some("node-a"));
+        let cached = |_: &str| ["a", "b", "c"].map(|n| format!("node-{n}")).to_vec();
+        type Broken = fn(&mut Node);
+        let cases: [(Broken, bool, &str); 5] = [
+            (|_| {}, true, "a new fan"),
+            (|n| n.status.conditions.clear(), false, "not ready"),
+            (
+                |n| n.status.last_heartbeat = Timestamp(0),
+                false,
+                "not reported",
+            ),
+            (|n| n.spec.evacuate = true, false, "not accepting work"),
+            (|_| {}, false, ""),
+        ];
+        for (breaks, in_a_window, said) in cases {
+            let mut large = up("node-c", 65536);
+            breaks(&mut large);
+            let closed = if in_a_window { &closed[..] } else { &[] };
+            let (going, _) = evacuate(
+                &from,
+                &[&guest],
+                &[&small, &large],
+                &cached,
+                &[],
+                &|_| Default::default(),
+                &|to| out_of_service(to, closed, now),
+            );
+            let why = out_of_service(&large, closed, now).map(|r| r.to_string());
+            assert!(why.clone().unwrap_or_default().contains(said), "{why:?}");
+            let chosen = if said.is_empty() { "node-c" } else { "node-b" };
+            assert_eq!(going[0].to_node, chosen, "{said}");
+        }
     }
 
     /// With nowhere to go, every node's verdict is kept.
@@ -1665,6 +1888,7 @@ mod tests {
             &cached,
             &[],
             &|_| Default::default(),
+            &|_| None,
         );
 
         assert!(going.is_empty());
