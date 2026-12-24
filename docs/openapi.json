@@ -944,7 +944,7 @@
             "type": "string"
           },
           "onNodeLoss": {
-            "description": "Only for an instance whose storage every node can reach. One on local storage that is started elsewhere is an empty machine wearing a familiar name. Recovery requires a fencing deadline and an operator's confirmation that the host was independently fenced. Silence alone never proves that its guests stopped.",
+            "description": "Only for an instance whose storage every node can reach. One on local storage that is started elsewhere is an empty machine wearing a familiar name. Recovery requires a fencing deadline and an operator's confirmation that the machine is switched off or its power is cut, not only unreachable; if it still runs, the guest can run twice and damage its disk. Silence alone never proves that its guests stopped.",
             "enum": [
               "leave",
               "restart"
@@ -1292,10 +1292,9 @@
             "type": "string"
           },
           "mode": {
-            "description": "What a failure costs. Under Live the instance stays where it is; under Post-copy a failure mid-flight loses it.",
+            "description": "Live moves the instance while it runs; if that fails, it stays where it is. Reboot stops it here and starts it there.",
             "enum": [
               "Live",
-              "PostCopy",
               "Reboot"
             ],
             "type": "string"
@@ -11598,7 +11597,7 @@
             }
           },
           {
-            "description": "`Live`, `PostCopy` or `Reboot` (stop here, start there); they refuse different things. Default `Live`.",
+            "description": "`Live` or `Reboot` (stop here, start there); they refuse different things. Default `Live`. `PostCopy` is known and not available.",
             "in": "query",
             "name": "mode",
             "required": false,
