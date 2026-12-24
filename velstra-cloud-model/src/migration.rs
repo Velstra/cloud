@@ -1056,6 +1056,7 @@ mod tests {
                 hypervisor: Some(NodeHypervisor {
                     version: "11.1.2".into(),
                     machine_types: vec!["pc-i440fx-11.1".into()],
+                    ..Default::default()
                 }),
                 // Every test in this file is about a refusal *downstream* of
                 // being able to move a guest at all, so these nodes are the kind
@@ -1156,6 +1157,7 @@ mod tests {
         b.status.hypervisor = Some(NodeHypervisor {
             version: "10.0.13".into(),
             machine_types: vec!["pc-i440fx-10.0".into()],
+            ..Default::default()
         });
         let cached = vec!["node-b".to_string()];
         let move_of =

@@ -279,7 +279,7 @@ impl QemuVmm {
         let known = self.release.read().await.unwrap_or_default();
         let given = request.machine_type.as_deref();
         VmRequest {
-            machine_type: to_start_with(given, &known.machine_types),
+            machine_type: to_start_with(given, &known),
             ..request.clone()
         }
     }

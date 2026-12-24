@@ -446,6 +446,7 @@ mod tests {
                 hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                     version: "11.1.2".into(),
                     machine_types: vec!["pc-i440fx-11.1".into()],
+                    ..Default::default()
                 }),
                 fetching: Vec::new(),
                 capacity: Capacity {

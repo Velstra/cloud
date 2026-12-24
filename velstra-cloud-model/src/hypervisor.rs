@@ -27,6 +27,20 @@ pub struct NodeHypervisor {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machine_types: Vec<String>,
+    /// Those it still has, and one of its next releases will not. A guest that
+    /// has one of them keeps it, and no guest is given one anew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecated_machine_types: Vec<String>,
+}
+
+impl NodeHypervisor {
+    fn has(&self, machine_type: &str) -> bool {
+        let mut all = self
+            .machine_types
+            .iter()
+            .chain(&self.deprecated_machine_types);
+        all.any(|one| one == machine_type)
+    }
 }
 
 /// What a running guest was started with, asked of its own process.
@@ -112,7 +126,7 @@ fn has_machine_type(
     let has = has
         .filter(|h| !h.machine_types.is_empty())
         .ok_or(HypervisorMismatch::NodeUnknown)?;
-    if has.machine_types.iter().any(|t| t == machine_type) {
+    if has.has(machine_type) {
         return Ok(());
     }
     Err(HypervisorMismatch::LacksMachineType {
@@ -164,10 +178,10 @@ pub fn newest_shared(nodes: &[Node]) -> Option<String> {
 
 /// The machine type to start a guest with here: the one it was given, or this
 /// QEMU's newest where that is not to be had.
-pub fn to_start_with(given: Option<&str>, known: &[String]) -> Option<String> {
+pub fn to_start_with(given: Option<&str>, known: &NodeHypervisor) -> Option<String> {
     match given {
-        Some(given) if known.iter().any(|t| t == given) => Some(given.to_string()),
-        _ => newest(known),
+        Some(given) if known.has(given) => Some(given.to_string()),
+        _ => newest(&known.machine_types),
     }
 }
 
@@ -218,6 +232,7 @@ mod tests {
                 hypervisor: Some(NodeHypervisor {
                     version: version.into(),
                     machine_types: types.iter().map(|t| t.to_string()).collect(),
+                    ..Default::default()
                 }),
                 ..NodeStatus::default()
             },
@@ -283,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_guest_keeps_its_machine_type_where_it_is_to_be_had() {
-        let known = nixos().status.hypervisor.unwrap().machine_types;
+        let known = nixos().status.hypervisor.unwrap();
         let start = |given| to_start_with(given, &known);
         assert_eq!(
             start(Some("pc-i440fx-9.2")).as_deref(),
@@ -294,7 +309,10 @@ mod tests {
             Some("pc-i440fx-11.1")
         );
         assert_eq!(start(None).as_deref(), Some("pc-i440fx-11.1"));
-        assert_eq!(to_start_with(Some("pc-i440fx-9.2"), &[]), None);
+        assert_eq!(
+            to_start_with(Some("pc-i440fx-9.2"), &NodeHypervisor::default()),
+            None
+        );
     }
 
     #[test]
@@ -333,6 +351,25 @@ mod tests {
             may_receive(running.as_ref(), &nixos(), &silent),
             Err(HypervisorMismatch::NodeUnknown)
         );
+    }
+
+    #[test]
+    fn a_deprecated_machine_type_is_kept_and_not_given_out() {
+        let old = "pc-i440fx-6.0";
+        let mut node = nixos();
+        let has = node.status.hypervisor.as_mut().unwrap();
+        has.deprecated_machine_types = vec![old.into()];
+        assert_eq!(to_start_with(Some(old), has).as_deref(), Some(old));
+        assert_ne!(to_start_with(None, has).as_deref(), Some(old));
+        assert_eq!(
+            may_receive(guest("11.1.2", old).as_ref(), &nixos(), &node),
+            Ok(())
+        );
+        let only_deprecated = NodeHypervisor {
+            machine_types: Vec::new(),
+            ..node.status.hypervisor.clone().unwrap()
+        };
+        assert_eq!(to_start_with(None, &only_deprecated), None);
     }
 
     #[test]

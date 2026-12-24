@@ -552,6 +552,7 @@ impl From<&hypervisor::NodeHypervisor> for v1::NodeHypervisor {
         Self {
             version: h.version.clone(),
             machine_types: h.machine_types.clone(),
+            deprecated_machine_types: h.deprecated_machine_types.clone(),
         }
     }
 }
@@ -561,6 +562,7 @@ impl From<&v1::NodeHypervisor> for hypervisor::NodeHypervisor {
         Self {
             version: h.version.clone(),
             machine_types: h.machine_types.clone(),
+            deprecated_machine_types: h.deprecated_machine_types.clone(),
         }
     }
 }

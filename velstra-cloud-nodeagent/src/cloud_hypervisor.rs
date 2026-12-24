@@ -723,7 +723,7 @@ impl Vmm for CloudHypervisorVmm {
 
         host.hypervisor = self.release.accepted().await.map(|version| NodeHypervisor {
             version: version.to_string(),
-            machine_types: Vec::new(),
+            ..Default::default()
         });
         for (instance, vm) in &host.vms {
             if vm.state == InstanceState::Running

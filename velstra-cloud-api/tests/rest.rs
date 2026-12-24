@@ -1170,6 +1170,7 @@ async fn explain_placement_answers_with_the_chain_of_rejections() {
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
                 machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
             }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
@@ -1973,6 +1974,7 @@ async fn two_nodes(h: &Harness) {
                 hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                     version: "11.1.2".into(),
                     machine_types: vec!["pc-i440fx-11.1".into()],
+                    ..Default::default()
                 }),
                 // The fixture's two machines share one state directory, which is
                 // what makes a guest movable between them at all. Every
@@ -2042,6 +2044,7 @@ async fn two_nodes(h: &Harness) {
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
                 machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
             }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
@@ -2467,6 +2470,26 @@ async fn a_guest_that_was_moved_before_is_among_those_that_will_move() {
     who_moves_off_node_a(&h, &name).await;
 }
 
+#[tokio::test]
+async fn a_guest_made_on_a_node_by_name_has_a_machine_type_from_the_start() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    for (id, spec, expected) in [
+        ("on-a", json!({ "node": "node-a" }), json!("pc-i440fx-11.1")),
+        (
+            "older",
+            json!({ "node": "node-a", "machineType": "pc-i440fx-10.0" }),
+            json!("pc-i440fx-10.0"),
+        ),
+        // The scheduler gives this one its own, together with the node.
+        ("anywhere", json!({}), Value::Null),
+    ] {
+        let name = h.instance("p1", id, spec).await;
+        let made = h.get(&name).await;
+        assert_eq!(made.body["spec"]["machineType"], expected, "{id}");
+    }
+}
+
 async fn who_moves_off_node_a(h: &Harness, name: &str) {
     let emptied = h
         .patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))
@@ -2851,6 +2874,7 @@ async fn a_destination_without_the_image_is_refused_with_the_sentence() {
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
                 machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
             }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
@@ -3839,6 +3863,7 @@ async fn a_ceph_cluster_naming_a_disk_that_is_not_free_is_refused_with_the_reaso
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
                 machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
             }),
             fetching: Vec::new(),
             devices: vec![

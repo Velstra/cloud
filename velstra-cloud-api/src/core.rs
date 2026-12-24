@@ -2115,6 +2115,20 @@ impl Api {
             .any(|size| spec.get(size).is_some_and(|asked| *asked != stored[*size])))
     }
 
+    /// A guest that is made on a node of the operator's choice passes the
+    /// scheduler by, which gives the others their machine type. Without a node
+    /// that says what it has, it keeps the one it is started with.
+    async fn settle_machine_type(&self, spec: &mut Value) {
+        let has = |field: &str| spec.get(field).is_some_and(|value| !value.is_null());
+        if !has("node") || has("machine_type") {
+            return;
+        }
+        let nodes: Vec<Node> = self.typed_list("", "nodes").await.unwrap_or_default();
+        if let Some(newest) = velstra_cloud_model::hypervisor::newest_shared(&nodes) {
+            spec["machine_type"] = json!(newest);
+        }
+    }
+
     /// Whether this caller may claim an address the world can reach.
     async fn refuse_a_public_address_this_project_was_not_given(
         &self,
@@ -3613,6 +3627,7 @@ impl Api {
         }
         if kind == "instances" {
             refuse_an_unknown_machine_type(&spec)?;
+            self.settle_machine_type(&mut spec).await;
         }
         if kind == "attachments" {
             self.refuse_an_attachment_to_something_that_is_not_there(&spec)

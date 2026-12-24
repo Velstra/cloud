@@ -434,6 +434,8 @@ message NodeStatus {
 message NodeHypervisor {
   string version = 1;
   repeated string machine_types = 2;
+  // Those a later release drops. A guest that has one keeps it.
+  repeated string deprecated_machine_types = 3;
 }
 
 // One PCI device, as the node holding it sees it.

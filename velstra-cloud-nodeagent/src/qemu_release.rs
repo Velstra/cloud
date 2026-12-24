@@ -31,9 +31,12 @@ impl QemuRelease {
         {
             return Some(known.clone());
         }
+        let version = release(&self.ask("--version").await?)?;
+        let listing = self.ask("-machine help").await?;
         let known = NodeHypervisor {
-            version: release(&self.ask("--version").await?)?,
-            machine_types: machine_types(&self.ask("-machine help").await?),
+            version,
+            machine_types: machine_types(&listing, false),
+            deprecated_machine_types: machine_types(&listing, true),
         };
         tracing::info!(binary = %self.binary, version = %known.version, "hypervisor found");
         *self.known.lock().expect("never poisoned") = Some((stamp, known.clone()));
@@ -61,12 +64,12 @@ fn release(said: &str) -> Option<String> {
     rest.split_whitespace().next().map(str::to_string)
 }
 
-/// The machine types to start guests with, out of `-machine help`. Those that
-/// the next releases drop are marked there, and left out.
-fn machine_types(listing: &str) -> Vec<String> {
+/// The machine types guests are started with, out of `-machine help`: those that
+/// stay, or those that are marked there because a later release drops them.
+fn machine_types(listing: &str, is_deprecated: bool) -> Vec<String> {
     listing
         .lines()
-        .filter(|line| !line.contains("(deprecated)"))
+        .filter(|line| line.contains("(deprecated)") == is_deprecated)
         .filter_map(|line| line.split_whitespace().next())
         .filter(|name| board_version(name).is_some())
         .map(str::to_string)
@@ -90,11 +93,12 @@ none                 empty machine
 ";
 
     #[test]
-    fn the_board_is_listed_in_every_version_that_stays() {
+    fn the_board_is_listed_in_every_version_there_is() {
         assert_eq!(
-            machine_types(LISTING),
+            machine_types(LISTING, false),
             ["pc-i440fx-10.0", "pc-i440fx-9.2"].map(String::from)
         );
+        assert_eq!(machine_types(LISTING, true), ["pc-i440fx-4.2"]);
     }
 
     #[test]

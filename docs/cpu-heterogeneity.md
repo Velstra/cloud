@@ -36,7 +36,7 @@ A live move also needs a hypervisor at the other end that can take the running g
 | QEMU | A node whose QEMU has the guest's machine type, older or newer |
 | Cloud Hypervisor | A node with the same release or one at most two releases later, never an earlier one |
 
-The scheduler gives a new QEMU guest the newest `pc-i440fx` machine type that every node has, and writes it to `spec.machineType`. The guest keeps it over restarts and upgrades. What a running guest really has is in `status.hypervisor`; a guest without it has to be stopped and started once before it can be moved live. A guest is not moved live from one kind of hypervisor to the other.
+The scheduler gives a new QEMU guest the newest `pc-i440fx` machine type that every node has, and writes it to `spec.machineType`. One that an operator makes on a node by name gets the same, and a guest that runs without one keeps the type it runs with. The guest keeps it over restarts and upgrades, also when QEMU marks the type as deprecated: a node lists those in `deprecatedMachineTypes`, and no guest gets one anew. What a running guest really has is in `status.hypervisor`; a guest without it has to be stopped and started once before it can be moved live. A guest is not moved live from one kind of hypervisor to the other.
 
 ```sh
 velstra get nodes node-a --json | jq '{vmm: .status.vmm, hypervisor: .status.hypervisor}'
