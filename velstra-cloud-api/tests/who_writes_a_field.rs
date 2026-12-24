@@ -475,6 +475,20 @@ async fn hardware_is_not_added_later_without_leave() {
     cell.patch(GUEST, json!({ "devices": ["gpu"] }), TENANT)
         .await
         .unwrap();
+    // One of two is given up, and neither a second nor another one taken for it.
+    cell.changed(GUEST, json!({ "devices": ["gpu", "nic"] }))
+        .await;
+    for more in [
+        json!(["gpu", "gpu"]),
+        json!(["gpu", "nic", "gpu"]),
+        json!(["fpga"]),
+    ] {
+        let refused = cell.patch(GUEST, json!({ "devices": more }), TENANT).await;
+        assert_eq!(refused.err().map(|e| e.code), Some(Code::PermissionDenied));
+    }
+    cell.patch(GUEST, json!({ "devices": ["nic"] }), TENANT)
+        .await
+        .unwrap();
     cell.patch(GUEST, json!({ "devices": [] }), TENANT)
         .await
         .unwrap();

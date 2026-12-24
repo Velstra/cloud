@@ -2082,8 +2082,8 @@ impl Api {
         .at("spec.devices"))
     }
 
-    /// The same for a guest that is there. One it has already stays, also after
-    /// the leave was taken back.
+    /// The same for a guest that is there. What it has already stays, also after
+    /// the leave was taken back, and may be given up one by one.
     async fn refuse_hardware_added_without_leave(
         &self,
         name: &ResourceName,
@@ -2094,7 +2094,13 @@ impl Api {
             return Ok(());
         };
         let stored: Instance = self.typed(name).await?;
-        if *asked == json!(stored.spec.devices) {
+        let mut has = stored.spec.devices;
+        let asked = asked.as_array().map(Vec::as_slice).unwrap_or_default();
+        let is_more = asked.iter().any(|class| {
+            let kept = has.iter().position(|one| class == one);
+            kept.map(|at| has.swap_remove(at)).is_none()
+        });
+        if !is_more {
             return Ok(());
         }
         let project = governing_project(name);
