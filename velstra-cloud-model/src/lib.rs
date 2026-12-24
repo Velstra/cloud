@@ -43,6 +43,7 @@ pub mod reconcile;
 pub mod release;
 pub mod resources;
 pub mod rollout;
+pub mod room;
 pub mod routing;
 pub mod security;
 pub mod storage;

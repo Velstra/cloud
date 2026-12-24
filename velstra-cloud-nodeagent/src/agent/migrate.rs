@@ -750,7 +750,7 @@ impl Agent {
         // The instance loop has been starting and stopping guests since this
         // pass began, so the picture it started with is out of date. One fresh
         // read for the whole destination half.
-        let host = match self.vmm.observe().await {
+        let mut host = match self.vmm.observe().await {
             Ok(host) => host,
             Err(e) => {
                 tracing::error!(error = %e, "could not re-read this machine before receiving");
@@ -841,7 +841,8 @@ impl Agent {
                 Err(e) => {
                     tracing::error!(error = %e, "could not re-read this machine after preparing to receive");
                     pass.failures += 1;
-                    continue;
+                    // What it now listens for is not known, so nothing more is taken.
+                    return;
                 }
             };
             let receiver = fresh.receivers.get(&name);
@@ -880,6 +881,8 @@ impl Agent {
                 pass.failures += 1;
             }
             self.report(&self.migrations, migration, next, pass).await;
+            // With this one's receiver in it, whose memory the next one cannot have.
+            host = fresh;
         }
     }
 
@@ -915,6 +918,7 @@ impl Agent {
             // VMM would refuse anyway.
             return Ok(false);
         }
+        self.has_memory_for(instance, host, cell).await?;
 
         let want = cell
             .image(&instance.spec.image)

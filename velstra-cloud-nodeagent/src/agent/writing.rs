@@ -67,12 +67,7 @@ impl Agent {
             }
         };
 
-        let mut allocated = super::room::of_the_unread(cell, &self.config.node, host);
-        for instance in mine.iter().filter(|i| !i.meta.is_deleting()) {
-            allocated.vcpus += instance.spec.vcpus;
-            allocated.memory_mib += instance.spec.memory_mib;
-            allocated.disk_gib += instance.spec.root_disk_gib;
-        }
+        let allocated = super::room::taken(cell, &self.config.node, host, mine);
 
         // Remembered while this agent can still read anything. The moment
         // fencing matters is the moment it cannot, so a deadline it would have

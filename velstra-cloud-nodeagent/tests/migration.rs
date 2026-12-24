@@ -17,7 +17,7 @@ use common::*;
 use velstra_cloud_model::{
     meta::ConditionStatus,
     migration::{MigrationMode, MigrationStatus},
-    resources::InstanceState,
+    resources::{Capacity, InstanceState},
 };
 use velstra_cloud_nodeagent::{
     Agent, FakeDatapath, FakeNetwork, FakeVmm, Fault, Pass, VmRequest, Vmm,
@@ -28,6 +28,19 @@ const PORT_A: &str = "projects/p1/ports/port-a";
 const M1: &str = "projects/p1/migrations/m1";
 const SOURCE: &str = "node-a";
 const DESTINATION: &str = "node-b";
+const I2: &str = "projects/p1/instances/i2";
+const M2: &str = "projects/p1/migrations/m2";
+/// What a guest of `create_instance` is given.
+const GUEST_MIB: u64 = 2048;
+
+fn machine_of(memory_mib: u64) -> Capacity {
+    Capacity {
+        vcpus: 32,
+        memory_mib,
+        disk_gib: 4096,
+        ..Default::default()
+    }
+}
 
 /// Two nodes on one wire, a guest running on the first of them, and a migration
 /// asking for it to be on the second.
@@ -542,6 +555,70 @@ async fn a_destination_that_cannot_listen_says_so_and_the_source_stays_put() {
     cell.destination.resync().await;
     assert!(cell.destination_vmm.is_receiving(I1));
     assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+}
+
+/// The destination listens for no guest it has no memory for, whatever whoever asked
+/// for the move believed.
+#[tokio::test]
+async fn a_destination_takes_no_guest_it_has_no_memory_for() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    // A guest of its own, and memory for it and for one more.
+    create_instance(&cell.store, I2, Some(DESTINATION), Some(DESTINATION), &[]).await;
+    let holds = |mib| cell.destination_vmm.set_capacity(machine_of(mib));
+    holds(2 * GUEST_MIB - 1);
+
+    cell.destination_listens().await;
+
+    assert!(!cell.destination_vmm.is_receiving(I1));
+    let migration = read_migration(&cell.store, M1).await;
+    assert!(!migration.status.receiver_ready);
+    let host = condition(&migration.status.conditions, "HostActions");
+    assert_eq!(host.status, ConditionStatus::False);
+    assert_eq!(
+        host.message,
+        format!(
+            "node-b has {} MiB of memory left, and {I1} needs {GUEST_MIB} MiB",
+            GUEST_MIB - 1
+        )
+    );
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_running(I1));
+
+    // And it does as soon as there is.
+    holds(2 * GUEST_MIB);
+    cell.destination.resync().await;
+    assert!(cell.destination_vmm.is_receiving(I1));
+}
+
+/// Two guests that are asked for at once, and memory for one.
+#[tokio::test]
+async fn a_destination_counts_the_guests_it_is_already_listening_for() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    create_instance(&cell.store, I2, Some(SOURCE), Some(SOURCE), &[]).await;
+    cell.source.resync().await;
+    create_migration(
+        &cell.store,
+        M2,
+        I2,
+        SOURCE,
+        DESTINATION,
+        MigrationMode::Live,
+        MigrationStatus::default(),
+    )
+    .await;
+    cell.destination_vmm
+        .set_capacity(machine_of(2 * GUEST_MIB - 1));
+
+    for _ in 0..3 {
+        cell.destination_listens().await;
+        assert!(cell.destination_vmm.is_receiving(I1));
+        assert!(!cell.destination_vmm.is_receiving(I2));
+    }
+
+    // The first one is given up, and its memory is there for the second.
+    request_delete_migration(&cell.store, M1).await;
+    cell.destination_listens().await;
+    assert!(cell.destination_vmm.is_receiving(I2));
 }
 
 #[tokio::test]
