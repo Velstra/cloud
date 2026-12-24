@@ -62,6 +62,15 @@ fn is_first_hop(node: &Node) -> bool {
     node.status.datapath == LOCAL_NETWORK_DATAPATH
 }
 
+/// What a tenant reads on a port instead of the node's own sentence, which names its
+/// networks, its interfaces and the machines it talks to.
+pub(super) const ON_NODE: &str = "the range of this port's subnet overlaps a network this node \
+    uses itself, so its guest has no network there, or only part of it. Another range is needed: \
+    make another subnet, or move the guest to another node";
+/// The same for a range the operator keeps.
+pub(super) const RESERVED: &str = "the range of this port's subnet is one this cell gives to no \
+    guest. Another range is needed: make another subnet";
+
 impl Api {
     /// Give no subnet of this cell one of these ranges.
     pub fn with_reserved_networks(mut self, ranges: Vec<Cidr>) -> Self {

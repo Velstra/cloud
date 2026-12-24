@@ -149,6 +149,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   to another subnet before the machine is restarted: after a restart the network is not
   set up again. An upgrade that restarts the machine is one. How to find the subnets
   before is in `docs/operating.md`.
+- A port without a network on its node has `Ready=False` with the node's reason, such as
+  `AddressRangeInUse`, wherever it is read. The API reported it as programmed.
 - A subnet is read when a node or its network cannot be.
 - **A range counts on the node a guest is being moved to.** Placement, a migration and an
   evacuation no longer send two overlapping subnets to one first-hop node while the

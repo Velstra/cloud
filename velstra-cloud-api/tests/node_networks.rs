@@ -214,6 +214,53 @@ async fn the_first_network_of_a_project_is_beside_the_reserved_ranges() {
     assert_eq!(made["spec"]["cidr"], "10.20.2.0/24");
 }
 
+/// What the node says of a port without a network is what is read. Its own sentence is
+/// for operators.
+#[tokio::test]
+async fn a_tenant_reads_no_network_of_a_node_on_a_port() {
+    let (store, api) = cell().await;
+    const ADA: &str = "ada";
+    let theirs = json!({ "bindings": [{ "role": "admin", "members": [ADA] }] });
+    let project = ResourceName::parse(PROJECT).unwrap();
+    api.patch(&project, &json!({ "spec": theirs }), None, &who())
+        .await
+        .unwrap();
+    said(&api, NETWORK, "s1", "10.9.0.0/24", "10.9.0.1").await;
+    let ports: TypedStore<PortSpec, PortStatus> = TypedStore::new(store.clone(), CELL, "ports");
+    for (id, reason) in [("i1", "AddressRangeOnNode"), ("i2", "AddressRangeReserved")] {
+        let name = format!("{PROJECT}/ports/{id}");
+        let spec = PortSpec {
+            network: NETWORK.into(),
+            subnet: format!("{PROJECT}/subnets/s1"),
+            ..Default::default()
+        };
+        let secret = "10.9.0.0/24 holds 10.9.0.7, where this node reaches etcd-1, on eth0";
+        let ready = Condition::new("Ready", ConditionStatus::False, reason, secret, 1);
+        let status = PortStatus {
+            node: Some("a".into()),
+            programmed: true,
+            conditions: vec![ready],
+            ..Default::default()
+        };
+        let port = Resource::new(meta(&name), spec, status);
+        let test = Writer::controller("test");
+        ports.create(&port, &test).await.unwrap();
+        let name = ResourceName::parse(&name).unwrap();
+        let read = async |who: &Identity| {
+            let document = api.get(&name, who).await.unwrap();
+            let ready = &document["status"]["conditions"][0];
+            assert_eq!(ready["reason"], reason);
+            ready["message"].as_str().unwrap().to_string()
+        };
+        assert_eq!(read(&who()).await, secret);
+        let theirs = read(&Identity::new(ADA)).await;
+        assert!(theirs.contains("Another range is needed"), "{theirs}");
+        for hidden in ["10.9.0.7", "etcd-1", "eth0"] {
+            assert!(!theirs.contains(hidden), "{theirs}");
+        }
+    }
+}
+
 /// Placement is explained with the same answer the scheduler gives.
 #[tokio::test]
 async fn placement_names_the_node_that_is_on_the_range_itself() {

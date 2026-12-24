@@ -1263,6 +1263,9 @@ impl Api {
                     let message = match c.get("reason").and_then(Value::as_str) {
                         Some("Programmed") => "programmed and carried",
                         Some("NotProgrammed") => "the guest that uses it is not up yet",
+                        // The node's own networks, and what it reaches where.
+                        Some("AddressRangeOnNode") => ranges::ON_NODE,
+                        Some("AddressRangeReserved") => ranges::RESERVED,
                         _ => continue,
                     };
                     c["message"] = json!(message);
@@ -6293,11 +6296,20 @@ impl Api {
         let generation = document["meta"]["generation"].as_u64().unwrap_or(0);
         let node = document["status"]["node"].as_str().map(str::to_string);
         let programmed = document["status"]["programmed"].as_bool().unwrap_or(false);
-        let condition =
-            velstra_cloud_model::resources::port_condition(generation, node.as_deref(), programmed);
         let mut conditions: Vec<velstra_cloud_model::Condition> =
             serde_json::from_value(document["status"]["conditions"].clone()).unwrap_or_default();
-        set_condition(&mut conditions, condition);
+        // A wire that leads nowhere is programmed too. Only the node knows that, and
+        // what it says of it stands.
+        let refused = velstra_cloud_model::meta::condition(&conditions, "Ready")
+            .is_some_and(|c| c.status == ConditionStatus::False && c.reason != "NotProgrammed");
+        if node.is_none() || !refused {
+            let computed = velstra_cloud_model::resources::port_condition(
+                generation,
+                node.as_deref(),
+                programmed,
+            );
+            set_condition(&mut conditions, computed);
+        }
         document["status"]["conditions"] = json!(conditions);
         // A port nobody carries has been seen by everybody who is ever going to
         // see it, which is what `observedGeneration` is for.
