@@ -876,46 +876,12 @@ impl IdentityStore {
         let Some(user) = self.user(username).await? else {
             return Err(ApiError::not_found(format!("users/{username}")));
         };
-        let hash = hash_password(password)
-            .map_err(|_| ApiError::new(Code::Internal, "the password could not be hashed"))?;
-        let now = Self::now();
-        let existing = self
-            .credentials
-            .get(&stored("credentials", username))
-            .await
-            .map_err(store_error)?;
-        match existing {
-            Some(mut credential) => {
-                credential.spec.password_hash = hash;
-                credential.spec.updated_at = now;
-                credential.spec.user_uid = user.meta.uid;
-                credential.meta.generation += 1;
-                self.credentials
-                    .update(
-                        &credential,
-                        &velstra_cloud_model::Writer::controller("set-password"),
-                    )
-                    .await
-                    .map_err(store_error)?;
-            }
-            None => {
-                let credential = Credential {
-                    meta: Meta::new(name_of("credentials", username)?, self.placement.clone()),
-                    spec: CredentialSpec {
-                        password_hash: hash,
-                        updated_at: now,
-                        user_uid: user.meta.uid,
-                    },
-                    status: CredentialStatus::default(),
-                };
-                self.credentials
-                    .create(
-                        &credential,
-                        &velstra_cloud_model::access::Writer::controller("sessions"),
-                    )
-                    .await
-                    .map_err(store_error)?;
-            }
+        if !self.keep_password(&user.meta, password).await? {
+            return Err(ApiError::new(
+                Code::Aborted,
+                "The password was changed by somebody else at the same moment, and not by this \
+                 request. Send it again to set yours.",
+            ));
         }
         // The new password is not in force for anyone still holding a token
         // issued under the old one, unless those tokens stop working.
@@ -929,6 +895,43 @@ impl IdentityStore {
         })?;
         tracing::info!(user = username, "password changed");
         Ok(())
+    }
+
+    /// Store the password of this user, who need not be there yet. `false` when somebody
+    /// else stored one in the same moment.
+    async fn keep_password(&self, user: &Meta, password: &str) -> ApiResult<bool> {
+        let username = user.name.id();
+        let password_hash = hash_password(password)
+            .map_err(|_| ApiError::new(Code::Internal, "the password could not be hashed"))?;
+        let spec = CredentialSpec {
+            password_hash,
+            updated_at: Self::now(),
+            user_uid: user.uid.clone(),
+        };
+        let writer = velstra_cloud_model::access::Writer::controller("set-password");
+        let key = stored("credentials", username);
+        let stored = match self.credentials.get(&key).await.map_err(store_error)? {
+            Some(mut credential) => {
+                credential.spec = spec;
+                credential.meta.generation += 1;
+                self.credentials.update(&credential, &writer).await
+            }
+            None => {
+                let credential = Credential {
+                    meta: Meta::new(name_of("credentials", username)?, self.placement.clone()),
+                    spec,
+                    status: CredentialStatus::default(),
+                };
+                self.credentials.create(&credential, &writer).await
+            }
+        };
+        match stored {
+            Ok(_) => Ok(true),
+            Err(TypedError::Store(StoreError::Exists { .. } | StoreError::Conflict { .. })) => {
+                Ok(false)
+            }
+            Err(e) => Err(store_error(e)),
+        }
     }
 
     /// Remove a user's password, sessions and tokens. Called when the user is deleted.
@@ -965,14 +968,27 @@ impl IdentityStore {
     /// reset a live one's password, which is an unauthenticated way back in for
     /// anyone who can restart the process.
     ///
+    /// The password is stored before the user. The other way round, a start that was cut
+    /// off between the two left an administrator nobody can sign in as, and every later
+    /// start found a user and did nothing. A password without a user is of no use to
+    /// anybody, and the next start writes it again.
+    ///
+    /// A password says whose it is. Of two processes that start at once, one makes the
+    /// user and the other may have stored the password last, so each looks once more.
+    ///
     /// Returns whether it created anything.
     pub async fn bootstrap_admin(&self, username: &str, password: &str) -> ApiResult<bool> {
         if !self.users.list().await.map_err(store_error)?.is_empty() {
             return Ok(false);
         }
         check_password_strength(password).map_err(ApiError::invalid)?;
+        let meta = Meta::new(name_of("users", username)?, self.placement.clone());
+        if !self.keep_password(&meta, password).await? {
+            // Another process is making one at this moment.
+            return Ok(false);
+        }
         let user = User {
-            meta: Meta::new(name_of("users", username)?, self.placement.clone()),
+            meta: meta.clone(),
             spec: UserSpec {
                 service: false,
                 display_name: username.to_string(),
@@ -994,14 +1010,34 @@ impl IdentityStore {
             // create the first administrator; the store lets exactly one win.
             // The loser is not an error — the cell got its administrator, which
             // is all a bootstrap promised — so it steps aside idempotently
-            // rather than aborting an otherwise healthy start. The winner owns
-            // the password; the loser does not touch it.
-            Err(TypedError::Store(StoreError::Exists { .. })) => return Ok(false),
+            // rather than aborting an otherwise healthy start.
+            Err(TypedError::Store(StoreError::Exists { .. })) => {
+                self.give_back_the_password(&meta, password).await?;
+                return Ok(false);
+            }
             Err(e) => return Err(store_error(e)),
         }
-        self.set_password(username, password).await?;
+        self.give_back_the_password(&meta, password).await?;
         tracing::info!(user = username, "created the first administrator");
         Ok(true)
+    }
+
+    /// See that the first administrator has a password that is theirs, after a start that
+    /// tried to make them as `made`. One that neither this start nor its user has to do
+    /// with is left as it is.
+    async fn give_back_the_password(&self, made: &Meta, password: &str) -> ApiResult<()> {
+        let username = made.name.id();
+        let key = stored("credentials", username);
+        let credential = self.credentials.get(&key).await.map_err(store_error)?;
+        let (Some(user), Some(credential)) = (self.user(username).await?, credential) else {
+            return Ok(());
+        };
+        let is_ours = user.meta.uid == made.uid || credential.spec.user_uid == made.uid;
+        if is_ours && !credential.spec.is_for(&user.meta) {
+            // When another write gets in between, it is the other start's, to the same end.
+            self.keep_password(&user.meta, password).await?;
+        }
+        Ok(())
     }
 
     /// The identity a bearer token stands for, or `Unauthenticated`.
