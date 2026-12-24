@@ -81,6 +81,10 @@ fn every_resource_survives_its_own_wire() {
         NodeStatus {
             shared_state: false,
             local_migration_targets: vec!["node-b".into()],
+            host_networks: vec![velstra_cloud_model::resources::HostNetwork {
+                interface: "eth0".into(),
+                range: "10.0.0.0/24".into(),
+            }],
             vmm: "qemu".into(),
             datapath: "local-network".into(),
             console_tls: true,

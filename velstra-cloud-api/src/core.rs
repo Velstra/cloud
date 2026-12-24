@@ -58,6 +58,7 @@ mod half_done;
 mod maintenance;
 mod offboarding;
 mod places;
+mod ranges;
 mod references;
 mod segments;
 
@@ -6083,32 +6084,6 @@ impl Api {
 
     // ---- placement --------------------------------------------------------
 
-    /// Which ranges this guest brings and which each node already holds — the
-    /// same reading the scheduler and the evacuation controller make, so the
-    /// explain verbs and a migration's refusal cannot disagree with them.
-    ///
-    /// Read only when some node is its guests' first hop; on a cell with a
-    /// fabric the answer cannot refuse anything.
-    async fn footprint(
-        &self,
-        instance: &Instance,
-        instances: &[Instance],
-        nodes: &[Node],
-    ) -> ApiResult<velstra_cloud_model::reconcile::Footprint> {
-        if !nodes
-            .iter()
-            .any(|n| n.status.datapath == velstra_cloud_model::reconcile::LOCAL_NETWORK_DATAPATH)
-        {
-            return Ok(Default::default());
-        }
-        let ports: Vec<velstra_cloud_model::resources::Port> = self.typed_list("", "ports").await?;
-        let subnets: Vec<velstra_cloud_model::resources::Subnet> =
-            self.typed_list("", "subnets").await?;
-        Ok(velstra_cloud_model::reconcile::Footprint::of(
-            instance, instances, &ports, &subnets,
-        ))
-    }
-
     /// Why an instance is where it is, or why it is nowhere.
     ///
     /// The answer is computed from the same function the scheduler runs, on the
@@ -6172,7 +6147,7 @@ impl Api {
                 ))
             })
             .collect();
-        let footprint = self.footprint(&instance, &instances, &nodes).await?;
+        let footprint = self.footprint(&instance, &nodes).await?;
         let (candidate, rejected) = match place(
             &instance,
             &nodes,
@@ -6284,7 +6259,7 @@ impl Api {
             velstra_cloud_model::ipam::counts(&subnet, &ports, &floating, &balancers);
         document["status"]["allocated"] = json!(allocated);
         document["status"]["available"] = json!(available);
-        Ok(())
+        self.answer_nodes_on(document, &subnet, scratch).await
     }
 
     /// Say whether a port is waiting on anybody, which for most of them is no.
@@ -8324,12 +8299,16 @@ impl Api {
                 .filter(|m| velstra_cloud_model::migration::is_open(m))
                 .map(|m| m.spec.instance.clone())
                 .collect();
-            let ports: Vec<velstra_cloud_model::resources::Port> =
-                self.typed_list("", "ports").await?;
-            let subnets: Vec<velstra_cloud_model::resources::Subnet> =
-                self.typed_list("", "subnets").await?;
+            let ranges = self.ranges(&nodes).await?;
+            let segments = ranges.segments(&nodes);
+            let mut brought = BTreeMap::new();
+            for guest in &mine {
+                let footprint = ranges::footprint_of(&segments, guest)?;
+                brought.insert(guest.meta.name.to_string(), footprint);
+            }
             let footprint_of = |guest: &Instance| {
-                velstra_cloud_model::reconcile::Footprint::of(guest, &all, &ports, &subnets)
+                let name = guest.meta.name.to_string();
+                brought.get(&name).cloned().unwrap_or_default()
             };
             let closed = velstra_cloud_model::maintenance::closed_now(&views, now);
             velstra_cloud_model::migration::evacuate(
@@ -10147,9 +10126,8 @@ impl Api {
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
-        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
         let footprint = self
-            .footprint(&instance, &instances, std::slice::from_ref(&destination))
+            .footprint(&instance, std::slice::from_ref(&destination))
             .await?;
         if let Err(refusal) =
             may_migrate(&instance, &source, &destination, &cached, mode, &footprint)
@@ -10485,8 +10463,7 @@ impl Api {
         let cached = self
             .image_cached_on(&instance.spec.image, &mut Scratch::default())
             .await?;
-        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
-        let footprint = self.footprint(&instance, &instances, &nodes).await?;
+        let footprint = self.footprint(&instance, &nodes).await?;
 
         let now = Timestamp::now();
         let destinations: Vec<Value> = nodes

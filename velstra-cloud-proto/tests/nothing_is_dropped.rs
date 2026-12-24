@@ -352,6 +352,7 @@ survives_the_wire!(
     resources::NodeStatus {
         shared_state: true,
         local_migration_targets: vec!["node-b".into()],
+        host_networks: vec![resources::HostNetwork { interface: "eth0".into(), range: "10.0.0.0/24".into() }],
         vmm: "qemu".into(),
         datapath: "fabric".into(),
         console_tls: true,
@@ -499,7 +500,7 @@ survives_the_wire!(
     {
         observed_generation, conditions, capacity, allocated, agent_version,
         console_endpoint, last_heartbeat, images, devices, ceph, cpu, pci_devices,
-        vmm, datapath, console_tls, balancers, fetching, shared_state, local_migration_targets, installed,
+        vmm, datapath, console_tls, balancers, fetching, shared_state, local_migration_targets, host_networks, installed,
     }
 );
 
@@ -1033,6 +1034,7 @@ whole_object_survives!(
     resources::NodeStatus {
         shared_state: false,
         local_migration_targets: vec![],
+        host_networks: vec![],
         vmm: "qemu".into(),
         datapath: "fabric".into(),
         console_tls: true,

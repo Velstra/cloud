@@ -37,17 +37,22 @@ use velstra_cloud_model::{
         Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, is_open, may_be_open,
         out_of_service,
     },
-    reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
+    reconcile::Footprint,
     resources::{
-        Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
-        PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
+        Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
     },
     room::with_promises,
     unread::Told,
 };
-use velstra_cloud_store::{Accounted, TypedStore};
+use velstra_cloud_store::TypedStore;
 
-use crate::{Result, rollout::may_run_on, runner::Reconciler, scheduler::read};
+use crate::{
+    Result,
+    rollout::may_run_on,
+    runner::Reconciler,
+    scheduler::read,
+    segments::{Wires, footprint_of},
+};
 
 const WHO: &str = "evacuation";
 
@@ -55,11 +60,9 @@ pub struct EvacuationController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
-    /// Ports and subnets, from the store the instances are in, so a guest is
-    /// not handed to a first-hop node whose segments its range overlaps —
-    /// the same rule the scheduler applies. See [`Footprint`].
-    ports: TypedStore<PortSpec, PortStatus>,
-    subnets: TypedStore<SubnetSpec, SubnetStatus>,
+    /// So a guest is not handed to a first-hop node whose segments its range
+    /// overlaps — the same rule the scheduler applies. See [`Footprint`].
+    wires: Wires,
     /// Read only to turn an image's name into the name its bytes are filed
     /// under. The aggregate itself still comes from the nodes.
     images: TypedStore<
@@ -90,8 +93,7 @@ impl EvacuationController {
         >,
     ) -> Self {
         Self {
-            ports: instances.sibling("ports"),
-            subnets: instances.sibling("subnets"),
+            wires: Wires::beside(&instances),
             instances,
             nodes,
             migrations,
@@ -206,13 +208,6 @@ fn migration_name(guest: &Instance, from: &str, taken: &BTreeSet<String>) -> Opt
     ResourceName::parse(&name).ok()
 }
 
-fn nothing_read<S, T>() -> Accounted<S, T> {
-    Accounted {
-        objects: Vec::new(),
-        unreadable: Vec::new(),
-    }
-}
-
 impl Reconciler for EvacuationController {
     type Spec = NodeSpec;
     type Status = NodeStatus;
@@ -308,24 +303,13 @@ impl Reconciler for EvacuationController {
                 })
         }));
 
-        // Read only when a destination could refuse on it. A failed read
-        // fails the pass rather than moving guests blind.
-        let (ports, subnets) = if others
-            .iter()
-            .any(|n| n.status.datapath == LOCAL_NETWORK_DATAPATH)
-        {
-            (
-                self.ports.list_accounted().await?,
-                self.subnets.list_accounted().await?,
-            )
-        } else {
-            (nothing_read(), nothing_read())
-        };
-        // A guest whose own port or subnet cannot be read stays: which range it
+        let wires = self.wires.read_for(others.iter().copied()).await?;
+        let segments = wires.segments(&migrations, &all, &nodes);
+        // A guest whose own port, subnet or network cannot be read stays: which range it
         // brings to another node is not known. The others go.
         let mut footprints = std::collections::BTreeMap::new();
         for guest in &mine {
-            match crate::scheduler::footprint_of(guest, &all, &ports, &subnets, &nodes) {
+            match footprint_of(&segments, guest) {
                 Ok(footprint) => {
                     footprints.insert(guest.meta.name.to_string(), footprint);
                 }
@@ -336,7 +320,7 @@ impl Reconciler for EvacuationController {
             .into_iter()
             .filter(|guest| footprints.contains_key(&guest.meta.name.to_string()))
             .collect();
-        let footprint_of = |guest: &Instance| -> Footprint {
+        let brings = |guest: &Instance| -> Footprint {
             let name = guest.meta.name.to_string();
             footprints.get(&name).cloned().unwrap_or_default()
         };
@@ -350,8 +334,7 @@ impl Reconciler for EvacuationController {
         };
         let out = |to: &Node| out_of_service(to, &closed, now);
 
-        let (going, stranded) =
-            evacuate(node, &mine, &others, &cached, &moving, &footprint_of, &out);
+        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &brings, &out);
 
         let known = migrations.objects.iter().map(|m| m.meta.name.to_string());
         let unread = migrations.unreadable.iter().map(|m| m.name.clone());

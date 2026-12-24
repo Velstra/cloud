@@ -519,6 +519,14 @@ pub enum Rejected {
         subnet: String,
         range: String,
     },
+    /// The node is its guests' first hop, and one of this guest's subnets
+    /// overlaps a network the node itself is on.
+    ///
+    /// Which one that is stands on the node, for whoever may read that.
+    SubnetOverlapsNodeNetwork {
+        subnet: String,
+        range: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,78 +561,23 @@ pub struct Range {
 pub struct Footprint {
     /// The subnets of this guest's ports.
     pub wants: Vec<Range>,
-    /// `(node, range)` for every other guest assigned to a node or reported
-    /// on one — both, while the two differ, because a guest on its way
-    /// somewhere still holds the segment it is leaving.
+    /// `(node, range)` for every other guest assigned to a node, reported on
+    /// one or being moved to one — all of them, while they differ, because a
+    /// guest on its way somewhere still holds the segment it is leaving.
     pub held: Vec<(String, Range)>,
     /// Whether one of this guest's ports is in a security group.
     pub has_rules: bool,
 }
 
 impl Footprint {
-    /// Read from the objects, the same way on every caller: the scheduler, the
-    /// explain API, a migration and an evacuation must not disagree about
-    /// which ranges are where.
-    pub fn of(
-        instance: &Instance,
-        instances: &[Instance],
-        ports: &[crate::resources::Port],
-        subnets: &[crate::resources::Subnet],
-    ) -> Self {
-        let ports: std::collections::BTreeMap<String, &crate::resources::Port> =
-            ports.iter().map(|p| (p.meta.name.to_string(), p)).collect();
-        let subnets: std::collections::BTreeMap<String, &crate::resources::Subnet> = subnets
-            .iter()
-            .map(|s| (s.meta.name.to_string(), s))
-            .collect();
-        let ranges = |guest: &Instance| -> Vec<Range> {
-            guest
-                .spec
-                .ports
-                .iter()
-                .filter_map(|name| ports.get(name))
-                .filter_map(|port| {
-                    let subnet = subnets.get(&port.spec.subnet)?;
-                    let cidr = crate::network::Cidr::parse(&subnet.spec.cidr).ok()?;
-                    Some(Range {
-                        subnet: port.spec.subnet.clone(),
-                        cidr,
-                    })
-                })
-                .collect()
-        };
-        let own = instance.spec.ports.iter().filter_map(|p| ports.get(p));
-        let has_rules = own
-            .into_iter()
-            .any(|port| !port.spec.security_groups.is_empty());
-        let mut held = Vec::new();
-        for other in instances {
-            // A guest being deleted is on its way off the node, and its
-            // segment with it. A stopped one still counts: its ports keep
-            // their taps and its segment its bridge, and it may start again —
-            // so placement stays a little stricter than the agent rather than
-            // promising a node whose range is only resting.
-            if other.meta.name == instance.meta.name || other.meta.is_deleting() {
-                continue;
-            }
-            let mut on: Vec<&str> = [other.spec.node.as_deref(), other.status.node.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|n| !n.is_empty())
-                .collect();
-            on.dedup();
-            if on.is_empty() {
-                continue;
-            }
-            for range in ranges(other) {
-                held.extend(on.iter().map(|n| (n.to_string(), range.clone())));
-            }
+    /// The first of this guest's ranges that overlaps a network this node is
+    /// on itself. A node that has not said which those are refuses nothing.
+    pub fn on_a_network_of(&self, node: &Node) -> Option<&Range> {
+        if node.status.datapath != LOCAL_NETWORK_DATAPATH {
+            return None;
         }
-        Self {
-            wants: ranges(instance),
-            held,
-            has_rules,
-        }
+        let is_there = |want: &&Range| node.status.is_on(&want.cidr);
+        self.wants.iter().find(is_there)
     }
 
     /// The first of this guest's ranges that overlaps a different subnet
@@ -818,7 +771,17 @@ pub fn place(
                 node: id,
                 why: Rejected::SubnetOverlapsOnNode {
                     subnet: range.subnet.clone(),
-                    range: format!("{}/{}", range.cidr.network(), range.cidr.prefix_len),
+                    range: range.cidr.range(),
+                },
+            });
+            continue;
+        }
+        if let Some(range) = footprint.on_a_network_of(node) {
+            rejected.push(Explanation {
+                node: id,
+                why: Rejected::SubnetOverlapsNodeNetwork {
+                    subnet: range.subnet.clone(),
+                    range: range.cidr.range(),
                 },
             });
             continue;
@@ -1222,6 +1185,9 @@ fn describe(why: &Rejected) -> String {
         }
         Rejected::SubnetOverlapsOnNode { subnet, range } => {
             format!("{range} ({subnet}) overlaps a network already on this node")
+        }
+        Rejected::SubnetOverlapsNodeNetwork { subnet, range } => {
+            format!("{range} ({subnet}) overlaps a network this node is on itself")
         }
     }
 }
@@ -1853,7 +1819,7 @@ mod tests {
     /// their guests' first hop.
     mod overlapping_subnets {
         use super::*;
-        use crate::resources::{Port, PortSpec, Subnet, SubnetSpec};
+        use crate::resources::{HostNetwork, Port, PortSpec, Subnet, SubnetSpec};
 
         const OLD: &str = "projects/p1/subnets/s";
         const NEW: &str = "projects/p2/subnets/s";
@@ -1899,6 +1865,64 @@ mod tests {
             n
         }
 
+        fn footprint_of(
+            guest: &Instance,
+            guests: &[Instance],
+            ports: &[Port],
+            subnets: &[Subnet],
+        ) -> Footprint {
+            use crate::{holdings::Read, segments};
+            fn read<T>(objects: &[T]) -> Read<'_, T> {
+                let unread = &[];
+                Read { objects, unread }
+            }
+            let cell = segments::Cell {
+                migrations: read(&[]),
+                guests: read(guests),
+                ports: read(ports),
+                subnets: read(subnets),
+                networks: read(&[]),
+                nodes: &[],
+            };
+            let segments = segments::Segments::of(&cell);
+            segments.footprint_of(guest).unwrap()
+        }
+
+        /// A range a node is on itself is in the way of every guest there, whoever
+        /// it belongs to, and only on a node that is its guests' first hop.
+        #[test]
+        fn a_node_on_the_range_itself_is_refused() {
+            let (i, footprint) = cell("10.9.0.0/24");
+            let on = |range: &str| {
+                let mut n = local("b");
+                n.status.host_networks = vec![HostNetwork {
+                    interface: "eth0".into(),
+                    range: range.into(),
+                }];
+                n
+            };
+            for range in ["10.9.0.0/24", "10.9.0.128/25", "10.9.0.0/16", "10.9.0.7/32"] {
+                let why = placed(&i, &[on(range)], &footprint).unwrap_err();
+                assert_eq!(
+                    why[0].why,
+                    Rejected::SubnetOverlapsNodeNetwork {
+                        subnet: NEW.into(),
+                        range: "10.9.0.0/24".into(),
+                    }
+                );
+                let said = unschedulable_condition(&why, 1).message;
+                assert!(!said.contains("eth0"), "a tenant reads this: {said}");
+                let nodes = [on(range), local("c")];
+                assert_eq!(placed(&i, &nodes, &footprint).unwrap(), "c");
+                let mut fabric = on(range);
+                fabric.status.datapath = "fabric".into();
+                assert_eq!(placed(&i, &[fabric], &footprint).unwrap(), "b");
+            }
+            for range in ["10.9.1.0/24", "fd00::/64", "not a range"] {
+                assert_eq!(placed(&i, &[on(range)], &footprint).unwrap(), "b");
+            }
+        }
+
         /// p1's guest already on node `a`, and p2's guest asking to be
         /// placed, its subnet on `range`.
         fn cell(range: &str) -> (Instance, Footprint) {
@@ -1917,7 +1941,7 @@ mod tests {
                 ),
                 arriving.clone(),
             ];
-            let footprint = Footprint::of(&arriving, &all, &ports, &subnets);
+            let footprint = footprint_of(&arriving, &all, &ports, &subnets);
             (arriving, footprint)
         }
 
@@ -2014,7 +2038,7 @@ mod tests {
                 ),
                 sibling.clone(),
             ];
-            let footprint = Footprint::of(&sibling, &all, &ports, &subnets);
+            let footprint = footprint_of(&sibling, &all, &ports, &subnets);
             assert_eq!(placed(&sibling, &[local("a")], &footprint).unwrap(), "a");
         }
 
@@ -2045,14 +2069,14 @@ mod tests {
                 Some("c"),
             );
             leaving.meta.deleted_at = Some(crate::meta::Timestamp(1));
-            let footprint = Footprint::of(
+            let footprint = footprint_of(
                 &arriving,
                 &[moving, leaving, arriving.clone()],
                 &ports,
                 &subnets,
             );
             let on: Vec<&str> = footprint.held.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(on, ["b", "a"]);
+            assert_eq!(on, ["a", "b"]);
             assert!(footprint.clash_on(&local("a")).is_some());
             assert!(footprint.clash_on(&local("b")).is_some());
             assert!(

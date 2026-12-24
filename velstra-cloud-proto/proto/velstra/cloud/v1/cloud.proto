@@ -427,6 +427,17 @@ message NodeStatus {
   // slot written onto a disk that has none.
   Installed installed = 19;
   repeated string local_migration_targets = 20;
+  // The networks this node is on itself, on one that is its guests' first hop,
+  // without its guests' own. There a subnet is a route in the same routing table,
+  // so no guest is sent to a node on whose networks its range is.
+  repeated HostNetwork host_networks = 21;
+}
+
+// A network a node is on, and the interface that leads there.
+message HostNetwork {
+  string interface = 1;
+  // As `10.0.0.0/24`.
+  string range = 2;
 }
 
 // One PCI device, as the node holding it sees it.

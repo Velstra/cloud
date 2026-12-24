@@ -1056,6 +1056,24 @@ impl NodeStatus {
     }
 }
 
+/// A network a machine is on, and the interface that leads there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HostNetwork {
+    pub interface: String,
+    /// As `10.0.0.0/24`.
+    pub range: String,
+}
+
+impl NodeStatus {
+    /// Whether this node is on a network that overlaps this range.
+    pub fn is_on(&self, range: &crate::network::Cidr) -> bool {
+        self.host_networks
+            .iter()
+            .filter_map(|network| crate::network::Cidr::parse(&network.range).ok())
+            .any(|network| network.overlaps(range))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub observed_generation: u64,
@@ -1159,6 +1177,14 @@ pub struct NodeStatus {
     /// maintains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balancers: Vec<String>,
+    /// The networks this node is on itself, on one that is its guests' first
+    /// hop. Its guests' own are not among them.
+    ///
+    /// There a subnet is a bridge and a route in the routing table the node's own
+    /// networks are in, so no guest is sent to a node on whose networks its range
+    /// is. Empty where that is nobody's problem, and while it is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_networks: Vec<HostNetwork>,
     /// Images this node is fetching right now, by the name the bytes are filed
     /// under. See [`nodes_fetching`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1,0 +1,158 @@
+//! What the API says of a range that nodes of the cell are on themselves.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use velstra_cloud_api::{Api, Identity, StaticTokenVerifier};
+use velstra_cloud_model::{
+    Condition,
+    access::Writer,
+    meta::{Meta, Placement, ResourceName, Timestamp},
+    reconcile::LOCAL_NETWORK_DATAPATH,
+    resources::{
+        Capacity, HostNetwork, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus, PortSpec,
+        PortStatus, Resource,
+    },
+};
+use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+
+const CELL: &str = "cell-1";
+const PROJECT: &str = "projects/p1";
+const NETWORK: &str = "projects/p1/networks/n1";
+const GUEST: &str = "projects/p1/instances/i1";
+const PORT: &str = "projects/p1/ports/i1";
+
+fn who() -> Identity {
+    Identity::new("ops")
+}
+
+fn meta(name: &str) -> Meta {
+    let name = ResourceName::parse(name).unwrap();
+    Meta::new(name, Placement::new("eu-central", CELL))
+}
+
+async fn create(api: &Api, parent: &str, kind: &str, id: &str, spec: Value) {
+    api.create(parent, kind, &json!({"id": id, "spec": spec}), &who())
+        .await
+        .unwrap_or_else(|e| panic!("{kind}/{id}: {e:?}"));
+}
+
+/// A node with this datapath that is on `10.0.0.0/16`, or on nothing.
+async fn node(store: &Arc<dyn Store>, id: &str, datapath: &str, is_on: bool) {
+    let nodes: TypedStore<NodeSpec, NodeStatus> = TypedStore::new(store.clone(), CELL, "nodes");
+    let room = Capacity {
+        vcpus: 32,
+        memory_mib: 65536,
+        disk_gib: 1024,
+        ..Default::default()
+    };
+    let network = HostNetwork {
+        interface: "eth0".into(),
+        range: "10.0.0.0/16".into(),
+    };
+    let status = NodeStatus {
+        capacity: room,
+        conditions: vec![Condition::ready(1)],
+        datapath: datapath.into(),
+        last_heartbeat: Timestamp::now(),
+        host_networks: is_on.then_some(network).into_iter().collect(),
+        ..Default::default()
+    };
+    let spec = NodeSpec {
+        schedulable: true,
+        ..Default::default()
+    };
+    let node = Resource::new(meta(&format!("nodes/{id}")), spec, status);
+    let who = Writer::controller("test");
+    nodes.create(&node, &who).await.unwrap();
+}
+
+/// Two nodes that are their guests' first hop, one of them on `10.0.0.0/16`, and one
+/// that has a fabric and is on it as well.
+async fn cell() -> (Arc<dyn Store>, Api) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let verifier = Arc::new(StaticTokenVerifier::single("t"));
+    let api = Api::new(store.clone(), "eu-central", CELL, verifier)
+        .with_cell_admins(vec!["ops".to_string()]);
+    node(&store, "a", LOCAL_NETWORK_DATAPATH, true).await;
+    node(&store, "b", LOCAL_NETWORK_DATAPATH, false).await;
+    node(&store, "c", "fabric", true).await;
+    create(&api, "", "projects", "p1", json!({"quota": {}})).await;
+    create(&api, PROJECT, "networks", "n1", json!({"vni": 5001})).await;
+    (store, api)
+}
+
+/// Make a subnet, and say what is said of its range.
+async fn said(api: &Api, network: &str, id: &str, cidr: &str, gateway: &str) -> Option<String> {
+    let spec = json!({
+        "network": network, "cidr": cidr, "gateway": gateway, "dns": [], "reserved": [],
+    });
+    create(api, PROJECT, "subnets", id, spec).await;
+    let name = ResourceName::parse(&format!("{PROJECT}/subnets/{id}")).unwrap();
+    let document = api.get(&name, &who()).await.unwrap();
+    let conditions = document["status"]["conditions"].as_array().unwrap().clone();
+    let found = conditions.iter().find(|c| c["kind"] == "RangeIsFree")?;
+    assert_eq!(found["status"], "False");
+    Some(found["message"].as_str().unwrap().to_string())
+}
+
+/// The subnet is made all the same. How many nodes it is, and not which or on what.
+#[tokio::test]
+async fn a_subnet_on_a_network_of_a_node_says_so() {
+    let (_, api) = cell().await;
+    let hint = said(&api, NETWORK, "on-it", "10.0.0.0/24", "10.0.0.1").await;
+    let hint = hint.unwrap();
+    assert!(hint.starts_with("1 of the 2 nodes"), "{hint}");
+    assert!(hint.contains("10.0.0.0/24"), "{hint}");
+    assert!(!hint.contains("eth0") && !hint.contains("/16"), "{hint}");
+    let beside = said(&api, NETWORK, "beside", "10.1.0.0/24", "10.1.0.1").await;
+    assert_eq!(beside, None);
+}
+
+/// A network that is a bridge of the machines has the range of the machines.
+#[tokio::test]
+async fn a_subnet_of_the_nodes_own_bridge_is_meant_to_be_there() {
+    let (_, api) = cell().await;
+    let spec = json!({"vni": 0, "host_bridge": "br0"});
+    create(&api, PROJECT, "networks", "lan", spec).await;
+    let lan = "projects/p1/networks/lan";
+    let hint = said(&api, lan, "lan", "10.0.0.0/24", "10.0.0.1").await;
+    assert_eq!(hint, None);
+}
+
+/// Placement is explained with the same answer the scheduler gives.
+#[tokio::test]
+async fn placement_names_the_node_that_is_on_the_range_itself() {
+    let (store, api) = cell().await;
+    said(&api, NETWORK, "s1", "10.0.0.0/24", "10.0.0.1").await;
+    let ports: TypedStore<PortSpec, PortStatus> = TypedStore::new(store.clone(), CELL, "ports");
+    let port = PortSpec {
+        network: NETWORK.into(),
+        subnet: "projects/p1/subnets/s1".into(),
+        ..Default::default()
+    };
+    let test = Writer::controller("test");
+    let port = Resource::new(meta(PORT), port, PortStatus::default());
+    ports.create(&port, &test).await.unwrap();
+    let guests: TypedStore<InstanceSpec, InstanceStatus> =
+        TypedStore::new(store.clone(), CELL, "instances");
+    let guest = InstanceSpec {
+        // More than any node has, so that each one says why it is not taken.
+        vcpus: 64,
+        memory_mib: 1 << 20,
+        ports: vec![PORT.into()],
+        ..Default::default()
+    };
+    let guest = Resource::new(meta(GUEST), guest, InstanceStatus::default());
+    guests.create(&guest, &test).await.unwrap();
+    let name = ResourceName::parse(GUEST).unwrap();
+    let answer = api.explain_placement(&name, &who()).await.unwrap();
+    let rejected = answer["rejected"].as_array().unwrap();
+    let why = |node: &str| {
+        let found = rejected.iter().find(|r| r["node"] == node);
+        found.unwrap()["why"].as_str().unwrap().to_string()
+    };
+    assert_eq!(why("a"), "SubnetOverlapsNodeNetwork", "{answer}");
+    assert_ne!(why("b"), "SubnetOverlapsNodeNetwork");
+    assert_ne!(why("c"), "SubnetOverlapsNodeNetwork");
+}
