@@ -14,6 +14,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_nodeagent::{
     Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, Transfer, VmRequest, Vmm,
+    host::HostState,
     hostfs::{unit_property, unit_slug},
 };
 
@@ -114,6 +115,11 @@ impl Node {
         &self.request.instance
     }
 
+    /// The guest or its receiver. The guests of other tests are on this machine too.
+    fn is_in(&self, seen: &HostState) -> bool {
+        seen.vms.contains_key(self.instance()) || seen.receivers.contains_key(self.instance())
+    }
+
     async fn property(&self, prefix: &str, property: &str) -> String {
         let unit = format!("{prefix}{}", unit_slug(self.instance()));
         unit_property(Scope::System, &unit, property)
@@ -178,7 +184,14 @@ fn write_vmm(path: &Path, hypervisor: &str, option: &str) {
     );
     // By another name first: one that is being started cannot be written.
     let new = path.with_extension("new");
-    std::fs::write(&new, script).unwrap();
+    // And by another process: a test beside this one that forks meanwhile would hold
+    // the file open for writing, and then it cannot be started.
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\"", "sh", &script])
+        .arg(&new)
+        .status()
+        .unwrap();
+    assert!(written.success());
     std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
     std::fs::rename(new, path).unwrap();
 }
@@ -246,7 +259,7 @@ async fn a_receiver_that_cannot_start_says_why() {
             assert!(why.contains(reason), "{hypervisor}: {why}");
             // It holds no guest, so there is none to report.
             let seen = node.vmm.observe().await.unwrap();
-            assert!(seen.vms.is_empty() && seen.receivers.is_empty());
+            assert!(!node.is_in(&seen), "{hypervisor}: {seen:?}");
             assert_forgotten(node.instance());
         }
         let why = node.receive().await;
@@ -274,7 +287,7 @@ async fn a_receiver_that_does_not_listen_is_none() {
     // Its VMM has no guest to be careful with.
     assert!(asked.elapsed() < Duration::from_secs(10));
     let seen = node.vmm.observe().await.unwrap();
-    assert!(seen.vms.is_empty() && seen.receivers.is_empty());
+    assert!(!node.is_in(&seen), "{seen:?}");
     std::fs::remove_dir_all(taken).unwrap();
     node.vmm
         .prepare_receiver(&node.request, MigrationMode::Live)
