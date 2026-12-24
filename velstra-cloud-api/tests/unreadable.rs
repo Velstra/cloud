@@ -102,6 +102,35 @@ async fn what_an_unreadable_object_does_say_counts_beside_another_one() {
     cell.delete(volume, ADA).await.unwrap();
 }
 
+/// A window nobody can read keeps no other machine out of maintenance, and its own
+/// only while it may be open there.
+#[tokio::test]
+async fn a_window_is_declared_beside_one_nobody_can_read() {
+    let cell = Cell::new().await;
+    let now = velstra_cloud_model::meta::Timestamp::now().0;
+    let declare = async |id: &str, node: &str, starts_at: u64| {
+        let spec = json!({"node": node, "starts_at": starts_at, "minutes": 60});
+        let body = json!({"id": id, "spec": spec});
+        let asked = cell
+            .api
+            .create("", "maintenance-windows", &body, &who(OPERATOR))
+            .await;
+        asked.map(|_| ()).map_err(|why| (why.code, why.to_string()))
+    };
+    let lost = "maintenance-windows/lost";
+    for says in [
+        json!({"node": 7}),
+        json!({"node": "node-a", "minutes": "x"}),
+    ] {
+        cell.unreadable(lost, says).await;
+        let id = format!("b{}", cell.store.list("/").await.unwrap().len());
+        declare(&id, &id, now).await.expect("another machine");
+    }
+    let (code, why) = declare("a", "node-a", now).await.unwrap_err();
+    assert_eq!(code, Code::FailedPrecondition);
+    assert!(why.contains(lost), "{why}");
+}
+
 /// One that can be read is kept as before: it is the unreadable one that has to
 /// go first, and it can.
 #[tokio::test]

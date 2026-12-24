@@ -664,36 +664,69 @@ async fn a_guest_an_unreadable_migration_may_be_moving_is_not_sent_twice() {
         let cell = Cell::new();
         a_node(&cell, "a", 65536, true).await;
         a_node(&cell, "b", 65536, false).await;
-        let (mut spec, mut status) = guest(Some("a"));
-        spec.image = "images/debian".into();
-        status.cpu = Some(velstra_cloud_model::cpu::GuestCpu {
-            model: "host".into(),
-            arch: "x86_64".into(),
-            flags: ["sse4_2".to_string()].into(),
-        });
-        status.observed_generation = 1;
-        cell.put("instances", GUEST, spec, status).await;
-        let image = ImageSpec {
-            digest: format!("sha256:{}", "a".repeat(64)),
-            ..Default::default()
-        };
-        cell.put("images", "images/debian", image, ImageStatus::default())
-            .await;
+        a_guest_that_can_move(&cell).await;
         if unread {
             cell.garble("migrations", "projects/p1/migrations/m").await;
         }
-        let controller = EvacuationController::new(
-            cell.of("instances"),
-            cell.of("nodes"),
-            cell.of("migrations"),
-            cell.of("images"),
-        );
-        let node: Node = cell.read("nodes", "nodes/a").await;
-        controller.reconcile("nodes/a", Some(&node)).await.unwrap();
-        let migrations: TypedStore<MigrationSpec, MigrationStatus> = cell.of("migrations");
-        let begun = migrations.list().await.unwrap().len();
+        let begun = evacuated(&cell).await.len();
         assert_eq!(begun, usize::from(!unread), "unread: {unread}");
     }
+}
+
+/// No guest is sent to its machine either, though that is the emptiest.
+#[tokio::test]
+async fn an_evacuation_leaves_out_the_node_a_window_nobody_can_read_names() {
+    use velstra_cloud_model::maintenance::{MaintenanceWindowSpec, MaintenanceWindowStatus};
+    let cell = Cell::new();
+    a_node(&cell, "a", 8192, true).await;
+    a_node(&cell, "b", 65536, false).await;
+    a_node(&cell, "c", 8192, false).await;
+    a_guest_that_can_move(&cell).await;
+    let window = "maintenance-windows/w";
+    let spec = MaintenanceWindowSpec {
+        node: "b".into(),
+        ..Default::default()
+    };
+    let status = MaintenanceWindowStatus::default();
+    cell.put("maintenance-windows", window, spec, status).await;
+    let spoil = json!({ "minutes": "sixty" });
+    cell.spoil("maintenance-windows", window, spoil).await;
+    assert_eq!(evacuated(&cell).await, ["c"]);
+}
+
+/// On node `a`, with its image on every machine.
+async fn a_guest_that_can_move(cell: &Cell) {
+    let (mut spec, mut status) = guest(Some("a"));
+    spec.image = "images/debian".into();
+    status.cpu = Some(velstra_cloud_model::cpu::GuestCpu {
+        model: "host".into(),
+        arch: "x86_64".into(),
+        flags: ["sse4_2".to_string()].into(),
+    });
+    status.observed_generation = 1;
+    cell.put("instances", GUEST, spec, status).await;
+    let image = ImageSpec {
+        digest: format!("sha256:{}", "a".repeat(64)),
+        ..Default::default()
+    };
+    cell.put("images", "images/debian", image, ImageStatus::default())
+        .await;
+}
+
+/// Where the guests of node `a` are sent when it is emptied.
+async fn evacuated(cell: &Cell) -> Vec<String> {
+    let controller = EvacuationController::new(
+        cell.of("instances"),
+        cell.of("nodes"),
+        cell.of("migrations"),
+        cell.of("images"),
+    )
+    .with_maintenance(cell.of("maintenance-windows"));
+    let node: Node = cell.read("nodes", "nodes/a").await;
+    controller.reconcile("nodes/a", Some(&node)).await.unwrap();
+    let migrations: TypedStore<MigrationSpec, MigrationStatus> = cell.of("migrations");
+    let asked = migrations.list().await.unwrap();
+    asked.into_iter().map(|m| m.spec.to_node).collect()
 }
 
 struct Sums(std::sync::Mutex<String>);

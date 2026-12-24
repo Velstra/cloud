@@ -14,33 +14,40 @@
 //! A guest that cannot move is left where it is. Some never can: one holding a
 //! passed-through device is bound to that machine. A node that refused to drain
 //! the rest because of it would be worse than one that moves what it can and
-//! leaves the reason answerable at `:explainMigration`.
+//! leaves the reason answerable at the node's `:explainMaintenance`.
 //!
 //! ## Level-triggered, like everything else
 //!
 //! Every pass asks the same question — "which guests are still here, and where
 //! could each go" — and creates what is missing. A guest with a migration
 //! already in flight is not offered again, so a controller that dies mid-pass
-//! computes the same list next time minus what already happened. Turning
+//! computes the same list next time minus what already happened. One that is
+//! finished says nothing about today: the guest may be on this node again. Turning
 //! `evacuate` off stops further moves; it does not bring anything back, because
 //! a migration that has started is a thing to see through rather than a state
 //! to unwind.
+
+use std::collections::BTreeSet;
 
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, ResourceName},
-    migration::{MigrationMode, MigrationSpec, MigrationStatus, evacuate},
+    migration::{
+        Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, is_open, may_be_open,
+        out_of_service,
+    },
     reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
     resources::{
         Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus,
         PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
     },
+    room::with_promises,
     unread::Told,
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Result, rollout::may_run_on, runner::Reconciler};
+use crate::{Result, rollout::may_run_on, runner::Reconciler, scheduler::read};
 
 const WHO: &str = "evacuation";
 
@@ -105,6 +112,54 @@ impl EvacuationController {
         self
     }
 
+    /// Create the migration that takes this guest off `node`.
+    async fn ask_for(
+        &self,
+        node: &Node,
+        migration: ResourceName,
+        handover: Handover,
+    ) -> Result<()> {
+        let asked = Resource::new(
+            Meta::new(migration, node.meta.placement.clone()),
+            MigrationSpec {
+                instance: handover.instance,
+                from_node: node.meta.name.id().to_string(),
+                to_node: handover.to_node,
+                // Live, because emptying a node is maintenance and the
+                // point of maintenance is that nobody notices. A guest
+                // that cannot move live is one of the stranded ones,
+                // with the reason on it.
+                mode: MigrationMode::Live,
+                ..MigrationSpec::default()
+            },
+            MigrationStatus::default(),
+        );
+        let (node, instance) = (&node.meta.name, &asked.spec.instance);
+        match self
+            .migrations
+            .create(&asked, &Writer::controller(WHO))
+            .await
+        {
+            Ok(_) => info!(
+                %node,
+                %instance,
+                to = %asked.spec.to_node,
+                "moving a guest off a node being emptied"
+            ),
+            // Somebody took the name since the list was read. If that is another
+            // controller asking for the same move, the guest is on its way; if not,
+            // the next pass finds the next name.
+            Err(e) if is_taken(&e) => warn!(
+                %node,
+                %instance,
+                migration = %asked.meta.name,
+                "not moved in this pass: somebody else created its migration first"
+            ),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
     /// Whether an open window is asking this node to empty right now.
     ///
     /// `false` when the windows cannot be read. A failed read must not start
@@ -137,8 +192,18 @@ impl EvacuationController {
 /// same pass ask for the *same* object and the second one's create is refused
 /// as a duplicate. A random name would give one guest two transfers, and the
 /// loser of that race is a machine nobody can account for.
-fn migration_name(instance: &ResourceName, from: &str) -> String {
-    format!("{}-off-{}", instance.id(), from)
+///
+/// A finished migration stays where it is, and a guest may leave the same node
+/// more than once. So the first name nobody has is taken, and that is the same one
+/// for everybody who read the same list.
+fn migration_name(guest: &Instance, from: &str, taken: &BTreeSet<String>) -> Option<ResourceName> {
+    let project = guest.meta.name.parent()?;
+    let first = format!("{project}/migrations/{}-off-{from}", guest.meta.name.id());
+    let later = (2..).map(|n| format!("{first}-{n}"));
+    let name = std::iter::once(first.clone())
+        .chain(later)
+        .find(|name| !taken.contains(name))?;
+    ResourceName::parse(&name).ok()
 }
 
 fn nothing_read<S, T>() -> Accounted<S, T> {
@@ -171,6 +236,8 @@ impl Reconciler for EvacuationController {
             return Ok(());
         }
 
+        // In this order: see [`with_promises`].
+        let migrations = self.migrations.list_accounted().await?;
         let all = self.instances.list_accounted().await?;
         // Nothing moves a guest nobody can read: which node could take it is not
         // known, and its own node touches it no more than this does. The node
@@ -196,7 +263,8 @@ impl Reconciler for EvacuationController {
             return Ok(());
         }
 
-        let nodes = self.nodes.list().await?;
+        // What an earlier pass sent there, or somebody else did, is not room.
+        let nodes = with_promises(self.nodes.list().await?, read(&all), read(&migrations));
         let others: Vec<&Node> = nodes
             .iter()
             .filter(|n| n.meta.name.id() != here && !n.meta.is_deleting())
@@ -219,11 +287,10 @@ impl Reconciler for EvacuationController {
                 .unwrap_or_default()
         };
 
-        let migrations = self.migrations.list_accounted().await?;
         let mut moving: Vec<String> = migrations
             .objects
             .iter()
-            .filter(|m| !m.meta.is_deleting())
+            .filter(|m| is_open(m))
             .map(|m| m.spec.instance.clone())
             .collect();
         // A guest an unreadable migration may be about may be on its way
@@ -233,6 +300,7 @@ impl Reconciler for EvacuationController {
             migrations
                 .unreadable
                 .iter()
+                .filter(|m| may_be_open(m))
                 .any(|m| match m.text("spec/instance") {
                     Told::Is(instance) => instance == guest,
                     Told::Nothing => false,
@@ -273,62 +341,44 @@ impl Reconciler for EvacuationController {
             footprints.get(&name).cloned().unwrap_or_default()
         };
 
-        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &footprint_of);
+        // A failed read fails the pass here too: a guest that waits for the next one
+        // is better off than one on a machine about to be switched off.
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        let closed = match &self.windows {
+            Some(windows) => crate::scheduler::closed_by(&windows.list_accounted().await?, now),
+            None => Vec::new(),
+        };
+        let out = |to: &Node| out_of_service(to, &closed, now);
 
+        let (going, stranded) =
+            evacuate(node, &mine, &others, &cached, &moving, &footprint_of, &out);
+
+        let known = migrations.objects.iter().map(|m| m.meta.name.to_string());
+        let unread = migrations.unreadable.iter().map(|m| m.name.clone());
+        let taken: BTreeSet<String> = known.chain(unread).collect();
         for handover in going {
-            let Ok(instance_name) = ResourceName::parse(&handover.instance) else {
+            let guest = mine
+                .iter()
+                .find(|guest| guest.meta.name.to_string() == handover.instance);
+            let Some(migration) = guest.and_then(|guest| migration_name(guest, &here, &taken))
+            else {
+                warn!(node = %name, instance = %handover.instance, "no name for its migration");
                 continue;
             };
-            let Some(project) = instance_name.parent() else {
-                continue;
-            };
-            let id = migration_name(&instance_name, &here);
-            let full = format!("{project}/migrations/{id}");
-            let Ok(migration_name) = ResourceName::parse(&full) else {
-                continue;
-            };
-            let asked = Resource::new(
-                Meta::new(migration_name, node.meta.placement.clone()),
-                MigrationSpec {
-                    instance: handover.instance.clone(),
-                    from_node: here.clone(),
-                    to_node: handover.to_node.clone(),
-                    // Live, because emptying a node is maintenance and the
-                    // point of maintenance is that nobody notices. A guest
-                    // that cannot move live is one of the stranded ones below,
-                    // with the reason on it.
-                    mode: MigrationMode::Live,
-                    ..MigrationSpec::default()
-                },
-                MigrationStatus::default(),
-            );
-            match self
-                .migrations
-                .create(&asked, &Writer::controller(WHO))
-                .await
-            {
-                Ok(_) => info!(
-                    node = %name,
-                    instance = %handover.instance,
-                    to = %handover.to_node,
-                    "moving a guest off a node being emptied"
-                ),
-                // Already asked for, by an earlier pass or another controller.
-                // The derived name is what makes that harmless.
-                Err(e) if is_taken(&e) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.ask_for(node, migration, handover).await?;
         }
 
         for stuck in stranded {
             // Said once per pass rather than written onto the guest: the agent
-            // on this node owns that status, and `:explainMigration` answers
-            // the same question on demand and cannot go stale.
+            // on this node owns that status, and `:explainMaintenance` answers
+            // the same question on demand and cannot go stale. Not
+            // `:explainMigration`: a move somebody asks for may go to a node
+            // this one passes over.
             warn!(
                 node = %name,
                 instance = %stuck.instance,
                 refused_by = stuck.refusals.len(),
-                "a guest cannot be moved off a node being emptied; ask :explainMigration why"
+                "a guest cannot be moved off a node being emptied; ask :explainMaintenance of the node why"
             );
         }
         Ok(())
@@ -343,6 +393,9 @@ fn is_taken(e: &velstra_cloud_store::typed::TypedError) -> bool {
         )
     )
 }
+
+#[cfg(test)]
+mod cell_tests;
 
 #[cfg(test)]
 mod tests {
@@ -366,90 +419,79 @@ mod tests {
         controller: EvacuationController,
     }
 
-    async fn fixture(evacuating: bool, guest_holds_device: bool) -> Fixture {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let instances: TypedStore<InstanceSpec, InstanceStatus> =
-            TypedStore::new(store.clone(), "cell-1", "instances");
-        let nodes: TypedStore<NodeSpec, NodeStatus> =
-            TypedStore::new(store.clone(), "cell-1", "nodes");
-        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
-            TypedStore::new(store.clone(), "cell-1", "migrations");
-
-        for (id, evac) in [("node-a", evacuating), ("node-b", false)] {
-            let mut n: Node = Resource::new(
-                Meta::new(
-                    ResourceName::parse(&format!("nodes/{id}")).unwrap(),
-                    Placement::new("eu", "cell-1"),
-                ),
-                NodeSpec {
-                    roles: vec![],
-                    evacuate: evac,
-                    vcpu_overcommit: 0,
-                    fence_after_s: 0,
-                    schedulable: !evac,
-                    labels: vec![],
-                    cpu_baseline: None,
-                    gateway: false,
-                    wanted: None,
+    /// A machine that takes guests, or one that is being emptied of them.
+    pub(super) fn a_node(id: &str, evacuating: bool, memory_mib: u64) -> Node {
+        let mut n: Node = Resource::new(
+            Meta::new(
+                ResourceName::parse(&format!("nodes/{id}")).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            NodeSpec {
+                roles: vec![],
+                evacuate: evacuating,
+                vcpu_overcommit: 0,
+                fence_after_s: 0,
+                schedulable: !evacuating,
+                labels: vec![],
+                cpu_baseline: None,
+                gateway: false,
+                wanted: None,
+            },
+            NodeStatus {
+                // Both machines on one state directory. Emptying a node is
+                // only possible where a guest can leave its machine at all,
+                // and what happens when it cannot has its own test below.
+                shared_state: true,
+                vmm: "qemu".into(),
+                fetching: Vec::new(),
+                capacity: Capacity {
+                    vcpus: 32,
+                    memory_mib,
+                    disk_gib: 1000,
+                    numa_free_mib: vec![memory_mib],
+                    hugepages_1gi: 0,
                 },
-                NodeStatus {
-                    // Both machines on one state directory. Emptying a node is
-                    // only possible where a guest can leave its machine at all,
-                    // and what happens when it cannot has its own test below.
-                    shared_state: true,
-                    vmm: "qemu".into(),
-                    fetching: Vec::new(),
-                    capacity: Capacity {
-                        vcpus: 32,
-                        memory_mib: 65536,
-                        disk_gib: 1000,
-                        numa_free_mib: vec![65536],
-                        hugepages_1gi: 0,
-                    },
-                    agent_version: "1.0.0".into(),
-                    last_heartbeat: Timestamp::now(),
-                    // Both hold the image, so the move is not refused for a
-                    // reason this check is not about.
-                    images: vec![
-                        "sha256-392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca"
-                            .into(),
-                    ],
-                    cpu: Some(velstra_cloud_model::cpu::NodeCpu {
-                        arch: "x86_64".into(),
-                        flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
-                        presents: "host".into(),
-                        presented_flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
-                        can_mask: true,
-                        ..Default::default()
-                    }),
+                agent_version: "1.0.0".into(),
+                last_heartbeat: Timestamp::now(),
+                // Both hold the image, so the move is not refused for a
+                // reason this check is not about.
+                images: vec![
+                    "sha256-392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca"
+                        .into(),
+                ],
+                cpu: Some(velstra_cloud_model::cpu::NodeCpu {
+                    arch: "x86_64".into(),
+                    flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
+                    presents: "host".into(),
+                    presented_flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
+                    can_mask: true,
                     ..Default::default()
-                },
-            );
-            set_condition(&mut n.status.conditions, Condition::ready(1));
-            nodes.create(&n, &Writer::controller("test")).await.unwrap();
-        }
+                }),
+                ..Default::default()
+            },
+        );
+        set_condition(&mut n.status.conditions, Condition::ready(1));
+        n
+    }
 
+    /// A guest running on `on`.
+    pub(super) fn a_guest(id: &str, on: &str, memory_mib: u64) -> Instance {
         let mut i: Instance = Resource::new(
             Meta::new(
-                ResourceName::parse("projects/p1/instances/i1").unwrap(),
+                ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap(),
                 Placement::new("eu", "cell-1"),
             ),
             InstanceSpec {
-                node: Some("node-a".into()),
+                node: Some(on.into()),
                 vcpus: 2,
-                memory_mib: 4096,
+                memory_mib,
                 image: "projects/p1/images/sha256-abc".into(),
                 root_disk_gib: 20,
                 ..Default::default()
             },
             InstanceStatus {
                 state: InstanceState::Running,
-                node: Some("node-a".into()),
-                devices: if guest_holds_device {
-                    vec!["0000:41:00.0".into()]
-                } else {
-                    Vec::new()
-                },
+                node: Some(on.into()),
                 cpu: Some(velstra_cloud_model::cpu::GuestCpu {
                     model: "host".into(),
                     arch: "x86_64".into(),
@@ -459,16 +501,16 @@ mod tests {
             },
         );
         i.status.observed_generation = i.meta.generation;
-        instances
-            .create(&i, &Writer::controller("test"))
-            .await
-            .unwrap();
+        i
+    }
 
-        let windows: TypedStore<
-            velstra_cloud_model::maintenance::MaintenanceWindowSpec,
-            velstra_cloud_model::maintenance::MaintenanceWindowStatus,
-        > = TypedStore::new(store.clone(), "cell-1", "maintenance-windows");
-
+    /// The image every guest here runs from, which every node here holds.
+    pub(super) async fn the_image(
+        store: &Arc<dyn Store>,
+    ) -> TypedStore<
+        velstra_cloud_model::resources::ImageSpec,
+        velstra_cloud_model::resources::ImageStatus,
+    > {
         // The image object itself, because the aggregate is now taken through it:
         // a node files bytes under their digest, and the name is a name.
         let images: TypedStore<
@@ -492,6 +534,37 @@ mod tests {
             )
             .await
             .unwrap();
+        images
+    }
+
+    async fn fixture(evacuating: bool, guest_holds_device: bool) -> Fixture {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let instances: TypedStore<InstanceSpec, InstanceStatus> =
+            TypedStore::new(store.clone(), "cell-1", "instances");
+        let nodes: TypedStore<NodeSpec, NodeStatus> =
+            TypedStore::new(store.clone(), "cell-1", "nodes");
+        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
+            TypedStore::new(store.clone(), "cell-1", "migrations");
+
+        for (id, evac) in [("node-a", evacuating), ("node-b", false)] {
+            let n = a_node(id, evac, 65536);
+            nodes.create(&n, &Writer::controller("test")).await.unwrap();
+        }
+        let mut i = a_guest("i1", "node-a", 4096);
+        if guest_holds_device {
+            i.status.devices = vec!["0000:41:00.0".into()];
+        }
+        instances
+            .create(&i, &Writer::controller("test"))
+            .await
+            .unwrap();
+
+        let windows: TypedStore<
+            velstra_cloud_model::maintenance::MaintenanceWindowSpec,
+            velstra_cloud_model::maintenance::MaintenanceWindowStatus,
+        > = TypedStore::new(store.clone(), "cell-1", "maintenance-windows");
+
+        let images = the_image(&store).await;
 
         Fixture {
             nodes: nodes.clone(),
@@ -504,13 +577,17 @@ mod tests {
 
     /// Declare a window over node-a, open now.
     async fn declare(f: &Fixture, drain: bool) {
+        declare_for(f, "node-a", drain).await;
+    }
+
+    async fn declare_for(f: &Fixture, node: &str, drain: bool) {
         let w: velstra_cloud_model::resources::MaintenanceWindow = Resource::new(
             Meta::new(
                 ResourceName::parse("maintenance-windows/dimm-swap").unwrap(),
                 Placement::new("eu", "cell-1"),
             ),
             velstra_cloud_model::maintenance::MaintenanceWindowSpec {
-                node: "node-a".into(),
+                node: node.into(),
                 // A minute ago, so it is open without depending on how long the
                 // test takes to get here.
                 starts_at: Timestamp(Timestamp::now().0.saturating_sub(60_000)),
@@ -616,6 +693,43 @@ mod tests {
         );
     }
 
+    /// Where a guest is sent is where one would be placed: not into a window, not to
+    /// a machine that is not ready, and not to one that has gone quiet.
+    #[tokio::test]
+    async fn no_guest_is_sent_to_a_machine_that_is_out_of_service() {
+        let f = fixture(true, false).await;
+        declare_for(&f, "node-b", false).await;
+        f.pass().await;
+        assert!(f.asked().await.is_empty(), "sent into a window");
+
+        type Broken = fn(&mut NodeStatus);
+        let breaks: [Broken; 2] = [
+            |s| s.conditions.clear(),
+            |s| s.last_heartbeat = Timestamp(Timestamp::now().0 - 3_600_000),
+        ];
+        for broken in breaks {
+            let f = fixture(true, false).await;
+            let mut node = f.nodes.get("nodes/node-b").await.unwrap().unwrap();
+            let before = node.status.clone();
+            broken(&mut node.status);
+            f.nodes
+                .update(&node, &Writer::agent("node-b"))
+                .await
+                .unwrap();
+            f.pass().await;
+            assert!(f.asked().await.is_empty());
+            // And it goes once the machine is back.
+            let mut node = f.nodes.get("nodes/node-b").await.unwrap().unwrap();
+            node.status = before;
+            f.nodes
+                .update(&node, &Writer::agent("node-b"))
+                .await
+                .unwrap();
+            f.pass().await;
+            assert_eq!(f.asked().await.len(), 1);
+        }
+    }
+
     /// A guest bound to its machine is left, and the rest of the node still
     /// empties.
     #[tokio::test]
@@ -643,7 +757,7 @@ mod tests {
         // maintenance window booked around it.
         //
         // Nothing is asked for now. The guest stays, and the reason is
-        // answerable at `:explainMigration` like every other refusal.
+        // answerable at `:explainMaintenance` like every other refusal.
         let f = fixture(false, false).await;
         for id in ["node-a", "node-b"] {
             let mut node = f.nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();
