@@ -63,6 +63,88 @@ fn is_first_hop(node: &Node) -> bool {
 }
 
 impl Api {
+    /// Give no subnet of this cell one of these ranges.
+    pub fn with_reserved_networks(mut self, ranges: Vec<Cidr>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("reserved ranges are named before the API is shared");
+        inner.reserved_networks = ranges;
+        self
+    }
+
+    fn is_reserved(&self, range: &Cidr) -> bool {
+        let mut reserved = self.inner.reserved_networks.iter();
+        reserved.any(|r| r.overlaps(range))
+    }
+
+    /// Refuse a new subnet in a reserved range, unless its network is a bridge of the
+    /// machines: that one has the machines' own range.
+    pub(super) async fn refuse_a_reserved_range(&self, spec: &Value) -> ApiResult<()> {
+        let text = |key: &str| spec.get(key).and_then(Value::as_str).unwrap_or_default();
+        let Ok(range) = Cidr::parse(text("cidr")) else {
+            return Ok(());
+        };
+        if !self.is_reserved(&range) {
+            return Ok(());
+        }
+        if let Ok(name) = ResourceName::parse(text("network")) {
+            let found: ApiResult<Network> = self.typed(&name).await;
+            match found {
+                Ok(network) if !network.spec.host_bridge.is_empty() => return Ok(()),
+                Err(error) if error.code != Code::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Err(ApiError::invalid(format!(
+            "{} overlaps a range that this cell gives to no guest. Choose another one",
+            range.range()
+        ))
+        .at("spec.cidr"))
+    }
+
+    /// The same for a subnet that gets another range. One that has its range already may
+    /// be changed in every other respect.
+    pub(super) async fn refuse_a_move_to_a_reserved_range(
+        &self,
+        name: &ResourceName,
+        change: &Value,
+    ) -> ApiResult<()> {
+        let stored: Subnet = self.typed(name).await?;
+        if change["cidr"].as_str() == Some(stored.spec.cidr.as_str()) {
+            return Ok(());
+        }
+        let network = change.get("network").and_then(Value::as_str);
+        let network = network.unwrap_or(&stored.spec.network);
+        let after = json!({ "cidr": change["cidr"], "network": network });
+        self.refuse_a_reserved_range(&after).await
+    }
+
+    /// The range of a project's first subnet, which nobody chose: from the number of its
+    /// network. Where that is reserved it is the next one that no subnet has.
+    pub(super) async fn a_range_for(&self, vni: u64) -> ApiResult<String> {
+        let range = |n: u64| format!("10.{}.{}.0/24", n / 256 % 256, n % 256);
+        let is_free = |range: &String| Cidr::parse(range).is_ok_and(|r| !self.is_reserved(&r));
+        let first = range(vni);
+        if is_free(&first) {
+            return Ok(first);
+        }
+        let (subnets, _): Found<Subnet> = self.every_readable("subnets").await?;
+        let taken: Vec<Cidr> = subnets
+            .iter()
+            .filter_map(|subnet| Cidr::parse(&subnet.spec.cidr).ok())
+            .collect();
+        let is_taken =
+            |range: &String| Cidr::parse(range).is_ok_and(|r| taken.iter().any(|t| t.overlaps(&r)));
+        let mut others = (1..65_536).map(|n| range(vni + n)).filter(is_free);
+        others.find(|range| !is_taken(range)).ok_or_else(|| {
+            ApiError::new(
+                Code::FailedPrecondition,
+                "this cell has no range in 10.0.0.0/8 left for guests, so there is no first \
+                 network to make by itself. Make a network, a subnet and a port, and name the \
+                 port",
+            )
+        })
+    }
+
     /// Read only when some node is its guests' first hop; on a cell with a fabric the
     /// answer cannot refuse anything.
     pub(super) async fn ranges(&self, nodes: &[Node]) -> ApiResult<Ranges> {
@@ -103,30 +185,34 @@ impl Api {
         };
         let first_hops = scratch.first_hops(self).await?;
         let on_it = first_hops.iter().filter(|n| n.status.is_on(&range)).count();
-        if on_it == 0
-            || self
-                .may_be_a_bridge_of_the_nodes(&subnet.spec.network)
-                .await?
-        {
+        let is_reserved = self.is_reserved(&range);
+        if !is_reserved && on_it == 0 {
             return Ok(());
         }
+        let network = &subnet.spec.network;
+        if self.may_be_a_bridge_of_the_nodes(network).await? {
+            return Ok(());
+        }
+        let (reason, message) = match is_reserved {
+            true => ("Reserved", RESERVED_SINCE.to_string()),
+            false => (
+                "NodeNetwork",
+                format!(
+                    "{on_it} of the {} nodes that give guests their network use a network \
+                     overlapping {} themselves. No new guest of this subnet is sent there. A \
+                     subnet with a range of its own can use every node",
+                    first_hops.len(),
+                    range.range()
+                ),
+            ),
+        };
+        let generation = subnet.meta.generation;
+        let said = ConditionStatus::False;
         let mut conditions: Vec<Condition> =
             serde_json::from_value(document["status"]["conditions"].clone()).unwrap_or_default();
         set_condition(
             &mut conditions,
-            Condition::new(
-                RANGE_IS_FREE,
-                ConditionStatus::False,
-                "NodeNetwork",
-                &format!(
-                    "{on_it} of the {} nodes that give guests their network are on a \
-                     network overlapping {} themselves. No new guest of this subnet is sent \
-                     there. A subnet with a range of its own can use every node",
-                    first_hops.len(),
-                    range.range()
-                ),
-                subnet.meta.generation,
-            ),
+            Condition::new(RANGE_IS_FREE, said, reason, &message, generation),
         );
         document["status"]["conditions"] = json!(conditions);
         Ok(())
@@ -170,6 +256,10 @@ impl Scratch {
         Ok(first_hops)
     }
 }
+
+/// Of a subnet that was there before its range was reserved.
+const RESERVED_SINCE: &str = "this cell gives this range to no guest any more. What runs goes on, \
+    and no node sets up a new network for this subnet. Make another subnet";
 
 /// The condition on the subnet. Only there when it is false.
 const RANGE_IS_FREE: &str = "RangeIsFree";

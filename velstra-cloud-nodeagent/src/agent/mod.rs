@@ -339,6 +339,7 @@ impl Agent {
         // overlaps one of them is the one refused, never the tenant already here.
         let standing = localnet.standing_now(cell.subnets.keys()).await;
         let networks = self.look_at_networks(localnet).await;
+        let kept = self.kept();
         let held = localnet
             .recorded()
             .map(|recorded| recorded.segments_of(&judged.held))
@@ -364,6 +365,7 @@ impl Agent {
                 standing: &standing,
                 held: &held,
                 networks: networks.as_deref(),
+                kept: &kept,
             },
         );
         self.note_ranges_in_use(layout.refused);
@@ -460,6 +462,8 @@ pub struct Agent {
     said_no_tracking: AtomicBool,
     /// What this node keeps its guests from. See [`guarding`].
     guarding: Option<guarding::Guarding>,
+    /// What it keeps free of them beside the networks it is on. See [`wiring`].
+    keeping: Arc<crate::keeping::Keeping>,
     /// The ports the local datapath last refused a segment, by name, because
     /// their range overlaps one already on this node or a network of the node
     /// itself. Written by the pass that
@@ -580,6 +584,7 @@ impl Agent {
             localnet: None,
             said_no_tracking: AtomicBool::new(false),
             guarding: None,
+            keeping: Arc::default(),
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             host_networks: std::sync::Mutex::new(Vec::new()),
             guests: GuestRegistry::new(),
@@ -1206,6 +1211,7 @@ impl Agent {
         if !self.guard_host().await {
             pass.failures += 1;
         }
+        self.look_at_what_it_needs().await;
 
         let mut host = match self.vmm.observe().await {
             Ok(host) => host,

@@ -618,6 +618,8 @@ struct Inner {
     /// signature is refused, which is what the cell did before verification
     /// existed and what a cell that has named no key should keep doing.
     image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
+    /// Ranges no guest of this cell may have. See [`ranges`].
+    reserved_networks: Vec<velstra_cloud_model::network::Cidr>,
     /// One watch on the store per assigned collection, however many node agents.
     ///
     /// Only the four that grow with the cell, and only reached through a
@@ -1014,6 +1016,7 @@ impl Api {
                 collections,
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
+                reserved_networks: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
                 membership: std::sync::Mutex::new(None),
                 placement: Placement::new(region, cell),
@@ -3574,6 +3577,7 @@ impl Api {
             self.require_subnet_network(&name, &spec).await?;
             self.refuse_a_subnet_that_would_unmirror_a_network(&spec)
                 .await?;
+            self.refuse_a_reserved_range(&spec).await?;
         }
         if kind == "instances" {
             self.refuse_a_boot_volume_that_is_not_free(parent, &name, &spec)
@@ -5075,6 +5079,9 @@ impl Api {
             }
             if name.collection() == "subnets" && spec.get("network").is_some() {
                 self.require_subnet_network(name, spec).await?;
+            }
+            if name.collection() == "subnets" && spec.get("cidr").is_some() {
+                self.refuse_a_move_to_a_reserved_range(name, spec).await?;
             }
             // Only when this change carries it. A patch carries what it changes,
             // so a project stored before folders existed — with the
@@ -9023,7 +9030,7 @@ impl Api {
             // A range that is this project's and nobody else's. Derived from the
             // VNI rather than counted, so two cells restoring from a backup do
             // not hand out the same /24 to different tenants.
-            let cidr = format!("10.{}.{}.0/24", (vni / 256) % 256, vni % 256);
+            let cidr = self.a_range_for(vni).await?;
             let gateway = cidr.replace(".0/24", ".1");
             self.make(
                 &subnet,

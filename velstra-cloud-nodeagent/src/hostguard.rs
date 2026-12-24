@@ -324,7 +324,7 @@ fn leading_out(routes: &Value, on: &[On]) -> Vec<Cidr> {
 }
 
 /// Where an endpoint leads, or `None` when its name does not resolve now.
-async fn resolve(endpoint: &str) -> Option<Vec<SocketAddr>> {
+pub(crate) async fn resolve(endpoint: &str) -> Option<Vec<SocketAddr>> {
     if let Ok(at) = endpoint.parse() {
         return Some(vec![at]);
     }
@@ -332,11 +332,11 @@ async fn resolve(endpoint: &str) -> Option<Vec<SocketAddr>> {
     match found {
         Ok(Ok(found)) => Some(found.collect()),
         Ok(Err(error)) => {
-            tracing::warn!(%endpoint, %error, "cannot tell where this is; guests are kept from where it was");
+            tracing::warn!(%endpoint, %error, "cannot tell where this is; what holds for it holds for where it was");
             None
         }
         Err(_) => {
-            tracing::warn!(%endpoint, "its name takes too long; guests are kept from where it was");
+            tracing::warn!(%endpoint, "its name takes too long; what holds for it holds for where it was");
             None
         }
     }

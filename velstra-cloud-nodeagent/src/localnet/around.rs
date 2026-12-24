@@ -10,9 +10,10 @@
 //! as well as one it had from the beginning.
 //!
 //! The default route does not count, and neither does a network behind another router:
-//! those are wide by nature, and the node is not on them.
+//! those are wide by nature, and the node is not on them. What it needs there is kept
+//! free one address at a time: see [`crate::keeping`].
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::IpAddr};
 
 use serde_json::Value;
 use velstra_cloud_model::{network::Cidr, resources::HostNetwork};
@@ -21,6 +22,7 @@ use super::LocalNet;
 use crate::{
     host::{HostError, Result},
     hostguard::{On, networks},
+    keeping::Kept,
 };
 
 /// The widest route that is a default route in pieces: `0.0.0.0/1` and its other half,
@@ -31,6 +33,8 @@ const DEFAULT_IN_PIECES: u8 = 3;
 pub const RANGE_IN_USE: &str = "AddressRangeInUse";
 /// The same when it is on a network of the node.
 pub const RANGE_ON_NODE: &str = "AddressRangeOnNode";
+/// The same when the cell gives it to no guest.
+pub const RANGE_RESERVED: &str = "AddressRangeReserved";
 /// The same while the node cannot tell which networks it is on.
 pub const NODE_NETWORKS_UNKNOWN: &str = "NodeNetworksUnknown";
 
@@ -41,6 +45,10 @@ pub enum With {
     Segment,
     /// A network this node is on.
     Node(On),
+    /// An address this node has to reach itself, and what is there.
+    Needed(IpAddr, String),
+    /// A range the operator of the cell gives to no guest.
+    Reserved(Cidr),
     /// Nobody can say: the node's networks cannot be read.
     Unknown,
 }
@@ -63,7 +71,8 @@ impl InUse {
     pub fn reason(&self) -> &'static str {
         match self.with {
             With::Segment => RANGE_IN_USE,
-            With::Node(_) => RANGE_ON_NODE,
+            With::Node(_) | With::Needed(..) => RANGE_ON_NODE,
+            With::Reserved(_) => RANGE_RESERVED,
             With::Unknown => NODE_NETWORKS_UNKNOWN,
         }
     }
@@ -96,6 +105,23 @@ impl InUse {
                 on.range.range(),
                 on.interface
             ),
+            (With::Needed(at, what), true) => format!(
+                "{range} holds {at}, where this node reaches {what}. The segment was already up \
+                 and is left as it is, but the address leads to only one of the two. {what_to_do}"
+            ),
+            (With::Needed(at, what), false) => format!(
+                "{range} holds {at}, where this node reaches {what}, {no_network}. {what_to_do}"
+            ),
+            (With::Reserved(reserved), true) => format!(
+                "{range} overlaps {}, which this cell gives to no guest. The segment was already \
+                 up and is left as it is. {what_to_do}",
+                reserved.range()
+            ),
+            (With::Reserved(reserved), false) => format!(
+                "{range} overlaps {}, which this cell gives to no guest, {no_network}. \
+                 {what_to_do}",
+                reserved.range()
+            ),
             (With::Unknown, _) => {
                 format!("this node cannot read which networks it is on, {no_network} until it can")
             }
@@ -108,15 +134,24 @@ pub(super) fn overlapped<'a>(range: &Cidr, networks: &'a [On]) -> Option<&'a On>
     networks.iter().find(|on| on.range.overlaps(range))
 }
 
-/// For the node's own report.
-pub fn as_reported(networks: &[On]) -> Vec<HostNetwork> {
-    let reported: BTreeSet<HostNetwork> = networks
-        .iter()
-        .map(|on| HostNetwork {
-            interface: on.interface.clone(),
-            range: on.range.range(),
-        })
-        .collect();
+/// For the node's own report. What is kept free beside its networks has no interface,
+/// and is left out where it is on one of them.
+pub fn as_reported(networks: &[On], kept: &Kept) -> Vec<HostNetwork> {
+    let on = networks.iter().map(|on| HostNetwork {
+        interface: on.interface.clone(),
+        range: on.range.range(),
+    });
+    let known = |range: &Cidr| {
+        let around =
+            |on: &On| on.range.prefix_len <= range.prefix_len && on.range.contains(range.network());
+        networks.iter().any(around)
+    };
+    let beside = kept.ranges().filter(|range| !known(range));
+    let beside = beside.map(|range| HostNetwork {
+        interface: String::new(),
+        range: range.range(),
+    });
+    let reported: BTreeSet<HostNetwork> = on.chain(beside).collect();
     reported.into_iter().collect()
 }
 
@@ -259,15 +294,27 @@ mod tests {
             interface: interface.into(),
             range: Cidr::parse(range).unwrap(),
         };
-        let reported = as_reported(&[
+        let networks = [
             on("eth1", "10.9.0.0/24"),
             on("eth0", "10.9.0.2/24"),
             on("eth0", "10.9.0.0/24"),
-        ]);
+        ];
+        let at = |text: &str| (text.parse().unwrap(), "etcd:2379".to_string());
+        let kept = Kept {
+            needed: vec![at("10.9.0.7"), at("10.8.0.7")],
+            reserved: vec![Cidr::parse("10.0.0.0/12").unwrap()],
+        };
+        let reported = as_reported(&networks, &kept);
         let said: Vec<String> = reported
             .iter()
             .map(|n| format!("{} {}", n.interface, n.range))
             .collect();
-        assert_eq!(said, ["eth0 10.9.0.0/24", "eth1 10.9.0.0/24"]);
+        let expected = [
+            " 10.0.0.0/12",
+            " 10.8.0.7/32",
+            "eth0 10.9.0.0/24",
+            "eth1 10.9.0.0/24",
+        ];
+        assert_eq!(said, expected);
     }
 }

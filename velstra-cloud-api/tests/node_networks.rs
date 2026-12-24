@@ -5,9 +5,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use velstra_cloud_api::{Api, Identity, StaticTokenVerifier};
 use velstra_cloud_model::{
-    Condition,
+    Condition, ConditionStatus,
     access::Writer,
     meta::{Meta, Placement, ResourceName, Timestamp},
+    network::Cidr,
     reconcile::LOCAL_NETWORK_DATAPATH,
     resources::{
         Capacity, HostNetwork, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus, PortSpec,
@@ -67,13 +68,16 @@ async fn node(store: &Arc<dyn Store>, id: &str, datapath: &str, is_on: bool) {
     nodes.create(&node, &who).await.unwrap();
 }
 
+fn api(store: &Arc<dyn Store>) -> Api {
+    let verifier = Arc::new(StaticTokenVerifier::single("t"));
+    Api::new(store.clone(), "eu-central", CELL, verifier).with_cell_admins(vec!["ops".into()])
+}
+
 /// Two nodes that are their guests' first hop, one of them on `10.0.0.0/16`, and one
 /// that has a fabric and is on it as well.
 async fn cell() -> (Arc<dyn Store>, Api) {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-    let verifier = Arc::new(StaticTokenVerifier::single("t"));
-    let api = Api::new(store.clone(), "eu-central", CELL, verifier)
-        .with_cell_admins(vec!["ops".to_string()]);
+    let api = api(&store);
     node(&store, "a", LOCAL_NETWORK_DATAPATH, true).await;
     node(&store, "b", LOCAL_NETWORK_DATAPATH, false).await;
     node(&store, "c", "fabric", true).await;
@@ -153,6 +157,61 @@ async fn an_unreadable_network_takes_no_subnet_away() {
     let name = ResourceName::parse("projects/p1/subnets/on-it").unwrap();
     let document = api.get(&name, &who()).await.unwrap();
     assert_eq!(document["status"]["conditions"], json!([]));
+}
+
+/// `10.0.0.0/16` is the company's. A cell keeps it from its guests and not from itself.
+#[tokio::test]
+async fn a_reserved_range_is_given_to_no_new_subnet() {
+    let (store, before) = cell().await;
+    said(&before, NETWORK, "old", "10.0.1.0/24", "10.0.1.1").await;
+    let api = api(&store).with_reserved_networks(vec![Cidr::parse("10.0.0.0/16").unwrap()]);
+    let subnet = |network: &str, cidr: &str, gateway: &str| {
+        json!({ "id": "new", "spec": {
+            "network": network, "cidr": cidr, "gateway": gateway, "dns": [], "reserved": [],
+        }})
+    };
+    let asked = subnet(NETWORK, "10.0.7.0/24", "10.0.7.1");
+    let refused = api.create(PROJECT, "subnets", &asked, &who()).await;
+    let refused = refused.err().unwrap();
+    assert_eq!(refused.field.as_deref(), Some("spec.cidr"));
+    assert!(!refused.to_string().contains("/16"), "{refused}");
+
+    // Not by a change either. The one that was there says so, and can be changed in
+    // every other respect.
+    let old = ResourceName::parse("projects/p1/subnets/old").unwrap();
+    let to = |spec: Value| json!({ "spec": spec });
+    let there = to(json!({ "cidr": "10.0.7.0/24", "gateway": "10.0.7.1" }));
+    assert!(api.patch(&old, &there, None, &who()).await.is_err());
+    let same = to(json!({ "cidr": "10.0.1.0/24", "dns": ["10.0.1.1"] }));
+    api.patch(&old, &same, None, &who()).await.unwrap();
+    let document = api.get(&old, &who()).await.unwrap();
+    assert_eq!(document["status"]["conditions"][0]["reason"], "Reserved");
+
+    // The machines' own bridge has the machines' own range.
+    let bridge = json!({"vni": 0, "host_bridge": "br0"});
+    create(&api, PROJECT, "networks", "lan", bridge).await;
+    let lan = subnet("projects/p1/networks/lan", "10.0.7.0/24", "10.0.7.1");
+    api.create(PROJECT, "subnets", &lan, &who()).await.unwrap();
+}
+
+/// A guest without a word about its network gets one, and not in a reserved range.
+#[tokio::test]
+async fn the_first_network_of_a_project_is_beside_the_reserved_ranges() {
+    let (store, before) = cell().await;
+    said(&before, NETWORK, "taken", "10.20.1.0/24", "10.20.1.1").await;
+    let reserved = ["10.19.0.0/16", "10.20.0.0/24"].map(|r| Cidr::parse(r).unwrap());
+    let api = api(&store).with_reserved_networks(reserved.to_vec());
+    create(
+        &api,
+        PROJECT,
+        "instances",
+        "web",
+        json!({ "vcpus": 1, "memory_mib": 512 }),
+    )
+    .await;
+    let made = ResourceName::parse("projects/p1/subnets/default").unwrap();
+    let made = api.get(&made, &who()).await.unwrap();
+    assert_eq!(made["spec"]["cidr"], "10.20.2.0/24");
 }
 
 /// Placement is explained with the same answer the scheduler gives.

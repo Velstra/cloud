@@ -2,6 +2,7 @@
 //! networks only the node is meant to be on. See [`crate::hostguard`].
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -98,6 +99,12 @@ impl Agent {
             .await
             .map_err(|e| e.to_string())?;
         Ok(around)
+    }
+
+    /// Where the machines of the cell are, as this node last found them.
+    pub(super) fn machines_of_the_cell(&self) -> BTreeMap<String, Vec<SocketAddr>> {
+        let guarding = self.guarding.as_ref();
+        guarding.map_or_else(BTreeMap::new, |g| g.seen().around.resolved.clone())
     }
 
     /// Ask who else is in the cell, unless that was asked a moment ago. A read

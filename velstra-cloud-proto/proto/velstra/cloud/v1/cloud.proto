@@ -429,11 +429,14 @@ message NodeStatus {
   repeated string local_migration_targets = 20;
   // The networks this node is on itself, on one that is its guests' first hop,
   // without its guests' own. There a subnet is a route in the same routing table,
-  // so no guest is sent to a node on whose networks its range is.
+  // so no guest is sent to a node on whose networks its range is. With them is what
+  // the node keeps free of guests: the addresses it has to reach itself, and the
+  // reserved ranges of the cell.
   repeated HostNetwork host_networks = 21;
 }
 
-// A network a node is on, and the interface that leads there.
+// A network a node is on, and the interface that leads there. A range it only keeps
+// free has none.
 message HostNetwork {
   string interface = 1;
   // As `10.0.0.0/24`.

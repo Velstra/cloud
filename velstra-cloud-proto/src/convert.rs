@@ -2130,7 +2130,8 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
             Rejected::SubnetOverlapsNodeNetwork { subnet, range } => (
                 "SubnetOverlapsNodeNetwork",
                 format!(
-                    "this node is its guests' first hop and is itself on a network                      overlapping {range} ({subnet})"
+                    "this node is its guests' first hop and uses a network overlapping {range} \
+                     itself ({subnet})"
                 ),
             ),
         };

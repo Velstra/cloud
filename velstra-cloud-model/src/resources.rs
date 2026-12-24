@@ -1056,7 +1056,8 @@ impl NodeStatus {
     }
 }
 
-/// A network a machine is on, and the interface that leads there.
+/// A network a machine is on, and the interface that leads there. A range it only keeps
+/// free of guests has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HostNetwork {
     pub interface: String,

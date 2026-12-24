@@ -12,16 +12,18 @@
 //!     cargo build --manifest-path ../fabric/Cargo.toml
 //!     unshare -Urn cargo test -p velstra-cloud-nodeagent --test fabric_datapath
 
-use std::{path::PathBuf, process::Child, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::Arc, time::Duration};
 
 use velstra_cloud_model::{
+    network::Cidr,
     resources::{NetworkSpec, PortSpec},
     security::{Direction, PortRange, Protocol, ResolvedRule},
 };
 use velstra_cloud_nodeagent::{
     Datapath,
     datapath::TapDatapath,
-    fabric::{FabricDatapath, Underlay, pb},
+    fabric::{FabricDatapath, METADATA_ROUTE_METRIC, METADATA_ROUTE_PROTOCOL, Underlay, pb},
+    keeping::{Keeping, Told},
 };
 
 const VNI: u32 = 5001;
@@ -697,6 +699,84 @@ async fn a_rule_the_fabric_cannot_key_leaves_no_port_behind() {
             .unwrap_or(true),
         "a refused port left a tap behind"
     );
+}
+
+/// On a fabric a guest's address is a route of the node, so it takes the node off
+/// whatever it reaches there by its default route.
+#[tokio::test]
+async fn an_address_the_node_keeps_free_is_given_to_no_guest() {
+    if !may_make_a_tap() {
+        eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+        return;
+    }
+    let keeping = Arc::new(Keeping::new(Told {
+        endpoints: vec!["10.66.0.7:2379".into()],
+        reserved: vec![Cidr::parse("10.67.0.0/16").unwrap()],
+        ..Default::default()
+    }));
+    keeping.look(&BTreeMap::new()).await;
+    let datapath = FabricDatapath::new(
+        TapDatapath::new("vk", None),
+        // Unreachable, and asked only for a port that is not refused before.
+        "http://127.0.0.1:1",
+        "node-a",
+        Underlay {
+            vtep: "127.0.0.1".into(),
+            iface: "lo".into(),
+            mac: "02:00:00:00:00:01".into(),
+            mtu: 1450,
+            srv6_locator: None,
+        },
+    )
+    .keeping_free(keeping);
+    let network = NetworkSpec {
+        vni: VNI,
+        mtu: 1450,
+        ..Default::default()
+    };
+    let refusal = async |address: &str| {
+        let spec = PortSpec {
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        let port = "projects/p1/ports/kept";
+        let error = datapath.program(port, &spec, &network, &[]).await;
+        error.unwrap_err().to_string()
+    };
+    let tap = || {
+        let links = std::process::Command::new("ip")
+            .args(["-o", "link"])
+            .output();
+        let links = String::from_utf8(links.unwrap().stdout).unwrap();
+        let name = |line: &str| line.split(": ").nth(1).map(str::to_string);
+        links.lines().filter_map(name).find(|n| n.starts_with("vk"))
+    };
+    for address in ["10.66.0.7", "10.67.3.4"] {
+        let why = refusal(address).await;
+        assert!(why.contains("Give the subnet another range"), "{why}");
+        // A tenant reads this.
+        assert!(!why.contains("2379") && !why.contains("/16"), "{why}");
+        assert_eq!(tap(), None);
+    }
+    let why = refusal("10.66.0.8").await;
+    assert!(why.contains("reaching the fabric"), "{why}");
+
+    // A guest that has the address already keeps it.
+    let ip = |args: &str| {
+        let done = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .status();
+        assert!(done.unwrap().success(), "ip {args}");
+    };
+    let tap = tap().expect("the port that was not refused has its tap");
+    ip(&format!("link set {tap} up"));
+    let (protocol, metric) = (METADATA_ROUTE_PROTOCOL, METADATA_ROUTE_METRIC);
+    ip(&format!(
+        "route add 10.66.0.7/32 dev {tap} proto {protocol} metric {metric}"
+    ));
+    let why = refusal("10.66.0.7").await;
+    ip(&format!("link del {tap}"));
+    assert!(why.contains("reaching the fabric"), "{why}");
 }
 
 #[tokio::test]

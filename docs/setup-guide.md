@@ -75,6 +75,8 @@ For a small single-host evaluation, the local gateway option (`VELSTRA_LOCAL_NET
 
 With the local gateway, guests also reach the network the machine's default route leads through, with the machine's address as their source. They do not reach the other networks the machine is on, or the machines of the cell. List what else they must not reach in `VELSTRA_GUEST_DENY_NETWORKS`. [What a guest reaches of its node](rest-contract.md#what-a-guest-reaches-of-its-node)
 
+Ranges that no guest may have, such as a management network or a company's networks behind the router, go into `VELSTRA_RESERVED_NETWORKS` on every machine of the cell. [Keep ranges from guests](operating.md#keep-ranges-from-guests)
+
 | Setting | Consumer | Purpose |
 | --- | --- | --- |
 | `VELSTRA_FABRIC` | Orchestrator client | Create and reconcile networks, ports and routes |

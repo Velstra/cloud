@@ -317,27 +317,48 @@ receive a guest looks once more before it listens for it, and says in the migrat
 
 The same holds for the networks a first-hop node is on itself: the subnets of its
 addresses, and what its main routing table reaches without a router. Its default route
-does not count, nor does a network behind a router. A node reports them in
-`status.hostNetworks`, without the segments of its guests:
+does not count, nor does a network behind a router. Two things are kept free there
+nevertheless:
+
+- **Every address the node itself has to reach**: the API, the store, the other nodes
+  that have reported where their console answers, the fabric controller, the machines of
+  `VELSTRA_DISK_TRANSFER_CONFIG`, its resolvers, and the monitors in its `ceph.conf`.
+  Names are resolved again with every pass, and one that does not resolve leads where it
+  led last;
+- **Every range in `VELSTRA_RESERVED_NETWORKS`**, which no guest of the cell may have.
+
+A node reports all of them in `status.hostNetworks`, without the segments of its guests.
+What it only keeps free has no interface:
 
 ```json
-"hostNetworks": [ { "interface": "eth0", "range": "192.0.2.0/24" } ]
+"hostNetworks": [ { "interface": "", "range": "198.51.100.7/32" },
+                  { "interface": "eth0", "range": "192.0.2.0/24" } ]
 ```
 
 - A new segment that overlaps one of them is not set up. The port has `Ready=False`
-  with reason `AddressRangeOnNode`, and its message names the network and the
-  interface.
+  with reason `AddressRangeOnNode`, or `AddressRangeReserved` for a reserved range. A
+  cell operator reads in its message what is in the way. Everybody else reads that the
+  node uses the range itself and that another one is needed.
 - A segment that has guests when the node gets such an address or route stays as it is,
   and its ports report the same reason. It is looked at again with every pass of the
   agent. Once its last guest has left the node, or after a restart of the machine, it is
-  a new one.
+  a new one. So it is when its bridge was deleted or its guests' taps were taken off it
+  by hand, even if they run.
 - While a node cannot read its own networks it sets up no new segment, and those ports
   report `NodeNetworksUnknown`. What runs goes on.
 - Placement, a migration and an evacuation pass over such a node with
   `SubnetOverlapsNodeNetwork`.
 - A subnet that overlaps a network of such a node can be created. When it is read it has
   the condition `RangeIsFree=False` with reason `NodeNetwork`, which says how many
-  nodes that is, and not which.
+  nodes that is, and not which. A node that cannot be read is not counted.
+- A subnet that overlaps a reserved range is refused with `INVALID_ARGUMENT` at
+  `spec.cidr`. One from before the range was reserved keeps it and has
+  `RangeIsFree=False` with reason `Reserved`. The first network of a project, which is
+  made with its first guest, gets a range beside the reserved ones.
+
+**On a fabric** the same is asked about the address of each guest instead of its subnet:
+a port whose address the node has to reach itself, or that is in a reserved range, is not
+programmed there, and the instance says so.
 
 A network with a `hostBridge` is the machines' own network, and none of this applies to
 its subnets.

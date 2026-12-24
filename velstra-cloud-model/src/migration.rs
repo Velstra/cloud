@@ -264,7 +264,7 @@ pub enum Refusal {
         range: String,
     },
     #[error(
-        "{node} is its guests' first hop and is itself on a network overlapping {range} ({subnet})"
+        "{node} is its guests' first hop and uses a network overlapping {range} itself ({subnet})"
     )]
     SubnetOverlapsNodeNetwork {
         node: String,

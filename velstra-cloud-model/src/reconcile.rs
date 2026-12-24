@@ -1187,7 +1187,7 @@ fn describe(why: &Rejected) -> String {
             format!("{range} ({subnet}) overlaps a network already on this node")
         }
         Rejected::SubnetOverlapsNodeNetwork { subnet, range } => {
-            format!("{range} ({subnet}) overlaps a network this node is on itself")
+            format!("{range} ({subnet}) overlaps a network this node uses itself")
         }
     }
 }

@@ -44,6 +44,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
+  for every node agent. A subnet that overlaps one is refused, and no node sets up a new
+  network or gives a new guest an address there. Empty by default.
 - **A script for the first etcd member with mutual TLS.**
   `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
   the Debian package installs into the member `reconcile.sh` grows a cluster
@@ -133,16 +136,20 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
-- **A subnet no longer takes the range of a network its node is on.** On a node that is
+- **A subnet no longer takes the range of a network its node uses.** On a node that is
   its guests' first hop, a new segment is not set up when its range overlaps an address
-  or a directly connected route of the node. The port says so with
-  `AddressRangeOnNode`, naming the network and the interface. Nodes report these
-  networks in `status.hostNetworks`; placement, migrations and evacuations pass over
-  such a node with `SubnetOverlapsNodeNetwork`, and a subnet that overlaps one carries
-  `RangeIsFree=False`. Cells with a fabric and networks with a `hostBridge` are
-  unaffected. *Upgrading:* segments that have guests stay as they are, and their ports
-  report the overlap. Move those guests, or give the subnet another range, before the
-  machine is restarted: after a restart the segment is not set up again.
+  or a directly connected route of the node, or holds an address the node has to reach
+  itself: the API, the store, other nodes, a fabric controller, a resolver, a Ceph
+  monitor. The port says so with `AddressRangeOnNode`. Nodes report all of these in
+  `status.hostNetworks`; placement, migrations and evacuations pass over such a node with
+  `SubnetOverlapsNodeNetwork`, and a subnet that overlaps one carries
+  `RangeIsFree=False`. On a fabric no guest gets an address its node has to reach.
+  Networks with a `hostBridge` are unaffected. *Upgrading:* segments and guests that run
+  stay as they are, and the ports of such a segment report the overlap. Move those guests
+  to another subnet before the machine is restarted: after a restart the network is not
+  set up again. An upgrade that restarts the machine is one. How to find the subnets
+  before is in `docs/operating.md`.
+- A subnet is read when a node or its network cannot be.
 - **A range counts on the node a guest is being moved to.** Placement, a migration and an
   evacuation no longer send two overlapping subnets to one first-hop node while the
   first guest is on its way, and the receiving node looks once more. A guest that is

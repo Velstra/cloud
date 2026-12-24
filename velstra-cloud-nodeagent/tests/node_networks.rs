@@ -5,12 +5,18 @@
 mod common;
 mod wires;
 
+use std::sync::Arc;
+
 use common::*;
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, condition},
     migration::{MigrationMode, MigrationStatus},
+    network::Cidr,
 };
-use velstra_cloud_nodeagent::fake::FakeNetwork;
+use velstra_cloud_nodeagent::{
+    fake::FakeNetwork,
+    keeping::{Keeping, Told},
+};
 use wires::{Host, NODE, Refusing, first_hop, in_a_namespace, run, says, site::*, tap_of};
 
 const T_GUEST: &str = "projects/p2/instances/theirs";
@@ -78,6 +84,79 @@ async fn a_segment_is_not_set_up_on_a_network_of_the_node() {
     agent.resync().await;
     assert_eq!(ready(&site, WEB).await.status, ConditionStatus::True);
     assert_eq!(networks(&site).await, expected[1..]);
+}
+
+fn keeping(told: Told) -> Arc<Keeping> {
+    Arc::new(Keeping::new(told))
+}
+
+/// Whether this node itself gets an answer there.
+fn node_reaches(address: &str) -> bool {
+    let connect = format!("import socket; socket.create_connection(('{address}', 80), 1)");
+    says(&format!("python3 -c \"{connect}\" 2>&1 && echo yes")).contains("yes")
+}
+
+/// The cell's store is behind a router, in a range somebody gives a subnet.
+#[tokio::test]
+async fn what_the_node_needs_behind_a_router_stays_in_its_reach() {
+    if !in_a_namespace("what_the_node_needs_behind_a_router_stays_in_its_reach") {
+        return;
+    }
+    const STORE: &str = "10.0.0.77";
+    let site = Site::new().await;
+    site.outside
+        .run(&format!("ip addr add {STORE}/32 dev eth0"));
+    run(&format!("ip route replace default via {FRIEND}"));
+    let _guest = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let _other = site.guest_on(THEIRS4, T_GUEST, T, "10.1.0.5", &[]).await;
+    let kept = keeping(Told {
+        endpoints: vec![format!("{STORE}:2379")],
+        ..Default::default()
+    });
+    let agent = first_hop(&site.store, &site.vmm).keeping_free(kept.clone());
+    for _ in 0..2 {
+        agent.resync().await;
+        assert!(node_reaches(STORE) && !site.lets_in(FRIEND, "10.0.0.5"));
+        assert!(site.lets_in(FRIEND, "10.1.0.5"));
+    }
+    let said = ready(&site, WEB).await;
+    assert_eq!(said.reason, "AddressRangeOnNode");
+    assert!(said.message.contains(STORE), "{}", said.message);
+    assert_eq!(ready(&site, T).await.status, ConditionStatus::True);
+    // Reported, so that no guest of that subnet is sent here.
+    assert_eq!(networks(&site).await[0], format!(" {STORE}/32"));
+
+    // An agent that was told nothing sets it up, and the store is out of reach. One
+    // that is told afterwards leaves the guest its network and says so.
+    site.pass().await;
+    assert!(!node_reaches(STORE) && site.lets_in(FRIEND, "10.0.0.5"));
+    let agent = first_hop(&site.store, &site.vmm).keeping_free(kept);
+    agent.resync().await;
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    let said = ready(&site, WEB).await;
+    assert_eq!(said.reason, "AddressRangeOnNode");
+    assert!(said.message.contains("left as it is"), "{}", said.message);
+}
+
+/// A range the operator gives to nobody, although nothing of it is in use here.
+#[tokio::test]
+async fn a_reserved_range_gets_no_segment() {
+    if !in_a_namespace("a_reserved_range_gets_no_segment") {
+        return;
+    }
+    let site = Site::new().await;
+    let _guest = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let _other = site.guest_on(THEIRS4, T_GUEST, T, "10.1.0.5", &[]).await;
+    let kept = keeping(Told {
+        reserved: vec![Cidr::parse("10.0.0.0/16").unwrap()],
+        ..Default::default()
+    });
+    let agent = first_hop(&site.store, &site.vmm).keeping_free(kept);
+    agent.resync().await;
+    agent.resync().await;
+    assert!(!site.lets_in(FRIEND, "10.0.0.5") && site.lets_in(FRIEND, "10.1.0.5"));
+    assert_eq!(ready(&site, WEB).await.reason, "AddressRangeReserved");
+    assert_eq!(networks(&site).await[0], " 10.0.0.0/16");
 }
 
 /// A network the node gets by a route alone, on a machine that has no address there.

@@ -52,6 +52,7 @@ use velstra_cloud_model::network::Cidr;
 use crate::{
     host::{HostError, Result},
     hostguard::On,
+    keeping::Kept,
     nftfilter::{Choosing, Guarded},
 };
 
@@ -59,7 +60,9 @@ mod around;
 mod held;
 
 use around::overlapped;
-pub use around::{InUse, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, With, as_reported};
+pub use around::{
+    InUse, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED, With, as_reported,
+};
 use held::{Before, Wiring, as_it_works};
 
 /// The kernel's limit on an interface name, minus the terminator.
@@ -1876,6 +1879,7 @@ pub fn layout(
         standing,
         held: &[],
         networks: Some(&[]),
+        kept: &Kept::default(),
     };
     layout_beside(ports, subnets, networks, taps, balancers, floating, &here)
 }
@@ -1890,6 +1894,8 @@ pub struct Here<'a> {
     /// The networks the node is on itself. `None` while nobody can say, and then no
     /// new segment is set up.
     pub networks: Option<&'a [On]>,
+    /// What it keeps free of guests beside them.
+    pub kept: &'a Kept,
 }
 
 /// [`layout`], beside everything that is there already.
@@ -1897,8 +1903,8 @@ pub struct Here<'a> {
 /// A segment that is held counts as standing. A newcomer whose range overlaps one of
 /// them is the one that is refused, whether or not anybody can read who holds it.
 ///
-/// A newcomer on a network of the node is refused as well, and takes no range away
-/// from another newcomer. See [`InUse`].
+/// A newcomer on a network of the node, or on something it keeps free, is refused as
+/// well, and takes no range away from another newcomer. See [`InUse`].
 pub fn layout_beside(
     ports: &BTreeMap<String, velstra_cloud_model::resources::Port>,
     subnets: &BTreeMap<String, velstra_cloud_model::resources::Subnet>,
@@ -1969,7 +1975,7 @@ pub fn layout_beside(
     for segment in here.held {
         stay(&mut candidates, segment);
     }
-    let (candidates, on_the_node) = beside_the_node(candidates, here.networks);
+    let (candidates, on_the_node) = beside_the_node(candidates, here);
     let (mut by_subnet, mut refused) = first_come(candidates);
     refused.extend(on_the_node);
     // The balancer addresses that belong to each segment this node holds. A
@@ -2108,22 +2114,23 @@ fn was_refused(port: &velstra_cloud_model::resources::Port) -> bool {
     })
 }
 
-/// The candidates that may be set up beside the networks this node is on, and what is
-/// said of the ports of those that may not, or that are up and may not have been.
+/// The candidates that may be set up beside the networks this node is on and what it
+/// keeps free, and what is said of the ports of those that may not, or that are up and may not have been.
 fn beside_the_node(
     candidates: BTreeMap<String, Candidate>,
-    networks: Option<&[On]>,
+    here: &Here<'_>,
 ) -> (BTreeMap<String, Candidate>, BTreeMap<String, InUse>) {
     let mut said = BTreeMap::new();
     let mut stay = BTreeMap::new();
     for (subnet, candidate) in candidates {
-        let with = match networks {
+        let on_it = match here.networks {
             Some(networks) => overlapped(&candidate.cidr, networks)
                 .cloned()
                 .map(With::Node),
             // What is up is not in doubt.
             None => (!candidate.standing).then_some(With::Unknown),
         };
+        let with = on_it.or_else(|| here.kept.in_the_way_of(&candidate.cidr));
         if let Some(with) = &with {
             let ports = candidate.ports.iter().cloned();
             said.extend(ports.map(|port| (port, candidate.in_use(with.clone()))));
@@ -3571,6 +3578,7 @@ mod overlapping_ranges {
                 standing: &BTreeSet::new(),
                 held: &ours.segments,
                 networks: Some(&[]),
+                kept: &Kept::default(),
             },
         );
         assert_eq!(out.segments, ours.segments);
@@ -3598,6 +3606,10 @@ mod overlapping_ranges {
     }
 
     fn beside(networks: Option<&[&str]>, standing: &[&str]) -> Layout {
+        beside_what_is_kept(networks, &Kept::default(), standing)
+    }
+
+    fn beside_what_is_kept(networks: Option<&[&str]>, kept: &Kept, standing: &[&str]) -> Layout {
         let networks: Option<Vec<On>> = networks.map(|networks| {
             let on = |range: &&str| On {
                 interface: "eth0".into(),
@@ -3617,6 +3629,7 @@ mod overlapping_ranges {
                 standing: &standing,
                 held: &[],
                 networks: networks.as_deref(),
+                kept,
             },
         )
     }
@@ -3645,6 +3658,34 @@ mod overlapping_ranges {
             built(&beside(Some(&["10.0.1.2/24", "fd00::1/64"]), &[])),
             [OURS]
         );
+    }
+
+    /// The store behind a router, and a range the cell gives to nobody.
+    #[test]
+    fn a_newcomer_on_what_the_node_keeps_free_gets_no_segment() {
+        let store = ("10.0.0.7".parse().unwrap(), "etcd-1:2379".to_string());
+        let needed = Kept {
+            needed: vec![store],
+            ..Default::default()
+        };
+        let out = beside_what_is_kept(Some(&[]), &needed, &[]);
+        assert_eq!(built(&out), [THEIRS]);
+        let ours = &out.refused[OUR_PORT];
+        assert_eq!(ours.reason(), RANGE_ON_NODE);
+        for part in ["10.0.0.0/24", "10.0.0.7", "etcd-1:2379", "no network here"] {
+            assert!(ours.message().contains(part), "{}", ours.message());
+        }
+        let out = beside_what_is_kept(Some(&[]), &needed, &[OURS]);
+        assert_eq!(built(&out), [OURS], "what has guests stays");
+        assert!(out.refused[OUR_PORT].standing);
+
+        let reserved = Kept {
+            reserved: vec![Cidr::parse("10.0.0.0/8").unwrap()],
+            ..Default::default()
+        };
+        let out = beside_what_is_kept(Some(&[]), &reserved, &[]);
+        assert!(built(&out).is_empty());
+        assert_eq!(out.refused[THEIR_PORT].reason(), RANGE_RESERVED);
     }
 
     /// One that has guests goes on as it is, and says so.
