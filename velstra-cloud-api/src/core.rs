@@ -8216,7 +8216,7 @@ impl Api {
             > = self.typed_list("", "migrations").await?;
             let moving: Vec<String> = migrations
                 .iter()
-                .filter(|m| velstra_cloud_model::migration::is_open(m))
+                .filter(|m| velstra_cloud_model::handover::is_open(m))
                 .map(|m| m.spec.instance.clone())
                 .collect();
             let ranges = self.ranges(&nodes).await?;

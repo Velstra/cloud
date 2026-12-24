@@ -979,6 +979,21 @@ message InstanceStatus {
   // "1 843 seconds of CPU" answers no question anybody asks. Absent on a guest
   // that is not running: a zero would read as idle.
   GuestUsage usage = 14;
+  // What this node says about a transfer of this guest to another node.
+  GuestTransfer transfer = 16;
+}
+
+// The source's half of a live migration, on the instance because the
+// destination owns the migration's status.
+message GuestTransfer {
+  // The migration's uid.
+  string migration = 1;
+  // `Sending`, `Gone` (the guest does not run here any more, and only the
+  // destination can say whether it arrived) or `Stayed` (the migration is over
+  // and the guest did not leave).
+  string state = 2;
+  // Milliseconds since the epoch.
+  uint64 since = 3;
 }
 
 message RunningSize {
@@ -1762,6 +1777,20 @@ message MigrationStatus {
   // Progress, never a state.
   uint64 transferred_mib = 6;
   optional uint64 completed_at = 7;
+  // What the destination has of the guest: `Preparing`, `Waiting`,
+  // `Receiving`, `Holding` (it runs there, or has) or `Closed` (nothing of it is
+  // there, and nothing will be). Empty when it has not said.
+  string receiver_state = 8;
+  // What the migration was when the destination claimed it. Everybody goes by
+  // this from then on, whatever the spec says.
+  optional MigrationTakenUp taken_up = 9;
+}
+
+message MigrationTakenUp {
+  string instance = 1;
+  string from_node = 2;
+  string to_node = 3;
+  MigrationMode mode = 4;
 }
 
 message Migration {

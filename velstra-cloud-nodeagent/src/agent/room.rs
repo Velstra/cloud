@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use velstra_cloud_model::{
-    migration::is_open,
+    handover::is_open,
     resources::{Capacity, Instance},
     room::node_of,
     unread::{Told, Unread},
@@ -53,7 +53,7 @@ impl Agent {
         })?;
         let arriving = |name: &str| {
             let mut moves = cell.migrations.iter().filter(|m| is_open(m));
-            moves.any(|m| m.spec.instance == name && m.spec.to_node == node)
+            moves.any(|m| m.guest() == name && m.destination() == node)
         };
         let is_coming = |name: &str| {
             host.receivers.contains_key(name) || (host.vms.contains_key(name) && arriving(name))

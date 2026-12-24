@@ -890,6 +890,7 @@ mod settled {
             node: Some("hv-1".into()),
             addresses: vec!["10.0.0.5".into()],
             vmm_pid: Some(4242),
+            transfer: None,
             started_at: Some(Timestamp(1)),
         }
     }

@@ -665,6 +665,11 @@ survives_the_wire!(
         addresses: vec!["10.0.0.5".into()],
         vmm_pid: Some(4242),
         started_at: Some(meta::Timestamp(1_786_732_801_000)),
+        transfer: Some(velstra_cloud_model::handover::GuestTransfer {
+            migration: "uid-1".into(),
+            state: velstra_cloud_model::handover::TransferState::Gone,
+            since: meta::Timestamp(1_786_732_802_000),
+        }),
         usage: Some(resources::GuestUsage {
             at: meta::Timestamp(1_786_732_861_000),
             cpu_ms: 1_843_250,
@@ -683,7 +688,7 @@ survives_the_wire!(
         }),
     },
     {
-        observed_generation, conditions, state, node, addresses, vmm_pid, started_at,
+        observed_generation, conditions, state, node, addresses, vmm_pid, started_at, transfer,
         cpu, devices, console_tail, console_bytes, running_size, stop_requested_at, usage,
     }
 );
@@ -933,12 +938,19 @@ survives_the_wire!(
         observed_generation: 1,
         conditions: vec![a_condition()],
         node: Some("node-b".into()),
+        taken_up: Some(migration::TakenUp {
+            instance: "projects/p1/instances/i1".into(),
+            from_node: "node-a".into(),
+            to_node: "node-b".into(),
+            mode: migration::MigrationMode::PostCopy,
+        }),
         receiver_url: Some("tcp:10.0.0.2:4900".into()),
         receiver_ready: true,
+        receiver_state: velstra_cloud_model::handover::ReceiverState::Holding,
         transferred_mib: 2048,
         completed_at: Some(meta::Timestamp(42)),
     },
-    { observed_generation, conditions, node, receiver_url, receiver_ready, transferred_mib, completed_at }
+    { observed_generation, conditions, node, taken_up, receiver_url, receiver_ready, receiver_state, transferred_mib, completed_at }
 );
 
 // ---- the whole objects ----------------------------------------------------
@@ -1338,6 +1350,11 @@ whole_object_survives!(
         addresses: vec!["10.0.0.5".into()],
         vmm_pid: Some(4242),
         started_at: Some(meta::Timestamp(1_786_732_801_000)),
+        transfer: Some(velstra_cloud_model::handover::GuestTransfer {
+            migration: "uid-1".into(),
+            state: velstra_cloud_model::handover::TransferState::Gone,
+            since: meta::Timestamp(1_786_732_802_000),
+        }),
     }
 );
 
@@ -1358,8 +1375,15 @@ whole_object_survives!(
         observed_generation: 1,
         conditions: vec![a_condition()],
         node: Some("node-b".into()),
+        taken_up: Some(migration::TakenUp {
+            instance: "projects/p1/instances/i1".into(),
+            from_node: "node-a".into(),
+            to_node: "node-b".into(),
+            mode: migration::MigrationMode::PostCopy,
+        }),
         receiver_url: Some("tcp:10.0.0.2:4900".into()),
         receiver_ready: true,
+        receiver_state: velstra_cloud_model::handover::ReceiverState::Holding,
         transferred_mib: 2048,
         completed_at: Some(meta::Timestamp(42)),
     }

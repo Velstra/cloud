@@ -2010,6 +2010,10 @@ pub struct InstanceStatus {
     /// re-derivation after an agent restart.
     pub vmm_pid: Option<u32>,
     pub started_at: Option<Timestamp>,
+    /// What this node says about a transfer of this guest to another node.
+    /// See [`crate::handover`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<crate::handover::GuestTransfer>,
     /// The size the running guest actually has.
     ///
     /// Recorded when it starts, by the agent that asked the VMM for it, and

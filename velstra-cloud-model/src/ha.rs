@@ -36,6 +36,62 @@ use crate::meta::Timestamp;
 /// refusal names it.
 pub const DEFAULT_FENCE_AFTER_S: u32 = 60;
 
+/// On an instance: the nodes it was taken from because they were fenced,
+/// separated by commas.
+///
+/// A dead node cannot let go of a guest, and nobody else may write its status.
+/// So the record of who holds the guest would go on naming a machine that is
+/// down, and the node the guest was given to could never claim it. This label
+/// says that the entry does not count any more. It is written in the same
+/// update that takes the guest away from the node.
+///
+/// It also says that whatever such a node still runs of the guest is an old
+/// copy, to be ended. So a name has to go before the guest may come back to that
+/// node: see [`crate::handover::is_free_of_the_old_copy`].
+pub const FENCED_FROM_LABEL: &str = "velstra.io/fenced-from";
+
+/// Whether this node's hold on an object ended with its fencing.
+///
+/// Never while the object is still assigned to it: a node that comes back and
+/// is given the guest again holds it like any other.
+pub fn taken_from(
+    labels: &std::collections::BTreeMap<String, String>,
+    assigned: Option<&str>,
+    owner: &str,
+) -> bool {
+    assigned != Some(owner) && fenced_from(labels).any(|node| node == owner)
+}
+
+/// The nodes named by [`FENCED_FROM_LABEL`], in the order they were lost.
+pub fn fenced_from(
+    labels: &std::collections::BTreeMap<String, String>,
+) -> impl Iterator<Item = &str> {
+    labels
+        .get(FENCED_FROM_LABEL)
+        .into_iter()
+        .flat_map(|nodes| nodes.split(','))
+        .filter(|node| !node.is_empty())
+}
+
+/// Add a node to [`FENCED_FROM_LABEL`], as the last one lost.
+pub fn mark_fenced_from(labels: &mut std::collections::BTreeMap<String, String>, node: &str) {
+    let others = fenced_from(labels).filter(|n| *n != node);
+    let nodes: Vec<&str> = others.chain([node]).collect();
+    let nodes = nodes.join(",");
+    labels.insert(FENCED_FROM_LABEL.to_string(), nodes);
+}
+
+/// Take a node out of [`FENCED_FROM_LABEL`], and the label away with the last.
+pub fn unmark_fenced_from(labels: &mut std::collections::BTreeMap<String, String>, node: &str) {
+    let left: Vec<&str> = fenced_from(labels).filter(|n| *n != node).collect();
+    if left.is_empty() {
+        labels.remove(FENCED_FROM_LABEL);
+    } else {
+        let left = left.join(",");
+        labels.insert(FENCED_FROM_LABEL.to_string(), left);
+    }
+}
+
 /// How much longer than the node's own deadline the control plane waits.
 ///
 /// Additional time for delayed reports and reconciliation. Elapsed time is
@@ -211,9 +267,84 @@ pub fn should_self_fence(fence_after_s: u32, last_report: Timestamp, now: Timest
     fence_after_s > 0 && now.0.saturating_sub(last_report.0) >= u64::from(fence_after_s) * 1000
 }
 
+/// How long an agent that was started after its node's deadline had passed gets
+/// to be heard.
+pub const START_GRACE_MS: u64 = 15_000;
+
+/// Whether an agent that has just been started may try to be heard once more
+/// before it stops its guests, although the deadline is over.
+///
+/// It was away for longer than the deadline, and one write that is refused is
+/// not an outage. This is only so for as long as nobody may have acted: the
+/// control plane waits [`RECOVERY_MARGIN_S`] longer than the deadline, and half
+/// of that stays for the difference between two clocks and for stopping.
+pub fn may_try_again(
+    fence_after_s: u32,
+    last_report: Timestamp,
+    started: Timestamp,
+    now: Timestamp,
+) -> bool {
+    let until = u64::from(fence_after_s) * 1000 + u64::from(RECOVERY_MARGIN_S) * 1000 / 2;
+    now.0.saturating_sub(last_report.0) < until && now.0.saturating_sub(started.0) < START_GRACE_MS
+}
+
+/// The condition a node puts on itself while it does not know whether its
+/// guests are still its own, and the reason it gives.
+///
+/// Its `last_transition` is the moment the doubt began. It is stored, and not
+/// only kept by the agent, because the heartbeat written beside it wipes out
+/// the silence that caused it: an agent that is restarted once more would find
+/// a node that was heard from a moment ago.
+pub const GUESTS_KNOWN: &str = "GuestsKnown";
+pub const OWNERSHIP_UNKNOWN: &str = "OwnershipUnknown";
+
+/// Whether a node that was last heard from at `heard` may have lost guests to
+/// another node since.
+///
+/// Counted without the margin, so that it is true well before the control plane
+/// may act. A node without a deadline is never recovered from by the control
+/// plane, and an operator who fences it can still give its guests away; the
+/// default stands in. A moment in the future is a clock that is wrong, and says
+/// nothing about how long the silence was.
+pub fn silence_may_have_cost_guests(fence_after_s: u32, heard: Timestamp, now: Timestamp) -> bool {
+    let deadline_s = match fence_after_s {
+        0 => DEFAULT_FENCE_AFTER_S,
+        set => set,
+    };
+    now.0.saturating_sub(heard.0) >= u64::from(deadline_s) * 1000
+        || heard.0 > now.0.saturating_add(u64::from(RECOVERY_MARGIN_S) * 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_agent_gets_a_moment_to_be_heard_and_only_while_nobody_may_act() {
+        let again = |started_s, now_s| {
+            may_try_again(60, Timestamp(HEARD), now_after(started_s), now_after(now_s))
+        };
+        assert!(again(70, 70));
+        assert!(again(70, 84));
+        assert!(!again(70, 85), "the moment is over");
+        assert!(again(89, 89));
+        assert!(!again(89, 90), "too close to what the control plane may do");
+        assert!(!again(600, 600));
+        assert!(!again(0, 61), "it has been trying all the time");
+    }
+
+    #[test]
+    fn a_long_silence_or_a_wrong_clock_may_have_cost_guests() {
+        let lost = |fence_after_s, after_s| {
+            silence_may_have_cost_guests(fence_after_s, Timestamp(HEARD), now_after(after_s))
+        };
+        assert!(!lost(30, 29));
+        assert!(lost(30, 30));
+        assert!(!lost(0, 59), "no deadline is not a deadline of nothing");
+        assert!(lost(0, 60));
+        let wrong = Timestamp(HEARD + 61 * S);
+        assert!(silence_may_have_cost_guests(60, wrong, Timestamp(HEARD)));
+    }
 
     const S: u64 = 1000;
 
@@ -382,5 +513,27 @@ mod tests {
         };
         assert_eq!(quiet_s, 30);
         assert_eq!(need_s, 120);
+    }
+
+    #[test]
+    fn a_guest_can_have_been_taken_from_several_nodes() {
+        let mut labels = std::collections::BTreeMap::new();
+        let named = |labels: &_| fenced_from(labels).map(String::from).collect::<Vec<_>>();
+        assert!(named(&labels).is_empty());
+        for node in ["a", "b", "a"] {
+            mark_fenced_from(&mut labels, node);
+        }
+        assert_eq!(named(&labels), ["b", "a"], "the last one lost is last");
+        assert!(taken_from(&labels, Some("c"), "a"));
+        assert!(taken_from(&labels, None, "b"));
+        assert!(
+            !taken_from(&labels, Some("b"), "b"),
+            "it was given it again"
+        );
+        assert!(!taken_from(&labels, Some("c"), "c"));
+        unmark_fenced_from(&mut labels, "b");
+        assert_eq!(named(&labels), ["a"]);
+        unmark_fenced_from(&mut labels, "a");
+        assert!(labels.is_empty(), "and nothing is left of it");
     }
 }

@@ -24,31 +24,18 @@
 //! That falls out of the ownership rule already in [`crate::access`]: the fact
 //! wins while it exists, and the assignee may claim only when nobody holds it.
 //! The instance is handed over in exactly one direction and at exactly one
-//! moment — when the source says the guest is no longer here.
+//! moment — when the source lets go of it.
 //!
-//! # The order, and why each step is where it is
-//!
-//! 1. A `Migration` is created. **Nothing about the instance changes yet.**
-//! 2. The destination sees a migration assigned to it, starts an empty VMM in
-//!    receive mode, and publishes the URL it is listening on.
-//! 3. The source sees a listening receiver, sends, and — when the guest is gone
-//!    from this machine — reports `instance.status.node = None`.
-//! 4. A controller sees the instance released and moves `instance.spec.node` to
-//!    the destination. This is a spec write, so it belongs to a controller.
-//! 5. The destination claims the instance (nobody holds it, it is the assignee)
-//!    and reports it running — on the VMM it has had since step 2.
-//!
-//! Every step is idempotent and every one is recoverable by looking: if any
-//! process dies at any point, the next pass sees the same world and continues.
-//! A failed send leaves the guest running on the source, which is the whole
-//! point of pre-copy.
+//! What each side does and when, and why a guest never runs twice on the way,
+//! is [`crate::handover`]. A cold move needs none of it: the source stops the
+//! guest, lets go, and the destination starts it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    handover::{self, ReceiverState, TransferState},
     meta::{Condition, ConditionStatus},
     resources::{Assigned, DesiredState, Instance, InstanceState, Node, Observed, Resource},
-    unread::{Told, Unread},
 };
 
 /// How the guest should be moved.
@@ -112,12 +99,30 @@ impl Assigned for MigrationSpec {
     }
 }
 
+/// What a migration was when its destination took it up.
+///
+/// Written once, in the write that takes it up, and before anything is done
+/// because of it. A receiver's state is a statement about this guest and these
+/// two nodes; read with another node in `spec.to_node`, "it runs here" would
+/// have the source give its guest to a node that never had it. So everybody
+/// goes by this, and what the spec has become since does not count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenUp {
+    pub instance: String,
+    pub from_node: String,
+    pub to_node: String,
+    pub mode: MigrationMode,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MigrationStatus {
     pub observed_generation: u64,
     pub conditions: Vec<Condition>,
     /// The destination agent, once it has claimed this object.
     pub node: Option<String>,
+    /// What it claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_up: Option<TakenUp>,
     /// Where the source should send: `unix:/path` on one machine,
     /// `tcp:host:port` between two. Written by the destination, because only it
     /// knows what it managed to bind.
@@ -128,6 +133,9 @@ pub struct MigrationStatus {
     /// What the source last reported having transferred, for an operator
     /// watching a large guest move. Progress, never a state.
     pub transferred_mib: u64,
+    /// What the destination has of the guest. See [`crate::handover`].
+    #[serde(default, skip_serializing_if = "ReceiverState::is_unreported")]
+    pub receiver_state: ReceiverState,
     /// Receipt recorded by the destination after it owns a running guest.
     /// Retained requests must not move the guest again after a later migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +156,59 @@ impl Observed for MigrationStatus {
 
 pub type Migration = Resource<MigrationSpec, MigrationStatus>;
 
+/// What this migration is about: as it was taken up, or as it is asked for as
+/// long as nobody has. See [`TakenUp`].
+impl Migration {
+    /// The guest that is moved.
+    pub fn guest(&self) -> &str {
+        self.status
+            .taken_up
+            .as_ref()
+            .map_or(&self.spec.instance, |t| &t.instance)
+    }
+
+    /// The node it is moved from.
+    pub fn source(&self) -> &str {
+        self.status
+            .taken_up
+            .as_ref()
+            .map_or(&self.spec.from_node, |t| &t.from_node)
+    }
+
+    /// The node it is moved to. One that has claimed the migration without a
+    /// record, as an older agent does, is that node as well.
+    pub fn destination(&self) -> &str {
+        match (&self.status.taken_up, &self.status.node) {
+            (Some(taken_up), _) => &taken_up.to_node,
+            (None, Some(node)) => node,
+            (None, None) => &self.spec.to_node,
+        }
+    }
+
+    pub fn mode(&self) -> MigrationMode {
+        self.status
+            .taken_up
+            .as_ref()
+            .map_or(self.spec.mode, |t| t.mode)
+    }
+
+    /// The record for the node that takes this migration up now.
+    pub fn as_taken_up(&self) -> TakenUp {
+        TakenUp {
+            instance: self.spec.instance.clone(),
+            from_node: self.spec.from_node.clone(),
+            to_node: self.spec.to_node.clone(),
+            mode: self.spec.mode,
+        }
+    }
+
+    /// Whether the spec was changed after it had been taken up.
+    pub fn was_edited(&self) -> bool {
+        let taken_up = self.status.taken_up.as_ref();
+        taken_up.is_some_and(|t| *t != self.as_taken_up())
+    }
+}
+
 /// Why a migration cannot be started. Answered before anything moves, because
 /// every one of these is knowable in advance — and finding out half way through
 /// a transfer is how an operator loses a guest to a preventable mismatch.
@@ -157,6 +218,13 @@ pub enum Refusal {
     AlreadyThere { node: String },
     #[error("it is not running: {state:?}")]
     NotRunning { state: InstanceState },
+    /// The source would have to stay until the last page has been fetched, and
+    /// that has not been tested with a real hypervisor yet. A guest that loses
+    /// its source too early is lost.
+    #[error(
+        "post-copy migration is not available; use Live, or Reboot for a guest that writes faster than it can be copied"
+    )]
+    PostCopyNotAvailable,
     #[error("it is not on {claimed}, it is on {actual}")]
     NotFromThere { claimed: String, actual: String },
     #[error("{node} is not accepting work")]
@@ -295,6 +363,9 @@ pub fn may_migrate(
     let from_id = from.meta.name.id();
     let to_id = to.meta.name.id();
 
+    if mode == MigrationMode::PostCopy {
+        return Err(Refusal::PostCopyNotAvailable);
+    }
     if from_id == to_id {
         return Err(Refusal::AlreadyThere {
             node: to_id.to_string(),
@@ -794,18 +865,6 @@ pub fn reconcile_source(migration: &Migration, here: bool) -> Vec<SourceAction> 
     }]
 }
 
-/// Whether this move is still to be seen through: not finished, and not given up.
-pub fn is_open(migration: &Migration) -> bool {
-    !migration.meta.is_deleting() && migration.status.completed_at.is_none()
-}
-
-/// The same of one nobody can read. Only what it says of an end is an end.
-pub fn may_be_open(migration: &Unread) -> bool {
-    ["meta/deleted_at", "status/completed_at"]
-        .iter()
-        .all(|end| !matches!(migration.number(end), Told::Is(_)))
-}
-
 /// Whether the move has happened — **computed**, like an operation's `done`.
 ///
 /// The instance running on the destination is the whole definition. There is no
@@ -813,25 +872,63 @@ pub fn may_be_open(migration: &Unread) -> bool {
 /// for a guest that is not there, nor keep saying "in progress" about one that
 /// arrived.
 pub fn arrived(migration: &Migration, instance: &Instance) -> bool {
-    instance.status.node.as_deref() == Some(migration.spec.to_node.as_str())
+    instance.status.node.as_deref() == Some(migration.destination())
         && instance.status.state == InstanceState::Running
 }
 
-/// Current progress until the destination records its completion receipt.
-/// Completion is a historical fact: a later move or deletion of the instance
-/// does not reopen this request. Only the destination writes that receipt.
+/// On a live migration, from the destination: the guest arrived, ended there
+/// before it was handed over, and was started from its disk.
+pub const RESTARTED_CONDITION: &str = "Restarted";
+
+/// A live migration is expected to keep the guest running. When it did not, a
+/// completed one has to say so.
+fn restarted(migration: &Migration) -> &'static str {
+    if crate::meta::condition(&migration.status.conditions, RESTARTED_CONDITION)
+        .is_some_and(|c| c.status == ConditionStatus::True)
+    {
+        ", but the guest ended after it had arrived and was started again from its disk"
+    } else {
+        ""
+    }
+}
+
+/// What a migration says about itself: see [`progress`]. One whose spec was
+/// changed after it had been taken up says that as well, because the spec is
+/// what everybody reads.
 pub fn migration_condition(
     migration: &Migration,
     instance: Option<&Instance>,
     age_s: u64,
 ) -> Condition {
+    let mut condition = progress(migration, instance, age_s);
+    if migration.was_edited() {
+        condition.message = format!(
+            "{}. This migration was changed after it had begun, and goes on as it was: {} from \
+             {} to {}",
+            condition.message,
+            migration.guest(),
+            migration.source(),
+            migration.destination(),
+        );
+    }
+    condition
+}
+
+/// Current progress until the destination records its completion receipt.
+/// Completion is a historical fact: a later move or deletion of the instance
+/// does not reopen this request. Only the destination writes that receipt.
+fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> Condition {
     let at = migration.meta.generation;
     if migration.status.completed_at.is_some() {
         return Condition::new(
             "Moved",
             ConditionStatus::True,
             "Completed",
-            &format!("migration to {} completed", migration.spec.to_node),
+            &format!(
+                "migration to {} completed{}",
+                migration.destination(),
+                restarted(migration)
+            ),
             at,
         );
     }
@@ -849,9 +946,18 @@ pub fn migration_condition(
             "Moved",
             ConditionStatus::True,
             "Arrived",
-            &format!("running on {}", migration.spec.to_node),
+            &format!(
+                "running on {}{}",
+                migration.destination(),
+                restarted(migration)
+            ),
             at,
         );
+    }
+    if handover::is_transfer(migration)
+        && let Some((status, reason, message)) = handover_condition(migration, instance)
+    {
+        return Condition::new("Moved", status, reason, &message, at);
     }
     // Checked after arrival, never before: a guest that landed on second 3601
     // landed. Only a migration that is still not there has run out of time.
@@ -863,12 +969,16 @@ pub fn migration_condition(
             .node
             .as_deref()
             .unwrap_or("neither node — the handover was interrupted");
+        let why = match is_destination_too_old(migration) {
+            true => format!(". {}", too_old(migration)),
+            false => String::new(),
+        };
         return Condition::new(
             "Moved",
             ConditionStatus::False,
             "Timeout",
             &format!(
-                "gave up after {}s; the guest is on {where_it_is}",
+                "gave up after {}s; the guest is on {where_it_is}{why}",
                 migration.spec.timeout_s
             ),
             at,
@@ -885,7 +995,7 @@ pub fn migration_condition(
             at,
         );
     }
-    if instance.status.node.as_deref() == Some(migration.spec.from_node.as_str()) {
+    if instance.status.node.as_deref() == Some(migration.source()) {
         if let Some(failure) = instance.status.conditions.iter().find(|condition| {
             condition.kind == "HostActions" && condition.status == ConditionStatus::False
         }) {
@@ -898,7 +1008,7 @@ pub fn migration_condition(
             );
         }
     }
-    if migration.spec.mode == MigrationMode::Reboot {
+    if migration.mode() == MigrationMode::Reboot {
         if let Some(copy) = instance
             .status
             .conditions
@@ -914,29 +1024,27 @@ pub fn migration_condition(
             );
         }
         let (reason, message) = match instance.status.node.as_deref() {
-            Some(node) if node == migration.spec.from_node => (
+            Some(node) if node == migration.source() => (
                 "StoppingSource",
-                format!(
-                    "stopping on {} before the handover",
-                    migration.spec.from_node
-                ),
+                format!("stopping on {} before the handover", migration.source()),
             ),
-            Some(node) if node == migration.spec.to_node => (
+            Some(node) if node == migration.destination() => (
                 "StartingDestination",
-                format!("starting on {}", migration.spec.to_node),
+                format!("starting on {}", migration.destination()),
             ),
-            None if instance.spec.node.as_deref() == Some(migration.spec.to_node.as_str()) => (
+            None if instance.spec.node.as_deref() == Some(migration.destination()) => (
                 "StartingDestination",
                 format!(
                     "{} has claimed the guest and is starting it",
-                    migration.spec.to_node
+                    migration.destination()
                 ),
             ),
             _ => (
                 "HandingOver",
                 format!(
                     "{} has stopped the guest; waiting for {} to claim it",
-                    migration.spec.from_node, migration.spec.to_node
+                    migration.source(),
+                    migration.destination()
                 ),
             ),
         };
@@ -951,24 +1059,51 @@ pub fn migration_condition(
             at,
         );
     }
-    if instance.status.node.as_deref() == Some(migration.spec.to_node.as_str()) {
+    if instance.status.node.as_deref() == Some(migration.destination()) {
         return Condition::new(
             "Moved",
             ConditionStatus::Unknown,
             "StartingDestination",
             &format!(
                 "{} has claimed the guest and is starting it",
-                migration.spec.to_node
+                migration.destination()
             ),
             at,
         );
     }
-    if !migration.status.receiver_ready {
+    if handover::is_transfer(migration)
+        && migration.status.receiver_state == ReceiverState::Waiting
+        && handover::is_marked_at_the_destination(migration, instance)
+    {
+        return Condition::new(
+            "Moved",
+            ConditionStatus::Unknown,
+            "WaitingForController",
+            &format!(
+                "the guest was taken from {} when that node was fenced; nothing is sent there \
+                 before a controller has removed that mark from the guest",
+                migration.destination()
+            ),
+            at,
+        );
+    }
+    let listening = migration.status.receiver_ready
+        || migration.status.receiver_state == ReceiverState::Receiving;
+    if !listening {
         return Condition::new(
             "Moved",
             ConditionStatus::Unknown,
             "PreparingReceiver",
-            &format!("{} is not listening yet", migration.spec.to_node),
+            &format!("{} is not listening yet", migration.destination()),
+            at,
+        );
+    }
+    if is_destination_too_old(migration) {
+        return Condition::new(
+            "Moved",
+            ConditionStatus::Unknown,
+            "DestinationTooOld",
+            &too_old(migration),
             at,
         );
     }
@@ -978,10 +1113,93 @@ pub fn migration_condition(
         "Transferring",
         &format!(
             "{} MiB copied to {}",
-            migration.status.transferred_mib, migration.spec.to_node
+            migration.status.transferred_mib,
+            migration.destination()
         ),
         at,
     )
+}
+
+/// It listens, and does not say what becomes of a guest that arrives. Nothing is
+/// sent to such a node. An older source does send, and then something arrives.
+fn is_destination_too_old(migration: &Migration) -> bool {
+    handover::is_transfer(migration)
+        && migration.status.receiver_ready
+        && migration.status.receiver_state.is_unreported()
+        && migration.status.transferred_mib == 0
+}
+
+fn too_old(migration: &Migration) -> String {
+    let to = migration.destination();
+    format!(
+        "Nothing is sent to {to}: its agent does not say what becomes of a guest that arrives. \
+         Upgrade the agent on {to}, then delete this migration and create it again"
+    )
+}
+
+/// What a live migration says about where the guest is, when that is more than
+/// "it is being copied". `None` leaves it to the ordinary progress.
+///
+/// These come before the clock and before errors, because each of them names a
+/// node somebody may have to look at, and none of them ends by waiting longer.
+fn handover_condition(
+    migration: &Migration,
+    instance: &Instance,
+) -> Option<(ConditionStatus, &'static str, String)> {
+    let from = migration.source();
+    let to = migration.destination();
+    if instance.status.node.as_deref() != Some(from) {
+        return cancelling(migration, instance);
+    }
+    let said = handover::said_by_source(migration, instance).map(|t| t.state);
+    let receiver = migration.status.receiver_state;
+    if said == Some(TransferState::Stayed) && !migration.meta.is_deleting() {
+        return Some((
+            ConditionStatus::False,
+            "NotMoved",
+            format!("the transfer ended without moving the guest; it is on {from}"),
+        ));
+    }
+    if receiver == ReceiverState::Holding && !handover::destination_is_out(migration) {
+        return Some((
+            ConditionStatus::Unknown,
+            "HandingOver",
+            format!("the guest runs on {to}; waiting for {from} to give it up"),
+        ));
+    }
+    if said == Some(TransferState::Gone) && !handover::destination_is_out(migration) {
+        return Some((
+            ConditionStatus::Unknown,
+            "WaitingForDestination",
+            format!(
+                "the guest does not run on {from} any more and {to} has not said whether it \
+                 arrived; it is started nowhere until it does. If {to} is down for good, fence \
+                 it and record {} on it",
+                crate::ha::FENCED_HEARTBEAT_LABEL
+            ),
+        ));
+    }
+    cancelling(migration, instance)
+}
+
+/// Why a deleted migration is still there.
+fn cancelling(
+    migration: &Migration,
+    instance: &Instance,
+) -> Option<(ConditionStatus, &'static str, String)> {
+    if !migration.meta.is_deleting() {
+        return None;
+    }
+    let node = handover::waiting_for(migration, instance)?;
+    Some((
+        ConditionStatus::Unknown,
+        "Cancelling",
+        format!(
+            "waiting for {node} to say what became of the transfer. If it is down for good, \
+             fence it and record {} on it",
+            crate::ha::FENCED_HEARTBEAT_LABEL
+        ),
+    ))
 }
 
 /// Whether a controller should now move the assignment.
@@ -990,11 +1208,18 @@ pub fn migration_condition(
 /// the source has reported that it no longer has the guest. Moving `spec.node`
 /// any earlier would tell the destination to claim an instance the source still
 /// runs, and moving it later would leave a guest nobody is assigned.
+///
+/// Also for a live migration that is being deleted: the source lets go only of
+/// a guest that is on the destination, and that does not change because nobody
+/// wanted it there any more. A cold move that is being deleted has started
+/// nothing yet, so the source takes the guest back.
 pub fn should_reassign(migration: &Migration, instance: &Instance) -> bool {
-    !migration.meta.is_deleting()
+    (!migration.meta.is_deleting() || handover::is_transfer(migration))
         && migration.status.completed_at.is_none()
+        // Not to a node the guest is not on.
+        && !handover::destination_is_out(migration)
         && instance.status.node.is_none()
-        && instance.spec.node.as_deref() == Some(migration.spec.from_node.as_str())
+        && instance.spec.node.as_deref() == Some(migration.source())
 }
 
 #[cfg(test)]
@@ -1490,17 +1715,17 @@ mod tests {
         assert!(said.contains("Reboot"), "{said}");
 
         // Post-copy is no better: it still has to carry device state.
-        assert!(matches!(
+        assert_eq!(
             may_migrate(
                 &i,
                 &a,
                 &b,
                 &cached,
                 MigrationMode::PostCopy,
-                &Default::default()
+                &Default::default(),
             ),
-            Err(Refusal::HoldsDevices { .. })
-        ));
+            Err(Refusal::PostCopyNotAvailable)
+        );
 
         // Reboot stops the guest, so there is no device state to carry and the
         // guest picks up the destination's hardware when it starts again.
@@ -1989,125 +2214,10 @@ mod tests {
     }
 
     #[test]
-    fn the_destination_listens_before_the_source_sends() {
-        // This ordering is not ours: both VMMs require the receiver to be up
-        // first. The model has to make it impossible to get wrong.
-        let m = migration("node-b");
-        assert_eq!(
-            reconcile_destination(
-                &m,
-                Some(&instance(InstanceState::Running, Some("node-a"))),
-                false,
-                false,
-            ),
-            vec![DestinationAction::PrepareReceiver {
-                instance: "projects/p1/instances/i1".into(),
-                mode: MigrationMode::Live
-            }]
-        );
-        // …and the source does nothing at all until it is told the far end is
-        // listening, not merely that a URL exists.
-        assert!(reconcile_source(&m, true).is_empty());
-
-        let mut with_url = m.clone();
-        with_url.status.receiver_url = Some("tcp:10.0.0.2:9000".into());
-        assert!(
-            reconcile_source(&with_url, true).is_empty(),
-            "the source sent to a receiver that had not confirmed it was listening"
-        );
-
-        let mut ready = with_url.clone();
-        ready.status.receiver_ready = true;
-        assert_eq!(
-            reconcile_source(&ready, true),
-            vec![SourceAction::Send {
-                instance: "projects/p1/instances/i1".into(),
-                url: "tcp:10.0.0.2:9000".into(),
-                mode: MigrationMode::Live,
-                downtime_ms: 300,
-                timeout_s: 3600,
-                connections: 1,
-            }]
-        );
-    }
-
-    #[test]
-    fn the_source_stops_when_the_guest_is_gone_and_nothing_marks_it_done() {
-        let mut m = migration("node-b");
-        m.status.receiver_url = Some("tcp:10.0.0.2:9000".into());
-        m.status.receiver_ready = true;
-        // Not here any more: the transfer worked. There is no flag to set and
-        // nothing to remember — the absence of the guest *is* the report.
-        assert!(reconcile_source(&m, false).is_empty());
-    }
-
-    #[test]
-    fn a_receiver_is_torn_down_once_the_guest_has_arrived() {
-        let m = migration("node-b");
-        let arrived_instance = instance(InstanceState::Running, Some("node-b"));
-        assert_eq!(
-            reconcile_destination(&m, Some(&arrived_instance), true, true),
-            vec![DestinationAction::TearDownReceiver {
-                instance: "projects/p1/instances/i1".into()
-            }]
-        );
-        // And once it is gone, the pass is empty — reconciling a finished
-        // migration must cost nothing, or every resync churns.
-        assert!(reconcile_destination(&m, Some(&arrived_instance), false, true).is_empty());
-    }
-
-    #[test]
-    fn a_destination_that_has_claimed_the_object_keeps_listening() {
-        // The handover has the destination write `status.node` *before* the
-        // guest arrives. Reading that as "it is here" tore down the receiver the
-        // moment the claim landed, so nothing could ever arrive — and no test
-        // against a fake could show it, because in one process the guest appears
-        // at the same instant the claim does.
-        let m = migration("node-b");
-        let claimed = instance(InstanceState::Running, Some("node-b"));
-        assert!(
-            reconcile_destination(&m, Some(&claimed), true, false).is_empty(),
-            "the destination tore down its own receiver on the strength of its own claim"
-        );
-    }
-
-    #[test]
-    fn abandoning_a_migration_keeps_the_guest_where_it_is() {
-        // Pre-copy's one great property: until the last pages are sent, the
-        // source still has a running guest. Cancelling must therefore be safe
-        // and must not touch the instance at all.
-        let mut m = migration("node-b");
-        m.meta.deleted_at = Some(Timestamp::now());
-        assert_eq!(
-            reconcile_source(&m, true),
-            vec![SourceAction::Cancel {
-                instance: "projects/p1/instances/i1".into()
-            }]
-        );
-        assert_eq!(
-            reconcile_destination(
-                &m,
-                Some(&instance(InstanceState::Running, Some("node-a"))),
-                true,
-                false,
-            ),
-            vec![DestinationAction::TearDownReceiver {
-                instance: "projects/p1/instances/i1".into()
-            }]
-        );
-    }
-
-    #[test]
     fn completed_migrations_stay_finished_after_a_return_move() {
         let mut m = migration("node-b");
         m.status.completed_at = Some(Timestamp(42));
         let mut returned = instance(InstanceState::Running, Some("node-a"));
-        assert!(reconcile_source(&m, true).is_empty());
-        assert!(reconcile_destination(&m, Some(&returned), false, false).is_empty());
-        assert!(
-            reconcile_destination(&m, Some(&returned), true, false).is_empty(),
-            "history must not tear down a newer request's receiver"
-        );
         assert_eq!(
             migration_condition(&m, Some(&returned), 99999).status,
             ConditionStatus::True
