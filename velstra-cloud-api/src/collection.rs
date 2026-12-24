@@ -26,7 +26,10 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Entry, Event, Store, TypedStore};
 
-use crate::error::{ApiError, ApiResult, Code};
+use crate::{
+    error::{ApiError, ApiResult, Code},
+    shape,
+};
 
 /// The identity every write from this API is made under.
 ///
@@ -140,6 +143,14 @@ pub trait Collection: Send + Sync {
     ///
     /// So the strictness lives here, at the boundary, and not on the types.
     fn check_known(&self, sent: &Value) -> ApiResult<()>;
+
+    /// Refuse what has another shape than this collection's spec writes there:
+    /// a list where the type has fields, an object where it has a word.
+    ///
+    /// `before` is the spec `sent` is laid over, and what is judged is what that
+    /// makes. Asked before any rule about a field, because a rule finds a field
+    /// by its name.
+    fn check_shape(&self, before: &Value, sent: &Value) -> ApiResult<()>;
 
     /// Create from a complete `meta` and a complete `spec`.
     async fn create(&self, meta: Value, spec: Value) -> ApiResult<Value>;
@@ -545,6 +556,25 @@ where
             return Err(refuse_unknown(self.kind(), key));
         }
         Ok(())
+    }
+
+    fn check_shape(&self, before: &Value, sent: &Value) -> ApiResult<()> {
+        shape::an_object(Some(sent), "spec")?;
+        let mut whole = before.clone();
+        merge(&mut whole, sent);
+        let written = match serde_json::from_value::<S>(whole.clone()) {
+            Ok(spec) => serde_json::to_value(spec)
+                .map_err(|e| ApiError::internal(format!("a spec could not be rendered: {e}")))?,
+            Err(e) => {
+                // A field nobody has, or a value the field does not take.
+                self.check_known(sent)?;
+                return Err(blame::<S>(&whole, before, e));
+            }
+        };
+        match shape::misshapen(sent, &written) {
+            Some(wrong) => Err(wrong.refused("spec")),
+            None => Ok(()),
+        }
     }
 
     async fn create_admitted(

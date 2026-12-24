@@ -2785,6 +2785,20 @@ field, and no intention is lost. **`false` is not nothing**: there are two
 values and somebody picked one, so a switch turned off on a field nobody has is
 refused like any other.
 
+### A document has named fields
+
+`spec`, `meta`, `meta.labels` and a reported `status` are objects when they are
+sent, and so is every part of a spec that has fields, inside a list too. A value
+of another kind is refused where it sits, on a create and on a change:
+
+```
+PATCH /api/v1/projects/p1   { "spec": { "quota": [4, 8] } }
+400 { "error": { "code": "INVALID_ARGUMENT", "field": "spec.quota",
+                 "message": "spec.quota is an object with named fields, and what was sent is a list" } }
+```
+
+A field inside a spec is cleared with `null`; the spec itself is not.
+
 ### A query parameter this platform does not have
 
 The same rule, through the other door. A name nobody has is refused:

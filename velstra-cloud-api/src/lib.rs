@@ -31,6 +31,7 @@ pub mod refs;
 pub mod rest;
 pub mod served;
 pub mod sessions;
+mod shape;
 mod turns;
 mod written;
 
