@@ -10,10 +10,14 @@ use std::sync::Arc;
 
 use serde_json::json;
 use velstra_cloud_api::{Api, Identity, StaticTokenVerifier, TokenVerifier};
-use velstra_cloud_model::{identity::AgentKind, meta::ResourceName};
+use velstra_cloud_model::{identity::AgentKind, meta::ResourceName, place::CellName};
 use velstra_cloud_store::{MemoryStore, Store};
 
 const OPS: &str = "ops";
+
+fn hv_1() -> CellName {
+    CellName::of("nodes", &ResourceName::parse("nodes/hv-1").unwrap()).unwrap()
+}
 
 fn who() -> Identity {
     Identity::new(OPS)
@@ -60,7 +64,7 @@ async fn a_credential_can_be_taken_away_without_touching_the_other() {
         .unwrap();
     let second = api
         .identity()
-        .mint_agent_credential_for("hv-1", AgentKind::Node, None, "rotation")
+        .mint_agent_credential_for(&hv_1(), AgentKind::Node, None, "rotation")
         .await
         .unwrap();
 
@@ -134,7 +138,7 @@ async fn a_credential_with_an_end_date_stops_working_at_it() {
     let ending = api
         .identity()
         .mint_agent_credential_for(
-            "hv-1",
+            &hv_1(),
             AgentKind::Node,
             Some(velstra_cloud_model::meta::Timestamp(1)),
             "for the contractor",

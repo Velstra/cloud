@@ -417,7 +417,14 @@ impl From<TypedError> for ApiError {
             // an operator looking for a deleted machine instead of at the two
             // cell names the message hands them.
             misplaced @ TypedError::Misplaced { .. } => ApiError::internal(misplaced.to_string()),
+            TypedError::OutOfPlace(why) => why.into(),
         }
+    }
+}
+
+impl From<velstra_cloud_model::place::OutOfPlace> for ApiError {
+    fn from(why: velstra_cloud_model::place::OutOfPlace) -> Self {
+        ApiError::invalid(why.to_string()).at("meta.name")
     }
 }
 

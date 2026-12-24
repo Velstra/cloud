@@ -133,6 +133,18 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
+  the other kinds of the cell are named without a project, and instances,
+  volumes and the other kinds of a project always with one. Any other name is
+  refused for every verb. The table is in `docs/rest-contract.md`. An object
+  stored under another name is not served and not taken for deleted, and the log
+  names it. `docs/operating.md` says how to remove one.
+- `audit`, `usage`, `operations` and `console-sessions` are written by the
+  platform only.
+- A console session does not hold up the delete of its project. It goes by
+  itself.
+- A console stream asks at the moment it opens whether the person may still read
+  the guest, or operate it if the console is one to type into.
 - **A document sent to the API has named fields everywhere.** `spec`, `meta`,
   `meta.labels` and a reported `status` have to be objects, and so does every
   part of a spec that has fields, inside a list too. Anything else is refused

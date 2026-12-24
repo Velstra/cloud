@@ -26,6 +26,7 @@
 
 use serde_json::{Map, Value, json};
 use velstra_cloud_console::{Check, Collection, Field, Kind, Scope};
+use velstra_cloud_model::place::{self, Maker, Place};
 
 /// The document, as JSON.
 pub fn document() -> Value {
@@ -236,28 +237,11 @@ fn checked_string(check: Check) -> Value {
 fn base_path(kind: &str, screen: Option<&Collection>) -> (String, Vec<Value>) {
     let project_scoped = match screen {
         Some(c) => c.scope == Scope::Project,
-        // Without a screen the router's own rule applies: the cell's own
-        // collections are the ones the contract lists as such.
-        None => !matches!(
-            kind,
-            "projects"
-                | "users"
-                | "nodes"
-                | "pools"
-                | "ceph-clusters"
-                | "flavors"
-                | "bgp-peers"
-                | "folders"
-                | "roles"
-                | "device-classes"
-                | "image-sources"
-                | "maintenance-windows"
-                | "enrollments"
-                | "releases"
-                | "rollouts"
-                | "audit"
-                | "operations"
-        ),
+        // Without a screen it is where the kind lives. An operation lives beside
+        // what it is about, and is listed for the whole cell.
+        None => {
+            kind != "operations" && !matches!(place::of(kind), Some(k) if k.place == Place::Cell)
+        }
     };
     if project_scoped {
         (
@@ -287,6 +271,10 @@ fn collection_paths(
         // A document claiming otherwise would tell an SDK to offer two calls
         // the API refuses.
         None if kind == "enrollments" => (false, true, false),
+        // Neither is what the platform writes when something happens.
+        None if matches!(place::of(kind), Some(k) if k.maker == Maker::Platform) => {
+            (false, false, false)
+        }
         None => (true, true, true),
     };
     // The console's `creatable` says whether a screen offers a blank form,

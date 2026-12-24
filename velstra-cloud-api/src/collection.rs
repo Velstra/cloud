@@ -219,8 +219,8 @@ pub struct TypedCollection<S, T> {
 
 impl<S, T> TypedCollection<S, T>
 where
-    S: Serialize + DeserializeOwned + Default + PartialEq + Assigned + Send + Sync,
-    T: Serialize + DeserializeOwned + Default + PartialEq + Observed + Send + Sync,
+    S: Serialize + DeserializeOwned + Default + PartialEq + Assigned + Send + Sync + 'static,
+    T: Serialize + DeserializeOwned + Default + PartialEq + Observed + Send + Sync + 'static,
 {
     pub fn new(store: Arc<dyn Store>, cell: &str, kind: &'static str) -> Self {
         Self {
@@ -269,6 +269,9 @@ where
         // known-good copy a failure is measured against.
         let before = document["spec"].clone();
         if let Some(spec) = &patch.spec {
+            // Again, of the document this is laid over: the object may be a
+            // later one than whoever asked first has seen, or was not there yet.
+            self.check_shape(&before, spec)?;
             merge(
                 document
                     .get_mut("spec")

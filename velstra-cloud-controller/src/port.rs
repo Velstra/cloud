@@ -145,8 +145,9 @@ impl PortController {
         // leaves it naming a wire that will never exist again.
         //
         // A question that is not answered is not "gone" either: it fails the
-        // pass, and the next one asks again.
-        if self.stored_instances.get(guest).await?.is_some() {
+        // pass, and the next one asks again. Nor is a guest that is stored and
+        // not served.
+        if self.stored_instances.exists(guest).await? {
             return Ok(false);
         }
         // And the store can be right and still too early.

@@ -2867,35 +2867,6 @@
   ]
  },
  {
-  "id": "create-console-sessions",
-  "method": "POST",
-  "path": "/api/v1/projects/{project}/console-sessions",
-  "params": [
-   "project"
-  ],
-  "query": [],
-  "body": true,
-  "summary": "Create one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
-  "id": "delete-console-sessions",
-  "method": "DELETE",
-  "path": "/api/v1/projects/{project}/console-sessions/{name}",
-  "params": [
-   "project",
-   "name"
-  ],
-  "query": [],
-  "body": false,
-  "summary": "Delete one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
   "id": "get-console-sessions",
   "method": "GET",
   "path": "/api/v1/projects/{project}/console-sessions/{name}",
@@ -2906,21 +2877,6 @@
   "query": [],
   "body": false,
   "summary": "Read one of console-sessions",
-  "tags": [
-   "console-sessions"
-  ]
- },
- {
-  "id": "patch-console-sessions",
-  "method": "PATCH",
-  "path": "/api/v1/projects/{project}/console-sessions/{name}",
-  "params": [
-   "project",
-   "name"
-  ],
-  "query": [],
-  "body": true,
-  "summary": "Change the spec of one of console-sessions",
   "tags": [
    "console-sessions"
   ]

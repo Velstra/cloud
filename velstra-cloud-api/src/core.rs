@@ -26,6 +26,7 @@ use velstra_cloud_model::{
         set_condition,
     },
     migration::{Migration, MigrationSpec, MigrationStatus, may_migrate, migration_condition},
+    place::CellName,
     reconcile::{TargetView, kind_of, operation_condition, operation_progress, place},
     resources::{
         AttachmentSpec, AttachmentStatus, FloatingIpSpec, FloatingIpStatus, ImageSpec, ImageStatus,
@@ -51,8 +52,10 @@ use crate::{
     served::{self, Served},
 };
 
+mod consoles;
 mod half_done;
 mod maintenance;
+mod places;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
@@ -1117,6 +1120,7 @@ impl Api {
 
     /// One object, by name.
     pub async fn get(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
+        places::in_place(name)?;
         // A family is derived — grouped out of the images on the way out — so
         // there is no collection to read it from. It still has a name, the
         // listing hands that name out, and a name a listing hands out is one a
@@ -1699,6 +1703,10 @@ impl Api {
         let Ok(target) = ResourceName::parse(target) else {
             return Ok(false);
         };
+        // A record of somebody asking for a thing there cannot be.
+        if places::in_place(&target).is_err() {
+            return Ok(false);
+        }
         match self
             .judge(who, Verb::Read, &target, target.collection())
             .await
@@ -1819,6 +1827,7 @@ impl Api {
         name: &ResourceName,
         kind: &str,
     ) -> ApiResult<()> {
+        places::in_place(name)?;
         // Two ways to be an operator, and both are checked here so no call site
         // has to remember either. The started-with list is configuration and
         // cannot be revoked from inside the cell — it is the escape hatch for an
@@ -2627,6 +2636,7 @@ impl Api {
         }
         if !parent.is_empty() {
             let name = ResourceName::parse(parent).map_err(ApiError::from)?;
+            places::can_be_under(parent, kind)?;
             self.authorize_for(who, Verb::Read, &name, kind).await?;
             // Raw for a machine here too — a project-scoped list is the same
             // pass an agent builds its view from. See `Gate::Machine`.
@@ -3393,6 +3403,7 @@ impl Api {
         kind: &str,
         who: &Identity,
     ) -> ApiResult<Option<String>> {
+        places::has_a_place_under(parent, kind)?;
         if parent.is_empty() {
             if !self.is_operator(who) {
                 return Err(ApiError::forbidden(
@@ -3436,14 +3447,7 @@ impl Api {
         )
         .await?;
         let home = self.may_create(parent, kind, who).await?;
-        if kind == "operations" {
-            return Err(ApiError::invalid(
-                "operations are minted by the API when it accepts a change, never created directly",
-            ));
-        }
-        if kind == "usage" {
-            return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE).at("spec"));
-        }
+        places::made_by_clients(kind)?;
         let collection = self.collection(kind)?;
         refuse_unwritable(body)?;
 
@@ -3776,7 +3780,8 @@ impl Api {
         // ghost — and only a cell operator reaches this path (a node is a
         // cell-wide resource), so nobody but an operator ever receives a token.
         let node_token = if kind == "nodes" {
-            let minted = self.inner.identity.mint_node_credential(name.id()).await;
+            let node = places::of_the_cell(kind, &name)?;
+            let minted = self.inner.identity.mint_node_credential(&node).await;
             Some(minted.map_err(without)?)
         } else {
             None
@@ -3787,7 +3792,8 @@ impl Api {
         // store to write to. The `pool + hypervisor` answer the setup wizard
         // offers produced a unit that could not start.
         let pool_token = if kind == "pools" {
-            let minted = self.inner.identity.mint_pool_credential(name.id()).await;
+            let pool = places::of_the_cell(kind, &name)?;
+            let minted = self.inner.identity.mint_pool_credential(&pool).await;
             Some(minted.map_err(without)?)
         } else {
             None
@@ -4069,7 +4075,8 @@ impl Api {
     /// Best effort and loud: the account is going either way, and refusing the
     /// delete because one project could not be written would leave the
     /// operator with half an offboarding and no way to finish it.
-    async fn unbind_everywhere(&self, subject: &str) {
+    async fn unbind_everywhere(&self, user: &CellName) {
+        let subject = user.id();
         for kind in ["projects", "folders"] {
             let Ok(objects) = self
                 .typed_list::<serde_json::Value, serde_json::Value>("", kind)
@@ -4468,12 +4475,7 @@ impl Api {
     pub async fn claim(&self, name: &ResourceName, body: &Value) -> ApiResult<Value> {
         use velstra_cloud_model::enrollment as en;
 
-        if name.collection() != "enrollments" {
-            return Err(ApiError::invalid(format!(
-                "a claim is made against an enrolment, and {name} is a {}",
-                name.collection()
-            )));
-        }
+        places::one_of("enrollments", name)?;
         let signature = body
             .get("signature")
             .and_then(Value::as_str)
@@ -4626,7 +4628,7 @@ impl Api {
             .inner
             .identity
             .mint_agent_credential_for(
-                &node_id,
+                &places::of_the_cell("nodes", &node)?,
                 velstra_cloud_model::identity::AgentKind::Node,
                 None,
                 "enrolment",
@@ -4693,12 +4695,7 @@ impl Api {
         flavour: JoinArtifact,
         who: &Identity,
     ) -> ApiResult<String> {
-        if name.collection() != "nodes" {
-            return Err(ApiError::invalid(format!(
-                "a join file is for a node, and {name} is a {}",
-                name.collection()
-            )));
-        }
+        let node = places::of_the_cell("nodes", name)?;
         // The same permission as `:issueCredential`, because this *is* that —
         // a machine credential, formatted for a stick. Somebody who may run
         // the estate may not hand out the credential a machine speaks with.
@@ -4708,7 +4705,7 @@ impl Api {
             .inner
             .identity
             .mint_agent_credential_for(
-                name.id(),
+                &node,
                 velstra_cloud_model::identity::AgentKind::Node,
                 None,
                 // Said in the credential list, so an operator looking at three
@@ -4750,12 +4747,7 @@ impl Api {
     ) -> ApiResult<Value> {
         use velstra_cloud_model::release::{ReleaseSpec, ReleaseStatus};
 
-        if name.collection() != "nodes" {
-            return Err(ApiError::invalid(format!(
-                "an install medium is cut for a node, and {name} is a {}",
-                name.collection()
-            )));
-        }
+        places::one_of("nodes", name)?;
         // Authorised before anything about releases is said: a caller who may
         // not cut a medium learns nothing about what the cell holds.
         self.authorize_for(who, Verb::Write, name, "nodes").await?;
@@ -4940,6 +4932,7 @@ impl Api {
                 "only a node or a pool has an agent credential, and {name} is a {kind}"
             )));
         }
+        let agent = places::of_the_cell(kind, name)?;
         // `Write`, the verb that brings machines into existence, not `Operate`.
         // Somebody who may run the estate may not hand out the credential a
         // machine speaks with — a token given to whoever can start a guest is a
@@ -4994,7 +4987,7 @@ impl Api {
         let token = self
             .inner
             .identity
-            .mint_agent_credential_for(name.id(), agent_kind, expires_at, &purpose)
+            .mint_agent_credential_for(&agent, agent_kind, expires_at, &purpose)
             .await?;
         let field = if kind == "nodes" {
             "nodeToken"
@@ -5061,9 +5054,7 @@ impl Api {
             Verb::Operate
         };
         self.authorize(who, verb, name).await?;
-        if name.collection() == "usage" {
-            return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
-        }
+        places::made_by_clients(name.collection())?;
         let collection = self.collection(name.collection())?;
         // Every rule below asks for a field by its name, so first of all the
         // document has the shape in which a field has one.
@@ -5567,6 +5558,7 @@ impl Api {
             return Err(ApiError::invalid("a status report carries a status").at("status"));
         };
         crate::shape::an_object(Some(status), "status")?;
+        places::in_place(name)?;
         let collection = self.collection(name.collection())?;
         let writer = velstra_cloud_model::Writer::agent(node);
         let document = collection
@@ -5611,10 +5603,9 @@ impl Api {
         forced: bool,
     ) -> ApiResult<Deleted> {
         self.may_write_now(who)?;
-        if name.collection() == "usage" {
-            return Err(ApiError::invalid(RECORDS_ARE_NOT_WRITTEN_HERE));
-        }
+        places::in_place(name)?;
         self.authorize(who, Verb::Write, name).await?;
+        places::cleared_by_clients(name.collection())?;
         // Asked before anything is written down. Deleting an object something
         // still names does not fail loudly anywhere: the reference simply stops
         // resolving, and whoever finds out is an agent that cannot program a
@@ -5671,7 +5662,8 @@ impl Api {
             // Gone already, and perhaps by a delete that could not take the
             // password and the sessions with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
-                self.inner.identity.forget(name.id()).await?;
+                let user = places::of_the_cell("users", name)?;
+                self.inner.identity.forget(&user).await?;
                 return Err(e);
             }
             deleted => deleted?,
@@ -5685,11 +5677,11 @@ impl Api {
         // After the delete, not before: an object that could not be deleted —
         // because something still names it, or because the revision moved — must
         // not have had its credential destroyed on the way to finding out.
-        if name.collection() == "users" {
-            self.unbind_everywhere(name.id()).await;
-            if let Err(e) = self.inner.identity.forget(name.id()).await {
+        if let Some(user) = CellName::of("users", name) {
+            self.unbind_everywhere(&user).await;
+            if let Err(e) = self.inner.identity.forget(&user).await {
                 tracing::error!(
-                    user = name.id(),
+                    user = user.id(),
                     "deleted the user but could not remove their credential or sessions: {e}"
                 );
                 left = Some(half_done::still_signed_in(e, name));
@@ -5704,10 +5696,11 @@ impl Api {
         // a credential speaks for still exists — so deleting a pool left a
         // working way into the cell, for ever, under the name of a machine
         // that was gone.
-        if matches!(name.collection(), "nodes" | "pools") {
-            if let Err(e) = self.inner.identity.forget_node(name.id()).await {
+        let agent = CellName::of("nodes", name).or_else(|| CellName::of("pools", name));
+        if let Some(agent) = agent {
+            if let Err(e) = self.inner.identity.forget_node(&agent).await {
                 tracing::error!(
-                    agent = name.id(),
+                    agent = agent.id(),
                     kind = name.collection(),
                     "deleted the object but could not remove its agent credential: {e}"
                 );
@@ -5973,7 +5966,8 @@ impl Api {
             }
         } else {
             let name = ResourceName::parse(parent).map_err(ApiError::from)?;
-            self.authorize(who, Verb::Read, &name).await?;
+            places::can_be_under(parent, kind)?;
+            self.authorize_for(who, Verb::Read, &name, kind).await?;
             if a_machine {
                 Gate::Machine
             } else {
@@ -6133,7 +6127,9 @@ impl Api {
                 Some(WatchEvent::Put(document))
             }
             Event::Delete { key, revision } => {
-                let (_, _, name) = velstra_cloud_store::parse_key(&key)?;
+                let (_, kind, name) = velstra_cloud_store::parse_key(&key)?;
+                // One that was never served does not go either.
+                velstra_cloud_model::place::check(kind, name).ok()?;
                 if !parent.is_empty() && !name.starts_with(&format!("{parent}/")) {
                     return None;
                 }
@@ -6185,6 +6181,7 @@ impl Api {
     /// rules would eventually disagree with the scheduler, and an operator
     /// would believe the wrong one.
     pub async fn explain_placement(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
+        places::one_of("instances", name)?;
         self.authorize(who, Verb::Read, name).await?;
         // The sixth door. The other five were shut and this verb still answered
         // a tenant `"placed": "horst"` — found by pressing the button in the
@@ -6196,9 +6193,6 @@ impl Api {
                 "placement names the cell's machines, and those are a cell operator's to \
                  see. Whether the guest runs is on the instance itself.",
             ));
-        }
-        if name.collection() != "instances" {
-            return Err(ApiError::invalid("only an instance is placed on a node"));
         }
         let instance: Instance = self.typed(name).await?;
         let nodes = self.nodes_with_promises().await?;
@@ -6279,6 +6273,7 @@ impl Api {
         timeout: Duration,
         who: &Identity,
     ) -> ApiResult<Value> {
+        places::one_of("operations", name)?;
         self.authorize(who, Verb::Read, name).await?;
         let deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(60));
         loop {
@@ -7667,6 +7662,8 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Value> {
         use velstra_cloud_model::console::ConsoleKind;
+
+        places::one_of("instances", name)?;
         // Read is the floor: watching a guest's console is reading it. Whether
         // the holder may also *type* is a second question, asked below and
         // answered on the object.
@@ -7926,7 +7923,7 @@ impl Api {
         session: &ResourceName,
         ticket: &str,
     ) -> ApiResult<Identity> {
-        if session.collection() != "console-sessions" {
+        if places::one_of("console-sessions", session).is_err() {
             return Err(ApiError::new(
                 Code::Unauthenticated,
                 "that is not a console session",
@@ -7970,6 +7967,7 @@ impl Api {
     }
 
     pub async fn explain_reach(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
+        places::one_of("floatingips", name)?;
         self.authorize(who, Verb::Read, name).await?;
         let fip: velstra_cloud_model::resources::FloatingIp = self.typed(name).await?;
         let (external, network_announce) = self
@@ -8091,10 +8089,8 @@ impl Api {
         month: Option<&str>,
         who: &Identity,
     ) -> ApiResult<Value> {
+        places::one_of("projects", name)?;
         self.authorize(who, Verb::Read, name).await?;
-        if name.collection() != "projects" {
-            return Err(ApiError::invalid("usage is summed for a project"));
-        }
         let now = Timestamp::now();
         let (year, month_no) = match month {
             Some(text) => {
@@ -8315,6 +8311,7 @@ impl Api {
         name: &ResourceName,
         who: &Identity,
     ) -> ApiResult<Value> {
+        places::one_of("nodes", name)?;
         self.authorize(who, Verb::Read, name).await?;
         let node: Node = self.typed(name).await?;
         let here = node.meta.name.id().to_string();
@@ -9248,8 +9245,6 @@ impl Api {
     /// This is where they are told: at the door, naming the field, while they
     /// still have the tab open.
     async fn refuse_a_role_nobody_defined(&self, spec: &Value) -> ApiResult<()> {
-        use velstra_cloud_model::authz::CUSTOM_ROLE_PREFIX;
-
         let Some(bindings) = spec.get("bindings").and_then(Value::as_array) else {
             return Ok(());
         };
@@ -9258,7 +9253,9 @@ impl Api {
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if !named.starts_with(CUSTOM_ROLE_PREFIX) {
+            // A rung has no slash in it. Anything that has names a role, and
+            // the cell is where those are.
+            if !named.contains('/') {
                 continue;
             }
             let known = self.collection("roles")?.get(named).await?.is_some();
@@ -10279,6 +10276,7 @@ impl Api {
     pub async fn explain_quota(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
         // A read of the project, which is exactly what it is — so a tenant sees
         // their own allowance and nobody sees somebody else's.
+        places::one_of("projects", name)?;
         self.authorize(who, Verb::Read, name).await?;
         let project: velstra_cloud_model::resources::Resource<ProjectSpec, ProjectStatus> =
             self.typed(name).await?;
@@ -10399,10 +10397,8 @@ impl Api {
     /// The same function the recovery controller runs, on the same objects, so
     /// the two can never tell different stories about one guest.
     pub async fn explain_recovery(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
+        places::one_of("instances", name)?;
         self.authorize(who, Verb::Read, name).await?;
-        if name.collection() != "instances" {
-            return Err(ApiError::invalid("only a guest is recovered"));
-        }
         let instance: Instance = self.typed(name).await?;
         let Some(node_name) = instance.spec.node.clone().filter(|n| !n.is_empty()) else {
             return Ok(json!({
@@ -10494,6 +10490,7 @@ impl Api {
         mode: velstra_cloud_model::migration::MigrationMode,
         who: &Identity,
     ) -> ApiResult<Value> {
+        places::one_of("instances", name)?;
         self.authorize(who, Verb::Read, name).await?;
         // The seventh door, and the widest: this answered a tenant with both
         // machine names *and their CPU models*. Migrations are a cell
@@ -10505,9 +10502,6 @@ impl Api {
                 "migrations are a cell operator's: they name the machines a guest moves \
                  between, and those are not part of a project's view.",
             ));
-        }
-        if name.collection() != "instances" {
-            return Err(ApiError::invalid("a migration moves an instance"));
         }
         let instance: Instance = self.typed(name).await?;
         // The report, not the assignment — the same rule the create follows, so

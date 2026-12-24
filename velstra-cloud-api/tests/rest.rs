@@ -1909,10 +1909,10 @@ async fn every_collection_the_contract_lists_is_served() {
     // there and missing here is a page that renders an error.
     let h = Harness::new();
     for kind in velstra_cloud_api::core::COLLECTIONS {
-        // `projects` and `nodes` are at the root; everything else hangs under a
+        // What is the cell's is at the root; everything else hangs under a
         // project, which is what makes a project the thing quota is counted on.
-        let path = match kind {
-            "projects" | "nodes" => kind.to_string(),
+        let path = match velstra_cloud_model::place::of(kind).map(|k| k.place) {
+            Some(velstra_cloud_model::place::Place::Cell) => kind.to_string(),
             _ => format!("projects/p1/{kind}"),
         };
         let answer = h.get(&path).await;
@@ -3012,7 +3012,7 @@ async fn a_snapshot_that_is_not_under_a_volume_is_refused() {
         refused.body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("volumes/data-1/snapshots"),
+            .contains("volumes/<volume>/snapshots"),
         "the refusal did not show the shape that works: {}",
         refused.body
     );

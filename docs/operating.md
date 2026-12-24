@@ -141,6 +141,15 @@ objects only: one that can be read and names it has to be changed or deleted fir
 The answer names every object it passed over. The audit log has it as
 `force-delete`, names those of the same project and counts the others.
 
+## When an object is stored in the wrong place
+
+Each kind of object lives in the cell or in a project; the table is in the
+[REST contract](rest-contract.md). One that is stored under any other name is not
+served: the API does not list it, no controller and no node acts on it, and what
+belongs to another object with the same id stays. The log of whatever reads it has a
+warning `left out a stored object` with its `kind` and `name`. Whoever runs the cell
+removes it in the store, under the key `/<cell>/<kind>/<name>`.
+
 ## Choose the right copy
 
 | Copy | Protects | What to verify |

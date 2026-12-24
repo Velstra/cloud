@@ -178,7 +178,7 @@ async fn a_node_reads_all_of_every_collection() {
             |_, o: &mut model::resources::Attachment| { o.spec.node = NODE.into() }
         );
         check!(
-            "",
+            "projects/p1/",
             "migrations",
             migrations,
             |_, o: &mut model::migration::Migration| { o.spec.to_node = NODE.into() }

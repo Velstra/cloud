@@ -51,7 +51,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::Timestamp;
+use crate::meta::{ResourceName, Timestamp};
 
 /// How long a minted ticket may go unused, in milliseconds.
 ///
@@ -146,6 +146,18 @@ pub struct ConsoleSessionStatus {
     pub node: Option<String>,
 }
 
+/// Whether a session lies where one for this guest does: in the guest's own
+/// project.
+///
+/// The API writes it there. A session anywhere else is about somebody else's
+/// guest, whatever it says.
+pub fn is_beside(session: &ResourceName, guest: &ResourceName) -> bool {
+    session.collection() == "console-sessions"
+        && guest.collection() == "instances"
+        && session.parent().is_some()
+        && session.parent() == guest.parent()
+}
+
 /// Whether a presented ticket opens this session, at this moment.
 ///
 /// Everything the node needs to decide, in one place and as a pure function, so
@@ -223,6 +235,22 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_lies_beside_its_guest() {
+        let name = |n: &str| ResourceName::parse(n).unwrap();
+        let guest = name("projects/p1/instances/web");
+        for (session, is_there) in [
+            ("projects/p1/console-sessions/c", true),
+            ("projects/p2/console-sessions/c", false),
+            ("console-sessions/c", false),
+            ("projects/p1/captures/c", false),
+        ] {
+            assert_eq!(is_beside(&name(session), &guest), is_there, "{session}");
+        }
+        let nowhere = name("instances/web");
+        assert!(!is_beside(&name("console-sessions/c"), &nowhere));
+    }
 
     fn session(node: &str, ticket: &str, expires: u64) -> ConsoleSessionSpec {
         ConsoleSessionSpec {

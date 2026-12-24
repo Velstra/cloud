@@ -576,3 +576,27 @@ async fn a_guest_given_away_while_the_lists_failed_is_let_go_of_and_not_restarte
         "and afterwards"
     );
 }
+
+/// A guest out of its place is nobody's, whatever node it names, and does not get
+/// in the way of the one that has the same id in its own.
+#[tokio::test]
+async fn a_guest_out_of_its_place_is_not_started() {
+    let cell = Cell::new().await;
+    let agent = cell.agent();
+    let key = |name: &str| velstra_cloud_store::key_for(CELL, "instances", name);
+    let there = cell.store.get(&key(GUEST)).await.unwrap().unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&there.value).unwrap();
+    let elsewhere = "folders/f/instances/running";
+    let segments: Vec<&str> = elsewhere.split('/').collect();
+    document["meta"]["name"]["segments"] = serde_json::json!(segments);
+    let absent = velstra_cloud_store::Expect::Absent;
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let put = cell.store.put(&key(elsewhere), bytes, absent).await;
+    let planted = velstra_cloud_store::Expect::Revision(put.unwrap());
+    settle(&agent).await;
+    assert!(cell.vmm.is_running(GUEST));
+    assert!(!cell.vmm.is_running(elsewhere));
+    cell.store.delete(&key(elsewhere), planted).await.unwrap();
+    settle(&agent).await;
+    assert!(cell.vmm.is_running(GUEST), "it was taken for the other one");
+}

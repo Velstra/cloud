@@ -37,6 +37,7 @@ pub mod meta;
 pub mod migration;
 pub mod network;
 pub mod pci;
+pub mod place;
 pub mod public;
 pub mod reconcile;
 pub mod release;
