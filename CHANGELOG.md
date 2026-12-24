@@ -280,6 +280,27 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   `/readyz` answers within two seconds when the store does not. *Upgrading:*
   nothing to do; a client that treated this `500` specially should look for the
   `503`.
+- **An answer during an outage of the state store says what was made.** A create
+  whose object is stored and whose operation is not says that the object exists
+  now, and for a node or a pool where to get its credential. A create with an
+  `Idempotency-Key` that was cut off there is finished by the next attempt with
+  the key, two minutes later, and makes no second object; it needs the rights
+  that the create needs. "Was not carried out" is said only when nothing was
+  written, and otherwise the answer names what was. The lookup of the caller's
+  token answers `503` like everything else. *Upgrading:* nothing to do.
+- **Ending sessions reports what the store could not do.** A password change, a
+  sign-out, a revoked token and the delete of a user, a node or a pool answer
+  with an error when a session or a credential may be left, and say how to remove
+  it. *Upgrading:* a client that deletes one of these can get `503` or `500`
+  although the object is gone; the message says so. The delete of a user can be
+  sent again.
+- A guest that is refused because its name is taken no longer leaves a port
+  behind.
+- An API that listens on a name takes the address other machines reach when the
+  name also stands for loopback, as a Debian machine's own name does, and logs a
+  warning when loopback is all there is. *Upgrading:* a cell with a name in
+  `VELSTRA_LISTEN` may listen on another address of that name; `ss -tlnp` shows
+  which.
 - **etcd can read the certificates the control-plane reconciler installs.**
   They are in `/etc/velstra/etcd`, and the Debian package ships `/etc/velstra`
   closed to everyone but root, so etcd failed with `permission denied`. The

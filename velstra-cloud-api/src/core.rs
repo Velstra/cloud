@@ -51,6 +51,7 @@ use crate::{
     served::{self, Served},
 };
 
+mod half_done;
 mod maintenance;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
@@ -859,6 +860,7 @@ impl Api {
         cell: &str,
         verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
+        let store: Arc<dyn Store> = Arc::new(crate::written::Noting(store));
         macro_rules! collection {
             ($kind:literal, $spec:ty, $status:ty) => {
                 (
@@ -3265,6 +3267,13 @@ impl Api {
                 .ok()
                 .filter(|r| !r.expired(now) && !r.abandoned(now))
         });
+        // What an attempt that was cut off may have made under this key.
+        let left = held
+            .as_ref()
+            .and_then(|entry| serde_json::from_slice::<Replay>(&entry.value).ok())
+            .filter(|r| r.abandoned(now) && !r.expired(now) && r.fingerprint == asked)
+            .map(|r| r.target)
+            .filter(|target| !target.is_empty());
         if let Some(record) = fresh {
             if record.fingerprint != asked {
                 return Err(ApiError::new(
@@ -3298,11 +3307,19 @@ impl Api {
         // The claim, before the work: two attempts arriving together must not
         // both do it. Written against exactly what was read, so the loser of
         // the race is told to come back rather than making a second object.
+        let cut_off = left.is_some();
+        if let Some(target) = &left {
+            self.may_finish(target, parent, kind, who).await?;
+        }
+        let target = match left {
+            Some(target) => target,
+            None => half_done::own_name(kind, body, &self.name_for(parent, kind, body)?),
+        };
         let claim = Replay {
             at: now,
-            fingerprint: asked.clone(),
+            fingerprint: asked,
             operation: None,
-            target: String::new(),
+            target,
         };
         let expect = match &held {
             Some(entry) => Expect::Revision(entry.revision),
@@ -3323,35 +3340,36 @@ impl Api {
             .at(IDEMPOTENCY_HEADER));
         }
 
-        let created = match self.create(parent, kind, body, who).await {
+        if cut_off && let Some(created) = self.finish(&claim, who).await? {
+            self.remember(&store_key, &claim, &created).await;
+            return Ok((created, true));
+        }
+        let begun = Begun::named(&claim.target);
+        let created = match self.create_from(begun, parent, kind, body, who).await {
             Ok(created) => created,
             Err(e) => {
-                // The claim goes back, so a corrected retry may use the same
-                // key. Best effort: the caller already has their error, and a
-                // stuck claim expires within the day either way.
-                let _ = self.inner.store.delete(&store_key, Expect::Any).await;
+                self.give_back(&store_key, &claim, &e).await;
                 return Err(e);
             }
         };
-        let answered = Replay {
-            at: now,
-            fingerprint: asked,
-            operation: Some(created.operation.clone()),
-            target: created.target.clone(),
-        };
-        // Best effort, and deliberately: the object exists. Failing the create
-        // here would tell the caller nothing happened when something did, which
-        // is the one answer worse than a duplicate.
-        if let Ok(value) = serde_json::to_vec(&answered)
-            && let Err(e) = self.inner.store.put(&store_key, value, Expect::Any).await
-        {
-            tracing::warn!(error = %e, "a create was made but its idempotency key was not recorded");
-        }
+        self.remember(&store_key, &claim, &created).await;
         Ok((created, false))
     }
 
     pub async fn create(
         &self,
+        parent: &str,
+        kind: &str,
+        body: &Value,
+        who: &Identity,
+    ) -> ApiResult<Created> {
+        self.create_from(Begun::default(), parent, kind, body, who)
+            .await
+    }
+
+    async fn create_from(
+        &self,
+        begun: Begun,
         parent: &str,
         kind: &str,
         body: &Value,
@@ -3364,11 +3382,51 @@ impl Api {
         // going too fast first — which is true, and which they discover the
         // moment they slow down.
         self.may_write_now(who)?;
-        let begun = std::sync::Mutex::new(Begun::default());
+        let begun = std::sync::Mutex::new(begun);
         self.inner
             .turns
             .judged(|| self.create_once(parent, kind, body, who, &begun))
             .await
+    }
+
+    /// Whether `who` may make a thing of this kind there, and the project that
+    /// governs it.
+    ///
+    /// Authorised on the **parent**, because the object does not exist yet and has
+    /// no bindings of its own. Creating inside a project is a write to that
+    /// project; creating without one is a write to the cell.
+    async fn may_create(
+        &self,
+        parent: &str,
+        kind: &str,
+        who: &Identity,
+    ) -> ApiResult<Option<String>> {
+        if parent.is_empty() {
+            if !self.is_operator(who) {
+                return Err(ApiError::forbidden(
+                    "creating a project, a node or a pool is a change to the cell; only a cell \
+                     operator may make one",
+                ));
+            }
+            return Ok(None);
+        }
+        let name = ResourceName::parse(parent).map_err(ApiError::from)?;
+        self.authorize(who, Verb::Write, &name).await?;
+        // Moving a guest between machines is running the *cell*, not the
+        // project: the object names two hosts, and its whole point is which
+        // hardware runs what. A tenant has no hosts to choose between and no way
+        // to see them — a migration they created would be an ask about machines
+        // they cannot name. Refused here even though the object lives under the
+        // project, because that is where the record of the move belongs, not
+        // where the decision does.
+        if kind == "migrations" && !self.is_operator(who) {
+            return Err(ApiError::forbidden(
+                "moving a guest between machines is a cell operator's decision — a migration \
+                 names hosts, and hosts are the cell's. The guest itself is unaffected by who \
+                 moves it.",
+            ));
+        }
+        Ok(governing_project(&name))
     }
 
     /// One attempt at a create, judged against the cell as it is now.
@@ -3385,22 +3443,7 @@ impl Api {
             &self.inner.placement.cell,
         )
         .await?;
-        // Authorised on the **parent**, because the object does not exist yet
-        // and has no bindings of its own. Creating inside a project is a write
-        // to that project; creating without one is a write to the cell.
-        let home = if parent.is_empty() {
-            if !self.is_operator(who) {
-                return Err(ApiError::forbidden(
-                    "creating a project, a node or a pool is a change to the cell; only a cell \
-                     operator may make one",
-                ));
-            }
-            None
-        } else {
-            let name = ResourceName::parse(parent).map_err(ApiError::from)?;
-            self.authorize(who, Verb::Write, &name).await?;
-            governing_project(&name)
-        };
+        let home = self.may_create(parent, kind, who).await?;
         if kind == "operations" {
             return Err(ApiError::invalid(
                 "operations are minted by the API when it accepts a change, never created directly",
@@ -3567,20 +3610,6 @@ impl Api {
             }
         }
         if kind == "migrations" {
-            // Moving a guest between machines is running the *cell*, not the
-            // project: the object names two hosts, and its whole point is which
-            // hardware runs what. A tenant has no hosts to choose between and no
-            // way to see them — a migration they created would be an ask about
-            // machines they cannot name. Refused here even though the object
-            // lives under the project, because that is where the record of the
-            // move belongs, not where the decision does.
-            if !self.is_operator(who) {
-                return Err(ApiError::forbidden(
-                    "moving a guest between machines is a cell operator's decision — a \
-                     migration names hosts, and hosts are the cell's. The guest itself is \
-                     unaffected by who moves it.",
-                ));
-            }
             self.settle_migration(&mut spec).await?;
         }
         if kind == "snapshots" {
@@ -3614,6 +3643,12 @@ impl Api {
                 spec["ports"] = ports;
                 spec["networks"] = json!([]);
             } else {
+                // Before a port is made for it: one for a name that is taken
+                // would stay for as long as the guest that has the name.
+                if collection.get(&name.to_string()).await?.is_some() {
+                    let exists = ApiError::new(Code::AlreadyExists, "");
+                    return Err(taken(exists, kind, &name));
+                }
                 self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
                     .await?;
                 begun.lock().expect("never poisoned").ports = spec.get("ports").cloned();
@@ -3738,16 +3773,21 @@ impl Api {
             .map_err(|e| taken(e, kind, &name))?;
 
         let generation = created["meta"]["generation"].as_u64().unwrap_or(1);
+        self.record_change(who, "create", &name).await;
+        // From here on the object is stored, whatever becomes of the rest.
+        let without = |e| half_done::made_without(e, &name);
         let operation = self
             .mint_operation(&name, generation, "create", who)
-            .await?;
+            .await
+            .map_err(without)?;
         // Registering a node mints its per-node agent token, returned once. The
         // node object exists first, so a mint that fails leaves a node an
         // operator can see and re-issue a token for rather than a half-registered
         // ghost — and only a cell operator reaches this path (a node is a
         // cell-wide resource), so nobody but an operator ever receives a token.
         let node_token = if kind == "nodes" {
-            Some(self.inner.identity.mint_node_credential(name.id()).await?)
+            let minted = self.inner.identity.mint_node_credential(name.id()).await;
+            Some(minted.map_err(without)?)
         } else {
             None
         };
@@ -3757,11 +3797,11 @@ impl Api {
         // store to write to. The `pool + hypervisor` answer the setup wizard
         // offers produced a unit that could not start.
         let pool_token = if kind == "pools" {
-            Some(self.inner.identity.mint_pool_credential(name.id()).await?)
+            let minted = self.inner.identity.mint_pool_credential(name.id()).await;
+            Some(minted.map_err(without)?)
         } else {
             None
         };
-        self.record_change(who, "create", &name).await;
         let join_token = match (&node_token, &pool_token) {
             (Some(t), _) => self.join_token(name.id(), Some(t), None),
             (None, Some(t)) => self.join_token(name.id(), None, Some((name.id(), t))),
@@ -5390,8 +5430,10 @@ impl Api {
         let mut document = collection
             .patch_admitted(&name.to_string(), &patch, expect, admission)
             .await?;
-        self.answer(&mut document, &mut Scratch::default()).await?;
         self.record_change(who, "update", name).await;
+        self.answer(&mut document, &mut Scratch::default())
+            .await
+            .map_err(|e| half_done::changed_unread(e, name))?;
         // A change to the spec is work somebody has asked for and nobody has
         // done yet — the same thing a create is, and until now only a create
         // said so. Resizing a guest, moving an attachment, taking a member out
@@ -5629,7 +5671,16 @@ impl Api {
             ));
         }
         let collection = self.collection(name.collection())?;
-        let deleted = collection.delete(&name.to_string(), expect).await?;
+        let deleted = match collection.delete(&name.to_string(), expect).await {
+            // Gone already, and perhaps by a delete that could not take the
+            // password and the sessions with it. This one does.
+            Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
+                self.inner.identity.forget(name.id()).await?;
+                return Err(e);
+            }
+            deleted => deleted?,
+        };
+        let mut left = None;
         // A deleted user's password and live sessions go with them. Leaving
         // either behind would mean the account is gone from every listing and
         // still opens the door: the credential outlives its user, and a token
@@ -5641,13 +5692,11 @@ impl Api {
         if name.collection() == "users" {
             self.unbind_everywhere(name.id()).await;
             if let Err(e) = self.inner.identity.forget(name.id()).await {
-                // Loud, and not fatal. The user is gone either way; what is left
-                // is a credential nobody can reach through a route that exists,
-                // and a person has to know to clean it up.
                 tracing::error!(
                     user = name.id(),
                     "deleted the user but could not remove their credential or sessions: {e}"
                 );
+                left = Some(half_done::still_signed_in(e, name));
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
@@ -5666,6 +5715,7 @@ impl Api {
                     kind = name.collection(),
                     "deleted the object but could not remove its agent credential: {e}"
                 );
+                left = Some(half_done::credential_left(e, name));
             }
         }
         // Recorded whether the object went now or is waiting on a finalizer:
@@ -5677,6 +5727,11 @@ impl Api {
             deleted.resource["passed_over"] = json!(possible);
         } else {
             self.record_change(who, "delete", name).await;
+        }
+        // The object is gone, and a way in that went with it may not be. That is
+        // the half whoever deletes an account or a machine relies on.
+        if let Some(left) = left {
+            return Err(left);
         }
         // Same reason as a patch: a delete that is waiting on a finalizer is
         // work in progress, and "did my volume actually go" had no handle. An

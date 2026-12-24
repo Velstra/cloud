@@ -90,7 +90,9 @@ pub struct Replay {
     /// answer it can retry on — rather than a duplicate object, which is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<serde_json::Value>,
-    /// The object the first attempt made. Empty while the claim is open.
+    /// The object the first attempt made. In an open claim the one it is about to
+    /// make, if the platform picks the name: whoever takes the claim over can then
+    /// see whether it did. Empty in one for a name the caller picked.
     #[serde(default)]
     pub target: String,
 }

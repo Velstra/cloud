@@ -57,7 +57,7 @@ A control plane on several networks should answer only where it is needed. Each 
 
 | Setting | Example | What it decides |
 | --- | --- | --- |
-| `VELSTRA_LISTEN` | `203.0.113.11:443,10.0.10.11:8443` | Where the API and the console page answer. Loopback is always added, on the first address's port. |
+| `VELSTRA_LISTEN` | `203.0.113.11:443,10.0.10.11:8443` | Where the API and the console page answer. Loopback is always added, on the first address's port. A name works too, but Debian gives a machine's own name as `127.0.1.1`, which no other machine reaches: state the address. |
 | `VELSTRA_ADVERTISE_ADDRESSES` | `cell-1.example.net:443,10.0.10.11` | The names and addresses in the certificate and in join tokens. Without it, the listening addresses. |
 | `VELSTRA_CONSOLE_LISTEN` | `10.0.10.21:8447` | Where a hypervisor serves guest consoles to the API. Set `VELSTRA_CONSOLE_TLS_CERT` and `VELSTRA_CONSOLE_TLS_KEY` as well. |
 | `VELSTRA_CONTROLLER_METRICS` | `10.0.10.11:9310` | Where the controller's metrics are served. |

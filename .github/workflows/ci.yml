@@ -26,6 +26,9 @@ name: CI
 #              request: a merge gate is tested against the Fabric revision
 #              pinned in `ci/fabric.rev`, so an unchanged Cloud commit gets the
 #              same answer tomorrow. This lane is where drift shows up first.
+#   store-outage — one of three etcd members cut off for longer than TCP takes to
+#              give up, while two APIs write. Nightly and on demand: most of its
+#              ten minutes are waiting for that.
 #
 # The nightly schedule re-runs the first three unchanged. Nothing here is nightly-only:
 # it exists to catch what moves underneath us — a new nightly rustfmt, a mirror
@@ -114,6 +117,10 @@ jobs:
 
       - name: rustfmt
         run: cargo +nightly fmt --all -- --check
+
+      # The nightly `store-outage` job is only worth its answer if it can say no.
+      - name: the outage audit finds what it is there to find
+        run: python3 -B ci/store-outage/audit_test.py
 
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -833,3 +840,35 @@ jobs:
       - name: The SRv6 case against Fabric main's controller
         if: ${{ !cancelled() }}
         run: cargo test -p velstra-cloud-nodeagent --test fabric_datapath --locked -- --nocapture
+
+  store-outage:
+    name: etcd member cut off under load
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      # The version the `check` job tests the store against.
+      - name: Fetch etcd
+        run: |
+          set -euo pipefail
+          version=v3.6.14
+          mkdir -p outage-bin
+          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
+            | tar -xz -C outage-bin --strip-components=1 \
+                "etcd-${version}-linux-amd64/etcd" "etcd-${version}-linux-amd64/etcdctl"
+
+      - name: Build the API
+        run: |
+          set -euo pipefail
+          cargo build --locked -p velstra-cloud-api --bin velstra-cloud-api
+          cp target/debug/velstra-cloud-api outage-bin/
+
+      - name: Cut a member off, twice
+        run: ci/store-outage/run.sh outage-bin drop:leader unreachable:leader
