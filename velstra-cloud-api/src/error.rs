@@ -269,7 +269,7 @@ impl From<StoreError> for ApiError {
                 ..ApiError::new(
                     Code::Aborted,
                     "Too many changes were made to this cell at once, and this one was never \
-                     judged in time. Nothing was changed; retry shortly.",
+                     judged in time. It was not carried out; retry shortly.",
                 )
                 .retry_after(1000)
             },
@@ -301,8 +301,8 @@ impl From<StoreError> for ApiError {
                         "The cloud state service stopped answering during this request. A change \
                          you asked for may have been made: read the object before you retry."
                     } else {
-                        "The cloud state service is not available. Nothing was changed; retry \
-                         shortly."
+                        "The cloud state service is not available. Your request was not carried \
+                         out; retry shortly."
                     },
                 )
             }

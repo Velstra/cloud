@@ -51,6 +51,7 @@ use crate::{
     served::{self, Served},
 };
 
+mod half_done;
 mod maintenance;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
@@ -3257,6 +3258,13 @@ impl Api {
                 .ok()
                 .filter(|r| !r.expired(now) && !r.abandoned(now))
         });
+        // What an attempt that was cut off may have made under this key.
+        let left = held
+            .as_ref()
+            .and_then(|entry| serde_json::from_slice::<Replay>(&entry.value).ok())
+            .filter(|r| r.abandoned(now) && !r.expired(now) && r.fingerprint == asked)
+            .map(|r| r.target)
+            .filter(|target| !target.is_empty());
         if let Some(record) = fresh {
             if record.fingerprint != asked {
                 return Err(ApiError::new(
@@ -3290,11 +3298,16 @@ impl Api {
         // The claim, before the work: two attempts arriving together must not
         // both do it. Written against exactly what was read, so the loser of
         // the race is told to come back rather than making a second object.
+        let cut_off = left.is_some();
+        let target = match left {
+            Some(target) => target,
+            None => half_done::own_name(kind, body, &self.name_for(parent, kind, body)?),
+        };
         let claim = Replay {
             at: now,
-            fingerprint: asked.clone(),
+            fingerprint: asked,
             operation: None,
-            target: String::new(),
+            target,
         };
         let expect = match &held {
             Some(entry) => Expect::Revision(entry.revision),
@@ -3315,35 +3328,36 @@ impl Api {
             .at(IDEMPOTENCY_HEADER));
         }
 
-        let created = match self.create(parent, kind, body, who).await {
+        if cut_off && let Some(created) = self.finish(&claim, who).await? {
+            self.remember(&store_key, &claim, &created).await;
+            return Ok((created, true));
+        }
+        let begun = Begun::named(&claim.target);
+        let created = match self.create_from(begun, parent, kind, body, who).await {
             Ok(created) => created,
             Err(e) => {
-                // The claim goes back, so a corrected retry may use the same
-                // key. Best effort: the caller already has their error, and a
-                // stuck claim expires within the day either way.
-                let _ = self.inner.store.delete(&store_key, Expect::Any).await;
+                self.give_back(&store_key, &claim).await;
                 return Err(e);
             }
         };
-        let answered = Replay {
-            at: now,
-            fingerprint: asked,
-            operation: Some(created.operation.clone()),
-            target: created.target.clone(),
-        };
-        // Best effort, and deliberately: the object exists. Failing the create
-        // here would tell the caller nothing happened when something did, which
-        // is the one answer worse than a duplicate.
-        if let Ok(value) = serde_json::to_vec(&answered)
-            && let Err(e) = self.inner.store.put(&store_key, value, Expect::Any).await
-        {
-            tracing::warn!(error = %e, "a create was made but its idempotency key was not recorded");
-        }
+        self.remember(&store_key, &claim, &created).await;
         Ok((created, false))
     }
 
     pub async fn create(
         &self,
+        parent: &str,
+        kind: &str,
+        body: &Value,
+        who: &Identity,
+    ) -> ApiResult<Created> {
+        self.create_from(Begun::default(), parent, kind, body, who)
+            .await
+    }
+
+    async fn create_from(
+        &self,
+        begun: Begun,
         parent: &str,
         kind: &str,
         body: &Value,
@@ -3356,7 +3370,7 @@ impl Api {
         // going too fast first — which is true, and which they discover the
         // moment they slow down.
         self.may_write_now(who)?;
-        let begun = std::sync::Mutex::new(Begun::default());
+        let begun = std::sync::Mutex::new(begun);
         self.inner
             .turns
             .judged(|| self.create_once(parent, kind, body, who, &begun))
@@ -3603,6 +3617,12 @@ impl Api {
                 spec["ports"] = ports;
                 spec["networks"] = json!([]);
             } else {
+                // Before a port is made for it: one for a name that is taken
+                // would stay for as long as the guest that has the name.
+                if collection.get(&name.to_string()).await?.is_some() {
+                    let exists = ApiError::new(Code::AlreadyExists, "");
+                    return Err(taken(exists, kind, &name));
+                }
                 self.settle_default_network(&name, parent, body.get("spec"), &mut spec)
                     .await?;
                 begun.lock().expect("never poisoned").ports = spec.get("ports").cloned();
@@ -3727,16 +3747,21 @@ impl Api {
             .map_err(|e| taken(e, kind, &name))?;
 
         let generation = created["meta"]["generation"].as_u64().unwrap_or(1);
+        self.record_change(who, "create", &name).await;
+        // From here on the object is stored, whatever becomes of the rest.
+        let without = |e| half_done::made_without(e, &name);
         let operation = self
             .mint_operation(&name, generation, "create", who)
-            .await?;
+            .await
+            .map_err(without)?;
         // Registering a node mints its per-node agent token, returned once. The
         // node object exists first, so a mint that fails leaves a node an
         // operator can see and re-issue a token for rather than a half-registered
         // ghost — and only a cell operator reaches this path (a node is a
         // cell-wide resource), so nobody but an operator ever receives a token.
         let node_token = if kind == "nodes" {
-            Some(self.inner.identity.mint_node_credential(name.id()).await?)
+            let minted = self.inner.identity.mint_node_credential(name.id()).await;
+            Some(minted.map_err(without)?)
         } else {
             None
         };
@@ -3746,11 +3771,11 @@ impl Api {
         // store to write to. The `pool + hypervisor` answer the setup wizard
         // offers produced a unit that could not start.
         let pool_token = if kind == "pools" {
-            Some(self.inner.identity.mint_pool_credential(name.id()).await?)
+            let minted = self.inner.identity.mint_pool_credential(name.id()).await;
+            Some(minted.map_err(without)?)
         } else {
             None
         };
-        self.record_change(who, "create", &name).await;
         let join_token = match (&node_token, &pool_token) {
             (Some(t), _) => self.join_token(name.id(), Some(t), None),
             (None, Some(t)) => self.join_token(name.id(), None, Some((name.id(), t))),
@@ -5376,8 +5401,10 @@ impl Api {
         let mut document = collection
             .patch_admitted(&name.to_string(), &patch, expect, admission)
             .await?;
-        self.answer(&mut document, &mut Scratch::default()).await?;
         self.record_change(who, "update", name).await;
+        self.answer(&mut document, &mut Scratch::default())
+            .await
+            .map_err(|e| half_done::changed_unread(e, name))?;
         // A change to the spec is work somebody has asked for and nobody has
         // done yet — the same thing a create is, and until now only a create
         // said so. Resizing a guest, moving an attachment, taking a member out

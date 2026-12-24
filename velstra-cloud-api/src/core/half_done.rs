@@ -1,0 +1,125 @@
+//! A change that is stored while something that goes with it is not.
+//!
+//! The store can go away between two writes of one request. What was stored by
+//! then is there, so "it was not carried out" would be wrong, and a client that
+//! believes it makes a second one.
+
+use serde_json::Value;
+use velstra_cloud_model::{idempotency::Replay, meta::ResourceName};
+use velstra_cloud_store::Expect;
+
+use super::{Api, Begun, Created, Identity};
+use crate::error::{ApiError, ApiResult};
+
+/// The answer to a create whose object is stored, and the operation or the
+/// credential of it not.
+pub(super) fn made_without(error: ApiError, name: &ResourceName) -> ApiError {
+    let left = match name.collection() {
+        "nodes" | "pools" => format!(
+            "it has no credential that anybody was given. Issue one with \
+             POST /api/v1/{name}:issueCredential"
+        ),
+        _ => "it has no operation to follow. Read the object to see how far it is".to_string(),
+    };
+    ApiError::new(
+        error.code,
+        format!("{name} exists now, but the cloud state service stopped answering and {left}."),
+    )
+}
+
+/// And to a change that is stored and could not be read back.
+pub(super) fn changed_unread(error: ApiError, name: &ResourceName) -> ApiError {
+    ApiError::new(
+        error.code,
+        format!(
+            "{name} is changed, but the cloud state service stopped answering before it could \
+             be read back. Read it again before you send the change once more."
+        ),
+    )
+}
+
+/// The name a create without one gets, when nobody else can have it: then an
+/// object of that name is this create's. An image is named after its bytes, and
+/// that name may be taken.
+pub(super) fn own_name(kind: &str, body: &Value, name: &ResourceName) -> String {
+    let stated = body.get("meta").and_then(|m| m.get("name")).is_some();
+    let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+    if kind == "images" || stated || !id.is_empty() {
+        return String::new();
+    }
+    name.to_string()
+}
+
+impl Begun {
+    pub(super) fn named(name: &str) -> Self {
+        Self {
+            name: ResourceName::parse(name).ok(),
+            ports: None,
+        }
+    }
+}
+
+impl Api {
+    /// The answer to a create that an earlier attempt with the same key made and
+    /// never got to answer. `None` when it made nothing.
+    pub(super) async fn finish(
+        &self,
+        claim: &Replay,
+        who: &Identity,
+    ) -> ApiResult<Option<Created>> {
+        let Some(object) = self.made_by(&claim.target).await? else {
+            return Ok(None);
+        };
+        let name = ResourceName::parse(&claim.target)?;
+        let generation = object["meta"]["generation"].as_u64().unwrap_or(1);
+        let operation = self
+            .mint_operation(&name, generation, "create", who)
+            .await
+            .map_err(|e| made_without(e, &name))?;
+        Ok(Some(Created {
+            operation,
+            target: name.to_string(),
+            node_token: None,
+            pool_token: None,
+            join_token: None,
+        }))
+    }
+
+    async fn made_by(&self, target: &str) -> ApiResult<Option<Value>> {
+        let Ok(name) = ResourceName::parse(target) else {
+            return Ok(None);
+        };
+        self.collection(name.collection())?.get(target).await
+    }
+
+    /// Give a key back after a create that failed, so that a corrected request
+    /// may use it.
+    ///
+    /// Not when the object is there after all, and not when nobody can say: the
+    /// next attempt with the key then finds the claim and goes on with it, and
+    /// makes no second object.
+    pub(super) async fn give_back(&self, key: &str, claim: &Replay) {
+        if !matches!(self.made_by(&claim.target).await, Ok(None)) {
+            return;
+        }
+        // Best effort: the caller has their error, and a claim nobody comes back
+        // for is taken over.
+        let _ = self.inner.store.delete(key, Expect::Any).await;
+    }
+
+    /// Remember the answer for the next attempt.
+    ///
+    /// Best effort, and deliberately: the object exists. Failing the create here
+    /// would tell the caller nothing happened when something did.
+    pub(super) async fn remember(&self, key: &str, claim: &Replay, created: &Created) {
+        let answered = Replay {
+            operation: Some(created.operation.clone()),
+            target: created.target.clone(),
+            ..claim.clone()
+        };
+        let value = serde_json::to_vec(&answered).expect("a replay record always serialises");
+        if let Err(e) = self.inner.store.put(key, value, Expect::Any).await {
+            tracing::warn!(error = %e, "a create was made but its idempotency key was not recorded");
+        }
+    }
+}

@@ -6348,7 +6348,7 @@ fn a_full_store_is_a_precondition_and_not_an_internal_error() {
 
 #[test]
 fn a_store_that_is_away_is_unavailable_and_says_what_became_of_the_request() {
-    for (may_be_done, says) in [(true, "may have been made"), (false, "Nothing was changed")] {
+    for (may_be_done, says) in [(true, "may have been made"), (false, "was not carried out")] {
         let error: velstra_cloud_api::ApiError = velstra_cloud_store::StoreError::Unavailable {
             may_be_done,
             why: "connect to https://private-store.example:2379: refused".into(),

@@ -779,28 +779,32 @@ impl IdentityStore {
         let spare = keep.map(token_digest);
         let sessions = self.sessions.list().await.map_err(store_error)?;
         let mut revoked = 0;
+        let mut left = None;
         for session in sessions
             .iter()
             .filter(|s| s.spec.subject == subject)
             .filter(|s| Some(s.meta.name.id()) != spare.as_deref())
         {
-            if self
+            let ended = self
                 .sessions
                 .delete(
                     &session.meta.name.to_string(),
                     session.meta.revision,
                     &velstra_cloud_model::access::Writer::controller("sessions"),
                 )
-                .await
-                .is_ok()
-            {
-                revoked += 1;
+                .await;
+            match ended {
+                Ok(_) => revoked += 1,
+                Err(away @ TypedError::Store(StoreError::Unavailable { .. })) => left = Some(away),
+                // Ended by somebody else in the meantime.
+                Err(_) => {}
             }
         }
         if revoked > 0 {
             tracing::info!(user = subject, revoked, "revoked sessions");
         }
-        Ok(revoked)
+        // One that may still be good is not to be reported as ended.
+        left.map_or(Ok(revoked), |away| Err(store_error(away)))
     }
 
     /// Set (or replace) a user's password, ending every session it replaces.
@@ -869,7 +873,12 @@ impl IdentityStore {
         }
         // The new password is not in force for anyone still holding a token
         // issued under the old one, unless those tokens stop working.
-        self.revoke_all_except(username, keep).await?;
+        self.revoke_all_except(username, keep).await.map_err(|e| {
+            let what = "The password is changed, but sessions opened under the old one may still \
+                        be good, because the cloud state service stopped answering. Set it again \
+                        to end them.";
+            ApiError::new(e.code, what)
+        })?;
         tracing::info!(user = username, "password changed");
         Ok(())
     }
@@ -1070,8 +1079,13 @@ fn stored(kind: &str, id: &str) -> String {
     format!("{kind}/{id}")
 }
 
-fn store_error(e: impl std::fmt::Display) -> ApiError {
-    ApiError::new(Code::Internal, format!("the store refused: {e}"))
+/// A store that is away or full is the same answer here as everywhere else, and
+/// this is asked first, on every request that carries a token.
+fn store_error(e: TypedError) -> ApiError {
+    match e {
+        TypedError::Store(StoreError::Unavailable { .. } | StoreError::Backend(_)) => e.into(),
+        e => ApiError::new(Code::Internal, format!("the store refused: {e}")),
+    }
 }
 
 /// A [`TokenVerifier`] whose source of truth is the cell's own session records.
