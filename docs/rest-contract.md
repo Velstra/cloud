@@ -310,6 +310,38 @@ and `:explainMigration`, a migration and an evacuation refuse it the same way.
   "detail": "this node is its guests' first hop and already carries a network overlapping 10.0.0.0/24 (projects/p2/subnets/s)" } ]
 ```
 
+A guest that is being moved counts on both nodes until the move is over, and two
+guests of one evacuation do not bring the same range to one node. The node that is to
+receive a guest looks once more before it listens for it, and says in the migration's
+`HostActions` condition when the range is taken.
+
+The same holds for the networks a first-hop node is on itself: the subnets of its
+addresses, and what its main routing table reaches without a router. Its default route
+does not count, nor does a network behind a router. A node reports them in
+`status.hostNetworks`, without the segments of its guests:
+
+```json
+"hostNetworks": [ { "interface": "eth0", "range": "192.0.2.0/24" } ]
+```
+
+- A new segment that overlaps one of them is not set up. The port has `Ready=False`
+  with reason `AddressRangeOnNode`, and its message names the network and the
+  interface.
+- A segment that has guests when the node gets such an address or route stays as it is,
+  and its ports report the same reason. It is looked at again with every pass of the
+  agent. Once its last guest has left the node, or after a restart of the machine, it is
+  a new one.
+- While a node cannot read its own networks it sets up no new segment, and those ports
+  report `NodeNetworksUnknown`. What runs goes on.
+- Placement, a migration and an evacuation pass over such a node with
+  `SubnetOverlapsNodeNetwork`.
+- A subnet that overlaps a network of such a node can be created. When it is read it has
+  the condition `RangeIsFree=False` with reason `NodeNetwork`, which says how many
+  nodes that is, and not which.
+
+A network with a `hostBridge` is the machines' own network, and none of this applies to
+its subnets.
+
 What each port turned away is reported on the port:
 
 ```json
@@ -2323,7 +2355,8 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`DestinationLacksImage`, `DestinationCannotFilter`) and
+`DestinationLacksImage`, `DestinationCannotFilter`, `SubnetOverlapsOnNode`,
+`SubnetOverlapsNodeNetwork`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 

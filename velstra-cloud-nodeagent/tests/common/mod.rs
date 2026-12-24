@@ -890,6 +890,11 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
             .into_iter()
             .find(|i| i.meta.name.to_string() == name))
     }
+    /// One port by its name, whoever's it is.
+    async fn port(&self, name: &str) -> velstra_cloud_nodeagent::HostResult<Option<Port>> {
+        let mut all = self.all_ports().await.into_iter();
+        Ok(all.find(|p| p.meta.name.to_string() == name))
+    }
     async fn ports(
         &self,
     ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Port>> {

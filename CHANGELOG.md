@@ -133,6 +133,22 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A subnet no longer takes the range of a network its node is on.** On a node that is
+  its guests' first hop, a new segment is not set up when its range overlaps an address
+  or a directly connected route of the node. The port says so with
+  `AddressRangeOnNode`, naming the network and the interface. Nodes report these
+  networks in `status.hostNetworks`; placement, migrations and evacuations pass over
+  such a node with `SubnetOverlapsNodeNetwork`, and a subnet that overlaps one carries
+  `RangeIsFree=False`. Cells with a fabric and networks with a `hostBridge` are
+  unaffected. *Upgrading:* segments that have guests stay as they are, and their ports
+  report the overlap. Move those guests, or give the subnet another range, before the
+  machine is restarted: after a restart the segment is not set up again.
+- **A range counts on the node a guest is being moved to.** Placement, a migration and an
+  evacuation no longer send two overlapping subnets to one first-hop node while the
+  first guest is on its way, and the receiving node looks once more. A guest that is
+  moved to a first-hop node has its segment there before it arrives.
+- Guests on a network with a `hostBridge` no longer keep a node from taking a guest whose
+  subnet has the same range. No segment is set up for such a network.
 - **Deleting a user takes everything of theirs along.** That is the password, the
   sessions, the tokens of a service account and the roles in projects and folders. What
   may be left makes the delete an error, and sending it again finishes it.

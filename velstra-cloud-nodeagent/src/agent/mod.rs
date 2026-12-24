@@ -68,6 +68,7 @@ mod migrate;
 mod reading;
 mod room;
 mod status;
+mod wiring;
 mod writing;
 
 use migrate::Moving;
@@ -336,15 +337,22 @@ impl Agent {
         };
         // Which segments are up with a guest on them, so an arrival whose range
         // overlaps one of them is the one refused, never the tenant already here.
-        let observed = localnet.observed().await;
-        let standing = localnet.standing(cell.subnets.keys(), &observed);
+        let standing = localnet.standing_now(cell.subnets.keys()).await;
+        let networks = self.look_at_networks(localnet).await;
         let held = localnet
             .recorded()
             .map(|recorded| recorded.segments_of(&judged.held))
             .unwrap_or_default();
         let (balancers, unsure) = cell.balancers_for_addresses();
+        // A guest on its way here needs its segment before it arrives, and its ports
+        // are the other node's until then.
+        let arriving = cell.arriving_ports.iter();
+        let ports = arriving
+            .chain(&cell.ports)
+            .map(|(name, port)| (name.clone(), port.clone()))
+            .collect();
         let layout = crate::localnet::layout_beside(
-            &cell.ports,
+            &ports,
             &cell.subnets,
             &cell.networks,
             taps,
@@ -352,10 +360,13 @@ impl Agent {
             // The routed public addresses this node's guests hold: the segment
             // holding such a guest answers for its next hop and routes back in.
             &cell.floating_for_ports(),
-            &standing,
-            &held,
+            &crate::localnet::Here {
+                standing: &standing,
+                held: &held,
+                networks: networks.as_deref(),
+            },
         );
-        *self.range_in_use.lock().expect("the map is never poisoned") = layout.refused;
+        self.note_ranges_in_use(layout.refused);
         let segments = layout.segments;
         self.known.reads.held(judged.why);
         match localnet.apply(&segments, &judged.guarded, &unsure).await {
@@ -450,11 +461,14 @@ pub struct Agent {
     /// What this node keeps its guests from. See [`guarding`].
     guarding: Option<guarding::Guarding>,
     /// The ports the local datapath last refused a segment, by name, because
-    /// their range overlaps one already on this node. Written by the pass that
+    /// their range overlaps one already on this node or a network of the node
+    /// itself. Written by the pass that
     /// lays the segments out and read by the two that must agree with it: the
     /// port's own report, and the guests the metadata service and DHCP answer.
     /// See [`crate::localnet::layout`].
     range_in_use: std::sync::Mutex<BTreeMap<String, crate::localnet::InUse>>,
+    /// The networks this node is on itself, as it last could tell. See [`wiring`].
+    host_networks: std::sync::Mutex<Vec<velstra_cloud_model::resources::HostNetwork>>,
     guests: GuestRegistry,
     /// How this node runs Ceph's own tools. A field so a test can point it at
     /// something that is not `cephadm`, and so the pass does not construct one
@@ -567,6 +581,7 @@ impl Agent {
             said_no_tracking: AtomicBool::new(false),
             guarding: None,
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
+            host_networks: std::sync::Mutex::new(Vec::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
             warned_about_ceph_reads: AtomicBool::new(false),
@@ -2898,27 +2913,11 @@ impl Agent {
             // Before `programmed`: the tap is there and leads nowhere, which
             // is the refusal working, and "Ready" would be the one false
             // thing this report could say.
-            let message = if in_use.standing {
-                format!(
-                    "{} overlaps another network on this node. Both were already up and \
-                     both are left as they are, but an address in the overlap may reach \
-                     the other network's guest. Move this guest to another node, or give \
-                     its subnet a range of its own.",
-                    in_use.range
-                )
-            } else {
-                format!(
-                    "{} is already in use on this node by another network, so this node \
-                     gives this port no segment and the guest has no network here. Move the \
-                     guest to another node, or give its subnet a range of its own.",
-                    in_use.range
-                )
-            };
             Condition::new(
                 "Ready",
                 ConditionStatus::False,
-                crate::localnet::RANGE_IN_USE,
-                &message,
+                in_use.reason(),
+                &in_use.message(),
                 stored.meta.generation,
             )
         } else if next.status.programmed {
@@ -3017,8 +3016,8 @@ struct PortFacts<'a> {
     /// `Some` on the local datapath: whether frames between two guests on one
     /// bridge are judged here. `None` where a fabric judges instead.
     same_segment: Option<bool>,
-    /// `Some` when the local datapath refused this port a segment because its
-    /// range overlaps one already on this node.
+    /// `Some` when the local datapath refused this port a segment, or would
+    /// have, because of its range.
     range_in_use: Option<&'a crate::localnet::InUse>,
     /// Whether the port carries any security-group rule at all.
     has_rules: bool,

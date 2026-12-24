@@ -110,6 +110,22 @@ over the node, and its capacity is not counted as free where it takes nobody. Th
 explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
 is on the node already waits there: move it by hand, or repair the node.
 
+## When a subnet overlaps a network of the node
+
+On a node that is its guests' first hop, every subnet is a route in the node's own
+routing table. A subnet with the range of a network the node is on itself is therefore
+not set up there: its port has `Ready=False` with reason `AddressRangeOnNode`, and
+placement passes over the node with `SubnetOverlapsNodeNetwork`. What a node is on:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.hostNetworks'
+```
+
+Give the subnet a range that no node is on, or run its guests on the other nodes. A
+segment that had guests before the node got the network keeps working and reports the
+same reason. Move its guests away before you restart that machine: after a restart it
+would not be set up again.
+
 ## When an object cannot be read
 
 An object can be stored in a shape the running version does not understand: after

@@ -1,0 +1,273 @@
+//! The networks this node is on itself, and what follows from them for a segment.
+//!
+//! A segment is a bridge and a route in the routing table the node's own networks are
+//! in. With a range that overlaps one of them, one of the two is reached and the other
+//! is not: the guest's neighbours, or the machines the node talks to. So a new segment
+//! is not set up on such a range. One that has guests already is left as it is and
+//! reported, because taking it down would cut them off.
+//!
+//! It is looked at on every pass, so an address or a route the node gets later is seen
+//! as well as one it had from the beginning.
+//!
+//! The default route does not count, and neither does a network behind another router:
+//! those are wide by nature, and the node is not on them.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+use velstra_cloud_model::{network::Cidr, resources::HostNetwork};
+
+use super::LocalNet;
+use crate::{
+    host::{HostError, Result},
+    hostguard::{On, networks},
+};
+
+/// The widest route that is a default route in pieces: `0.0.0.0/1` and its other half,
+/// or `2000::/3`, as a tunnel for everything writes them.
+const DEFAULT_IN_PIECES: u8 = 3;
+
+/// The reason a port carries when its range is already somebody else's here.
+pub const RANGE_IN_USE: &str = "AddressRangeInUse";
+/// The same when it is on a network of the node.
+pub const RANGE_ON_NODE: &str = "AddressRangeOnNode";
+/// The same while the node cannot tell which networks it is on.
+pub const NODE_NETWORKS_UNKNOWN: &str = "NodeNetworksUnknown";
+
+/// What a range is in the way of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum With {
+    /// Another segment on this node. Whose it is is not said.
+    Segment,
+    /// A network this node is on.
+    Node(On),
+    /// Nobody can say: the node's networks cannot be read.
+    Unknown,
+}
+
+/// A port whose range overlaps something on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    /// The port's own subnet.
+    pub subnet: String,
+    /// Its range, as the network address and prefix — the port's own range,
+    /// never the other subnet's name: that belongs to another tenant.
+    pub range: String,
+    /// Its segment was already up when the overlap was found, and stays up.
+    /// `false` is the ordinary case: the port gets no segment at all.
+    pub standing: bool,
+    pub with: With,
+}
+
+impl InUse {
+    pub fn reason(&self) -> &'static str {
+        match self.with {
+            With::Segment => RANGE_IN_USE,
+            With::Node(_) => RANGE_ON_NODE,
+            With::Unknown => NODE_NETWORKS_UNKNOWN,
+        }
+    }
+
+    /// What it means for the guest on this port, and what can be done.
+    pub fn message(&self) -> String {
+        let range = &self.range;
+        let what_to_do = "Move this guest to another node, or give its subnet a range of its own.";
+        let no_network =
+            "so this node gives this port no segment and the guest has no network here";
+        match (&self.with, self.standing) {
+            (With::Segment, true) => format!(
+                "{range} overlaps another network on this node. Both were already up and both \
+                 are left as they are, but an address in the overlap may reach the other \
+                 network's guest. {what_to_do}"
+            ),
+            (With::Segment, false) => format!(
+                "{range} is already in use on this node by another network, {no_network}. \
+                 {what_to_do}"
+            ),
+            (With::Node(on), true) => format!(
+                "{range} overlaps {}, which this node is on through {}. The segment was already \
+                 up and is left as it is, but an address in the overlap leads to only one of \
+                 the two. {what_to_do}",
+                on.range.range(),
+                on.interface
+            ),
+            (With::Node(on), false) => format!(
+                "{range} overlaps {}, which this node is on through {}, {no_network}. {what_to_do}",
+                on.range.range(),
+                on.interface
+            ),
+            (With::Unknown, _) => {
+                format!("this node cannot read which networks it is on, {no_network} until it can")
+            }
+        }
+    }
+}
+
+/// The first of these networks a range overlaps.
+pub(super) fn overlapped<'a>(range: &Cidr, networks: &'a [On]) -> Option<&'a On> {
+    networks.iter().find(|on| on.range.overlaps(range))
+}
+
+/// For the node's own report.
+pub fn as_reported(networks: &[On]) -> Vec<HostNetwork> {
+    let reported: BTreeSet<HostNetwork> = networks
+        .iter()
+        .map(|on| HostNetwork {
+            interface: on.interface.clone(),
+            range: on.range.range(),
+        })
+        .collect();
+    reported.into_iter().collect()
+}
+
+impl LocalNet {
+    /// The networks this machine is on by its addresses and by its routes, without its
+    /// guests' segments.
+    pub async fn networks_of_the_node(&self) -> Result<Vec<On>> {
+        let own = [self.prefix.as_str()];
+        let mut on = networks(&self.told(&["-j", "addr", "show"]).await?, &own);
+        for family in ["-4", "-6"] {
+            let routes = self
+                .told(&["-j", family, "route", "show", "table", "main"])
+                .await?;
+            on.extend(connected(&routes, &own));
+        }
+        Ok(on)
+    }
+
+    async fn told(&self, args: &[&str]) -> Result<Value> {
+        let out = self.ip_output(args).await?;
+        // Nothing at all is how some versions say that there is nothing.
+        if out.trim_ascii().is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        serde_json::from_slice(&out)
+            .map_err(|e| HostError::failed(format!("reading `ip {}`: {e}", args.join(" "))))
+    }
+}
+
+/// The networks a machine reaches without a router, from `ip -j route show`.
+fn connected(routes: &Value, own: &[&str]) -> Vec<On> {
+    let mut out = Vec::new();
+    for route in routes.as_array().into_iter().flatten() {
+        let Some(range) = route["dst"].as_str().and_then(destination) else {
+            continue;
+        };
+        if range.prefix_len <= DEFAULT_IN_PIECES || is_link_local(&range) {
+            continue;
+        }
+        let several = route["nexthops"].as_array();
+        for hop in several.into_iter().flatten().chain([route]) {
+            let has_router = !(hop["gateway"].is_null() && hop["via"].is_null());
+            let Some(interface) = hop["dev"].as_str().filter(|_| !has_router) else {
+                continue;
+            };
+            if own.iter().any(|prefix| interface.starts_with(prefix)) {
+                continue;
+            }
+            out.push(On {
+                interface: interface.to_string(),
+                range,
+            });
+        }
+    }
+    out
+}
+
+/// `10.0.0.0/24`, or `10.0.0.7` for one address. `default` is neither.
+fn destination(text: &str) -> Option<Cidr> {
+    match text.contains('/') {
+        true => Cidr::parse(text).ok(),
+        false => text.parse().ok().map(Cidr::host),
+    }
+}
+
+/// Every interface has these by itself, and no two of them are one network.
+fn is_link_local(range: &Cidr) -> bool {
+    match range.address {
+        std::net::IpAddr::V4(at) => at.is_link_local(),
+        std::net::IpAddr::V6(at) => at.is_unicast_link_local() || at.is_multicast(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn said(on: &[On]) -> Vec<String> {
+        let line = |on: &On| format!("{} {}", on.interface, on.range.range());
+        on.iter().map(line).collect()
+    }
+
+    /// As `ip` prints them.
+    #[test]
+    fn a_node_is_on_what_it_reaches_without_a_router() {
+        let routes = json!([
+            { "dst": "default", "gateway": "10.9.0.1", "dev": "eth0", "flags": [] },
+            { "dst": "10.9.0.0/24", "dev": "eth0", "protocol": "kernel", "scope": "link",
+              "prefsrc": "10.9.0.2", "flags": [] },
+            { "dst": "10.8.0.0/16", "dev": "wg0", "scope": "link", "flags": [] },
+            { "dst": "10.7.0.1", "dev": "eth1", "scope": "link", "flags": ["linkdown"] },
+            { "dst": "10.6.0.0/16", "gateway": "10.9.0.3", "dev": "eth0", "flags": [] },
+            { "dst": "10.5.0.0/16", "via": { "family": "inet6", "host": "fe80::1" },
+              "dev": "eth0", "flags": [] },
+            { "type": "blackhole", "dst": "10.4.0.0/16", "flags": [] },
+            { "dst": "10.1.0.0/24", "dev": "vbr1a2b", "scope": "link", "flags": [] },
+            { "dst": "169.254.0.0/16", "dev": "eth0", "scope": "link", "flags": [] },
+        ]);
+        assert_eq!(
+            said(&connected(&routes, &["vbr"])),
+            ["eth0 10.9.0.0/24", "wg0 10.8.0.0/16", "eth1 10.7.0.1/32"]
+        );
+        let routes = json!([
+            { "dst": "fd00:9::/64", "dev": "eth0", "protocol": "kernel", "flags": [] },
+            { "dst": "fe80::/64", "dev": "eth0", "protocol": "kernel", "flags": [] },
+            { "dst": "default", "gateway": "fe80::1", "dev": "eth0", "flags": [] },
+        ]);
+        assert_eq!(said(&connected(&routes, &["vbr"])), ["eth0 fd00:9::/64"]);
+    }
+
+    /// A tunnel for everything takes the default route in pieces. It is no network
+    /// this node is on.
+    #[test]
+    fn a_default_route_in_pieces_is_still_one() {
+        let routes = json!([
+            { "dst": "0.0.0.0/1", "dev": "tun0", "flags": [] },
+            { "dst": "128.0.0.0/1", "dev": "tun0", "flags": [] },
+            { "dst": "2000::/3", "dev": "tun0", "flags": [] },
+            { "dst": "0.0.0.0/0", "dev": "ppp0", "flags": [] },
+        ]);
+        assert_eq!(connected(&routes, &["vbr"]), []);
+    }
+
+    /// Several ways to one network: those without a router are the node's own.
+    #[test]
+    fn a_route_over_several_interfaces_counts_for_each() {
+        let routes = json!([{ "dst": "10.9.0.0/24", "flags": [], "nexthops": [
+            { "dev": "eth0", "weight": 1, "flags": [] },
+            { "gateway": "10.3.0.1", "dev": "eth1", "weight": 1, "flags": [] },
+        ] }]);
+        assert_eq!(said(&connected(&routes, &["vbr"])), ["eth0 10.9.0.0/24"]);
+    }
+
+    /// The address says it and the route says it, and the node says it once.
+    #[test]
+    fn a_network_is_reported_once() {
+        let on = |interface: &str, range: &str| On {
+            interface: interface.into(),
+            range: Cidr::parse(range).unwrap(),
+        };
+        let reported = as_reported(&[
+            on("eth1", "10.9.0.0/24"),
+            on("eth0", "10.9.0.2/24"),
+            on("eth0", "10.9.0.0/24"),
+        ]);
+        let said: Vec<String> = reported
+            .iter()
+            .map(|n| format!("{} {}", n.interface, n.range))
+            .collect();
+        assert_eq!(said, ["eth0 10.9.0.0/24", "eth1 10.9.0.0/24"]);
+    }
+}

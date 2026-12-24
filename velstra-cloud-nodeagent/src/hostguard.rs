@@ -262,14 +262,14 @@ fn closest_first(of: &[(&Vec<Cidr>, bool)]) -> Vec<(Cidr, bool)> {
 
 /// A network this machine is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct On {
-    interface: String,
-    range: Cidr,
+pub struct On {
+    pub interface: String,
+    pub range: Cidr,
 }
 
 /// The networks of a machine, from `ip -j addr show`, without the ones on
 /// interfaces that begin with one of `own`.
-fn networks(shown: &Value, own: &[&str]) -> Vec<On> {
+pub(crate) fn networks(shown: &Value, own: &[&str]) -> Vec<On> {
     let mut out = Vec::new();
     for link in shown.as_array().into_iter().flatten() {
         let name = link["ifname"].as_str().unwrap_or_default();
