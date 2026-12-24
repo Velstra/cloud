@@ -7,7 +7,7 @@ import unittest
 
 import audit
 
-CUT, HEALED, END = 1000.0, 1160.0, 1190.0
+BEGAN, CUT, HEALED, END = 980.0, 1000.0, 1160.0, 1190.0
 NOT_DONE = "UNAVAILABLE: ... Your request was not carried out; retry shortly."
 
 
@@ -24,6 +24,7 @@ def a_good_round():
     ]
     looks.append({"from": "a1", "member": "1", "at": END, "reached": True})
     told = {"round": "drop, leader", "who": "leader", "cut": CUT, "healed": HEALED,
+            "began": BEGAN, "ended": END,
             "victim": "1", "leader_was": "1", "leader_is": "2", "apis": ["a1", "a2"],
             "looks": looks}
     writers, there = {}, {}
@@ -125,6 +126,10 @@ class Audit(unittest.TestCase):
             self.setUp()
             self.answer("patch", begin, end, 409, "a2", "ABORTED")
             self.says(f"a2 made 0 patch writes {part}")
+
+    def test_an_api_that_hardly_writes_during_the_cut(self):
+        self.answer("create", CUT, HEALED - 20, 409, said="ABORTED")
+        self.says("a1 made 10 create writes while the member was cut off, and 29 are")
 
     def test_a_refusal_after_the_member_is_back(self):
         self.answer("create", HEALED + 1, HEALED + 3, 503)

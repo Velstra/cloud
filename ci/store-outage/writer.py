@@ -6,7 +6,8 @@ writer.py NAME SECONDS OUT
 Creates and patches, each from several threads, against the API on this
 machine's loopback. A patch that was not acknowledged is looked up afterwards:
 it may have been made, and the audit has to know, also when the answer says that
-it was not. Exits 1 if one of its threads ended before its time.
+it was not. Exits 1 if one of its threads ended before its time, or if a patch
+could not be looked up after the last write either.
 """
 import http.client
 import json
@@ -20,6 +21,8 @@ HEADERS = {"Authorization": "Bearer outage-check", "Content-Type": "application/
 GROUPS = "projects/p/security-groups"
 DONE = (200, 201, 202)
 END = time.time() + SECONDS
+# An API that does not find its store again must not keep the round from its end.
+LOOK_UNTIL = END + 30
 log, uncertain, died, lock = [], [], [], threading.Lock()
 
 
@@ -84,6 +87,8 @@ def patches(thread):
         while (answer := call("GET", path))[0] != 200:
             if answer[0] == 404:
                 raise RuntimeError(f"{who} is gone")
+            if time.time() > LOOK_UNTIL:
+                raise RuntimeError(f"{who} cannot be read: {answer[0]} {answer[1][:200]}")
             time.sleep(0.2)
         rules = json.loads(answer[1])["spec"]["rules"]
         made = bool(rules) and rules[0]["ports"]["from"] == n

@@ -130,13 +130,14 @@ look_for() { # SECONDS
 }
 
 round() { # HOW WHO
-  local was is victim i cut healed wrong=0 writers=()
+  local was is victim i began cut healed ended wrong=0 writers=()
   up
   # What an earlier round left must not be taken for this one's.
   for i in looks round.json 1.json 2.json; do : >"$work/$i"; done
   was=$(leader)
   victim=$was
   [ "$2" = leader ] || victim=$((was % 3 + 1))
+  began=$(date +%s.%N)
   for i in 1 2; do
     docker exec "$name-a$i" python3 /check/writer.py "a$i" "$writing_s" "/work/$i.json" &
     writers+=($!)
@@ -149,9 +150,11 @@ round() { # HOW WHO
   healed=$(date +%s.%N)
   back "$1" "$victim"
   for i in "${writers[@]}"; do wait "$i" || wrong=1; done
+  ended=$(date +%s.%N)
   look a1 "$victim"
   cat >"$work/round.json" <<END
-{"round": "$1, $2", "who": "$2", "cut": $cut, "healed": $healed, "victim": "$victim",
+{"round": "$1, $2", "who": "$2", "victim": "$victim",
+ "began": $began, "cut": $cut, "healed": $healed, "ended": $ended,
  "leader_was": "$was", "leader_is": "$is", "apis": ["a1", "a2"],
  "looks": [$(paste -sd, "$work/looks")]}
 END

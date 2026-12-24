@@ -21,10 +21,11 @@ LONGEST_AT_THE_CUT_S = 15
 # until the call to the store ends, which makes 28. The rest is for a machine
 # with other work: a write over the limit is to mean a fault, not a neighbour.
 LONGEST_S = 35
-# Accepted writes that each API has to show for each kind, before the cut, once
-# the store has settled, and after the member is back. An API that is refused, or
-# loses every write to the others, shows none.
-FEWEST = 5
+# Each API has to show an accepted write of each kind for every so many seconds
+# before the cut, once the store has settled, and after the member is back. One
+# that is refused, or loses every write to the others, shows none. In our runs it
+# is several in a second.
+ONE_EVERY_S = 5
 # How long after the cut the first look at the member may be, and how long before
 # the healing the last.
 UNWATCHED_S = 30
@@ -78,19 +79,20 @@ def the_cut(told):
 
 def accepted(told, writers):
     """Whether each API went on with each kind of write in each part of the round."""
-    cut, healed = told["cut"], told["healed"]
+    cut, healed, began, ended = told["cut"], told["healed"], told["began"], told["ended"]
     parts = {
-        "before the cut": (0, cut),
+        "before the cut": (began, cut),
         "while the member was cut off": (cut + SETTLED_AFTER_S, healed),
-        "after it came back": (healed, float("inf")),
+        "after it came back": (healed, ended),
     }
     for api, written in writers.items():
         done = [w for w in written["log"] if w["status"] in DONE]
         for part, (begin, end) in parts.items():
+            fewest = max(1, int((end - begin) / ONE_EVERY_S))
             for kind in KINDS:
                 n = sum(w["kind"] == kind and begin < w["at"] < end for w in done)
-                if n < FEWEST:
-                    yield f"{api} made {n} {kind} writes {part}, and {FEWEST} are the fewest"
+                if n < fewest:
+                    yield f"{api} made {n} {kind} writes {part}, and {fewest} are the fewest"
 
 
 def refused(log, cut):
@@ -154,7 +156,8 @@ def report(told, writers):
     log = [w for written in writers.values() for w in written["log"]]
     during = sum(cut <= w["at"] <= healed for w in log)
     print(f"{told['round']}: cut for {healed - cut:.0f} s, {len(log)} writes, {during} while cut")
-    print(f"  e{told['victim']} was cut off; e{told['leader_was']} led, then e{told['leader_is']}")
+    after = f"e{told['leader_is']}" if told["leader_is"] else "nobody else"
+    print(f"  e{told['victim']} was cut off; e{told['leader_was']} led, then {after}")
     if not log:
         return
     longest = max(log, key=lambda w: w["took"])
