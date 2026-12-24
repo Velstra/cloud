@@ -61,7 +61,8 @@ It works on the first entry only and keeps the data of the cell:
    one.
 
 The API is away for some seconds. If etcd does not start with the new settings,
-the script puts the old ones back and stops. It leaves a
+the script puts the old ones back and stops. If it is cut off between steps 3
+and 4, the API stays down: run it again. It leaves a
 cluster of several members alone, and a second run on a single one only repeats
 steps 4 and 5. The previous `/etc/default/etcd` stays beside it as
 `etcd.before-tls`.
@@ -73,10 +74,17 @@ again.
 
 Every API replica, controller and pool agent uses one member of `VELSTRA_STORE`
 and moves to the next when that one stops answering. With one of three members
-stopped, reads and writes go on. What was in flight at that moment may answer
-`503` with the note that the change may have been made, at most seven seconds
-later: etcd itself does not know while it elects a leader. A member that goes
-silent without closing its connections is left after 1.5 seconds.
+stopped, reads and writes go on. What was in flight at that moment waits for the
+next member: the longest write in our tests took 9 seconds, on a busy
+machine and with the leader cut off. Changes also wait for each other, for up to
+15 seconds when many are made at once, so give a client 30. A request may also
+answer `503` with the note that the change may have been made, because etcd
+itself does not know while it elects a leader. A member that goes silent without
+closing its connections is left after 1.5 seconds.
+
+`ci/store-outage/run.sh` repeats that test with three etcd members and two APIs
+in containers. It fails if a write is lost or made twice, if one that meets the
+outage takes more than 15 seconds, or any other more than 25.
 
 Without a majority every request answers `503`, and so does `/readyz`.
 
