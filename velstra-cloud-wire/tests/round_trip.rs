@@ -325,6 +325,7 @@ fn every_resource_survives_its_own_wire() {
         CredentialSpec {
             password_hash: "$argon2id$…".into(),
             updated_at: velstra_cloud_model::meta::Timestamp(1),
+            user_uid: "7ff7dacb".into(),
         },
     );
     survives(
@@ -398,6 +399,7 @@ fn every_resource_survives_its_own_wire() {
             subject: "ada".into(),
             expires_at: velstra_cloud_model::meta::Timestamp(2),
             issued_at: velstra_cloud_model::meta::Timestamp(1),
+            user_uid: "7ff7dacb".into(),
         },
     );
     survives("SessionStatus", SessionStatus::default());

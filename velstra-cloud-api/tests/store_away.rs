@@ -507,3 +507,42 @@ async fn a_deleted_account_or_machine_that_leaves_a_way_in_says_so() {
     assert!(error.message.contains("nodes/n1/credentials"), "{error}");
     assert_eq!(names(&store, "node-credentials").await.len(), 1);
 }
+
+/// Every part that may be left makes the delete an error, and sending it again takes
+/// that part away.
+#[tokio::test]
+async fn a_deleted_account_that_leaves_a_token_or_a_role_says_so() {
+    for part in ["/service-credentials/", "/projects/", "/folders/"] {
+        let (store, api) = cell().await;
+        let body = json!({"id": "ci", "spec": {"service": true}});
+        api.create("", "users", &body, &ops()).await.unwrap();
+        let identity = api.identity();
+        identity.mint_service_credential("ci", "").await.unwrap();
+        let roles = json!({"bindings": [{"role": "viewer", "members": ["ci"]}]});
+        let folder = json!({"id": "f1", "spec": roles});
+        api.create("", "folders", &folder, &ops()).await.unwrap();
+        let patch = json!({"spec": roles});
+        let p1 = "projects/p1".parse().unwrap();
+        api.patch(&p1, &patch, None, &ops()).await.unwrap();
+
+        *store.broken.lock().unwrap() = Some(part);
+        let ci = "users/ci".parse().unwrap();
+        let error = api.delete(&ci, None, &ops()).await.err().unwrap();
+        assert!(error.message.contains("Send the delete again"), "{error}");
+        assert!(names(&store, "users").await.is_empty());
+        let what_is_left = async || {
+            let mut left = names(&store, "service-credentials").await.len();
+            for kind in ["projects", "folders"] {
+                let all = store.inner.list(&format!("/cell-1/{kind}/")).await.unwrap();
+                let binds = |e: &Entry| String::from_utf8_lossy(&e.value).contains("\"ci\"");
+                left += all.iter().filter(|e| binds(e)).count();
+            }
+            left
+        };
+        assert_eq!(what_is_left().await, 1, "{part}: the others are gone");
+        *store.broken.lock().unwrap() = None;
+        let gone = api.delete(&ci, None, &ops()).await.err().unwrap();
+        assert_eq!(gone.code, Code::NotFound, "{gone}");
+        assert_eq!(what_is_left().await, 0, "{part}");
+    }
+}

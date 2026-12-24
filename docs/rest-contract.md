@@ -3180,6 +3180,16 @@ POST   /api/v1/users/{id}/tokens     # mint a token (a service account)
   in; an operator changing someone else's ends all of theirs, which is the point
   when an operator is shutting a door.
 
+**Deleting a user** takes their password, their sessions, their tokens and their roles in
+every project and folder along. If one of these may be left, the answer is an error that
+says so, although the user is gone. Send the `DELETE` again: it takes the rest away, and
+answers `NOT_FOUND` once nothing is left. A project that cannot be read and may name the
+user is named in the error; repair or delete it first.
+
+A password, a session and a token belong to the one user they were made for. A user made
+later under the same name has none of them. Roles go by name: do not give the name again
+before the delete has gone through.
+
 ### Node agents, and the two ways they write
 
 A node agent runs one of two ways, and the difference is a real trust boundary
@@ -3598,6 +3608,9 @@ Everything else about a service account is deliberately identical to a person's.
 It is named in a project's `bindings` like anybody else, gets the same four
 roles, and appears in the audit trail under its own subject — so "what may this
 pipeline do here" is answered by reading the project.
+
+Deleting one takes its tokens and its roles along. An account made later under the same
+name needs a token of its own.
 
 Disabling one stops its tokens on the next request: the account is read back on
 every call rather than copied into the credential, so an operator shutting a door

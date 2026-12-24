@@ -35,7 +35,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    meta::{Condition, Timestamp},
+    meta::{Condition, Meta, Timestamp},
     resources::Resource,
 };
 
@@ -128,11 +128,29 @@ pub struct CredentialSpec {
     /// When it was last changed, for an operator answering "how old is this".
     #[serde(default)]
     pub updated_at: Timestamp,
+    /// The `meta.uid` of the user it was made for. A name can be given again.
+    /// Empty on one that was stored before this was; see `CredentialSpec::is_for`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_uid: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStatus {
     pub observed_generation: u64,
+}
+
+impl CredentialSpec {
+    /// Whether this is the password of this very user, and not of one that had the
+    /// name before.
+    ///
+    /// One that does not say whose it is counts if it was set after the user was
+    /// made. Refusing it would lock the administrators of an upgraded cell out.
+    pub fn is_for(&self, user: &Meta) -> bool {
+        match self.user_uid.is_empty() {
+            true => self.updated_at >= user.created_at,
+            false => self.user_uid == user.uid,
+        }
+    }
 }
 
 pub type Credential = Resource<CredentialSpec, CredentialStatus>;
@@ -149,6 +167,10 @@ pub struct SessionSpec {
     /// When it was issued, so an operator can see a session's whole life.
     #[serde(default)]
     pub issued_at: Timestamp,
+    /// The `meta.uid` of the user it was made for. A name can be given again.
+    /// Empty on one that was stored before this was; see `session_is_live`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_uid: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -274,11 +296,23 @@ pub struct ServiceCredentialSpec {
     pub purpose: String,
     #[serde(default)]
     pub issued_at: Timestamp,
+    /// The `meta.uid` of the user it was made for. A name can be given again.
+    /// Empty on one that was stored before this was; see `ServiceCredentialSpec::is_for`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_uid: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServiceCredentialStatus {
     pub observed_generation: u64,
+}
+
+impl ServiceCredentialSpec {
+    /// Whether this token was made for this very user, and not for one that had the
+    /// name before. One that does not say is good for nobody: another can be made.
+    pub fn is_for(&self, user: &Meta) -> bool {
+        !self.user_uid.is_empty() && self.user_uid == user.uid
+    }
 }
 
 pub type ServiceCredential = Resource<ServiceCredentialSpec, ServiceCredentialStatus>;
@@ -490,12 +524,16 @@ pub fn token_digest(token: &str) -> String {
 /// to stop working *now* and not when its sessions happen to expire. That is the
 /// difference between disabling an account and asking somebody to please sign
 /// out.
-pub fn session_is_live(session: &SessionSpec, user: Option<&UserSpec>, now: Timestamp) -> bool {
+///
+/// And it is the session of this very user, not of one that had the name before. One
+/// that does not say whose it is has ended: its holder signs in again.
+pub fn session_is_live(session: &SessionSpec, user: Option<&User>, now: Timestamp) -> bool {
     let Some(user) = user else {
         // The account was deleted out from under the session.
         return false;
     };
-    !user.disabled && session.expires_at.0 > now.0
+    let is_theirs = !session.user_uid.is_empty() && session.user_uid == user.meta.uid;
+    is_theirs && !user.spec.disabled && session.expires_at.0 > now.0
 }
 
 #[cfg(test)]
@@ -557,18 +595,31 @@ mod tests {
             subject: "alice".into(),
             expires_at: Timestamp(now.0 + SESSION_LIFETIME_MS),
             issued_at: now,
+            user_uid: String::new(),
         };
-        let live = UserSpec::default();
+        let name = crate::meta::ResourceName::parse("users/alice").unwrap();
+        let meta = Meta::new(name, crate::meta::Placement::new("eu", "cell-1"));
+        let live = User::new(meta, UserSpec::default(), UserStatus::default());
+        assert!(!session_is_live(&session, Some(&live), now), "whose is it?");
+        let session = SessionSpec {
+            user_uid: live.meta.uid.clone(),
+            ..session
+        };
         assert!(session_is_live(&session, Some(&live), now));
 
         // Not "at the next expiry" — now. Otherwise disabling an account is a
         // request rather than an act, and the window is the session lifetime.
-        let disabled = UserSpec {
-            service: false,
-            disabled: true,
-            ..UserSpec::default()
-        };
+        let mut disabled = live.clone();
+        disabled.spec.disabled = true;
         assert!(!session_is_live(&session, Some(&disabled), now));
+
+        // Nor does it speak for the next one of that name.
+        let namesake = User::new(
+            Meta::new(live.meta.name.clone(), live.meta.placement.clone()),
+            UserSpec::default(),
+            UserStatus::default(),
+        );
+        assert!(!session_is_live(&session, Some(&namesake), now));
 
         // A deleted account, likewise.
         assert!(!session_is_live(&session, None, now));

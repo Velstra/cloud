@@ -133,6 +133,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **Deleting a user takes everything of theirs along.** That is the password, the
+  sessions, the tokens of a service account and the roles in projects and folders. What
+  may be left makes the delete an error, and sending it again finishes it.
+- **A password, a session and a token belong to one user, not to a name.** A user made
+  later under the same name starts without them. *Upgrading:* tokens of service accounts
+  and sessions made before this version are refused. Mint new tokens
+  (`POST /api/v1/users/{id}/tokens`), and sign in again. Passwords stay good.
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is
