@@ -14,7 +14,7 @@ use velstra_cloud_model::{
         PortStatus, Resource,
     },
 };
-use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+use velstra_cloud_store::{Expect, MemoryStore, Store, TypedStore};
 
 const CELL: &str = "cell-1";
 const PROJECT: &str = "projects/p1";
@@ -118,6 +118,41 @@ async fn a_subnet_of_the_nodes_own_bridge_is_meant_to_be_there() {
     let lan = "projects/p1/networks/lan";
     let hint = said(&api, lan, "lan", "10.0.0.0/24", "10.0.0.1").await;
     assert_eq!(hint, None);
+}
+
+/// Leave something there that this build cannot read.
+async fn spoil(store: &Arc<dyn Store>, object: &str) {
+    let name = ResourceName::parse(object).unwrap();
+    let key = format!("/{CELL}/{}/{object}", name.collection());
+    let document = json!({ "meta": { "name": object }, "spec": {} });
+    let bytes = document.to_string().into_bytes();
+    store.put(&key, bytes, Expect::Any).await.unwrap();
+}
+
+/// One node that cannot be read is left out of the hint, and every subnet is read.
+#[tokio::test]
+async fn an_unreadable_node_takes_no_subnet_away() {
+    let (store, api) = cell().await;
+    spoil(&store, "nodes/b").await;
+    let hint = said(&api, NETWORK, "on-it", "10.0.0.0/24", "10.0.0.1").await;
+    assert!(hint.unwrap().starts_with("1 of the 1 nodes"));
+    spoil(&store, "nodes/a").await;
+    let listed = api.list(PROJECT, "subnets").await.unwrap();
+    assert_eq!(listed.items.len(), 1);
+    let nothing = said(&api, NETWORK, "same", "10.0.0.0/24", "10.0.0.1").await;
+    assert_eq!(nothing, None);
+}
+
+/// A network that cannot be read may be the machines' own, so nothing is said.
+#[tokio::test]
+async fn an_unreadable_network_takes_no_subnet_away() {
+    let (store, api) = cell().await;
+    let hint = said(&api, NETWORK, "on-it", "10.0.0.0/24", "10.0.0.1").await;
+    assert!(hint.is_some());
+    spoil(&store, NETWORK).await;
+    let name = ResourceName::parse("projects/p1/subnets/on-it").unwrap();
+    let document = api.get(&name, &who()).await.unwrap();
+    assert_eq!(document["status"]["conditions"], json!([]));
 }
 
 /// Placement is explained with the same answer the scheduler gives.

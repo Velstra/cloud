@@ -3,6 +3,8 @@
 //! The same reading the scheduler and the evacuation make, so that the explain verbs,
 //! the refusal of a move and the two of them cannot disagree.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use velstra_cloud_model::{
     Condition, ConditionStatus,
@@ -87,6 +89,9 @@ impl Api {
     /// Said and not refused: the other nodes can take its guests, a node can leave a
     /// network again, and on a cell with a fabric it is nobody's problem. How many they
     /// are and not which: a tenant reads this.
+    ///
+    /// It is a hint, and a subnet is read without it when something it is made of
+    /// cannot be read. Placement and the node itself look for themselves.
     pub(super) async fn answer_nodes_on(
         &self,
         document: &mut Value,
@@ -96,13 +101,13 @@ impl Api {
         let Ok(range) = Cidr::parse(&subnet.spec.cidr) else {
             return Ok(());
         };
-        let nodes = scratch.nodes(self).await?;
-        let first_hops = nodes.iter().filter(|node| is_first_hop(node)).count();
-        let on_it = nodes
-            .iter()
-            .filter(|node| is_first_hop(node) && node.status.is_on(&range))
-            .count();
-        if on_it == 0 || self.is_bridge_of_the_nodes(&subnet.spec.network).await? {
+        let first_hops = scratch.first_hops(self).await?;
+        let on_it = first_hops.iter().filter(|n| n.status.is_on(&range)).count();
+        if on_it == 0
+            || self
+                .may_be_a_bridge_of_the_nodes(&subnet.spec.network)
+                .await?
+        {
             return Ok(());
         }
         let mut conditions: Vec<Condition> =
@@ -114,10 +119,10 @@ impl Api {
                 ConditionStatus::False,
                 "NodeNetwork",
                 &format!(
-                    "{} of the {first_hops} nodes that give guests their network are on a \
+                    "{on_it} of the {} nodes that give guests their network are on a \
                      network overlapping {} themselves. No new guest of this subnet is sent \
                      there. A subnet with a range of its own can use every node",
-                    on_it,
+                    first_hops.len(),
                     range.range()
                 ),
                 subnet.meta.generation,
@@ -127,9 +132,10 @@ impl Api {
         Ok(())
     }
 
-    /// Whether this network is a bridge of the machines themselves. A guest there has
-    /// its address from the machine's own network, and is meant to.
-    async fn is_bridge_of_the_nodes(&self, network: &str) -> ApiResult<bool> {
+    /// Whether this network is a bridge of the machines themselves, or may be one
+    /// because it cannot be read. A guest there has its address from the machine's own
+    /// network, and is meant to.
+    async fn may_be_a_bridge_of_the_nodes(&self, network: &str) -> ApiResult<bool> {
         let Ok(name) = ResourceName::parse(network) else {
             return Ok(false);
         };
@@ -139,8 +145,29 @@ impl Api {
                 Ok(!network.spec.host_bridge.is_empty())
             }
             Err(error) if error.code == Code::NotFound => Ok(false),
-            Err(error) => Err(error),
+            // A store that is away is said by the whole answer.
+            Err(error) if error.code == Code::Unavailable => Err(error),
+            Err(error) => {
+                tracing::warn!(%network, %error, "nothing is said about the ranges of its subnets, because it cannot be read");
+                Ok(true)
+            }
         }
+    }
+}
+
+impl Scratch {
+    /// The nodes that are their guests' first hop, as far as nodes can be read.
+    async fn first_hops(&mut self, api: &Api) -> ApiResult<Arc<Vec<Node>>> {
+        if let Some(first_hops) = &self.first_hops {
+            return Ok(first_hops.clone());
+        }
+        let (nodes, unread): Found<Node> = api.every_readable("nodes").await?;
+        if !unread.is_empty() {
+            tracing::warn!(nodes = ?unread, "cannot be read, so they are not counted among those that are on the range of a subnet");
+        }
+        let first_hops = Arc::new(nodes.into_iter().filter(is_first_hop).collect());
+        self.first_hops = Some(Arc::clone(&first_hops));
+        Ok(first_hops)
     }
 }
 

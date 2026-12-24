@@ -510,6 +510,7 @@ fn may_still_open(document: &Value, who: &Assignee, now: Timestamp) -> bool {
 struct Scratch {
     ports: Option<Arc<Vec<velstra_cloud_model::resources::Port>>>,
     nodes: Option<Arc<Vec<Node>>>,
+    first_hops: Option<Arc<Vec<Node>>>,
     floating: Option<Arc<Vec<velstra_cloud_model::resources::FloatingIp>>>,
     balancers: Option<Arc<Vec<velstra_cloud_model::loadbalancer::LoadBalancer>>>,
 }
