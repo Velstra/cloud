@@ -1,0 +1,578 @@
+//! Whether the guests on this machine are still this node's.
+//!
+//! A node nobody has heard from for long enough can lose its guests: an
+//! operator confirms that the machine is off, and the control plane starts them
+//! on another node. If the machine was not off after all, or comes back with
+//! its guests running, there are two copies of each on one disk, and only the
+//! cell can tell this node so.
+//!
+//! So being heard again is not enough for such a node. Until it has read whose
+//! its guests are, it starts nothing, it says so on its own object, and the
+//! deadline by which a node stops its guests goes on running for them. What
+//! cannot be read about a single guest keeps only that one in doubt.
+//!
+//! An agent that is restarted without such a silence has nothing to doubt. It
+//! has to be so: otherwise one object nobody can read would stop guests on
+//! every node of a cell that is being upgraded.
+
+use std::{collections::BTreeSet, path::PathBuf, sync::Mutex};
+
+use velstra_cloud_model::{
+    ha::{self, OnNodeLoss},
+    meta::{Condition, ConditionStatus, Timestamp, condition, set_condition},
+    resources::{Instance, InstanceState, Node},
+};
+
+use super::{
+    Agent,
+    known::listing,
+    reading::CellView,
+    remembered::{Doubt, Record, Remembered},
+};
+use crate::host::HostState;
+
+/// What this agent makes of its guests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Standing {
+    /// It has not seen its own node object yet, and so not how long the node
+    /// was away.
+    Unasked,
+    /// They are its own, as far as it was read. With the heartbeat the cell had
+    /// stored at that moment: a confirmation that the node was fenced at it has
+    /// been dealt with.
+    Known {
+        heartbeat: Timestamp,
+    },
+    Doubted(Doubt),
+}
+
+pub(super) struct Returned {
+    standing: Mutex<Standing>,
+    remembered: Remembered,
+    /// When this agent was started, which is when it began to ask.
+    started: Timestamp,
+    /// The guests that ran here when this pass looked, for what is said about
+    /// them.
+    running: Mutex<BTreeSet<String>>,
+}
+
+impl Returned {
+    pub fn new(file: Option<PathBuf>) -> Self {
+        Self {
+            standing: Mutex::new(Standing::Unasked),
+            remembered: Remembered::open(file),
+            started: Timestamp::now(),
+            running: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn remembered(&self) -> Record {
+        self.remembered.get()
+    }
+
+    /// When this node was last heard from, as far as it is known before anybody
+    /// was asked, and otherwise when this agent was started.
+    pub fn last_heard(&self) -> Timestamp {
+        match self.remembered().heartbeat {
+            Timestamp(0) => self.started,
+            heartbeat => heartbeat.min(self.started),
+        }
+    }
+
+    fn standing(&self) -> Standing {
+        self.standing
+            .lock()
+            .expect("the value is never poisoned")
+            .clone()
+    }
+
+    fn becomes(&self, next: Standing) {
+        self.remembered.change(|record| match &next {
+            Standing::Doubted(doubt) => {
+                if let Some(guests) = &doubt.guests
+                    && doubt.heard
+                {
+                    record.stopped.retain(|guest| guests.contains(guest));
+                }
+                record.doubt = Some(doubt.clone());
+            }
+            Standing::Known { .. } | Standing::Unasked => {
+                record.doubt = None;
+                record.stopped.clear();
+            }
+        });
+        *self.standing.lock().expect("the value is never poisoned") = next;
+    }
+
+    fn running(&self) -> BTreeSet<String> {
+        self.running
+            .lock()
+            .expect("the set is never poisoned")
+            .clone()
+    }
+
+    /// A pass begins, and these guests run here. What an earlier pass had read
+    /// before the node was heard does not count for this one.
+    pub fn begin(&self, running: BTreeSet<String>) {
+        *self.running.lock().expect("the set is never poisoned") = running;
+        if let Standing::Doubted(doubt) = self.standing()
+            && !doubt.heard
+        {
+            self.becomes(Standing::Doubted(Doubt {
+                guests: None,
+                ..doubt
+            }));
+        }
+    }
+
+    /// Work out whether there was a silence that may have cost guests. Asked
+    /// before the first thing a pass does and before every heartbeat, because
+    /// the heartbeat is what hides the silence.
+    ///
+    /// A node that is in doubt already is asked as well. It may have settled
+    /// that for all guests but one, and a new silence, or a new confirmation,
+    /// can have cost any of them.
+    ///
+    /// `last_report` is the last heartbeat the cell has taken from this agent.
+    /// Returns it for one that has not been heard from yet: from the node
+    /// object, because the cell counts from there however often the agent was
+    /// restarted since.
+    pub fn judge(
+        &self,
+        node: Option<&Node>,
+        last_report: Timestamp,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let standing = self.standing();
+        let Some(node) = node else {
+            // Not registered: nobody was ever given a guest of this node's.
+            if standing == Standing::Unasked {
+                self.becomes(Standing::Known {
+                    heartbeat: Timestamp(0),
+                });
+            }
+            return None;
+        };
+        let stored = node.status.last_heartbeat;
+        if stored.0 == 0 && standing != Standing::Unasked {
+            // Never heard from at all, as a node that may not write its status:
+            // there is no heartbeat to confirm, and so no way to give its guests
+            // away.
+            return None;
+        }
+        let fenced = stored.0 > 0 && ha::confirmed_heartbeat(&node.meta.labels) == Some(stored);
+        let silent = |heard| ha::silence_may_have_cost_guests(node.spec.fence_after_s, heard, now);
+        match standing {
+            Standing::Unasked => {
+                self.wakes_up(node, stored, fenced, stored.0 > 0 && silent(stored));
+                return (stored.0 > 0).then(|| stored.min(self.started));
+            }
+            Standing::Known { heartbeat } => {
+                if silent(last_report) || (fenced && heartbeat != stored) {
+                    self.doubt(last_report, stored);
+                }
+            }
+            Standing::Doubted(doubt) => {
+                if doubt.heard && silent(last_report) {
+                    self.doubt(last_report, stored);
+                } else if fenced && doubt.heartbeat != stored {
+                    let since = if doubt.heard {
+                        last_report
+                    } else {
+                        doubt.since
+                    };
+                    self.doubt(since, stored);
+                }
+            }
+        }
+        None
+    }
+
+    /// The first look at the node's own object since this agent was started.
+    fn wakes_up(&self, node: &Node, stored: Timestamp, fenced: bool, silent: bool) {
+        let remembered = self.remembered();
+        // An earlier agent was in doubt. One that is restarted again and again
+        // must not put the deadline off each time, and one that had settled it
+        // for all but one guest does not begin again with all of them.
+        let earlier = remembered.doubt.clone();
+        if let Some(doubt) = &earlier
+            && doubt.heard
+            && !silent
+            && !(fenced && doubt.heartbeat != stored)
+        {
+            self.becomes(Standing::Doubted(doubt.clone()));
+            return;
+        }
+        // The node's condition says the same, for an agent that lost its file.
+        let doubted_before = match earlier {
+            Some(doubt) => Some(doubt.since),
+            None if remembered.heartbeat.0 > 0 => None,
+            None => condition(&node.status.conditions, ha::GUESTS_KNOWN)
+                .filter(|c| c.status == ConditionStatus::False)
+                .map(|c| c.last_transition),
+        };
+        if doubted_before.is_none() && !fenced && !silent {
+            self.becomes(Standing::Known { heartbeat: stored });
+            return;
+        }
+        // The guests get the time to be read from now on. A node that is not
+        // heard either stops them by the other deadline, which has been running
+        // since the last heartbeat.
+        let since = doubted_before.map_or(self.started, |before| before.min(self.started));
+        self.doubt(since, stored);
+    }
+
+    /// The same when the node's own object does not answer, with the deadline
+    /// it last had.
+    pub fn judge_unread(&self, fence_after_s: u32, last_report: Timestamp, now: Timestamp) {
+        let heartbeat = match self.standing() {
+            Standing::Known { heartbeat } => heartbeat,
+            Standing::Doubted(doubt) if doubt.heard => doubt.heartbeat,
+            Standing::Doubted(_) | Standing::Unasked => return,
+        };
+        if ha::silence_may_have_cost_guests(fence_after_s, last_report, now) {
+            self.doubt(last_report, heartbeat);
+        }
+    }
+
+    fn doubt(&self, since: Timestamp, heartbeat: Timestamp) {
+        tracing::warn!(
+            "this node was not heard from for long enough that its guests may have been given \
+             to another one; it starts none until it has read whose they are"
+        );
+        self.becomes(Standing::Doubted(Doubt {
+            since,
+            heartbeat,
+            heard: false,
+            guests: None,
+        }));
+    }
+
+    fn is_heard(&self) -> bool {
+        !matches!(
+            self.standing(),
+            Standing::Doubted(Doubt { heard: false, .. })
+        )
+    }
+
+    /// A heartbeat was taken. The first one after a silence makes everything
+    /// that was read before it worthless.
+    pub fn was_heard(&self, at: Timestamp) {
+        if let Standing::Doubted(doubt) = self.standing()
+            && !doubt.heard
+            && at != doubt.heartbeat
+        {
+            self.becomes(Standing::Doubted(Doubt {
+                heard: true,
+                guests: None,
+                ..doubt
+            }));
+        }
+        self.remembered.change(|record| record.heartbeat = at);
+    }
+
+    pub fn remember_deadline(&self, fence_after_s: u32) {
+        self.remembered
+            .change(|record| record.fence_after_s = fence_after_s);
+    }
+
+    /// Keep which of this node's guests can be started on another one while it
+    /// is away: those recovery may start, and those that are being moved, which
+    /// may have arrived whatever recovery may do. What cannot be read now stays
+    /// as it was.
+    fn remember_guests(&self, cell: &CellView, me: &str) {
+        let running = self.running();
+        self.remembered.change(|record| {
+            let mut guests = std::mem::take(&mut record.guests);
+            guests.retain(|name, _| {
+                running.contains(name)
+                    || cell.is_unread_guest(name)
+                    || record.stopped.contains(name)
+            });
+            for instance in &cell.instances {
+                let name = instance.meta.name.to_string();
+                let mine = [&instance.spec.node, &instance.status.node]
+                    .into_iter()
+                    .any(|node| node.as_deref() == Some(me));
+                if !mine || cell.untouchable(&name).is_some() {
+                    continue;
+                }
+                let moving = cell
+                    .migrations
+                    .iter()
+                    .any(|m| m.guest() == name && velstra_cloud_model::handover::is_open(m));
+                let restarted = instance.spec.on_node_loss == OnNodeLoss::Restart;
+                guests.insert(name, restarted || moving);
+            }
+            record.guests = guests;
+        });
+    }
+
+    /// Why this guest may not be started now, if so.
+    pub fn may_not_start(&self, guest: &str) -> Option<&'static str> {
+        match self.standing() {
+            Standing::Unasked => Some(
+                "this node has not read its own object yet, and so not whether it was away for so \
+                 long that its guests may be another one's",
+            ),
+            Standing::Doubted(Doubt { heard: false, .. }) => Some(
+                "this node was silent for so long that its guests may be given to another one, \
+                 and it has not been heard from since; it starts none until it is",
+            ),
+            Standing::Doubted(Doubt { guests, .. })
+                if guests.as_ref().is_none_or(|guests| guests.contains(guest)) =>
+            {
+                Some(WHOSE_IS_IT)
+            }
+            Standing::Known { .. } | Standing::Doubted(_) => None,
+        }
+    }
+
+    /// Whether this guest is to be stopped by now, because the doubt about it
+    /// has lasted for the whole deadline.
+    ///
+    /// Only one that can run on another node. The rest are alone however long
+    /// nobody can read them, and stopping them would be an outage for nothing.
+    pub fn is_overdue(&self, guest: &str, fence_after_s: u32, now: Timestamp) -> bool {
+        let Standing::Doubted(Doubt { since, guests, .. }) = self.standing() else {
+            return false;
+        };
+        guests.is_none_or(|guests| guests.contains(guest))
+            && ha::should_self_fence(fence_after_s, since, now)
+            && self.remembered().guests.get(guest).copied().unwrap_or(true)
+    }
+
+    pub fn was_stopped(&self, guest: &str) {
+        if matches!(self.standing(), Standing::Doubted(_)) {
+            self.remembered.change(|record| {
+                record.stopped.insert(guest.to_string());
+            });
+        }
+    }
+
+    /// Why this guest does not run, if it was stopped because of the doubt.
+    pub fn why_stopped(&self, guest: &str) -> Option<&'static str> {
+        self.remembered()
+            .stopped
+            .contains(guest)
+            .then_some(WHOSE_IS_IT)
+    }
+
+    pub fn pretend_doubted_for(&self, ago: std::time::Duration) {
+        if let Standing::Doubted(doubt) = self.standing() {
+            let since = Timestamp(Timestamp::now().0 - ago.as_millis() as u64);
+            self.becomes(Standing::Doubted(Doubt { since, ..doubt }));
+        }
+    }
+
+    /// Put on the node whether it knows whose its guests are: once there was a
+    /// time it did not, and from then on both ways.
+    pub fn say(&self, node: &mut Node) {
+        let generation = node.meta.generation;
+        let stopped = self.remembered().stopped;
+        let standing = self.standing();
+        // One that neither runs nor was stopped is only not started. It is in
+        // no danger, and nobody has to look at it.
+        let about = |guests: &Option<BTreeSet<String>>| -> BTreeSet<String> {
+            let running = self.running();
+            match guests {
+                Some(guests) => running.intersection(guests).cloned().collect(),
+                None => running,
+            }
+        };
+        let next = match &standing {
+            // It has read everything, and this may be the heartbeat it waits for.
+            Standing::Doubted(Doubt {
+                heard: false,
+                guests: Some(guests),
+                ..
+            }) if guests.is_empty() => return,
+            Standing::Doubted(Doubt {
+                since,
+                heard,
+                guests,
+                ..
+            }) if !heard
+                || guests.is_none()
+                || !stopped.is_empty()
+                || !about(guests).is_empty() =>
+            {
+                let running: BTreeSet<String> =
+                    about(guests).difference(&stopped).cloned().collect();
+                let mut whose = Vec::new();
+                if !running.is_empty() {
+                    whose.push(format!("may run twice: {}", listing(&running)));
+                }
+                if !stopped.is_empty() {
+                    whose.push(format!("stopped because of it: {}", listing(&stopped)));
+                }
+                if whose.is_empty() {
+                    whose.push("none is running here, and it starts none until then".to_string());
+                }
+                let mut said = Condition::new(
+                    ha::GUESTS_KNOWN,
+                    ConditionStatus::False,
+                    ha::OWNERSHIP_UNKNOWN,
+                    &format!(
+                        "this node was silent for so long that its guests may have been given to \
+                         another one, and it cannot read whose they are; {}",
+                        whose.join("; ")
+                    ),
+                    generation,
+                );
+                said.last_transition = *since;
+                said
+            }
+            _ if condition(&node.status.conditions, ha::GUESTS_KNOWN).is_none() => return,
+            _ => Condition::new(
+                ha::GUESTS_KNOWN,
+                ConditionStatus::True,
+                "Read",
+                "this node has read whose its guests are",
+                generation,
+            ),
+        };
+        set_condition(&mut node.status.conditions, next);
+    }
+}
+
+const WHOSE_IS_IT: &str = "this node was silent for so long that this guest may have been given to \
+     another one, and it cannot read whose it is; it does not run here until that can be read";
+
+/// The guests whose hypervisor runs on this machine.
+pub(super) fn running_here(host: &HostState) -> BTreeSet<String> {
+    host.vms
+        .iter()
+        .filter(|(_, vm)| vm.state == InstanceState::Running)
+        .map(|(name, _)| name.clone())
+        // Not answering is not being stopped.
+        .chain(host.unanswered.iter().cloned())
+        .collect()
+}
+
+/// Whether both say the same about where the guest runs.
+fn agree(one: &Instance, other: &Instance) -> bool {
+    one.spec.node == other.spec.node
+        && one.status.node == other.status.node
+        && one.meta.labels == other.meta.labels
+        && one.meta.is_deleting() == other.meta.is_deleting()
+}
+
+impl Agent {
+    /// Settle the doubt about this node's guests from what this pass has read,
+    /// as far as that goes. `false` when nothing may be done on this pass.
+    ///
+    /// Only what is read after a heartbeat was taken settles it: until then the
+    /// guests can be given away a moment after they were read. So a node that
+    /// reads everything and has not been heard sends its heartbeat here, and
+    /// asks once more.
+    pub(super) async fn settle_doubt(&self, cell: &CellView, host: &HostState) -> bool {
+        loop {
+            let standing = self.returned.standing();
+            let Standing::Doubted(doubt) = &standing else {
+                self.returned.remember_guests(cell, &self.config.node);
+                return true;
+            };
+            let only = doubt.guests.clone().filter(|_| doubt.heard);
+            let Some(unread) = self.whose_are_they(cell, host, only).await else {
+                return false;
+            };
+            if self.returned.standing() != standing {
+                // Something was learned while asking, and the answers may be
+                // from before it.
+                continue;
+            }
+            if doubt.heard && unread.is_empty() {
+                tracing::info!("this node has read whose its guests are");
+                self.returned.becomes(Standing::Known {
+                    heartbeat: doubt.heartbeat,
+                });
+                continue;
+            }
+            self.returned.becomes(Standing::Doubted(Doubt {
+                guests: Some(unread),
+                ..doubt.clone()
+            }));
+            if doubt.heard {
+                self.returned.remember_guests(cell, &self.config.node);
+                return true;
+            }
+            self.touch_heartbeat().await;
+            if !self.returned.is_heard() {
+                // The pass goes on: what is here is still looked after, and
+                // nothing is started.
+                return true;
+            }
+        }
+    }
+
+    /// Ask for each guest by name whether the cell still says what this pass has
+    /// read, and return those nobody can read: they are neither started nor
+    /// believed, and the others are not held up by them. `None` if the cell says
+    /// something else, and what was read is not to be acted on.
+    ///
+    /// The lists are answered from a copy that may be half a minute behind,
+    /// which on any other day costs a pass; here it is the difference between
+    /// knowing that a guest was given away and starting it a second time.
+    async fn whose_are_they(
+        &self,
+        cell: &CellView,
+        host: &HostState,
+        only: Option<BTreeSet<String>>,
+    ) -> Option<BTreeSet<String>> {
+        let me = Some(self.config.node.as_str());
+        let assigned = cell
+            .instances
+            .iter()
+            .filter(|i| i.spec.node.as_deref() == me || i.status.node.as_deref() == me)
+            .map(|i| i.meta.name.to_string());
+        let asked: BTreeSet<String> = host.vms.keys().cloned().chain(assigned).collect();
+        let asked = only.unwrap_or(asked);
+
+        let mut unread = BTreeSet::new();
+        for name in asked {
+            if cell.is_unread_guest(&name) || cell.untouchable(&name).is_some() {
+                unread.insert(name);
+                continue;
+            }
+            let listed = cell
+                .instances
+                .iter()
+                .find(|i| i.meta.name.to_string() == name);
+            let agrees = match self.cell.instance(&name).await {
+                Ok(Some(now)) => listed.is_none_or(|listed| agree(listed, &now)),
+                Ok(None) => listed.is_none(),
+                Err(e) => {
+                    tracing::warn!(instance = %name, error = %e, "could not ask whose this guest is");
+                    unread.insert(name);
+                    continue;
+                }
+            };
+            if !agrees {
+                tracing::warn!(
+                    instance = %name,
+                    "what was read about this node's guests is not what the cell has now; \
+                     nothing is done until both agree"
+                );
+                return None;
+            }
+        }
+        Some(unread)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not to know how long it was away is not to know that it was not.
+    #[test]
+    fn a_node_that_has_not_read_its_own_object_starts_nothing() {
+        let returned = Returned::new(None);
+        let now = Timestamp(1_000_000);
+        returned.judge_unread(60, now, now);
+        assert!(returned.may_not_start("g").is_some());
+        returned.judge(None, now, now);
+        assert!(returned.may_not_start("g").is_none());
+    }
+}

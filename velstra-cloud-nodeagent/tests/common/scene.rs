@@ -38,6 +38,8 @@ pub struct Cell {
     pub flaky: Arc<Brittle>,
     pub vmm: FakeVmm,
     pub datapath: FakeDatapath,
+    /// What outlives the agent on this machine.
+    pub disk: tempfile::TempDir,
 }
 
 impl Cell {
@@ -65,12 +67,25 @@ impl Cell {
             flaky,
             vmm: FakeVmm::new(),
             datapath: FakeDatapath::new().holding_rules_elsewhere(),
+            disk: tempfile::tempdir().unwrap(),
         }
     }
 
     /// An agent on this node, as if just started.
     pub fn agent(&self) -> Agent {
         node_agent(self.flaky.clone(), NODE, &self.vmm, &self.datapath)
+    }
+
+    /// The same, with a disk: it knows what an earlier agent knew.
+    pub fn agent_with_disk(&self) -> Agent {
+        let mut config = velstra_cloud_nodeagent::AgentConfig::new(NODE, REGION, CELL);
+        config.guests_file = Some(self.disk.path().join("guests.json"));
+        Agent::new(
+            self.flaky.clone(),
+            config,
+            Arc::new(self.vmm.clone()),
+            Arc::new(self.datapath.clone()),
+        )
     }
 
     pub async fn add_second_guest(&self) {

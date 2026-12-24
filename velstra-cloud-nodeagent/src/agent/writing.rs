@@ -72,8 +72,7 @@ impl Agent {
         // Remembered while this agent can still read anything. The moment
         // fencing matters is the moment it cannot, so a deadline it would have
         // to fetch is a deadline it will never get.
-        self.fence_after_s
-            .store(stored.spec.fence_after_s, Ordering::Relaxed);
+        self.look_back(Ok(Some(&stored)));
 
         // The heartbeat moves only when it is old enough to matter.
         //
@@ -211,6 +210,7 @@ impl Agent {
         );
 
         self.say_what_cannot_be_read(&mut next);
+        self.returned.say(&mut next);
         self.say_what_is_not_filtered(&mut next);
         cell.misplaced.say_on_node(&mut next);
 
@@ -297,6 +297,7 @@ impl Agent {
     pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node) {
         self.last_report
             .store(node.status.last_heartbeat.0, Ordering::Relaxed);
+        self.returned.was_heard(node.status.last_heartbeat);
     }
 
     /// Warn, once per process, that this node cannot write its own status — a

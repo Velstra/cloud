@@ -220,6 +220,9 @@ impl Severity {
 pub const RULES: &[(&str, Severity)] = &[
     // A machine is gone and its guests are stopped. Nothing about this waits.
     ("node-silent", Severity::Critical),
+    // It came back and cannot tell whether its guests are running elsewhere by
+    // now. If they are, two copies are writing to one disk.
+    ("node-ownership-unknown", Severity::Critical),
     // Guests on it have wires that lead nowhere. Not critical — nothing is
     // *lost* — but it is the shape that looks like a working cell and is not,
     // and an operator who does not know will spend the day on the guest.
@@ -424,6 +427,20 @@ pub fn evaluate(
         // not one that fell silent; nothing is stopped on it yet.
         if node.status.last_heartbeat == Timestamp(0) {
             continue;
+        }
+        // Before the maintenance below: a machine that is being worked on is one
+        // that was away, and declaring it makes a second copy no less real.
+        if let Some(doubt) = condition(
+            &node.status.conditions,
+            velstra_cloud_model::ha::GUESTS_KNOWN,
+        )
+        .filter(|c| c.status == velstra_cloud_model::meta::ConditionStatus::False)
+        {
+            out.push(Alert {
+                rule: "node-ownership-unknown",
+                subject: view.name.clone(),
+                message: format!("{}: {}", view.name, doubt.message),
+            });
         }
         // Nor is a machine somebody is deliberately working on. An operator
         // who declared a window and pulled the power got paged for doing
@@ -1300,6 +1317,45 @@ mod tests {
         assert_eq!(alerts[0].rule, "node-silent");
         assert_eq!(alerts[0].subject, "nodes/quiet");
         assert!(alerts[0].message.contains("120 s"));
+    }
+
+    /// Also in a declared window: it is about guests, not about the machine.
+    #[test]
+    fn a_node_that_cannot_tell_whose_its_guests_are_is_a_loud_alert_that_names_them() {
+        use velstra_cloud_model::{
+            ha,
+            meta::{Condition, ConditionStatus, set_condition},
+        };
+        let mut back = node("back", 60, NOW.0 - 5_000);
+        let mut said = |status| {
+            set_condition(
+                &mut back.status.conditions,
+                Condition::new(
+                    ha::GUESTS_KNOWN,
+                    status,
+                    ha::OWNERSHIP_UNKNOWN,
+                    "may run twice: projects/p1/instances/i1",
+                    1,
+                ),
+            );
+            evaluate(
+                std::slice::from_ref(&back),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &Rules::default(),
+                NOW,
+            )
+        };
+        let alerts = said(ConditionStatus::False);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, "node-ownership-unknown");
+        assert_eq!(alerts[0].severity(), Severity::Critical);
+        assert!(alerts[0].message.contains("projects/p1/instances/i1"));
+        assert!(said(ConditionStatus::True).is_empty());
     }
 
     /// Delivery timing for tests: quick retries, an attempt long enough that a

@@ -70,6 +70,8 @@ mod members;
 mod migrate;
 mod open_disks;
 mod reading;
+mod remembered;
+mod returned;
 mod room;
 mod status;
 mod wiring;
@@ -163,6 +165,9 @@ pub struct AgentConfig {
     /// verified and applied. Under the state directory: a gigabyte that is
     /// not on the volatile root of an appliance.
     pub updates_dir: std::path::PathBuf,
+    /// Where this node keeps what it has to know about its guests while the cell
+    /// does not answer. `None` keeps it for as long as the agent lives.
+    pub guests_file: Option<std::path::PathBuf>,
     /// How often a guest's utilisation is *reported*, in milliseconds.
     ///
     /// Five minutes, which is what every cloud calls basic monitoring. It is a
@@ -200,6 +205,7 @@ impl AgentConfig {
             reached_at: Vec::new(),
             ceph_client_dir: None,
             updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
+            guests_file: None,
         }
     }
 }
@@ -475,6 +481,8 @@ pub struct Agent {
     /// What the reads through `cell` last said, for the passes in which one of
     /// them does not answer. See [`known`].
     known: Known,
+    /// Whether the guests here are still this node's, after it was away.
+    returned: returned::Returned,
     /// The CPU baseline this node's own object last declared; `None` until it
     /// has been read once.
     baseline: std::sync::Mutex<Option<Option<velstra_cloud_model::cpu::CpuLevel>>>,
@@ -611,6 +619,7 @@ impl Agent {
         reader: Arc<dyn CellReader>,
     ) -> Self {
         let cell = config.placement.cell.clone();
+        let returned = returned::Returned::new(config.guests_file.clone());
         Self {
             writer: Writer::agent(&config.node),
             balancing: std::sync::Mutex::new(BTreeMap::new()),
@@ -647,9 +656,10 @@ impl Agent {
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
             sent_at: std::sync::Mutex::new(BTreeMap::new()),
             transfer_open: AtomicBool::new(false),
-            last_report: AtomicU64::new(velstra_cloud_model::meta::Timestamp::now().0),
+            last_report: AtomicU64::new(returned.last_heard().0),
             names: crate::dns::Names::new(),
-            fence_after_s: AtomicU32::new(0),
+            fence_after_s: AtomicU32::new(returned.remembered().fence_after_s),
+            returned,
             bgp: None,
             bgp_applied: std::sync::Mutex::new(None),
         }
@@ -736,11 +746,11 @@ impl Agent {
                 return;
             }
         };
-        self.fence_after_s
-            .store(stored.spec.fence_after_s, Ordering::Relaxed);
+        self.look_back(Ok(Some(&stored)));
         let mut next = stored.clone();
         next.status.last_heartbeat = velstra_cloud_model::meta::Timestamp::now();
         self.say_what_cannot_be_read(&mut next);
+        self.returned.say(&mut next);
         self.say_what_is_not_filtered(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
@@ -1021,6 +1031,12 @@ impl Agent {
         self.last_report.store(then, Ordering::Relaxed);
     }
 
+    /// Move the beginning of a doubt into the past. For tests.
+    #[doc(hidden)]
+    pub fn pretend_doubted_for(&self, ago: std::time::Duration) {
+        self.returned.pretend_doubted_for(ago);
+    }
+
     /// When this node was last heard from, as it counts it. For tests.
     #[doc(hidden)]
     pub fn last_heard(&self) -> velstra_cloud_model::meta::Timestamp {
@@ -1032,6 +1048,29 @@ impl Agent {
     #[doc(hidden)]
     pub fn pretend_doubts_are_over(&self) {
         self.known.instances.stop_doubting();
+    }
+
+    /// See [`returned`]. From this node's own object, or from what is known
+    /// without it.
+    fn look_back(&self, own: Result<Option<&velstra_cloud_model::resources::Node>, ()>) {
+        let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
+        let now = velstra_cloud_model::meta::Timestamp::now();
+        match own {
+            Ok(node) => {
+                if let Some(node) = node {
+                    self.fence_after_s
+                        .store(node.spec.fence_after_s, Ordering::Relaxed);
+                    self.returned.remember_deadline(node.spec.fence_after_s);
+                }
+                if let Some(heard) = self.returned.judge(node, last, now) {
+                    self.last_report.store(heard.0, Ordering::Relaxed);
+                }
+            }
+            Err(()) => {
+                let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
+                self.returned.judge_unread(fence_after_s, last, now);
+            }
+        }
     }
 
     /// Move what this node was asked about its receivers into the past. For
@@ -1047,16 +1086,12 @@ impl Agent {
         let fence_after_s = self.fence_after_s.load(Ordering::Relaxed);
         let last = velstra_cloud_model::meta::Timestamp(self.last_report.load(Ordering::Relaxed));
         let now = velstra_cloud_model::meta::Timestamp::now();
-        if !velstra_cloud_model::ha::should_self_fence(fence_after_s, last, now) {
-            return;
-        }
-
-        let running: Vec<String> = host
-            .vms
-            .keys()
-            .filter(|name| host.runs(name))
-            .chain(&host.unanswered)
-            .cloned()
+        let unheard = velstra_cloud_model::ha::should_self_fence(fence_after_s, last, now);
+        // A guest that may be another node's by now is stopped by the same
+        // deadline, though this node is heard: see [`returned`].
+        let running: Vec<String> = returned::running_here(host)
+            .into_iter()
+            .filter(|guest| unheard || self.returned.is_overdue(guest, fence_after_s, now))
             .collect();
         if running.is_empty() {
             return;
@@ -1070,8 +1105,10 @@ impl Agent {
             quiet_s = (now.0.saturating_sub(last.0)) / 1000,
             fence_after_s,
             guests = running.len(),
-            "this node has not been heard from for longer than its fencing deadline; \
-             stopping its guests so they cannot run twice"
+            unheard,
+            "this node has not been heard from for longer than its fencing deadline, or could \
+             not read for as long whose its guests are after it was away; stopping them so \
+             they cannot run twice"
         );
         for instance in running {
             if let Err(e) = self.vmm.kill(&instance).await {
@@ -1081,8 +1118,35 @@ impl Agent {
                 // stubborn would be the wrong half of a bad situation.
                 tracing::error!(instance = %instance, error = %e, "could not stop a guest while fencing");
                 pass.failures += 1;
+            } else if !unheard {
+                self.returned.was_stopped(&instance);
             }
         }
+    }
+
+    /// Say on a guest that was stopped while nothing may be done to it that it
+    /// does not run, and why.
+    async fn say_stopped(&self, stored: &Instance, pass: &mut Pass) {
+        let Some(why) = self.returned.why_stopped(&stored.meta.name.to_string()) else {
+            return;
+        };
+        let mut next = stored.clone();
+        next.status.state = velstra_cloud_model::resources::InstanceState::Stopped;
+        next.status.vmm_pid = None;
+        next.status.started_at = None;
+        for kind in ["Ready", "HostActions"] {
+            velstra_cloud_model::meta::set_condition(
+                &mut next.status.conditions,
+                velstra_cloud_model::meta::Condition::new(
+                    kind,
+                    velstra_cloud_model::meta::ConditionStatus::False,
+                    velstra_cloud_model::ha::OWNERSHIP_UNKNOWN,
+                    why,
+                    stored.meta.generation,
+                ),
+            );
+        }
+        self.report(&self.instances, stored, next, pass).await;
     }
 
     /// Whether this guest may start yet, given the rest of this node.
@@ -1168,9 +1232,15 @@ impl Agent {
     pub(super) async fn declared_baseline(
         &self,
     ) -> Result<Option<velstra_cloud_model::cpu::CpuLevel>, String> {
-        let read = self.own_node().await;
+        self.baseline_of(self.own_node().await)
+    }
+
+    fn baseline_of(
+        &self,
+        own: crate::host::Result<Option<velstra_cloud_model::resources::Node>>,
+    ) -> Result<Option<velstra_cloud_model::cpu::CpuLevel>, String> {
         let mut last = self.baseline.lock().expect("the value is never poisoned");
-        match read {
+        match own {
             Ok(node) => {
                 let declared = node.and_then(|n| n.spec.cpu_baseline);
                 *last = Some(declared);
@@ -1290,7 +1360,12 @@ impl Agent {
                 return pass;
             }
         };
-        let baseline = self.declared_baseline().await;
+        // Before anything is done or said: whether this node was away for so long
+        // that its guests may be another one's by now.
+        let own = self.own_node().await;
+        self.returned.begin(returned::running_here(&host));
+        self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
+        let baseline = self.baseline_of(own);
         Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
         // The view the fence judges by, taken before the pass so it survives
@@ -1324,6 +1399,11 @@ impl Agent {
             self.touch_heartbeat().await;
             return;
         };
+        if !self.settle_doubt(&cell, &host).await {
+            pass.failures += 1;
+            self.touch_heartbeat().await;
+            return;
+        }
         cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
         let CellView {
             ports,
@@ -1415,6 +1495,7 @@ impl Agent {
             if let Some(why) = cell.untouchable(&instance.meta.name.to_string()) {
                 tracing::warn!(instance = %instance.meta.name, "left as it is: {why}");
                 if ownership == Ownership::Mine {
+                    self.say_stopped(instance, pass).await;
                     left_alone.push(instance);
                 }
                 continue;
@@ -2159,6 +2240,9 @@ impl Agent {
             },
             Action::UnprogramPort { port } => self.datapath.unprogram(port).await,
             Action::StartVm { .. } | Action::RestartCrashedVm { .. } => {
+                if let Some(why) = self.returned.may_not_start(&instance.meta.name.to_string()) {
+                    return Err(why.to_string().into());
+                }
                 self.all_filtered(cell, &instance.spec.ports, taps)?;
                 let devices = match self.devices_for(instance, host).await {
                     Ok(devices) => devices,
