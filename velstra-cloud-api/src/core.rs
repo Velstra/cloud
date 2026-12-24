@@ -52,6 +52,7 @@ use crate::{
     served::{self, Served},
 };
 
+mod addresses;
 mod consoles;
 mod fields;
 mod half_done;
@@ -1266,6 +1267,8 @@ impl Api {
                         // The node's own networks, and what it reaches where.
                         Some("AddressRangeOnNode") => ranges::ON_NODE,
                         Some("AddressRangeReserved") => ranges::RESERVED,
+                        Some("AddressRangeInUse") => ranges::IN_USE,
+                        Some("NodeNetworksUnknown") => ranges::UNKNOWN,
                         _ => continue,
                     };
                     c["message"] = json!(message);
@@ -2225,162 +2228,6 @@ impl Api {
     /// Refused here instead, where the second instance is still a request
     /// somebody is making, and the sentence can name the guest that already has
     /// it. A port with no guest is the ordinary case and costs one list.
-    /// Refuse an address the subnet named cannot give.
-    ///
-    /// **Pinning is real, and unjudged it was a way to take somebody's
-    /// address.** `ipam::assign` returns the moment it sees a pinned address —
-    /// by design, because an address once given is never moved — and nothing
-    /// upstream asked whether the pin was one the subnet could honour. So a
-    /// tenant could write another port's address, a floating IP's, a VIP, the
-    /// gateway itself, or an address from a different range entirely; two
-    /// guests came up on one address with no object anywhere saying so.
-    ///
-    /// Asked of `ipam::taken`, not re-derived: that is the one count of what a
-    /// subnet has already promised, and two counts would eventually disagree.
-    ///
-    /// A pin whose subnet does not exist yet is **not** refused here. Creating
-    /// a port before its subnet is a legal ordering and the controller already
-    /// says so on the object; turning it into an error at the door would break
-    /// a shape somebody is using.
-    async fn refuse_an_address_this_subnet_cannot_give(
-        &self,
-        name: &ResourceName,
-        spec: &Value,
-    ) -> ApiResult<Option<velstra_cloud_store::Admission>> {
-        use velstra_cloud_model::network::Cidr;
-
-        // Which field carries the pin here — a port's address, a floating IP's,
-        // a balancer's VIP. All three are pinnable and all three are counted by
-        // `taken`, so all three go through this door.
-        let (field, wire) = match name.collection() {
-            "ports" => ("address", "spec.address"),
-            "floatingips" => ("address", "spec.address"),
-            "load-balancers" => ("vip", "spec.vip"),
-            _ => return Ok(None),
-        };
-        let Some(pinned) = spec
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|a| !a.is_empty())
-        else {
-            return Ok(None);
-        };
-        let Ok(wanted) = pinned.parse::<std::net::IpAddr>() else {
-            // Not an address at all. `check_port` refuses that for a port with
-            // a better sentence; nothing to add here.
-            return Ok(None);
-        };
-        let Some(subnet_name) = spec
-            .get("subnet")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
-        };
-        let project = name.parent().map(|p| p.to_string()).unwrap_or_default();
-        let Ok(subnet) = self
-            .typed::<velstra_cloud_model::resources::SubnetSpec,
-                     velstra_cloud_model::resources::SubnetStatus>(
-                &ResourceName::parse(subnet_name).map_err(ApiError::from)?,
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-
-        if let Ok(range) = Cidr::parse(&subnet.spec.cidr)
-            && !range.contains(wanted)
-        {
-            return Err(ApiError::invalid(format!(
-                "{pinned} is not inside {}, which is what {subnet_name} holds. An address from \
-                 another range is one nothing on this segment can reach and nothing here can \
-                 route to.",
-                subnet.spec.cidr
-            ))
-            .at(wire));
-        }
-
-        // The range's watermark, read before anything is counted against it,
-        // and handed back for the write to commit against. The address
-        // allocators commit against the same one, so a pin and an allocation
-        // that both find this address free cannot both be written.
-        let range = velstra_cloud_store::Admission::ipam(
-            self.inner.store.as_ref(),
-            &self.inner.placement.cell,
-            subnet_name,
-        )
-        .await?;
-        let ports: Vec<velstra_cloud_model::resources::Port> =
-            self.typed_list(&project, "ports").await?;
-        let floating: Vec<velstra_cloud_model::resources::FloatingIp> =
-            self.typed_list(&project, "floatingips").await?;
-        let balancers: Vec<velstra_cloud_model::loadbalancer::LoadBalancer> =
-            self.typed_list(&project, "load-balancers").await?;
-        // Its own address is not a clash: a client reading an object and
-        // writing part of it back carries the address it already holds.
-        let mine = name.to_string();
-        let holder = ports
-            .iter()
-            .find(|p| {
-                p.meta.name.to_string() != mine
-                    && p.spec.subnet == subnet_name
-                    && p.spec.address.as_deref().and_then(|a| a.parse().ok()) == Some(wanted)
-            })
-            .map(|p| p.meta.name.to_string())
-            .or_else(|| {
-                floating
-                    .iter()
-                    .find(|f| {
-                        f.meta.name.to_string() != mine
-                            && f.spec.subnet == subnet_name
-                            && f.spec.address.as_deref().and_then(|a| a.parse().ok())
-                                == Some(wanted)
-                    })
-                    .map(|f| f.meta.name.to_string())
-            })
-            .or_else(|| {
-                balancers
-                    .iter()
-                    .find(|l| {
-                        l.meta.name.to_string() != mine
-                            && l.spec.subnet == subnet_name
-                            && l.spec.vip.as_deref().and_then(|a| a.parse().ok()) == Some(wanted)
-                    })
-                    .map(|l| l.meta.name.to_string())
-            });
-        if let Some(holder) = holder {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!(
-                    "{pinned} is already {holder}'s. One address belongs to one thing on a \
-                     segment — two would answer for each other's traffic, and neither reliably."
-                ),
-            )
-            .at(wire));
-        }
-        // The gateway and whatever the subnet reserved. Counted by `taken`
-        // alongside the three lists above, so the same question answers both.
-        let held = velstra_cloud_model::ipam::taken(&subnet, &ports, &floating, &balancers);
-        if held.contains(&wanted) && subnet.spec.gateway.parse::<std::net::IpAddr>() == Ok(wanted) {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!(
-                    "{pinned} is {subnet_name}'s own gateway. A guest holding it is a guest \
-                     answering for the way off the segment, which takes the segment down."
-                ),
-            )
-            .at(wire));
-        }
-        if held.contains(&wanted) && subnet.spec.reserved.iter().any(|r| r == pinned) {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!("{pinned} is one of {subnet_name}'s reserved addresses."),
-            )
-            .at(wire));
-        }
-        Ok(Some(range))
-    }
-
     async fn refuse_a_port_two_guests_would_share(
         &self,
         name: &ResourceName,
@@ -3581,6 +3428,10 @@ impl Api {
             self.refuse_a_subnet_that_would_unmirror_a_network(&spec)
                 .await?;
             self.refuse_a_reserved_range(&spec).await?;
+        }
+        if kind == "load-balancers" {
+            self.refuse_a_public_vip_this_project_was_not_given(&spec, allowed_in, who)
+                .await?;
         }
         if kind == "instances" {
             self.refuse_a_boot_volume_that_is_not_free(parent, &name, &spec)
@@ -5085,6 +4936,12 @@ impl Api {
             }
             if name.collection() == "subnets" && spec.get("cidr").is_some() {
                 self.refuse_a_move_to_a_reserved_range(name, spec).await?;
+                let turn = self
+                    .refuse_a_range_without_what_is_given_out(name, spec)
+                    .await?;
+                if let Some(turn) = turn {
+                    admission = admission.and(turn);
+                }
             }
             // Only when this change carries it. A patch carries what it changes,
             // so a project stored before folders existed — with the
@@ -5240,24 +5097,28 @@ impl Api {
                 let stored: Value = self.get(name, who).await?;
                 let mut merged = stored["spec"].clone();
                 merge(&mut merged, spec);
-                let range = self
-                    .refuse_an_address_this_subnet_cannot_give(name, &merged)
-                    .await?;
-                // A pin that moves — to another address, or into another
-                // subnet — takes its turn on the range; one that stays where it
-                // was gives nothing out, and waiting in line behind every
-                // allocation in the subnet would only turn an unrelated edit
-                // into a conflict.
-                let field = if name.collection() == "load-balancers" {
-                    "vip"
-                } else {
-                    "address"
-                };
-                let moved = ["subnet", field]
-                    .iter()
-                    .any(|f| merged.get(f) != stored["spec"].get(f));
-                if moved && let Some(range) = range {
-                    admission = admission.and(range);
+                // A pin that moves — to another address, or into another subnet — is
+                // judged, and takes its turn on the range. One that stays where it was
+                // gives nothing out: waiting in line behind every allocation in the
+                // subnet would only turn an unrelated edit into a conflict.
+                if addresses::moves(name.collection(), &stored["spec"], &merged) {
+                    if name.collection() == "load-balancers"
+                        && merged.get("subnet") != stored["spec"].get("subnet")
+                    {
+                        let project = governing_project(name);
+                        self.refuse_a_public_vip_this_project_was_not_given(
+                            &merged,
+                            project.as_deref(),
+                            who,
+                        )
+                        .await?;
+                    }
+                    let range = self
+                        .refuse_an_address_this_subnet_cannot_give(name, &merged)
+                        .await?;
+                    if let Some(range) = range {
+                        admission = admission.and(range);
+                    }
                 }
             }
             // `cpu_baseline`, not `cpuBaseline`: the body was converted out of
@@ -7428,13 +7289,20 @@ impl Api {
                 ApiError::invalid(format!("that is not a floating address: {e}")).at("spec")
             })?;
 
-        // The subnet, and the network it is on. A subnet that is not there is
-        // somebody else's refusal — `refs::check` and the address controller
-        // both say so — and inventing a second sentence for it here would be
-        // two answers to one mistake.
-        let (external, network_announce) = match self.external_of(&asked.subnet).await {
-            Some(pair) => pair,
-            None => return Ok(()),
+        // The subnet, and the network it is on. Without them nobody can say whether
+        // the address is a public one.
+        let Some((external, network_announce)) = self.external_of(&asked.subnet).await? else {
+            // It gets an address when the subnet arrives, and none that is routed to it.
+            if asked.address.is_none()
+                && asked.delivery != velstra_cloud_model::public::Delivery::Routed
+            {
+                return Ok(());
+            }
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!("there is no {} on a network of this cell", asked.subnet),
+            )
+            .at("spec.subnet"));
         };
 
         let nodes: Vec<Node> = self.typed_list("", "nodes").await.unwrap_or_default();
@@ -7454,16 +7322,28 @@ impl Api {
     }
 
     /// Whether this subnet is on an external network, and what that network
-    /// says about announcements.
+    /// says about announcements. `None` when one of the two is not there.
     async fn external_of(
         &self,
         subnet: &str,
-    ) -> Option<(bool, velstra_cloud_model::public::Announce)> {
-        let name = ResourceName::parse(subnet).ok()?;
-        let subnet: velstra_cloud_model::resources::Subnet = self.typed(&name).await.ok()?;
-        let network = ResourceName::parse(&subnet.spec.network).ok()?;
-        let network: velstra_cloud_model::resources::Network = self.typed(&network).await.ok()?;
-        Some((network.spec.external, network.spec.announce))
+    ) -> ApiResult<Option<(bool, velstra_cloud_model::public::Announce)>> {
+        fn there<T>(found: ApiResult<T>) -> ApiResult<Option<T>> {
+            match found {
+                Err(error) if error.code == Code::NotFound => Ok(None),
+                found => found.map(Some),
+            }
+        }
+        let Ok(name) = ResourceName::parse(subnet) else {
+            return Ok(None);
+        };
+        let subnet: Option<velstra_cloud_model::resources::Subnet> =
+            there(self.typed(&name).await)?;
+        let Some(Ok(name)) = subnet.map(|s| ResourceName::parse(&s.spec.network)) else {
+            return Ok(None);
+        };
+        let network: Option<velstra_cloud_model::resources::Network> =
+            there(self.typed(&name).await)?;
+        Ok(network.map(|n| (n.spec.external, n.spec.announce)))
     }
 
     /// A maintenance window that could never take effect is refused now.
@@ -7911,7 +7791,7 @@ impl Api {
         let fip: velstra_cloud_model::resources::FloatingIp = self.typed(name).await?;
         let (external, network_announce) = self
             .external_of(&fip.spec.subnet)
-            .await
+            .await?
             .unwrap_or((false, Default::default()));
 
         // Where the guest holding the port actually is — not where it was
@@ -11518,7 +11398,7 @@ fn check_image(spec: &Value, document: Document) -> ApiResult<()> {
 /// somebody reads, and the same mistake found on the node is a warning in a
 /// journal on a machine they do not have.
 fn check_subnet(spec: &Value, document: Document) -> ApiResult<()> {
-    use velstra_cloud_model::network::Cidr;
+    use velstra_cloud_model::{network::Cidr, public::NEXT_HOP_V4};
 
     let text = |key: &str| spec.get(key).and_then(Value::as_str).unwrap_or_default();
     let (cidr, gateway) = (text("cidr"), text("gateway"));
@@ -11544,6 +11424,13 @@ fn check_subnet(spec: &Value, document: Document) -> ApiResult<()> {
              range on a bridge and translates out of it, so a range that covers the machine's \
              own addresses takes the machine off its network",
             range.prefix_len
+        ))
+        .at("spec.cidr"));
+    }
+    let mut towards_guests = [velstra_cloud_model::public::METADATA, NEXT_HOP_V4].into_iter();
+    if let Some(at) = towards_guests.find(|at| range.contains((*at).into())) {
+        return Err(ApiError::invalid(format!(
+            "{cidr} holds {at}, where every guest reaches the node it runs on. Choose another range"
         ))
         .at("spec.cidr"));
     }

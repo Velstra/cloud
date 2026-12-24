@@ -61,7 +61,8 @@ mod held;
 
 use around::overlapped;
 pub use around::{
-    InUse, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED, With, as_reported,
+    InUse, Itself, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED, With,
+    as_reported,
 };
 use held::{Before, Wiring, as_it_works};
 
@@ -1173,6 +1174,7 @@ impl LocalNet {
                 tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
             }
         }
+        self.leave_routes(segments).await;
         let mut wiring = Wiring::default();
         let mut set_up = Vec::new();
         let mut undecided = None;
@@ -1938,10 +1940,10 @@ pub fn layout_beside(
         let Ok(gateway) = subnet.spec.gateway.parse::<IpAddr>() else {
             continue;
         };
-        // A gateway of one family on a range of the other is a subnet nobody
+        // A gateway outside the range, or of the other family, is a subnet nobody
         // could use, and putting it on a bridge would be this node claiming an
         // address that belongs to neither.
-        if gateway.is_ipv4() != cidr.address.is_ipv4() {
+        if !cidr.contains(gateway) {
             continue;
         }
         let candidate = candidates
@@ -3483,9 +3485,15 @@ mod overlapping_ranges {
     }
 
     fn both_subnets(theirs: &str) -> BTreeMap<String, Subnet> {
+        let range = velstra_cloud_model::network::Cidr::parse(theirs).unwrap();
+        let first = "10.0.0.1".parse().unwrap();
+        let gateway = match range.contains(first) {
+            true => first,
+            false => range.network(),
+        };
         BTreeMap::from([
             subnet(OURS, "10.0.0.0/24", "10.0.0.1"),
-            subnet(THEIRS, theirs, "10.0.0.1"),
+            subnet(THEIRS, theirs, &gateway.to_string()),
         ])
     }
 

@@ -22,7 +22,7 @@ use velstra_cloud_model::{
     meta::{Meta, Placement, ResourceName},
     resources::{
         FABRIC_RELEASE_FINALIZER, FloatingIpSpec, FloatingIpStatus, NetworkSpec, NetworkStatus,
-        PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
+        NodeSpec, NodeStatus, PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
     },
 };
 use velstra_cloud_store::{MemoryStore, Store, TypedStore};
@@ -618,4 +618,24 @@ async fn a_routed_address_is_bound_to_the_port_rather_than_translated() {
         before,
         "a settled routed address was written again"
     );
+
+    // It is the address of a machine now: the port has it no more, and gets it back.
+    let nodes: TypedStore<NodeSpec, NodeStatus> = TypedStore::new(raw.clone(), CELL, "nodes");
+    let status = NodeStatus {
+        reached_at: vec!["10.40.0.2".into()],
+        ..Default::default()
+    };
+    let node = Resource::new(meta("nodes/n2"), NodeSpec::default(), status);
+    let revision = nodes.create(&node, &writer).await.unwrap();
+    sweep(&c, &floating).await.unwrap();
+    let after = floating.get(FIP).await.unwrap().unwrap();
+    let said = format!("{:?}", after.status.conditions);
+    assert!(said.contains("AddressNotAllowed"), "{said}");
+    assert!(after.status.associated.is_empty(), "{:?}", after.status);
+    nodes.delete("nodes/n2", revision, &writer).await.unwrap();
+    // The fabric refuses to bind what is still bound.
+    sweep(&c, &floating).await.unwrap();
+    let after = floating.get(FIP).await.unwrap().unwrap();
+    let said = format!("{:?}", after.status.conditions);
+    assert!(said.contains("Held By The Guest"), "{said}");
 }

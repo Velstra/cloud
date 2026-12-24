@@ -16,13 +16,19 @@ use std::{
     sync::Mutex,
 };
 
-use velstra_cloud_model::network::Cidr;
+use velstra_cloud_model::{network::Cidr, public::NEXT_HOP_V4};
 
 use crate::{hostguard::resolve, localnet::With};
 
 /// The port of a Ceph monitor that names none.
 const MONITOR: u16 = 6789;
 const DNS: u16 = 53;
+
+/// What a node is for all of its guests. No project may take these over.
+const TOWARDS_GUESTS: [(IpAddr, &str); 2] = [
+    (IpAddr::V4(crate::metadata::ADDRESS), "the metadata service"),
+    (IpAddr::V4(NEXT_HOP_V4), "the next hop of public addresses"),
+];
 
 /// What this node was told when it started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,11 +71,18 @@ impl Kept {
     /// The first thing kept free that this range of a guest overlaps. The one judgement
     /// for both datapaths: a subnet on a first hop, one address on a fabric.
     pub fn in_the_way_of(&self, range: &Cidr) -> Option<With> {
-        let needed = self.needed.iter().find(|(at, _)| range.contains(*at));
         let reserved = || self.reserved.iter().find(|r| r.overlaps(range));
-        needed
-            .map(|(at, what)| With::Needed(*at, what.clone()))
+        self.needed_in(range)
             .or_else(|| reserved().map(|r| With::Reserved(*r)))
+    }
+
+    /// The first address in this range that the node needs itself.
+    pub fn needed_in(&self, range: &Cidr) -> Option<With> {
+        let needed = self.needed.iter().map(|(at, what)| (*at, what.as_str()));
+        needed
+            .chain(TOWARDS_GUESTS)
+            .find(|(at, _)| range.contains(*at))
+            .map(|(at, what)| With::Needed(at, what.to_string()))
     }
 
     /// All of it as ranges, for the node's own report.

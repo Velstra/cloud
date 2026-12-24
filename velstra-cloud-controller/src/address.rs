@@ -23,6 +23,7 @@
 
 use std::{
     collections::BTreeSet,
+    net::IpAddr,
     sync::{Arc, Mutex},
 };
 
@@ -32,8 +33,10 @@ use velstra_cloud_model::{
     ipam::{self, assign, needs_assignment, unaddressable_condition},
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{condition, set_condition},
+    network::host_address,
+    public::{METADATA, NEXT_HOP_V4},
     resources::{
-        FloatingIpSpec, FloatingIpStatus, Port, PortSpec, PortStatus, Subnet, SubnetSpec,
+        FloatingIpSpec, FloatingIpStatus, Node, Port, PortSpec, PortStatus, Subnet, SubnetSpec,
         SubnetStatus,
     },
 };
@@ -124,6 +127,36 @@ pub(crate) fn beside_unread(
             subnet.meta.name
         ))
     })
+}
+
+/// The reason an object carries whose address the fabric does not get.
+pub(crate) const NOT_ALLOWED: &str = "AddressNotAllowed";
+
+/// Why no fabric gets this address for a project, or `None` when it may.
+///
+/// The API refuses such a one where it is chosen. It is asked again before it is
+/// programmed, because a subnet and the machines of the cell change after that.
+pub(crate) fn not_for_a_project(
+    address: &str,
+    subnet: (&str, Option<&Subnet>),
+    nodes: &[Node],
+) -> Option<String> {
+    let Some(at) = host_address(address) else {
+        return Some(format!("`{address}` is not an address"));
+    };
+    let (name, Some(subnet)) = subnet else {
+        return Some(format!(
+            "{address} is in {}, which does not exist",
+            subnet.0
+        ));
+    };
+    if let Err(why) = subnet.spec.holds(at) {
+        return Some(format!("{address} is not an address of {name}: {why}"));
+    }
+    let of_every_node = [IpAddr::V4(METADATA), IpAddr::V4(NEXT_HOP_V4)];
+    let is_a_nodes = |node: &Node| node.status.addresses().any(|own| own == at);
+    (of_every_node.contains(&at) || nodes.iter().any(is_a_nodes))
+        .then(|| format!("{address} is in use by this cell itself. Choose another"))
 }
 
 impl Reconciler for AddressController {

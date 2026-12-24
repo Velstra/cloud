@@ -60,6 +60,7 @@ use crate::{
     host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
 };
 
+mod asked;
 mod ceph;
 mod firewall;
 mod guarding;
@@ -160,6 +161,8 @@ pub struct AgentConfig {
     /// three writes a second of traffic counters, waking every watcher in the
     /// cell. The reading is worth having and it is not worth that.
     pub usage_every_ms: u64,
+    /// See [`velstra_cloud_model::resources::NodeStatus::reached_at`].
+    pub reached_at: Vec<String>,
 }
 
 impl AgentConfig {
@@ -180,6 +183,7 @@ impl AgentConfig {
             // carry a year of one-off images.
             image_keep_seconds: 30 * 24 * 60 * 60,
             usage_every_ms: 5 * 60 * 1000,
+            reached_at: Vec::new(),
             ceph_client_dir: None,
             updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
         }
@@ -238,7 +242,7 @@ impl Agent {
     async fn balance(&self, cell: &CellView) {
         // Nor when it cannot be said what there is to answer for, or whom a
         // member lets in: the listeners that are up stay up.
-        if self.localnet.is_none() || !cell.balancers.is_known() || !cell.rules.is_known() {
+        if self.localnet.is_none() || !cell.knows_balancers() || !cell.rules.is_known() {
             return;
         }
         let ports = &cell.judged_ports();
@@ -338,12 +342,16 @@ impl Agent {
         // Which segments are up with a guest on them, so an arrival whose range
         // overlaps one of them is the one refused, never the tenant already here.
         let standing = localnet.standing_now(cell.subnets.keys()).await;
-        let networks = self.look_at_networks(localnet).await;
-        let kept = self.kept();
-        let held = localnet
+        let itself = cell.place.itself.as_ref();
+        let mut held = localnet
             .recorded()
             .map(|recorded| recorded.segments_of(&judged.held))
             .unwrap_or_default();
+        for segment in &mut held {
+            let may_stay = |at: &std::net::IpAddr| cell.place.is_needed(*at).is_none();
+            segment.vips.retain(may_stay);
+            segment.public.retain(may_stay);
+        }
         let (balancers, unsure) = cell.balancers_for_addresses();
         // A guest on its way here needs its segment before it arrives, and its ports
         // are the other node's until then.
@@ -354,7 +362,7 @@ impl Agent {
             .collect();
         let layout = crate::localnet::layout_beside(
             &ports,
-            &cell.subnets,
+            &self.with_gateways_of_their_own(cell, localnet),
             &cell.networks,
             taps,
             &balancers,
@@ -364,8 +372,8 @@ impl Agent {
             &crate::localnet::Here {
                 standing: &standing,
                 held: &held,
-                networks: networks.as_deref(),
-                kept: &kept,
+                networks: itself.map(|itself| itself.networks.as_slice()),
+                kept: &cell.place.kept,
             },
         );
         self.note_ranges_in_use(layout.refused);
@@ -473,6 +481,9 @@ pub struct Agent {
     range_in_use: std::sync::Mutex<BTreeMap<String, crate::localnet::InUse>>,
     /// The networks this node is on itself, as it last could tell. See [`wiring`].
     host_networks: std::sync::Mutex<Vec<velstra_cloud_model::resources::HostNetwork>>,
+    /// The objects whose address this node does not carry, and why. For the log, which
+    /// says it once.
+    turned_away: std::sync::Mutex<BTreeMap<String, String>>,
     guests: GuestRegistry,
     /// How this node runs Ceph's own tools. A field so a test can point it at
     /// something that is not `cephadm`, and so the pass does not construct one
@@ -587,6 +598,7 @@ impl Agent {
             keeping: Arc::default(),
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             host_networks: std::sync::Mutex::new(Vec::new()),
+            turned_away: std::sync::Mutex::new(BTreeMap::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
             warned_about_ceph_reads: AtomicBool::new(false),
@@ -2099,7 +2111,7 @@ impl Agent {
         cell: &CellView,
     ) -> Result<Option<CloudInitSeed>, String> {
         let delivers = self.delivers_public();
-        if delivers && !instance.spec.ports.is_empty() && !cell.floating.is_known() {
+        if delivers && !instance.spec.ports.is_empty() && !cell.knows_floating() {
             return Err(
                 "this cell's public addresses cannot be read, and the guest is told of its own \
                  only once"

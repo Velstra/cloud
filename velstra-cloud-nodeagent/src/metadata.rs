@@ -45,7 +45,7 @@
 /// command line tells the guest's cloud-init to look there. A drift between them
 /// is a guest that is offered an address by one address and configured by
 /// nobody.
-pub const ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(169, 254, 169, 254);
+pub const ADDRESS: std::net::Ipv4Addr = velstra_cloud_model::public::METADATA;
 
 use std::{
     net::{IpAddr, SocketAddr},

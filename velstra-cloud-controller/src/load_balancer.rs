@@ -50,7 +50,7 @@ use velstra_cloud_store::{Accounted, TypedStore};
 
 use crate::{
     Result,
-    address::beside_unread,
+    address::{NOT_ALLOWED, beside_unread, not_for_a_project},
     numbers::{NOT_ITS_OWN, Numbers},
     runner::Reconciler,
     status::StatusWriter,
@@ -440,6 +440,21 @@ impl Reconciler for LoadBalancerController {
         let Some(vip) = lb.spec.vip.clone() else {
             return Ok(());
         };
+
+        // An address nobody may have is answered for nowhere, and one that was
+        // programmed before is taken back.
+        let subnet = self.subnets.get(&lb.spec.subnet).await?;
+        let nodes = self.nodes.list_accounted().await?.objects;
+        if let Some(why) = not_for_a_project(&vip, (&lb.spec.subnet, subnet.as_ref()), &nodes) {
+            if let Err(why) = self.release(name).await {
+                warn!(load_balancer = %name, error = %why, "cannot take back the services yet");
+                return Ok(());
+            }
+            let nothing = Some((String::new(), Vec::new()));
+            return self
+                .settle(lb, ConditionStatus::False, NOT_ALLOWED, &why, nothing)
+                .await;
+        }
 
         // Refused at the API too; checked again here for an object written by
         // an older version of this software. Belt to that brace.

@@ -18,6 +18,13 @@ use std::{io::IsTerminal, net::Ipv4Addr, process::Command};
 
 use anyhow::{Context, Result, bail};
 
+/// Said wherever Ceph is chosen: a node keeps the monitors free of guests by itself, and
+/// cannot know the rest.
+pub(crate) const CEPH_NETWORKS: &str = "\
+Name the networks of the cluster's OSDs and managers in VELSTRA_RESERVED_NETWORKS in
+/etc/velstra/node.env on every machine of the cell, unless the machines are on them.
+Subnets of projects then stay out of those ranges.";
+
 use crate::{
     disks::{self, Disk, Raid, human_size},
     product,
@@ -521,7 +528,10 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
         let backend = loop {
             match prompt("Backend [1]: ")?.trim() {
                 "" | "1" => break "directory".to_string(),
-                "2" => break "ceph".to_string(),
+                "2" => {
+                    println!("{CEPH_NETWORKS}");
+                    break "ceph".to_string();
+                }
                 "3" => break "lvm".to_string(),
                 other => println!("  {other:?} is not an option — pick 1, 2 or 3."),
             }

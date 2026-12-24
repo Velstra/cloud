@@ -153,8 +153,16 @@ VELSTRA_RESERVED_NETWORKS=10.20.0.0/16,fd00:20::/32
 
 The API refuses a subnet that overlaps one, and a node sets up no new segment there. On a
 fabric no guest gets an address in it. What runs already goes on until its machine is
-restarted. Give the OSDs of a Ceph cluster, a separate migration network and the targets
-of time and logs a range here if they are behind a router.
+restarted.
+
+A node cannot know these by itself. Name each of them that is not on a network the nodes
+are on themselves:
+
+- the OSDs and managers of a Ceph cluster: its `public_network` and `cluster_network`.
+  A `ceph.conf` names the monitors only;
+- time servers and the targets of logs;
+- a DHCP server behind a relay;
+- the machines from which operators and monitoring reach the nodes.
 
 ## When an object cannot be read
 

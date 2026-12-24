@@ -37,6 +37,8 @@ struct Seen {
     around: Around,
     /// Where the other machines of the cell answer, and when that was read.
     peers: Vec<String>,
+    /// The addresses at which the cell reaches its machines, by the name of each.
+    reached: BTreeMap<String, Vec<SocketAddr>>,
     asked: Option<Instant>,
     /// Whether the table is in force, or why not. `None` until that was tried.
     written: Option<Result<(), String>>,
@@ -45,6 +47,11 @@ struct Seen {
 impl Guarding {
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.seen.lock().expect("never poisoned")
+    }
+
+    /// What the names of this node's taps begin with.
+    pub(super) fn taps(&self) -> &str {
+        &self.guard.taps
     }
 }
 
@@ -56,6 +63,7 @@ impl Agent {
             seen: Mutex::new(Seen {
                 around: Around::default(),
                 peers: Vec::new(),
+                reached: BTreeMap::new(),
                 asked: None,
                 written: None,
             }),
@@ -72,13 +80,26 @@ impl Agent {
         };
         self.look_for_peers(guarding).await;
         let before = guarding.seen().clone();
-        let written = match self.write_guard(&guarding.guard, &before).await {
+        let around = match guarding.guard.check() {
+            Ok(()) => {
+                guarding
+                    .guard
+                    .look_around(&before.peers, &before.around)
+                    .await
+            }
+            Err(why) => Err(why),
+        };
+        // Kept whether or not the table can be written: this node needs what is there.
+        if let Ok(around) = &around {
+            guarding.seen().around = around.clone();
+        }
+        let written = match self.write_guard(&guarding.guard, around).await {
             Ok(around) => {
-                if around != before.around {
+                let is_news = around != before.around || !matches!(before.written, Some(Ok(())));
+                if is_news {
                     let (open, closed) = guarding.guard.said(&around);
                     tracing::info!(%open, %closed, "where the guests of this node are forwarded, apart from what lies beyond");
                 }
-                guarding.seen().around = around;
                 Ok(())
             }
             Err(why) => {
@@ -91,9 +112,12 @@ impl Agent {
         fine
     }
 
-    async fn write_guard(&self, guard: &HostGuard, before: &Seen) -> Result<Around, String> {
-        guard.check()?;
-        let around = guard.look_around(&before.peers, &before.around).await?;
+    async fn write_guard(
+        &self,
+        guard: &HostGuard,
+        around: Result<Around, String>,
+    ) -> Result<Around, String> {
+        let around = around?;
         let ruleset = guard.ruleset(&around, &self.listening_on());
         crate::localnet::load(&ruleset)
             .await
@@ -104,7 +128,12 @@ impl Agent {
     /// Where the machines of the cell are, as this node last found them.
     pub(super) fn machines_of_the_cell(&self) -> BTreeMap<String, Vec<SocketAddr>> {
         let guarding = self.guarding.as_ref();
-        guarding.map_or_else(BTreeMap::new, |g| g.seen().around.resolved.clone())
+        guarding.map_or_else(BTreeMap::new, |g| {
+            let seen = g.seen();
+            let mut machines = seen.reached.clone();
+            machines.extend(seen.around.resolved.clone());
+            machines
+        })
     }
 
     /// Ask who else is in the cell, unless that was asked a moment ago. A read
@@ -127,7 +156,19 @@ impl Agent {
             .map(|node| node.status.console_endpoint.clone())
             .filter(|endpoint| !endpoint.is_empty());
         let mut peers: Vec<String> = answering.collect();
+        let reached = nodes.items.iter().map(|node| {
+            let at = node.status.addresses().map(|at| SocketAddr::new(at, 0));
+            (node.meta.name.to_string(), at.collect())
+        });
         let mut seen = guarding.seen();
+        let mut reached: BTreeMap<_, _> = reached.collect();
+        if !nodes.unreadable.is_empty() {
+            let before = seen.reached.clone().into_iter();
+            reached.extend(
+                before.filter(|(node, _)| nodes.unreadable.iter().any(|u| u.name == *node)),
+            );
+        }
+        seen.reached = reached;
         // One that cannot be read is still a machine of the cell.
         if !nodes.unreadable.is_empty() {
             peers.extend(seen.peers.iter().cloned());

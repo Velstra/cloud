@@ -149,6 +149,21 @@ is. A tag makes that revision a real one instead of `dirty`.
   to another subnet before the machine is restarted: after a restart the network is not
   set up again. An upgrade that restarts the machine is one. How to find the subnets
   before is in `docs/operating.md`.
+- **Every address a project asks for is judged the same way**: that of a port, a balancer's
+  `spec.vip` and a public one, on a first hop and on a fabric. A node carries none that is
+  its own, one of its routers or one it has to reach, and none outside the subnet that is
+  named; it announces addresses of `external` networks only. The API takes a chosen
+  address when its subnet can be read and has it, and when nothing in any project and no
+  machine of the cell has it. A subnet's `cidr` changes only when it still holds every
+  address given out in it. A balancer in a public range needs `policy.floatingIps`.
+  *Upgrading:* an address that is not in its subnet stops being carried with the new
+  agent, and the balancer or public address says so with reason `AddressNotAllowed`.
+  What only the node can tell is in its log. Create a subnet before anything that
+  chooses an address in it.
+- A node reports in `status.reachedAt` where the others reach it for migrations and
+  through a fabric's tunnels, and every node keeps those addresses free of guests.
+- `RangeIsFree` counts the nodes that are on a network in that range, and no longer those
+  that only need a single address there.
 - A port without a network on its node has `Ready=False` with the node's reason, such as
   `AddressRangeInUse`, wherever it is read. The API reported it as programmed.
 - A subnet is read when a node or its network cannot be.

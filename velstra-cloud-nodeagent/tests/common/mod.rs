@@ -961,6 +961,13 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
     > {
         self.inner.load_balancers().await
     }
+    async fn floating_ips(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::FloatingIp>,
+    > {
+        self.inner.floating_ips().await
+    }
     async fn subnets(
         &self,
     ) -> velstra_cloud_nodeagent::HostResult<

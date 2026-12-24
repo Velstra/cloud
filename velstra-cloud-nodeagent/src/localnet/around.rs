@@ -18,7 +18,7 @@ use std::{collections::BTreeSet, net::IpAddr};
 use serde_json::Value;
 use velstra_cloud_model::{network::Cidr, resources::HostNetwork};
 
-use super::LocalNet;
+use super::{LocalNet, Segment};
 use crate::{
     host::{HostError, Result},
     hostguard::{On, networks},
@@ -155,19 +155,110 @@ pub fn as_reported(networks: &[On], kept: &Kept) -> Vec<HostNetwork> {
     reported.into_iter().collect()
 }
 
-impl LocalNet {
-    /// The networks this machine is on by its addresses and by its routes, without its
-    /// guests' segments.
-    pub async fn networks_of_the_node(&self) -> Result<Vec<On>> {
-        let own = [self.prefix.as_str()];
-        let mut on = networks(&self.told(&["-j", "addr", "show"]).await?, &own);
-        for family in ["-4", "-6"] {
-            let routes = self
-                .told(&["-j", family, "route", "show", "table", "main"])
-                .await?;
-            on.extend(connected(&routes, &own));
+/// What this machine is by itself, and what it carries for its guests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Itself {
+    /// The networks it is on by its addresses and by its routes, without its guests'
+    /// segments.
+    pub networks: Vec<On>,
+    /// Its own addresses.
+    pub addresses: BTreeSet<IpAddr>,
+    /// The routers its own routes lead through.
+    pub routers: BTreeSet<IpAddr>,
+    /// The single addresses that are on the bridges of its segments, or lead there.
+    pub carried: BTreeSet<IpAddr>,
+}
+
+impl Itself {
+    /// From `ip -j addr show` and `ip -j route show`. `own` is what the names of its
+    /// guests' bridges and wires begin with.
+    fn seen(shown: &Value, routes: &[Value], own: &[&str]) -> Self {
+        let mut found = Self {
+            networks: networks(shown, own),
+            ..Self::default()
+        };
+        let guests = |name: &Value| {
+            let name = name.as_str().unwrap_or_default();
+            own.iter().any(|prefix| name.starts_with(prefix))
+        };
+        for link in shown.as_array().into_iter().flatten() {
+            for address in link["addr_info"].as_array().into_iter().flatten() {
+                let Some(at) = at(&address["local"]) else {
+                    continue;
+                };
+                let whole =
+                    address["prefixlen"].as_u64() == Some(if at.is_ipv4() { 32 } else { 128 });
+                match guests(&link["ifname"]) {
+                    false => found.addresses.insert(at),
+                    true => whole && found.carried.insert(at),
+                };
+            }
         }
-        Ok(on)
+        for routes in routes {
+            found.networks.extend(connected(routes, own));
+            for route in routes.as_array().into_iter().flatten() {
+                if guests(&route["dev"]) {
+                    found.carried.extend(host_route(route));
+                    continue;
+                }
+                let hops = route["nexthops"].as_array().into_iter().flatten();
+                let via = hops.chain([route]);
+                let via = via.filter_map(|hop| at(&hop["gateway"]).or(at(&hop["via"]["host"])));
+                found.routers.extend(via);
+            }
+        }
+        found
+    }
+}
+
+fn at(text: &Value) -> Option<IpAddr> {
+    text.as_str()?.parse().ok()
+}
+
+/// The one address this route is for, if nobody but an agent made it.
+fn host_route(route: &Value) -> Option<IpAddr> {
+    let by_the_kernel = route["protocol"] == "kernel";
+    at(&route["dst"]).filter(|_| !by_the_kernel)
+}
+
+impl LocalNet {
+    /// `taps` is what the names of its guests' wires begin with: a fabric routes to them.
+    pub async fn itself(&self, taps: &str) -> Result<Itself> {
+        let shown = self.told(&["-j", "addr", "show"]).await?;
+        let mut routes = Vec::new();
+        for family in ["-4", "-6"] {
+            let table = ["-j", family, "route", "show", "table", "main"];
+            routes.push(self.told(&table).await?);
+        }
+        Ok(Itself::seen(&shown, &routes, &[&self.prefix, taps]))
+    }
+
+    /// Take away the routes to single addresses on these segments that none of them
+    /// has. An address that went to another node, or that this one may not carry, is
+    /// not reached here any more.
+    pub(super) async fn leave_routes(&self, segments: &[Segment]) {
+        for family in ["-4", "-6"] {
+            let table = ["-j", family, "route", "show", "table", "main"];
+            let Ok(routes) = self.told(&table).await else {
+                continue;
+            };
+            for route in routes.as_array().into_iter().flatten() {
+                let device = route["dev"].as_str().unwrap_or_default();
+                let segment = segments
+                    .iter()
+                    .find(|s| self.bridge_for(&s.subnet) == device);
+                let (Some(segment), Some(at)) = (segment, host_route(route)) else {
+                    continue;
+                };
+                if segment.public.contains(&at) {
+                    continue;
+                }
+                let step = [family, "route", "del", &at.to_string(), "dev", device];
+                if let Err(error) = self.ip(&step).await {
+                    tracing::warn!(%error, "could not take away a route to a public address");
+                }
+            }
+        }
     }
 
     async fn told(&self, args: &[&str]) -> Result<Value> {

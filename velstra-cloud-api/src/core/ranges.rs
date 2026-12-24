@@ -67,6 +67,13 @@ fn is_first_hop(node: &Node) -> bool {
 pub(super) const ON_NODE: &str = "the range of this port's subnet overlaps a network this node \
     uses itself, so its guest has no network there, or only part of it. Another range is needed: \
     make another subnet, or move the guest to another node";
+/// The same where somebody else's network has the range.
+pub(super) const IN_USE: &str = "the range of this port's subnet is in use where its guest runs, \
+    so the guest has no network there, or only part of it. Another range is needed: make another \
+    subnet, or move the guest to another node";
+/// The same while a node cannot tell.
+pub(super) const UNKNOWN: &str = "it cannot be told yet whether the range of this port's subnet \
+    is free where its guest runs, so the guest has no network until it can";
 /// The same for a range the operator keeps.
 pub(super) const RESERVED: &str = "the range of this port's subnet is one this cell gives to no \
     guest. Another range is needed: make another subnet";
@@ -193,7 +200,10 @@ impl Api {
             return Ok(());
         };
         let first_hops = scratch.first_hops(self).await?;
-        let on_it = first_hops.iter().filter(|n| n.status.is_on(&range)).count();
+        let on_it = first_hops
+            .iter()
+            .filter(|n| n.status.has_an_interface_on(&range))
+            .count();
         let is_reserved = self.is_reserved(&range);
         if !is_reserved && on_it == 0 {
             return Ok(());

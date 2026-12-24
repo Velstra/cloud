@@ -135,7 +135,43 @@ pub struct Seen {
     pub told: Vec<GuestView>,
 }
 
+pub const PUBLIC: &str = "subnets/public-v4";
+
+/// The cell's public range, 203.0.113.0/24, on an external network.
+pub async fn create_public_range(store: &Arc<dyn Store>) {
+    let writer = Writer::controller("test");
+    let network = NetworkSpec {
+        host_bridge: String::new(),
+        vni: 4710,
+        mtu: 1450,
+        external: true,
+        announce: Default::default(),
+    };
+    TypedStore::<NetworkSpec, NetworkStatus>::new(store.clone(), CELL, "networks")
+        .create(
+            &Resource::new(meta("networks/public"), network, NetworkStatus::default()),
+            &writer,
+        )
+        .await
+        .unwrap();
+    let subnet = SubnetSpec {
+        network: "networks/public".into(),
+        cidr: "203.0.113.0/24".into(),
+        gateway: String::new(),
+        dns: Vec::new(),
+        reserved: Vec::new(),
+    };
+    TypedStore::<SubnetSpec, SubnetStatus>::new(store.clone(), CELL, "subnets")
+        .create(
+            &Resource::new(meta(PUBLIC), subnet, SubnetStatus::default()),
+            &writer,
+        )
+        .await
+        .unwrap();
+}
+
 pub async fn create_public_address(store: &Arc<dyn Store>) {
+    create_public_range(store).await;
     let floating: TypedStore<FloatingIpSpec, FloatingIpStatus> =
         TypedStore::new(store.clone(), CELL, "floatingips");
     floating
@@ -143,6 +179,7 @@ pub async fn create_public_address(store: &Arc<dyn Store>) {
             &FloatingIp::new(
                 meta("projects/p1/floatingips/f1"),
                 FloatingIpSpec {
+                    subnet: PUBLIC.into(),
                     port: PORT.into(),
                     address: Some("203.0.113.7".into()),
                     delivery: velstra_cloud_model::public::Delivery::Routed,

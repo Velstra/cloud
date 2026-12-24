@@ -358,6 +358,25 @@ async fn a_load_balancer_is_programmed_follows_its_spec_and_is_torn_down() {
         "the pool did not follow the spec: {services:?}"
     );
 
+    // Another range for the subnet, and the address is outside: nothing answers there.
+    for (cidr, reason, held) in [
+        ("10.41.0.128/25", "AddressNotAllowed", 0),
+        ("10.41.0.0/24", "Programmed", 1),
+    ] {
+        let mut subnet = subnets.get(SUBNET).await.unwrap().unwrap();
+        subnet.spec.cidr = cidr.into();
+        subnet.meta.generation += 1;
+        let writer = velstra_cloud_model::access::Writer::controller("test");
+        subnets.update(&subnet, &writer).await.unwrap();
+        sweep(&c, &balancers).await.unwrap();
+        let services = client.list_load_balancers(pb::ListLoadBalancersRequest {});
+        let services = services.await.unwrap().into_inner().load_balancers;
+        assert_eq!(services.len(), held, "{cidr}: {services:?}");
+        let said = balancers.get(LB).await.unwrap().unwrap();
+        let said = condition(&said.status.conditions, "Ready").unwrap().clone();
+        assert_eq!(said.reason, reason, "{cidr}: {}", said.message);
+    }
+
     // Delete. The record stays until the fabric has let go, and then the guard
     // comes off; what must not remain is a service answering on the VIP.
     let mut deleting = balancers.get(LB).await.unwrap().unwrap();

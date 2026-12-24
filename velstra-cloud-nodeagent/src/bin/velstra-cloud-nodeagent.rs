@@ -634,6 +634,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = AgentConfig::new(&args.node, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
     config.shared_state = args.shared_state;
+    let reached_at = [&args.migration_address, &args.fabric_vtep];
+    config.reached_at = reached_at.into_iter().flatten().cloned().collect();
     config.disk_transfer = args
         .disk_transfer_config
         .as_deref()

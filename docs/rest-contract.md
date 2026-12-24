@@ -321,7 +321,9 @@ does not count, nor does a network behind a router. Two things are kept free the
 nevertheless:
 
 - **Every address the node itself has to reach**: the API, the store, the other nodes
-  that have reported where their console answers, the fabric controller, the machines of
+  as far as they report where they are reached (`status.consoleEndpoint` and
+  `status.reachedAt`, which has the address for migrations and the one the fabric's
+  tunnels use), the fabric controller, the machines of
   `VELSTRA_DISK_TRANSFER_CONFIG`, its resolvers, and the monitors in its `ceph.conf`.
   Names are resolved again with every pass, and one that does not resolve leads where it
   led last;
@@ -350,7 +352,8 @@ What it only keeps free has no interface:
   `SubnetOverlapsNodeNetwork`.
 - A subnet that overlaps a network of such a node can be created. When it is read it has
   the condition `RangeIsFree=False` with reason `NodeNetwork`, which says how many
-  nodes that is, and not which. A node that cannot be read is not counted.
+  nodes that is, and not which. A node that cannot be read is not counted, and neither is
+  one that only needs a single address in that range.
 - A subnet that overlaps a reserved range is refused with `INVALID_ARGUMENT` at
   `spec.cidr`. One from before the range was reserved keeps it and has
   `RangeIsFree=False` with reason `Reserved`. The first network of a project, which is
@@ -358,7 +361,28 @@ What it only keeps free has no interface:
 
 **On a fabric** the same is asked about the address of each guest instead of its subnet:
 a port whose address the node has to reach itself, or that is in a reserved range, is not
-programmed there, and the instance says so.
+programmed there, and the instance says so. Such a node reports in `status.hostNetworks`
+only what it keeps free.
+
+**Every address a project asks for is judged the same way**, on either datapath: that of a
+port, the `spec.vip` of a balancer, and a public one.
+
+- One that is chosen (`spec.address`, `spec.vip`) is taken when its subnet can be read,
+  has it in its range, and nobody else has it, in this project or in another that uses
+  the subnet. Without a subnet, or with one that does not exist, it is refused. A port,
+  balancer or translated public address that chooses none may be made before its subnet.
+- An address by which a node is reached or that nodes have to reach is refused with
+  `FAILED_PRECONDITION`.
+- A balancer in a public range needs `policy.floatingIps`, like any public address.
+- A subnet gets another `spec.cidr` when every address given out in it is in the new range.
+- `169.254.169.254` and `169.254.1.1` belong to every node, and no subnet may contain them.
+- A node looks once more before it carries one. It takes no address that is its own, one
+  of its routers or one it has to reach, none outside the subnet that is named, and
+  announces only addresses of a network that is `external`. What it turns away is in its
+  log, with the reason. One that an earlier version set up is taken away.
+- A balancer whose subnet does not have its address, or whose address is that of a
+  machine, has `Ready=False` with reason `AddressNotAllowed`. A public address has
+  `Allocated=False` with the same reason. A fabric is not given either.
 
 A network with a `hostBridge` is the machines' own network, and none of this applies to
 its subnets.
