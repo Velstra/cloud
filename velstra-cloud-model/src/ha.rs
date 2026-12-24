@@ -288,15 +288,16 @@ pub fn is_fenced(node: &NodeView, now: Timestamp, margin_s: u32) -> bool {
 
 /// Whether *this* agent should stop the guests it holds.
 ///
-/// Run on the node, against its own clock and its own last successful report.
+/// Run on the node, by how long ago its own last successful report was. The node
+/// counts that by a clock nobody sets, and so says how long and not since when.
 /// It asks nothing of anybody: a node that cannot reach the control plane
 /// cannot be told to fence, which is exactly the situation this is for.
 ///
 /// The deadline is the node's own, without the margin — the margin belongs to
 /// the control plane, which must wait *longer* than this so that by the time it
 /// acts, this has already happened.
-pub fn should_self_fence(fence_after_s: u32, last_report: Timestamp, now: Timestamp) -> bool {
-    fence_after_s > 0 && now.0.saturating_sub(last_report.0) >= u64::from(fence_after_s) * 1000
+pub fn should_self_fence(fence_after_s: u32, quiet_ms: u64) -> bool {
+    fence_after_s > 0 && quiet_ms >= u64::from(fence_after_s) * 1000
 }
 
 /// How often a node looks whether its deadline is over, besides at the deadline
@@ -314,17 +315,10 @@ pub const START_GRACE_MS: u64 = 15_000;
 /// not an outage. This is only so for as long as nobody may have acted: the
 /// control plane waits [`RECOVERY_MARGIN_S`] longer than the deadline, and half
 /// of that stays for the difference between two clocks and for stopping.
-pub fn may_try_again(
-    fence_after_s: u32,
-    last_report: Timestamp,
-    started: Timestamp,
-    now: Timestamp,
-) -> bool {
+pub fn may_try_again(fence_after_s: u32, quiet_ms: u64, started_ms_ago: u64) -> bool {
     let until = u64::from(fence_after_s) * 1000 + u64::from(RECOVERY_MARGIN_S) * 1000 / 2;
     // One that was heard since it was started has had that moment.
-    started > last_report
-        && now.0.saturating_sub(last_report.0) < until
-        && now.0.saturating_sub(started.0) < START_GRACE_MS
+    started_ms_ago < quiet_ms && quiet_ms < until && started_ms_ago < START_GRACE_MS
 }
 
 /// The condition a node puts on itself while it does not know whether its
@@ -337,21 +331,25 @@ pub fn may_try_again(
 pub const GUESTS_KNOWN: &str = "GuestsKnown";
 pub const OWNERSHIP_UNKNOWN: &str = "OwnershipUnknown";
 
-/// Whether a node that was last heard from at `heard` may have lost guests to
-/// another node since.
+/// Whether a node that was not heard from for this long may have lost guests to
+/// another node.
 ///
 /// Counted without the margin, so that it is true well before the control plane
 /// may act. A node without a deadline is never recovered from by the control
 /// plane, and an operator who fences it can still give its guests away; the
-/// default stands in. A moment in the future is a clock that is wrong, and says
-/// nothing about how long the silence was.
-pub fn silence_may_have_cost_guests(fence_after_s: u32, heard: Timestamp, now: Timestamp) -> bool {
+/// default stands in.
+pub fn silence_may_have_cost_guests(fence_after_s: u32, quiet_ms: u64) -> bool {
     let deadline_s = match fence_after_s {
         0 => DEFAULT_FENCE_AFTER_S,
         set => set,
     };
-    now.0.saturating_sub(heard.0) >= u64::from(deadline_s) * 1000
-        || heard.0 > now.0.saturating_add(u64::from(RECOVERY_MARGIN_S) * 1000)
+    quiet_ms >= u64::from(deadline_s) * 1000
+}
+
+/// Whether a heartbeat is from the future by more than two clocks that are kept
+/// in step can differ. Then it says nothing about how long the silence was.
+pub fn is_from_a_wrong_clock(heard: Timestamp, now: Timestamp) -> bool {
+    heard.0 > now.0.saturating_add(u64::from(RECOVERY_MARGIN_S) * 1000)
 }
 
 #[cfg(test)]
@@ -360,9 +358,7 @@ mod tests {
 
     #[test]
     fn a_new_agent_gets_a_moment_to_be_heard_and_only_while_nobody_may_act() {
-        let again = |started_s, now_s| {
-            may_try_again(60, Timestamp(HEARD), now_after(started_s), now_after(now_s))
-        };
+        let again = |started_s, now_s| may_try_again(60, now_s * S, (now_s - started_s) * S);
         assert!(again(70, 70));
         assert!(again(70, 84));
         assert!(!again(70, 85), "the moment is over");
@@ -370,11 +366,7 @@ mod tests {
         assert!(!again(89, 90), "too close to what the control plane may do");
         assert!(!again(600, 600));
         assert!(!again(0, 61), "it has been trying all the time");
-        let heard = Timestamp(HEARD);
-        assert!(
-            !may_try_again(5, heard, heard, now_after(5)),
-            "it was heard"
-        );
+        assert!(!may_try_again(5, 5 * S, 5 * S), "it was heard");
     }
 
     /// Everything between the deadline and the end of the last guest, at its
@@ -392,10 +384,7 @@ mod tests {
         let margin_ms = u64::from(RECOVERY_MARGIN_S) * S;
         let last_try_ms = (0..=margin_ms)
             .rev()
-            .find(|late| {
-                let now = Timestamp(HEARD + 60 * S + late);
-                may_try_again(60, Timestamp(HEARD), now, now)
-            })
+            .find(|late| may_try_again(60, 60 * S + late, 0))
             .unwrap();
         let worst_ms = last_try_ms + RESTART_MS + DEADLINE_CHECK_MS + KILLED_MS;
         assert!(worst_ms + CLOCKS_MS <= margin_ms, "{worst_ms} ms");
@@ -403,15 +392,14 @@ mod tests {
 
     #[test]
     fn a_long_silence_or_a_wrong_clock_may_have_cost_guests() {
-        let lost = |fence_after_s, after_s| {
-            silence_may_have_cost_guests(fence_after_s, Timestamp(HEARD), now_after(after_s))
-        };
+        let lost =
+            |fence_after_s, after_s| silence_may_have_cost_guests(fence_after_s, after_s * S);
         assert!(!lost(30, 29));
         assert!(lost(30, 30));
         assert!(!lost(0, 59), "no deadline is not a deadline of nothing");
         assert!(lost(0, 60));
-        let wrong = Timestamp(HEARD + 61 * S);
-        assert!(silence_may_have_cost_guests(60, wrong, Timestamp(HEARD)));
+        assert!(is_from_a_wrong_clock(now_after(61), Timestamp(HEARD)));
+        assert!(!is_from_a_wrong_clock(now_after(60), Timestamp(HEARD)));
     }
 
     const S: u64 = 1000;
@@ -454,14 +442,14 @@ mod tests {
 
         // The node has stopped its guests by 60s. The control plane has not
         // acted yet, and that gap is the margin.
-        assert!(should_self_fence(60, n.last_heartbeat, now_after(60)));
+        assert!(should_self_fence(60, 60 * S));
         assert!(matches!(
             may_recover(&guest(), &n, now_after(60), 60),
             Err(NotRecoverable::NotQuietLongEnough { .. })
         ));
 
         // At 120s both agree.
-        assert!(should_self_fence(60, n.last_heartbeat, now_after(120)));
+        assert!(should_self_fence(60, 120 * S));
         assert_eq!(may_recover(&guest(), &n, now_after(120), 60), Ok(()));
     }
 
@@ -562,11 +550,11 @@ mod tests {
     /// An agent that has just reported does not fence itself.
     #[test]
     fn an_agent_that_is_being_heard_keeps_its_guests() {
-        assert!(!should_self_fence(60, Timestamp(HEARD), now_after(0)));
-        assert!(!should_self_fence(60, Timestamp(HEARD), now_after(59)));
-        assert!(should_self_fence(60, Timestamp(HEARD), now_after(60)));
+        assert!(!should_self_fence(60, 0 * S));
+        assert!(!should_self_fence(60, 59 * S));
+        assert!(should_self_fence(60, 60 * S));
         // Fencing off means never.
-        assert!(!should_self_fence(0, Timestamp(HEARD), now_after(99_999)));
+        assert!(!should_self_fence(0, 99_999 * S));
     }
 
     /// The refusal says how long is left, because "not yet" without a number

@@ -41,7 +41,10 @@ use super::{
     Agent, Ownership, Pass, Undone,
     status::{fetching_condition, host_condition},
 };
-use crate::host::{HostState, Transfer};
+use crate::{
+    clock::Moment,
+    host::{HostState, Transfer},
+};
 
 /// How often one migration is tried. What makes a transfer fail five times in a
 /// row does not go away by itself, and every try fills the wire with the whole
@@ -1189,9 +1192,8 @@ impl Agent {
             asked_at.remove(&migration.meta.uid);
             return 0;
         }
-        let now = Timestamp::now();
-        let at = *asked_at.entry(migration.meta.uid.clone()).or_insert(now);
-        now.0.saturating_sub(at.0)
+        let now = Moment::now();
+        now.since(*asked_at.entry(migration.meta.uid.clone()).or_insert(now))
     }
 
     /// What this machine shows of a guest that is to arrive here.

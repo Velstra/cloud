@@ -819,7 +819,7 @@ pub async fn systemd_run(
     program: &str,
     args: &[OsString],
 ) -> Result<()> {
-    if layout.lease.is_over(Timestamp::now()) {
+    if layout.lease.is_over(crate::clock::Moment::now()) {
         return Err(HostError::failed(format!(
             "{unit} is not started: this node has not been heard from for its fencing deadline"
         )));
@@ -1737,7 +1737,7 @@ mod tests {
     /// The step before this one can have waited for the storage for minutes.
     #[tokio::test]
     async fn nothing_is_started_once_this_nodes_time_is_over() {
-        let long_ago = Timestamp(Timestamp::now().0 - 31_000);
+        let long_ago = crate::clock::Moment::now().earlier_by(31_000);
         let layout = Layout {
             scope: Scope::User,
             lease: crate::lease::Lease::new(long_ago, 30),

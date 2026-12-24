@@ -552,15 +552,17 @@ async fn a_fencing_cell() -> Cell {
     cell
 }
 
-/// The node counts from the heartbeat the store took, which is the number the
-/// control plane counts from.
+/// The node counts from just before it sent the heartbeat the store took, so not
+/// from later than the control plane, which counts from the time in it.
 #[tokio::test]
 async fn a_node_was_heard_from_when_its_heartbeat_says_so() {
     let cell = a_fencing_cell().await;
     let agent = cell.agent();
     settle(&agent).await;
     let heartbeat = read_node(&cell.store, NODE).await.status.last_heartbeat;
-    assert_eq!(agent.last_heard(), heartbeat);
+    let quiet = agent.quiet_for();
+    assert!(heartbeat.age(Timestamp::now()) <= quiet + Duration::from_millis(2));
+    assert!(quiet < Duration::from_secs(10));
 }
 
 /// An API that answers and has lost its store has heard nothing: the write is
@@ -593,7 +595,7 @@ async fn a_guest_given_away_while_the_lists_failed_is_let_go_of_and_not_restarte
     for _ in 0..3 {
         agent.pretend_last_report_was(Duration::from_secs(50));
         agent.resync().await;
-        assert!(agent.last_heard().age(Timestamp::now()).as_secs() < 20);
+        assert!(agent.quiet_for().as_secs() < 20);
     }
     assert!(cell.vmm.is_running(GUEST));
 

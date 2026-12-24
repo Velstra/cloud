@@ -11,13 +11,17 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use serde::{Serialize, de::DeserializeOwned};
 use velstra_cloud_model::{
-    meta::{Condition, ConditionStatus, Timestamp, set_condition},
+    meta::{Condition, ConditionStatus, set_condition},
     resources::{Assigned, Instance, Observed, Port, Resource},
 };
 use velstra_cloud_store::{StoreError, TypedStore, typed::TypedError};
 
 use super::{Agent, Pass, known::CELL_READ, reading::CellView};
-use crate::{guests, host::HostState};
+use crate::{
+    clock::{self, Moment},
+    guests,
+    host::HostState,
+};
 
 impl Agent {
     // ---- the node's own object ------------------------------------------
@@ -87,10 +91,11 @@ impl Agent {
         // are minutes, the console prints ages in seconds. When anything
         // *else* in the status changed, the report carries a fresh heartbeat
         // with it for free.
-        let heartbeat_due = Timestamp::now()
-            .0
-            .saturating_sub(stored.status.last_heartbeat.0)
-            >= 10_000;
+        //
+        // Also when the stored one is from the future: this clock was put back.
+        let sent = Moment::now();
+        let now = clock::time_of_day();
+        let heartbeat_due = now.0.abs_diff(stored.status.last_heartbeat.0) >= 10_000;
 
         let mut next = stored.clone();
         next.status.observed_generation = stored.meta.generation;
@@ -138,7 +143,7 @@ impl Agent {
             .map(|c| c.peers.keys().cloned().collect())
             .unwrap_or_default();
         next.status.last_heartbeat = if heartbeat_due {
-            Timestamp::now()
+            now
         } else {
             stored.status.last_heartbeat
         };
@@ -251,7 +256,7 @@ impl Agent {
             match sink.write_status("nodes", &value, &self.writer).await {
                 SinkOutcome::Wrote => {
                     pass.reports += 1;
-                    self.heard(&next);
+                    self.heard(&next, heartbeat_due.then_some(sent));
                 }
                 SinkOutcome::Conflict => pass.conflicts += 1,
                 SinkOutcome::Refused(_) => {
@@ -284,19 +289,23 @@ impl Agent {
             // shouting into a dead store has *not* reported, and treating the
             // attempt as success is how a partitioned node keeps its guests
             // running past the moment somebody else is told they stopped.
-            self.heard(&next);
+            self.heard(&next, heartbeat_due.then_some(sent));
         }
     }
 
-    /// Note that this agent was heard from, and as of when: at the heartbeat
-    /// the store has just taken, and not at the moment it answered.
+    /// Note that this agent was heard from, and as of when: just before the
+    /// heartbeat was sent that the store has now taken, and not at the moment it
+    /// answered.
     ///
-    /// The control plane waits from exactly that number before it lets a guest
-    /// be started elsewhere (see [`velstra_cloud_model::ha`]). Counted from any
-    /// other, the two deadlines would be apart by however long the write took.
-    pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node) {
-        self.lease.heard_at(node.status.last_heartbeat);
-        self.returned.was_heard(node.status.last_heartbeat);
+    /// The control plane waits from the time in that heartbeat before it lets a
+    /// guest be started elsewhere (see [`velstra_cloud_model::ha`]). Counted from
+    /// any later moment, the node's deadline would come after the one the cell
+    /// counts. `None` for a report that has left the heartbeat as it was.
+    pub(super) fn heard(&self, node: &velstra_cloud_model::resources::Node, sent: Option<Moment>) {
+        if let Some(sent) = sent {
+            self.lease.heard_at(sent);
+        }
+        self.returned.was_heard(node.status.last_heartbeat, sent);
     }
 
     /// Warn, once per process, that this node cannot write its own status — a

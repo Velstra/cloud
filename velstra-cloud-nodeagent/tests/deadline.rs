@@ -8,8 +8,8 @@ use std::{
 };
 
 use common::{scene::*, *};
-use velstra_cloud_model::{access::Writer, meta::Timestamp};
-use velstra_cloud_nodeagent::{Agent, Deadline, FakeVmm, Fault};
+use velstra_cloud_model::access::Writer;
+use velstra_cloud_nodeagent::{Agent, Deadline, FakeVmm, Fault, clock::Moment};
 
 const FENCE_AFTER_S: u32 = 2;
 
@@ -41,13 +41,12 @@ fn deadline(cell: &Cell) -> Arc<Deadline> {
     Arc::new(Deadline::open(Some(file), CELL, NODE))
 }
 
-async fn ends(vmm: &FakeVmm, guest: &str) -> Timestamp {
+async fn ends(vmm: &FakeVmm, guest: &str) {
     let began = Instant::now();
     while vmm.is_running(guest) {
         assert!(began.elapsed() < Duration::from_secs(20), "{guest} runs on");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    Timestamp::now()
 }
 
 /// Nothing of the agent runs any more after the last heartbeat, as when a pass
@@ -57,9 +56,8 @@ async fn ends(vmm: &FakeVmm, guest: &str) -> Timestamp {
 async fn a_guest_is_ended_by_the_deadline_although_no_pass_comes_to_its_end() {
     let (cell, agent) = watched().await;
     cell.vmm.ending_takes(Duration::from_secs(3600));
-    let last = agent.last_heard();
-    let ended = ends(&cell.vmm, GUEST).await;
-    let after = ended.0 - last.0;
+    ends(&cell.vmm, GUEST).await;
+    let after = agent.quiet_for().as_millis() as u64;
     let deadline = u64::from(FENCE_AFTER_S) * 1000;
     assert!((deadline..deadline + 500).contains(&after), "{after} ms");
     assert!(cell.vmm.is_running(OTHER), "nobody starts it elsewhere");
@@ -103,7 +101,7 @@ async fn an_agent_that_does_not_get_to_a_pass_ends_guests_as_well() {
     let file = cell.disk.path().join("guests.json");
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    record["heartbeat"] = (Timestamp::now().0 - 60_000).into();
+    record["heard_at"] = serde_json::json!(Moment::now().earlier_by(60_000));
     std::fs::write(&file, record.to_string()).unwrap();
     deadline(&cell).watch(Arc::new(vmm.clone())).unwrap();
     assert!(!vmm.is_running(GUEST) && vmm.is_running(OTHER));

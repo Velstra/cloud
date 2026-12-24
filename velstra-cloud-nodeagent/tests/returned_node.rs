@@ -16,7 +16,10 @@ use velstra_cloud_model::{
     migration::{MigrationMode, MigrationStatus},
     resources::{InstanceSpec, InstanceState},
 };
-use velstra_cloud_nodeagent::{Agent, Fault};
+use velstra_cloud_nodeagent::{
+    Agent, Fault,
+    clock::{Moment, pretend_time_of_day_is_ahead},
+};
 
 const ELSEWHERE: &str = "node-b";
 const FENCE_AFTER_S: u32 = 60;
@@ -114,7 +117,7 @@ async fn being_heard_again_is_not_enough_while_the_guests_cannot_be_read() {
     let agent = cell.agent();
     agent.resync().await;
 
-    assert!(agent.last_heard().age(Timestamp::now()).as_secs() < 20);
+    assert!(agent.quiet_for().as_secs() < 20);
     let doubt = said(&cell).await;
     assert!(is_in_doubt(&doubt), "{doubt:?}");
     let message = doubt.unwrap().message;
@@ -661,7 +664,7 @@ async fn a_restart_does_not_put_the_deadline_off() {
     cell.flaky.cut();
     let agent = cell.agent();
     agent.resync().await;
-    let age = agent.last_heard().age(Timestamp::now()).as_secs();
+    let age = agent.quiet_for().as_secs();
     assert!((50..60).contains(&age), "{age}");
     assert!(cell.vmm.is_running(GUEST));
 
@@ -840,48 +843,58 @@ async fn a_guest_being_moved_is_remembered_whatever_the_migration_says_later() {
     assert!(cell.vmm.is_running(OTHER));
 }
 
-/// The clock of this machine was ahead and is put right. Counted from the
-/// future, the deadline would be put off by as much as the clock was wrong.
+/// The time of day is put forward or back by an hour, as by the first answer of
+/// a time server. A deadline counted by it would be over at once, or an hour late.
+/// In the second round the agent is started again just after that.
 #[tokio::test]
-async fn a_clock_that_is_put_back_puts_no_deadline_off() {
-    let cell = away_for(1).await;
-    cell.may_be_recovered(GUEST).await;
-    for _ in 0..2 {
-        cell.agent_with_disk().resync().await;
-    }
-    cell.flaky.cut();
-    // Last heard from in an hour, by the clock as it is now.
-    let file = cell.disk.path().join("guests.json");
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    record["heartbeat"] = (Timestamp::now().0 + 3_600_000).into();
-    std::fs::write(&file, record.to_string()).unwrap();
-    let agent = cell.agent_with_disk();
-    agent.resync().await;
-    assert!(cell.vmm.is_running(GUEST), "it was heard from just now");
+async fn a_clock_that_is_put_right_moves_no_deadline() {
+    for ahead_ms in [3_600_000, -3_600_000] {
+        for is_restarted in [false, true] {
+            let cell = away_for(1).await;
+            cell.may_be_recovered(GUEST).await;
+            let mut agent = cell.agent_with_disk();
+            for _ in 0..2 {
+                agent.resync().await;
+            }
+            cell.flaky.cut();
+            pretend_time_of_day_is_ahead(ahead_ms);
+            if is_restarted {
+                agent = cell.agent_with_disk();
+            }
+            agent.pretend_time_passed(Duration::from_secs(50));
+            agent.resync().await;
+            assert!(cell.vmm.is_running(GUEST), "{ahead_ms} {is_restarted}");
 
-    agent.pretend_time_passed(Duration::from_secs(95));
-    agent.resync().await;
-    assert!(!cell.vmm.is_running(GUEST));
+            agent.pretend_time_passed(Duration::from_secs(45));
+            agent.resync().await;
+            assert!(!cell.vmm.is_running(GUEST), "{ahead_ms} {is_restarted}");
+            pretend_time_of_day_is_ahead(0);
+        }
+    }
 }
 
-/// The same while the agent runs, which is when a clock is usually put right.
+/// And a node that is heard goes on being heard, and has no doubt about its
+/// guests: it knows that it was not away.
 #[tokio::test]
-async fn a_clock_that_is_put_back_under_a_running_agent_puts_no_deadline_off() {
-    let cell = away_for(1).await;
-    cell.may_be_recovered(GUEST).await;
-    let agent = cell.agent_with_disk();
-    for _ in 0..2 {
-        agent.resync().await;
+async fn a_node_that_is_heard_does_not_notice_that_its_clock_is_put_right() {
+    for ahead_ms in [3_600_000, -3_600_000] {
+        let cell = away_for(1).await;
+        cell.may_be_recovered(GUEST).await;
+        cell.agent_with_disk().resync().await;
+        pretend_time_of_day_is_ahead(ahead_ms);
+        // Started again, it finds a heartbeat that is an hour old, or from the
+        // future.
+        cell.flaky.stop_answering("instances");
+        let agent = cell.agent_with_disk();
+        for _ in 0..2 {
+            agent.resync().await;
+            agent.pretend_time_passed(Duration::from_secs(20));
+        }
+        assert!(cell.vmm.is_running(GUEST), "{ahead_ms}");
+        assert!(!is_in_doubt(&said(&cell).await), "{ahead_ms}");
+        assert!(agent.quiet_for() < Duration::from_secs(30), "{ahead_ms}");
+        pretend_time_of_day_is_ahead(0);
     }
-    cell.flaky.cut();
-    agent.pretend_the_clock_was_ahead(Duration::from_secs(3600));
-    agent.resync().await;
-    assert!(cell.vmm.is_running(GUEST), "it was heard from just now");
-
-    agent.pretend_time_passed(Duration::from_secs(95));
-    agent.resync().await;
-    assert!(!cell.vmm.is_running(GUEST));
 }
 
 /// The state directory was copied from another machine, and with it what that
@@ -925,7 +938,8 @@ async fn a_node_that_can_read_nothing_at_all_still_stops_its_guests() {
     let file = cell.disk.path().join("guests.json");
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    record["heartbeat"] = serde_json::json!(ago(91).0);
+    let heard: Moment = serde_json::from_value(record["heard_at"].take()).unwrap();
+    record["heard_at"] = serde_json::json!(heard.earlier_by(91_000));
     std::fs::write(&file, record.to_string()).unwrap();
     let agent = cell.agent_with_disk();
     let starts = cell.vmm.count(Fault::Start, GUEST);

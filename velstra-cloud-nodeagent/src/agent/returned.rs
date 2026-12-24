@@ -29,7 +29,10 @@ use super::{
     reading::CellView,
     remembered::{Doubt, Record, Remembered},
 };
-use crate::host::HostState;
+use crate::{
+    clock::{self, Moment},
+    host::HostState,
+};
 
 /// What this agent makes of its guests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +53,7 @@ pub(super) struct Returned {
     standing: Mutex<Standing>,
     remembered: Remembered,
     /// When this agent was started, which is when it began to ask.
-    started: Mutex<Timestamp>,
+    started: Mutex<Moment>,
     /// The guests that ran here when this pass looked, for what is said about
     /// them.
     running: Mutex<BTreeSet<String>>,
@@ -63,7 +66,7 @@ impl Returned {
         Self {
             standing: Mutex::new(Standing::Unasked),
             remembered: Remembered::open(file, cell, node),
-            started: Mutex::new(Timestamp::now()),
+            started: Mutex::new(Moment::now()),
             running: Mutex::default(),
             arriving: Mutex::default(),
         }
@@ -75,11 +78,11 @@ impl Returned {
 
     /// When this node was last heard from, as far as it is known before anybody
     /// was asked, and otherwise when this agent was started.
-    pub fn last_heard(&self) -> Timestamp {
-        match self.remembered().heartbeat {
-            Timestamp(0) => self.started(),
-            heartbeat => heartbeat.min(self.started()),
-        }
+    pub fn last_heard(&self) -> Moment {
+        let record = self.remembered();
+        let known = record.heartbeat.0 > 0;
+        let at = known.then(|| sent_at(&record, record.heartbeat));
+        at.map_or(self.started(), |at| at.min(self.started()))
     }
 
     fn standing(&self) -> Standing {
@@ -132,21 +135,11 @@ impl Returned {
 
     /// A pass begins, and this is what is here. What an earlier pass had read
     /// before the node was heard does not count for this one.
-    pub fn begin(&self, host: &HostState, now: Timestamp) {
+    pub fn begin(&self, host: &HostState) {
         let running = running_here(host);
         *self.arriving.lock().expect("the set is never poisoned") = arriving_here(host);
         *self.running.lock().expect("the set is never poisoned") = running;
         self.keep();
-        // The clock was put back. A doubt that begins in the future would put its
-        // deadline off by as much.
-        if let Standing::Doubted(doubt) = self.standing()
-            && doubt.since > now
-        {
-            self.becomes(Standing::Doubted(Doubt {
-                since: now,
-                ..doubt
-            }));
-        }
         if let Standing::Doubted(doubt) = self.standing()
             && !doubt.heard
         {
@@ -165,16 +158,11 @@ impl Returned {
     /// that for all guests but one, and a new silence, or a new confirmation,
     /// can have cost any of them.
     ///
-    /// `last_report` is the last heartbeat the cell has taken from this agent.
-    /// Returns it for one that has not been heard from yet: from the node
-    /// object, because the cell counts from there however often the agent was
-    /// restarted since.
-    pub fn judge(
-        &self,
-        node: Option<&Node>,
-        last_report: Timestamp,
-        now: Timestamp,
-    ) -> Option<Timestamp> {
+    /// `last_report` is when the last heartbeat was sent that the cell has taken
+    /// from this agent. Returns it for one that has not been heard from yet: from
+    /// the node object, because the cell counts from there however often the agent
+    /// was restarted since.
+    pub fn judge(&self, node: Option<&Node>, last_report: Moment, now: Moment) -> Option<Moment> {
         let standing = self.standing();
         let Some(node) = node else {
             // Not registered: nobody was ever given a guest of this node's.
@@ -193,11 +181,31 @@ impl Returned {
             return None;
         }
         let fenced = stored.0 > 0 && ha::confirmed_heartbeat(&node.meta.labels) == Some(stored);
-        let silent = |heard| ha::silence_may_have_cost_guests(node.spec.fence_after_s, heard, now);
+        let fence_after_s = node.spec.fence_after_s;
+        let silent = |heard| ha::silence_may_have_cost_guests(fence_after_s, now.since(heard));
         match standing {
             Standing::Unasked => {
-                self.wakes_up(node, stored, fenced, stored.0 > 0 && silent(stored));
-                return (stored.0 > 0).then(|| stored.min(self.started()));
+                let record = self.remembered();
+                let sent = sent_at(&record, stored);
+                // By this machine's own heartbeat it knows how long the silence
+                // was, whatever has become of the time of day.
+                let is_wrong = record.heartbeat != stored
+                    && ha::is_from_a_wrong_clock(stored, clock::time_of_day());
+                self.wakes_up(
+                    node,
+                    stored,
+                    fenced,
+                    stored.0 > 0 && (silent(sent) || is_wrong),
+                );
+                if stored.0 == 0 {
+                    return None;
+                }
+                let sent = sent.min(self.started());
+                self.remembered.change(|record| {
+                    record.heartbeat = stored;
+                    record.heard_at = Some(sent);
+                });
+                return Some(sent);
             }
             Standing::Known { heartbeat } => {
                 if silent(last_report) || (fenced && heartbeat != stored) {
@@ -241,7 +249,7 @@ impl Returned {
             None if remembered.heartbeat.0 > 0 => None,
             None => condition(&node.status.conditions, ha::GUESTS_KNOWN)
                 .filter(|c| c.status == ConditionStatus::False)
-                .map(|c| c.last_transition),
+                .map(|c| Moment::when(c.last_transition)),
         };
         if doubted_before.is_none() && !fenced && !silent {
             self.becomes(Standing::Known { heartbeat: stored });
@@ -256,18 +264,18 @@ impl Returned {
 
     /// The same when the node's own object does not answer, with the deadline
     /// it last had.
-    pub fn judge_unread(&self, fence_after_s: u32, last_report: Timestamp, now: Timestamp) {
+    pub fn judge_unread(&self, fence_after_s: u32, last_report: Moment, now: Moment) {
         let heartbeat = match self.standing() {
             Standing::Known { heartbeat } => heartbeat,
             Standing::Doubted(doubt) if doubt.heard => doubt.heartbeat,
             Standing::Doubted(_) | Standing::Unasked => return,
         };
-        if ha::silence_may_have_cost_guests(fence_after_s, last_report, now) {
+        if ha::silence_may_have_cost_guests(fence_after_s, now.since(last_report)) {
             self.doubt(last_report, heartbeat);
         }
     }
 
-    fn doubt(&self, since: Timestamp, heartbeat: Timestamp) {
+    fn doubt(&self, since: Moment, heartbeat: Timestamp) {
         tracing::warn!(
             "this node was not heard from for long enough that its guests may have been given \
              to another one; it starts none until it has read whose they are"
@@ -287,9 +295,10 @@ impl Returned {
         )
     }
 
-    /// A heartbeat was taken. The first one after a silence makes everything
-    /// that was read before it worthless.
-    pub fn was_heard(&self, at: Timestamp) {
+    /// A heartbeat was taken, or a report with the one the cell had: then there is
+    /// no moment it was sent. The first one after a silence makes everything that
+    /// was read before it worthless.
+    pub fn was_heard(&self, at: Timestamp, sent: Option<Moment>) {
         if let Standing::Doubted(doubt) = self.standing()
             && !doubt.heard
             && at != doubt.heartbeat
@@ -300,7 +309,12 @@ impl Returned {
                 ..doubt
             }));
         }
-        self.remembered.change(|record| record.heartbeat = at);
+        self.remembered.change(|record| {
+            if sent.is_some() || record.heartbeat != at {
+                record.heard_at = sent;
+            }
+            record.heartbeat = at;
+        });
     }
 
     pub fn remember_deadline(&self, fence_after_s: u32) {
@@ -387,23 +401,23 @@ impl Returned {
         self.remembered().guests.get(guest).copied().unwrap_or(true)
     }
 
-    fn started(&self) -> Timestamp {
+    fn started(&self) -> Moment {
         *self.started.lock().expect("the value is never poisoned")
     }
 
     /// Whether this agent was started too late to have been heard in time, and
     /// may still try.
-    pub fn may_try_again(&self, fence_after_s: u32, last: Timestamp, now: Timestamp) -> bool {
-        ha::may_try_again(fence_after_s, last, self.started(), now)
+    pub fn may_try_again(&self, fence_after_s: u32, quiet_ms: u64, now: Moment) -> bool {
+        ha::may_try_again(fence_after_s, quiet_ms, now.since(self.started()))
     }
 
     /// Whether the doubt about this guest has lasted for the whole deadline.
-    pub fn is_overdue(&self, guest: &str, fence_after_s: u32, now: Timestamp) -> bool {
+    pub fn is_overdue(&self, guest: &str, fence_after_s: u32, now: Moment) -> bool {
         let Standing::Doubted(Doubt { since, guests, .. }) = self.standing() else {
             return false;
         };
         guests.is_none_or(|guests| guests.contains(guest))
-            && ha::should_self_fence(fence_after_s, since, now)
+            && ha::should_self_fence(fence_after_s, now.since(since))
     }
 
     /// Only noted. Whoever calls this has more guests to end.
@@ -431,18 +445,19 @@ impl Returned {
                 heartbeat: earlier(heartbeat),
             },
             Standing::Doubted(doubt) => Standing::Doubted(Doubt {
-                since: earlier(doubt.since),
+                since: doubt.since.earlier_by(by),
                 heartbeat: earlier(doubt.heartbeat),
                 ..doubt
             }),
         };
-        let started = earlier(self.started());
+        let started = self.started().earlier_by(by);
         *self.started.lock().expect("the value is never poisoned") = started;
         *self.standing.lock().expect("the value is never poisoned") = next;
         self.remembered.change(|record| {
             record.heartbeat = earlier(record.heartbeat);
+            record.heard_at = record.heard_at.map(|at| at.earlier_by(by));
             if let Some(doubt) = &mut record.doubt {
-                doubt.since = earlier(doubt.since);
+                doubt.since = doubt.since.earlier_by(by);
                 doubt.heartbeat = earlier(doubt.heartbeat);
             }
         });
@@ -450,7 +465,7 @@ impl Returned {
 
     pub fn pretend_doubted_for(&self, ago: std::time::Duration) {
         if let Standing::Doubted(doubt) = self.standing() {
-            let since = Timestamp(Timestamp::now().0 - ago.as_millis() as u64);
+            let since = Moment::now().earlier_by(ago.as_millis() as u64);
             self.becomes(Standing::Doubted(Doubt { since, ..doubt }));
         }
     }
@@ -510,7 +525,7 @@ impl Returned {
                     ),
                     generation,
                 );
-                said.last_transition = *since;
+                said.last_transition = since.as_time_of_day();
                 said
             }
             _ if condition(&node.status.conditions, ha::GUESTS_KNOWN).is_none() => return,
@@ -528,6 +543,17 @@ impl Returned {
 
 const WHOSE_IS_IT: &str = "this node was silent for so long that this guest may have been given to \
      another one, and it cannot read whose it is; it does not run here until that can be read";
+
+/// When the heartbeat was sent that the cell has stored. This machine's own note
+/// of it if there is one: the time of day may have been put right since. One the
+/// cell has taken without this node hearing of it is later than the noted one.
+fn sent_at(record: &Record, stored: Timestamp) -> Moment {
+    match record.heard_at {
+        Some(at) if stored == record.heartbeat => at,
+        Some(at) if stored > record.heartbeat => Moment::when(stored).max(at),
+        _ => Moment::when(stored),
+    }
+}
 
 /// The guests whose hypervisor runs on this machine.
 pub(super) fn running_here(host: &HostState) -> BTreeSet<String> {
@@ -669,7 +695,7 @@ mod tests {
     #[test]
     fn a_node_that_has_not_read_its_own_object_starts_nothing() {
         let returned = Returned::new(None, "cell-1", "node-a");
-        let now = Timestamp(1_000_000);
+        let now = Moment::now();
         returned.judge_unread(60, now, now);
         assert!(returned.may_not_start("g").is_some());
         returned.judge(None, now, now);

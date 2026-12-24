@@ -57,6 +57,7 @@ use velstra_cloud_store::{Store, TypedStore};
 
 use crate::{
     cell::{CellReader, StoreCell},
+    clock::{self, Moment},
     guests,
     guests::GuestRegistry,
     host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
@@ -581,7 +582,7 @@ pub struct Agent {
     /// Since when this node has known, by migration, that nothing more comes
     /// from the source. Forgotten when the agent is replaced, which waits longer
     /// and ends nothing early.
-    asked_at: std::sync::Mutex<BTreeMap<String, velstra_cloud_model::meta::Timestamp>>,
+    asked_at: std::sync::Mutex<BTreeMap<String, Moment>>,
     /// When a transfer was last begun, by migration uid. Only so that it is not
     /// begun again a second later; an agent that forgets it loses nothing.
     sent_at: std::sync::Mutex<BTreeMap<String, (std::time::Instant, u32)>>,
@@ -773,14 +774,15 @@ impl Agent {
         };
         self.look_back(Ok(Some(&stored)));
         let mut next = stored.clone();
-        next.status.last_heartbeat = velstra_cloud_model::meta::Timestamp::now();
+        let sent = Moment::now();
+        next.status.last_heartbeat = clock::time_of_day();
         self.say_what_cannot_be_read(&mut next);
         self.returned.say(&mut next);
         self.say_what_is_not_filtered(&mut next);
         if let Some(sink) = &self.sink {
             let value = serde_json::to_value(&next).expect("a node always serialises");
             match sink.write_status("nodes", &value, &self.writer).await {
-                crate::sink::SinkOutcome::Wrote => self.heard(&next),
+                crate::sink::SinkOutcome::Wrote => self.heard(&next, Some(sent)),
                 crate::sink::SinkOutcome::Failed(why) => {
                     tracing::debug!(error = %why, "could not write this node's heartbeat through the API");
                 }
@@ -792,7 +794,7 @@ impl Agent {
             // The deadline a node stops its guests by is about whether it is
             // heard from, and this is it being heard from, whatever becomes of
             // the rest of the pass.
-            Ok(_) => self.heard(&next),
+            Ok(_) => self.heard(&next, Some(sent)),
             Err(e) => tracing::debug!(error = %e, "could not write this node's heartbeat"),
         }
     }
@@ -1059,11 +1061,8 @@ impl Agent {
     /// otherwise have to sleep out the deadline.
     #[doc(hidden)]
     pub fn pretend_last_report_was(&self, ago: std::time::Duration) {
-        let then = velstra_cloud_model::meta::Timestamp::now()
-            .0
-            .saturating_sub(ago.as_millis() as u64);
         self.lease
-            .heard_at(velstra_cloud_model::meta::Timestamp(then));
+            .heard_at(Moment::now().earlier_by(ago.as_millis() as u64));
     }
 
     /// Move the beginning of a doubt into the past. For tests.
@@ -1078,28 +1077,17 @@ impl Agent {
     pub fn pretend_time_passed(&self, by: std::time::Duration) {
         let by = by.as_millis() as u64;
         let last = self.lease.last_heard();
-        self.lease.heard_at(velstra_cloud_model::meta::Timestamp(
-            last.0.saturating_sub(by),
-        ));
+        self.lease.heard_at(last.earlier_by(by));
         for at in self.asked_at.lock().unwrap().values_mut() {
-            at.0 = at.0.saturating_sub(by);
+            *at = at.earlier_by(by);
         }
         self.returned.pretend_time_passed(by);
     }
 
-    /// Pretend this node was last heard while its clock was this much ahead of
-    /// where it is now. For tests.
+    /// How long ago this node was last heard from, as it counts it. For tests.
     #[doc(hidden)]
-    pub fn pretend_the_clock_was_ahead(&self, by: std::time::Duration) {
-        let then = velstra_cloud_model::meta::Timestamp::now().0 + by.as_millis() as u64;
-        self.lease
-            .heard_at(velstra_cloud_model::meta::Timestamp(then));
-    }
-
-    /// When this node was last heard from, as it counts it. For tests.
-    #[doc(hidden)]
-    pub fn last_heard(&self) -> velstra_cloud_model::meta::Timestamp {
-        self.lease.last_heard()
+    pub fn quiet_for(&self) -> std::time::Duration {
+        Duration::from_millis(self.lease.quiet_ms(Moment::now()))
     }
 
     /// Pretend every object missing from a list has been asked for by name for
@@ -1113,7 +1101,7 @@ impl Agent {
     /// without it.
     fn look_back(&self, own: Result<Option<&velstra_cloud_model::resources::Node>, ()>) {
         let last = self.lease.last_heard();
-        let now = velstra_cloud_model::meta::Timestamp::now();
+        let now = Moment::now();
         match own {
             Ok(node) => {
                 if let Some(node) = node {
@@ -1136,20 +1124,20 @@ impl Agent {
     #[doc(hidden)]
     pub fn pretend_it_was_asked(&self, ago: std::time::Duration) {
         for at in self.asked_at.lock().unwrap().values_mut() {
-            at.0 = at.0.saturating_sub(ago.as_millis() as u64);
+            *at = at.earlier_by(ago.as_millis() as u64);
         }
     }
 
     /// End the guests this node may have lost, as [`Deadline`] does it in time
     /// whatever this pass is held up by, and clean up after them.
     async fn self_fence_pass(&self, host: &crate::host::HostState, pass: &mut Pass) {
-        let now = velstra_cloud_model::meta::Timestamp::now();
+        let now = Moment::now();
         let again = self.deadline.may_try_again(now);
         self.try_again.store(again, Ordering::Relaxed);
         if again {
             tracing::warn!(
                 node = %self.config.node,
-                quiet_s = now.0.saturating_sub(self.lease.last_heard().0) / 1000,
+                quiet_s = self.lease.quiet_ms(now) / 1000,
                 fence_after_s = self.lease.fence_after_s(),
                 "this agent was started after its fencing deadline and has not been heard yet; \
                  it tries again for a moment before it stops guests"
@@ -1483,12 +1471,8 @@ impl Agent {
         // Before anything is done or said: whether this node was away for so long
         // that its guests may be another one's by now.
         let own = self.own_node().await;
-        let now = velstra_cloud_model::meta::Timestamp::now();
-        self.returned.begin(&host, now);
+        self.returned.begin(&host);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
-        // The clock was put back, which has been judged by now. Counted from the
-        // future, the deadline would be that much longer.
-        self.lease.not_later_than(now);
         let baseline = self.baseline_of(own);
         Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
@@ -1498,10 +1482,7 @@ impl Agent {
         self.reconcile_pass(host, &mut pass).await;
         // A pass that could not go on, as without the controller of the datapath,
         // has said nothing. This node is there all the same.
-        let quiet = self
-            .lease
-            .last_heard()
-            .age(velstra_cloud_model::meta::Timestamp::now());
+        let quiet = Duration::from_millis(self.lease.quiet_ms(Moment::now()));
         if quiet >= self.heartbeat_interval() {
             self.touch_heartbeat().await;
         }

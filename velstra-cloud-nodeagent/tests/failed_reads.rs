@@ -9,10 +9,7 @@ use std::time::Duration;
 
 use common::{scene::*, *};
 use velstra_cloud_model::{
-    access::Writer,
-    assignment::Assignee,
-    meta::{ConditionStatus, Timestamp},
-    share::Share,
+    access::Writer, assignment::Assignee, meta::ConditionStatus, share::Share,
 };
 use velstra_cloud_nodeagent::Fault;
 
@@ -259,7 +256,7 @@ async fn a_node_that_still_reports_does_not_stop_its_guests_over_a_list() {
         agent.pretend_last_report_was(Duration::from_secs(50));
         agent.resync().await;
         assert!(cell.vmm.is_running(GUEST), "stopped over a list of ports");
-        assert!(agent.last_heard().age(Timestamp::now()).as_secs() < 20);
+        assert!(agent.quiet_for().as_secs() < 20);
     }
 
     // Cut off altogether is another matter, and what the deadline is for.

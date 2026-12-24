@@ -13,10 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use velstra_cloud_model::{ha, meta::Timestamp};
+use velstra_cloud_model::ha;
 
 use super::returned::Returned;
-use crate::{host::Vmm, lease::Lease};
+use crate::{clock::Moment, host::Vmm, lease::Lease};
 
 /// A process that was killed and is still there after this long waits for its
 /// storage.
@@ -42,7 +42,7 @@ pub(super) struct Due<'a> {
     pub unheard: bool,
     returned: &'a Returned,
     fence_after_s: u32,
-    now: Timestamp,
+    now: Moment,
 }
 
 impl Due<'_> {
@@ -79,7 +79,7 @@ impl Deadline {
         self.lease.clone()
     }
 
-    pub(super) fn due(&self, now: Timestamp) -> Due<'_> {
+    pub(super) fn due(&self, now: Moment) -> Due<'_> {
         let fence_after_s = self.lease.fence_after_s();
         Due {
             unheard: self.lease.is_over(now) && !self.may_try_again(now),
@@ -90,18 +90,17 @@ impl Deadline {
     }
 
     /// Whether the deadline is over and this agent has only just begun.
-    pub(super) fn may_try_again(&self, now: Timestamp) -> bool {
+    pub(super) fn may_try_again(&self, now: Moment) -> bool {
         let lease = &self.lease;
         lease.is_over(now)
             && self
                 .returned
-                .may_try_again(lease.fence_after_s(), lease.last_heard(), now)
+                .may_try_again(lease.fence_after_s(), lease.quiet_ms(now), now)
     }
 
     /// Kill every guest here whose time is over.
     pub fn enforce(&self, vmm: &dyn Vmm) {
-        let now = Timestamp::now();
-        self.lease.not_later_than(now);
+        let now = Moment::now();
         self.see_who_has_ended(vmm);
         let due = self.due(now);
         if !due.unheard && !self.returned.is_in_doubt() {
@@ -139,11 +138,10 @@ impl Deadline {
         }
         // Said loudly for every one. This is the agent taking somebody's guests
         // down, and this line is the record of why they went.
-        let quiet_ms = due.now.0.saturating_sub(self.lease.last_heard().0);
         tracing::error!(
             node = %self.node,
             instance = %guest,
-            quiet_s = quiet_ms / 1000,
+            quiet_s = self.lease.quiet_ms(due.now) / 1000,
             fence_after_s = due.fence_after_s,
             unheard = due.unheard,
             "this node has not been heard from for its fencing deadline, or could not read for as \
@@ -220,7 +218,7 @@ impl Deadline {
     /// Never past the deadline, so that it is not missed by the rest of a wait.
     fn until_next_look(&self) -> Duration {
         let every = ha::DEADLINE_CHECK_MS;
-        let ms = match self.lease.left_ms(Timestamp::now()) {
+        let ms = match self.lease.left_ms(Moment::now()) {
             None | Some(0) => every,
             Some(left) => left.min(every),
         };
@@ -234,7 +232,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        FakeVmm,
+        FakeVmm, clock,
         host::{HostState, Receiver},
     };
 
@@ -247,8 +245,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("guests.json");
         let record = serde_json::json!({
-            "cell": "c", "node": "n",
-            "heartbeat": Timestamp::now().0 - ago_s * 1000,
+            "cell": "c", "node": "n", "start": clock::this_start(),
+            "heartbeat": 1,
+            "heard_at": Moment::now().earlier_by(ago_s * 1000),
             "fence_after_s": 30,
             "guests": { HERE: true, LEFT: false },
         });
@@ -277,7 +276,7 @@ mod tests {
         let vmm = running();
         deadline.enforce(&vmm);
         assert!(!vmm.is_running(HERE) && vmm.is_running(LEFT));
-        deadline.returned.begin(&host, Timestamp::now());
+        deadline.returned.begin(&host);
         deadline.enforce(&vmm);
         assert!(!vmm.is_running(LEFT));
     }
@@ -290,9 +289,9 @@ mod tests {
             let vmm = running();
             deadline.enforce(&vmm);
             assert!(vmm.is_running(HERE));
-            let (now, returned) = (Timestamp::now(), &deadline.returned);
+            let (now, returned) = (Moment::now(), &deadline.returned);
             returned.judge(None, now, now);
-            returned.judge_unread(30, Timestamp(now.0 - 3_600_000), now);
+            returned.judge_unread(30, now.earlier_by(3_600_000), now);
             returned.pretend_doubted_for(Duration::from_secs(doubted_for_s));
             deadline.enforce(&vmm);
             assert_eq!(vmm.is_running(HERE), !ends);

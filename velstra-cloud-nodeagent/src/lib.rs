@@ -66,6 +66,7 @@ pub mod ceph_deploy;
 pub mod ceph_pool;
 pub mod ceph_seen;
 pub mod cephadm;
+pub mod clock;
 pub mod cloud_hypervisor;
 pub mod console;
 pub mod console_address;

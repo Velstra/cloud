@@ -19,13 +19,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 use velstra_cloud_model::meta::{Revision, Timestamp};
 
-use crate::guest_sockets::make_private;
+use crate::{
+    clock::{self, Moment},
+    guest_sockets::make_private,
+};
 
 /// The time in which a node does not know whose its guests are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Doubt {
     /// When it began. The guests in doubt are stopped a deadline later.
-    pub since: Timestamp,
+    pub since: Moment,
     /// The heartbeat the cell had stored then. A confirmation that the node was
     /// fenced at another one is news.
     pub heartbeat: Timestamp,
@@ -43,8 +46,13 @@ pub(super) struct Record {
     /// of another one's disk has that one's file, which says nothing about it.
     pub cell: String,
     pub node: String,
+    /// The start of the machine that the moments in here belong to. Those of an
+    /// earlier one mean nothing, and its guests have ended with it.
+    pub start: String,
     /// The last heartbeat the cell has taken. 0 is none.
     pub heartbeat: Timestamp,
+    /// When it was sent, if that was seen.
+    pub heard_at: Option<Moment>,
     pub fence_after_s: u32,
     /// Each guest that is this node's, and whether it can be started on another
     /// one while this one is away.
@@ -82,6 +90,8 @@ impl Remembered {
                 })
                 .ok()
         });
+        let start = clock::this_start();
+        let record = record.filter(|record| !start.is_empty() && record.start == start);
         let ours = |record: &Record| record.cell == cell && record.node == node;
         if let Some(other) = record.as_ref().filter(|record| !ours(record)) {
             tracing::warn!(
@@ -92,6 +102,7 @@ impl Remembered {
         let record = record.filter(ours).unwrap_or_else(|| Record {
             cell: cell.to_string(),
             node: node.to_string(),
+            start,
             ..Default::default()
         });
         Self {
@@ -169,6 +180,11 @@ mod tests {
             let other = open(cell, node).get();
             assert_eq!((other.fence_after_s, other.guests.len()), (0, 0));
         }
+
+        // The machine was started again, and this was not cleared away.
+        let kept = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, kept.replace(&clock::this_start(), "earlier")).unwrap();
+        assert_eq!(open("cell-1", "node-a").get().fence_after_s, 0);
 
         std::fs::write(&file, b"{\"guests\":").unwrap();
         assert_eq!(open("cell-1", "node-a").get().fence_after_s, 0);
