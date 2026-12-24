@@ -391,3 +391,31 @@ async fn a_volume_is_made_and_grown_over_several_passes() {
     pool.clear_unfinished(name).await.unwrap();
     assert_eq!(group.volumes(), "");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_empty_volume_is_made_next_to_one_of_0_1_0() {
+    let Some(group) = Group::new().await else {
+        return;
+    };
+    let pool = group.pool();
+    let earlier = "velstra-projects-p1-volumes-data";
+    group.make(earlier, "1G");
+    fill(&group.device(earlier), 0, MIB as u64);
+    let name = "projects/p1/volumes/data";
+    let ours = velstra_cloud_nodeagent::lvm_pool::lv_name(name);
+
+    let refused = pool.provision(name, 1, Origin::Blank, None).await;
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains(name) && why.contains("0.1.0"), "{why}");
+    // Whose volume it is learns nothing about the machine.
+    assert!(!why.contains(&group.name), "{why}");
+    assert_eq!(group.volumes(), earlier, "nothing is made");
+    assert!(pool.observe().await.unwrap().volumes.is_empty());
+    volume(&pool, "projects/p1/volumes/other", 1, Origin::Blank).await;
+
+    // As the log says.
+    done("lvrename", &[&group.name, earlier, &ours]);
+    assert_eq!(pool.observe().await.unwrap().volumes.get(name), Some(&1));
+    let device = pool.at(name).await.unwrap();
+    assert_eq!(first_not_zero(&device, 0), Some((0, EARLIER)));
+}

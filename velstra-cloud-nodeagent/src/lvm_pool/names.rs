@@ -39,6 +39,12 @@ pub(super) fn growth_lv_name(volume: &str) -> String {
     format!("{GROWTH}{}", volume.replace('/', "+"))
 }
 
+/// What 0.1.0 called it. Such a volume is not taken over, and it is in the way of
+/// a new one: that would be empty, and look like the volume it was asked for.
+fn earlier_lv_name(volume: &str) -> String {
+    format!("velstra-{}", volume.replace('/', "-"))
+}
+
 /// The volume a logical volume is, if it is one.
 pub fn volume_of(lv: &str) -> Option<String> {
     Some(lv.strip_prefix(VOLUME)?.replace('+', "/"))
@@ -108,6 +114,12 @@ impl Listing {
     /// The logical volume of `volume`, finished or not.
     pub fn volume(&self, volume: &str) -> Option<&Lv> {
         self.named(&lv_name(volume))
+    }
+
+    /// What 0.1.0 made for a volume of this name, whichever that was: a `-` in a
+    /// name reads like a `/` there.
+    pub fn earlier(&self, volume: &str) -> Option<&Lv> {
+        self.named(&earlier_lv_name(volume))
     }
 
     pub fn snapshot(&self, snapshot: &str) -> Option<&Lv> {
@@ -228,6 +240,16 @@ mod tests {
         );
         assert!(seen.volume("projects/p1/volumes/b").unwrap().is_unfinished);
         assert_eq!(seen.bytes_taken(), (10 + 11 + 1 + 2 + 1) << 30);
+    }
+
+    #[test]
+    fn what_0_1_0_made_is_found_by_the_volume_it_may_be() {
+        let seen = listing(&["velstra-projects-p1-volumes-my-data|1073741824|||"]);
+        for volume in ["projects/p1/volumes/my-data", "projects/p1/volumes/my/data"] {
+            assert!(seen.earlier(volume).is_some(), "{volume}");
+        }
+        assert_eq!(seen.earlier(DATA), None);
+        assert!(seen.volumes().is_empty());
     }
 
     #[test]

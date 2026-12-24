@@ -230,6 +230,21 @@ impl LvmPool {
         )
     }
 
+    /// Why no volume is made while one that 0.1.0 made has its name. What to do
+    /// is for whoever runs the pool, and in its log.
+    fn is_in_the_way(&self, volume: &str, earlier: &str) -> HostError {
+        let group = &self.config.group;
+        tracing::error!(%volume,
+            "{group}/{earlier} is from 0.1.0 and may hold the data of this volume. To use it: \
+             `lvrename {group} {earlier} {}`. If nobody needs it: `lvremove {group}/{earlier}`",
+            lv_name(volume)
+        );
+        HostError::failed(format!(
+            "the pool has a disk of 0.1.0 that may hold the data of {volume}, so no empty one is \
+             made next to it. The log of the pool agent tells the operator what to do"
+        ))
+    }
+
     /// The logical volume of a volume somebody wants to do something with.
     async fn found(&self, volume: &str) -> Result<Lv> {
         self.list()
@@ -569,10 +584,14 @@ impl Storage for LvmPool {
             // One that an earlier life of this agent did not finish is in the
             // way.
             self.clear_unfinished(volume).await?;
-            if self.list().await?.volume(volume).is_some() {
+            let there = self.list().await?;
+            if there.volume(volume).is_some() {
                 return Err(HostError::failed(format!(
                     "{volume} is in this pool already"
                 )));
+            }
+            if let Some(earlier) = there.earlier(volume) {
+                return Err(self.is_in_the_way(volume, &earlier.name));
             }
             let thin_pool = self.config.thin_pool.as_deref();
             if let Some(thin) = thin_pool {
