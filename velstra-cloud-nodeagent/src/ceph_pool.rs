@@ -192,6 +192,11 @@ fn snapshot_name(volume: &str, snap: &str) -> String {
     format!("{volume}/snapshots/{snap}")
 }
 
+fn bytes_of(gib: u64) -> Result<u64> {
+    gib.checked_mul(1024 * 1024 * 1024)
+        .ok_or_else(|| HostError::failed("requested volume size exceeds the supported range"))
+}
+
 /// Bytes to GiB, rounded **up**.
 ///
 /// Up, because this number is compared against what was asked for: rounding a
@@ -401,6 +406,24 @@ impl CephPool {
         })?;
         Ok(rows.iter().any(|s| s.name == IMAGE_BASE_SNAPSHOT))
     }
+
+    async fn size_of(&self, image: &str) -> Result<u64> {
+        let info = self.rbd(&["info", image, "--format", "json"]).await?;
+        let info: RbdInfo = serde_json::from_slice(&info).map_err(|e| {
+            HostError::failed(format!("`rbd info` did not answer with a size: {e}"))
+        })?;
+        Ok(info.size)
+    }
+
+    async fn resize(&self, image: &str, to_gib: u64) -> Result<()> {
+        // `--allow-shrink` is deliberately not passed. The model refuses to
+        // shrink a volume and this is the second lock on the same door: a spec
+        // that somehow asked for less would have `rbd` refuse rather than
+        // discard whatever is past the new end.
+        self.rbd(&["resize", "--size", &format!("{to_gib}G"), image])
+            .await
+            .map(|_| ())
+    }
 }
 
 /// A file that exists only while something is being imported.
@@ -539,11 +562,20 @@ impl Storage for CephPool {
         }
         let target = spec(&self.config.pool, &rbd_name(volume));
 
+        if matches!(source, Origin::Blank) {
+            let size = format!("{gib}G");
+            return self
+                .rbd(&["create", "--size", &size, &target])
+                .await
+                .map(|_| ());
+        }
+        // It has its size before it has its name: what the pool reports is whole
+        // GiB, so one that is too small by less than that would not be grown
+        // later.
+        let unfinished = format!("{target}{IMPORTING}");
+        self.clear_unfinished(volume).await?;
         match source {
-            Origin::Blank => {
-                self.rbd(&["create", "--size", &format!("{gib}G"), &target])
-                    .await?;
-            }
+            Origin::Blank => {}
             Origin::Image {
                 name: image,
                 stored,
@@ -569,14 +601,9 @@ impl Storage for CephPool {
                 self.rbd(&[
                     "clone",
                     &snap_spec(&self.config.image_pool, &parent, IMAGE_BASE_SNAPSHOT),
-                    &target,
+                    &unfinished,
                 ])
                 .await?;
-                // A clone starts at the parent's size. Growing to the asked-for
-                // size is part of provisioning and not a later pass, for the
-                // same reason cloning is: a volume that exists at the wrong size
-                // for one pass is one a guest can be started from.
-                self.grow(volume, gib).await?;
             }
             Origin::Snapshot(snapshot) => {
                 let Some((from_volume, snap)) = snapshot_location(snapshot) else {
@@ -600,10 +627,9 @@ impl Storage for CephPool {
                 self.rbd(&[
                     "clone",
                     &snap_spec(&self.config.pool, &parent, &snap),
-                    &target,
+                    &unfinished,
                 ])
                 .await?;
-                self.grow(volume, gib).await?;
             }
             // A restore: bytes from outside the cluster entirely. `rbd import`
             // creates the image from the file, which is why there is no
@@ -622,14 +648,15 @@ impl Storage for CephPool {
                 let beside = self
                     .scratch_dir()
                     .join(format!("restore-{}", rbd_name(volume)));
-                self.clear_unfinished(volume).await?;
-                let unfinished = format!("{target}{IMPORTING}");
                 self.import(from, &beside, &unfinished).await?;
-                self.rbd(&["mv", &unfinished, &target]).await?;
-                self.grow(volume, gib).await?;
             }
         }
-        Ok(())
+        if self.size_of(&unfinished).await? < bytes_of(gib)? {
+            self.resize(&unfinished, gib).await?;
+        }
+        self.rbd(&["mv", &unfinished, &target]).await?;
+        // Says so when it is larger than asked for.
+        self.grow(volume, gib).await
     }
 
     async fn clear_unfinished(&self, volume: &str) -> Result<()> {
@@ -642,28 +669,16 @@ impl Storage for CephPool {
 
     async fn grow(&self, volume: &str, to_gib: u64) -> Result<()> {
         let target = spec(&self.config.pool, &rbd_name(volume));
-        let info = self.rbd(&["info", &target, "--format", "json"]).await?;
-        let current: RbdInfo = serde_json::from_slice(&info).map_err(|e| {
-            HostError::failed(format!("`rbd info` did not answer with a size: {e}"))
-        })?;
-        let wanted = to_gib.checked_mul(1024 * 1024 * 1024).ok_or_else(|| {
-            HostError::failed("requested volume size exceeds the supported range")
-        })?;
-        if current.size == wanted {
+        let (current, wanted) = (self.size_of(&target).await?, bytes_of(to_gib)?);
+        if current == wanted {
             return Ok(());
         }
-        if current.size > wanted {
+        if current > wanted {
             return Err(HostError::failed(format!(
                 "{target} is already larger than the requested {to_gib} GiB; shrinking would discard data"
             )));
         }
-        // `--allow-shrink` is deliberately not passed. The model refuses to
-        // shrink a volume and this is the second lock on the same door: a spec
-        // that somehow asked for less would have `rbd` refuse rather than
-        // discard whatever is past the new end.
-        self.rbd(&["resize", "--size", &format!("{to_gib}G"), &target])
-            .await
-            .map(|_| ())
+        self.resize(&target, to_gib).await
     }
 
     async fn destroy(&self, volume: &str) -> Result<()> {

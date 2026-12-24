@@ -3042,6 +3042,11 @@ impl Agent {
     async fn fetch(&self, image: &str, digest: &str, url: &str) -> crate::host::Result<()> {
         // The record as it is now, because this pass may have read it a while ago.
         let images = self.cell.images().await?;
+        if images.leaves_out(image) {
+            return Err(crate::host::HostError::failed(format!(
+                "{image} cannot be read at the moment, and is fetched once it can be"
+            )));
+        }
         let record = images.iter().find(|i| i.meta.name.to_string() == image);
         if record.is_some_and(|i| i.status.is_outdated_for(&i.spec) || i.spec.source_url != url) {
             return Err(crate::host::HostError::failed(format!(

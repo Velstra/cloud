@@ -146,6 +146,9 @@ pub struct Layout {
     /// ordinary answer and means QEMU's own defaults, which is right on a
     /// machine where Ceph was installed the usual way.
     pub ceph: crate::ceph_access::CephAccess,
+    /// How long a VMM may say nothing before a guest that should run is taken
+    /// out of it and started again. See [`crate::guest_units::Silences`].
+    pub patience: std::time::Duration,
 }
 
 impl Default for Layout {
@@ -166,6 +169,7 @@ impl Default for Layout {
             migration_ports: 4900..4950,
             migration_tls_dir: None,
             ceph: crate::ceph_access::CephAccess::default(),
+            patience: std::time::Duration::from_secs(180),
         }
     }
 }
@@ -1183,8 +1187,15 @@ pub async fn unit_names(scope: Scope, unit: &str, path: &Path) -> Option<bool> {
         .then(|| names_socket(&String::from_utf8_lossy(&output.stdout), path))
 }
 
+/// As QEMU is told of a socket, or as Cloud Hypervisor is.
 fn names_socket(command: &str, path: &Path) -> bool {
-    command.contains(&format!("unix:{},", path.display()))
+    let path = path.display().to_string();
+    command.contains(&format!("unix:{path},"))
+        || command
+            .split("--api-socket ")
+            .skip(1)
+            .filter_map(|rest| rest.trim_start_matches(['"', '\'']).strip_prefix(&path))
+            .any(|after| after.is_empty() || after.starts_with([' ', '"', '\'', ';']))
 }
 
 /// Every guest unit this machine's systemd knows, in whatever state. `None`
@@ -1895,6 +1906,18 @@ mod tests {
             Path::new("/shared/p~i1/incoming-qmp.sock")
         ));
         assert!(!names_socket("", Path::new("/shared/p~i1/qmp.sock")));
+        for guest in [
+            "{ path=/bin/ch ; argv[]=/bin/ch --api-socket /shared/p~i1/api.sock --cpus boot=1 ; }",
+            "{ path=/bin/ch ; argv[]=/bin/ch --api-socket \"/shared/p~i1/api.sock\" ; }",
+        ] {
+            assert!(names_socket(guest, Path::new("/shared/p~i1/api.sock")));
+            assert!(!names_socket(guest, Path::new("/shared/p~i1/api")));
+            assert!(!names_socket(guest, Path::new("/shared/p~i10/api.sock")));
+            assert!(!names_socket(
+                guest,
+                Path::new("/shared/p~i1/incoming.sock")
+            ));
+        }
 
         // A unit that is not a receiver says nothing, rather than something
         // that would be sent to.

@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::hostfs::{Layout, slug};
+use crate::hostfs::{self, Layout, slug};
 
 /// Beside `/run/velstra` and not below it: that one belongs to a unit, and
 /// systemd takes it away whenever the unit stops.
@@ -33,6 +33,15 @@ pub const INCOMING_MONITOR: &str = "incoming-qmp.sock";
 pub const MIGRATE: &str = "migrate.sock";
 pub const CONSOLE: &str = "console.sock";
 pub const VNC: &str = "vnc.sock";
+/// Cloud Hypervisor's own monitor.
+pub const API: &str = "api.sock";
+pub const INCOMING_API: &str = "incoming.sock";
+/// Not a socket: what a receiver of this machine listens on, for as long as it
+/// does. It is about a process like they are, so it is kept with them.
+pub const RECEIVER_URL: &str = "receiver.url";
+
+/// The sockets that say, by being there, that a VMM was asked for here.
+const MONITORS: [&str; 4] = [MONITOR, INCOMING_MONITOR, API, INCOMING_API];
 
 impl Layout {
     /// The directory a guest's sockets are made in.
@@ -53,6 +62,20 @@ impl Layout {
         self.sockets_dir
             .is_some()
             .then(|| self.dir(instance).join(name))
+    }
+
+    /// The socket `unit` answers on, which is where one started now would,
+    /// unless the unit is one that an earlier agent started.
+    pub async fn socket_of(&self, instance: &str, name: &str, unit: &str) -> PathBuf {
+        let here = self.socket(instance, name);
+        if let Some(earlier) = self.earlier_socket(instance, name)
+            && !here.exists()
+            && earlier.exists()
+            && hostfs::unit_names(self.scope, unit, &earlier).await != Some(false)
+        {
+            return earlier;
+        }
+        here
     }
 
     /// The line into a guest to attach to. A socket of another machine that is
@@ -78,7 +101,7 @@ impl Layout {
         if self.sockets_dir.is_some() {
             let _ = std::fs::remove_dir_all(self.sockets(instance));
         } else {
-            for name in [MONITOR, INCOMING_MONITOR] {
+            for name in MONITORS.into_iter().chain([RECEIVER_URL]) {
                 let _ = std::fs::remove_file(self.socket(instance, name));
             }
         }
