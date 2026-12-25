@@ -1192,7 +1192,7 @@ impl Vmm for CloudHypervisorVmm {
         if request.boot_disk.is_none() && !self.disk(&request.instance).exists() {
             // The guest resumes into its own root disk, by the path its saved
             // configuration names. A receiver without one takes delivery of a
-            // guest that cannot run. One that boots from a volume has none.
+            // guest that cannot run.
             return Err(HostError::failed(format!(
                 "{} has no root disk on this node",
                 request.instance
@@ -1818,8 +1818,9 @@ fn open_disks(body: &str, own: &Path) -> Option<Vec<OpenDisk>> {
 
 /// The volumes a guest has open, out of `vm.info`, each with where it is.
 ///
-/// By the id each disk was given, which is the volume's name. The path is not:
-/// a pool names its files, logical volumes and images each in its own way.
+/// By the id each disk was given, which is the volume's name. A disk that has one
+/// of Cloud Hypervisor's own is known by its place: it is open just the same, and
+/// stays so until the guest stops, because it cannot be taken out by our id.
 ///
 /// A disk leaves `config.disks` as soon as it is told to go, and `device_tree`
 /// once the guest has let it go and the file is closed. Until then it is open,
@@ -1831,8 +1832,10 @@ fn open_volumes(body: &str) -> Vec<(String, String)> {
     let disks = info["config"]["disks"].as_array().into_iter().flatten();
     let configured: Vec<(String, String)> = disks
         .filter_map(|disk| {
-            let volume = volume_of(disk["id"].as_str()?)?;
-            Some((volume, disk["path"].as_str()?.to_string()))
+            let place = disk["path"].as_str()?;
+            let by_id = disk["id"].as_str().and_then(volume_of);
+            let volume = by_id.or_else(|| crate::places::volume_at(place))?;
+            Some((volume, place.to_string()))
         })
         .collect();
     let leaving = info["device_tree"]
@@ -1893,8 +1896,9 @@ mod tests {
         assert!(!there(INCOMING_API).exists() && !there(RECEIVER_URL).exists());
     }
 
-    /// Whatever the pool calls it, the id says which volume it is. A guest's
-    /// own disk and its seed have none that names one.
+    /// Whatever the pool calls it, the id says which volume it is. Where a disk
+    /// has an id that Cloud Hypervisor made up, or none, its place does. A guest's
+    /// own disk and its seed are neither.
     #[test]
     fn a_volume_is_known_by_its_id() {
         let info = serde_json::json!({ "config": { "disks": [
@@ -1904,12 +1908,19 @@ mod tests {
             { "id": "projects~p1~volumes~data",
               "path": "/srv/pool/projects~p1~volumes~data.qcow2" },
             { "path": "/srv/pool/projects~p1~volumes~other.qcow2" },
+            { "id": "_disk2", "path": "/dev/vg0/velstra+projects+p1+volumes+plugged" },
+            { "id": "_disk3", "path": "/var/lib/velstra/instances/i1/seed.img" },
         ]}});
         let open = super::open_volumes(&info.to_string());
         let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
-            ["projects/p1/volumes/root.qcow2", "projects/p1/volumes/data"]
+            [
+                "projects/p1/volumes/root.qcow2",
+                "projects/p1/volumes/data",
+                "projects/p1/volumes/other",
+                "projects/p1/volumes/plugged",
+            ]
         );
     }
 
