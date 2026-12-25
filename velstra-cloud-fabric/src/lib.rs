@@ -46,7 +46,7 @@ type LeaderCache = std::sync::Mutex<std::collections::HashMap<String, String>>;
 static LAST_LEADER: std::sync::OnceLock<LeaderCache> = std::sync::OnceLock::new();
 
 fn endpoints(configured: &str) -> Result<Vec<&str>, ConnectError> {
-    let entries: Vec<_> = configured.split(',').map(str::trim).collect();
+    let entries: Vec<_> = velstra_cloud_model::network::servers(configured).collect();
     if entries.iter().any(|e| e.is_empty()) {
         return Err("fabric endpoint list contains an empty URL".into());
     }

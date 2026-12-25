@@ -2596,6 +2596,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "velstra-cloud-console",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-proto",
  "velstra-cloud-store",
@@ -2640,6 +2641,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velstra-cloud-fabric",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-store",
 ]
@@ -2658,6 +2660,7 @@ dependencies = [
  "velstra-cloud-api",
  "velstra-cloud-console",
  "velstra-cloud-controller",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-nodeagent",
  "velstra-cloud-store",
@@ -2673,6 +2676,21 @@ dependencies = [
  "tokio",
  "tonic 0.12.3",
  "tonic-build 0.12.3",
+ "velstra-cloud-model",
+]
+
+[[package]]
+name = "velstra-cloud-fetch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "http",
+ "reqwest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "velstra-cloud-model",
 ]
 
 [[package]]
@@ -2736,6 +2754,7 @@ dependencies = [
  "tracing-subscriber",
  "velstra-cloud-api",
  "velstra-cloud-fabric",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-store",
  "velstra-cloud-wire",

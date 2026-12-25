@@ -38,7 +38,7 @@ use crate::{
     cell::PoolReader,
     disk_image::Disk,
     host::{HostError, Result},
-    hostfs::ImageSource,
+    image_fetch::{Fetching, ImageSource, not_verified},
     reporting,
 };
 
@@ -331,7 +331,7 @@ pub async fn image_on_disk(
             incoming_dir: dir.join("incoming"),
             ..Default::default()
         };
-        crate::hostfs::fetch_image(&layout, name, digest, source).await?;
+        crate::image_fetch::fetch_image(&layout, name, digest, source).await?;
     }
     Ok(path)
 }
@@ -464,6 +464,8 @@ pub struct PoolConfig {
     pub agent_version: String,
     /// What a backup is when neither it nor the pool that made it can say.
     pub unrecorded_backups: Option<ImageFormat>,
+    /// How this pool fetches an image it makes a volume from.
+    pub fetching: Fetching,
 }
 
 impl PoolConfig {
@@ -474,6 +476,7 @@ impl PoolConfig {
             resync: Duration::from_secs(30),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             unrecorded_backups: None,
+            fetching: Fetching::default(),
         }
     }
 }
@@ -634,6 +637,7 @@ impl PoolAgent {
                         continue;
                     }
                 }
+                () = self.config.fetching.has_ended_one() => {},
             }
             while wake.try_recv().is_ok() {}
             let pass = self.resync_with_workers(Some(&mut workers)).await;
@@ -812,6 +816,7 @@ impl PoolAgent {
 
         let mut next = stored.clone();
         let mut trouble = None;
+        let mut waits = None;
         // Before it is reported as released, or its space is never given back.
         if stored.meta.is_deleting()
             && !here.exists
@@ -834,6 +839,10 @@ impl PoolAgent {
         for action in actions {
             match self.perform(&action, copies).await {
                 Ok(()) => pass.actions += 1,
+                Err(HostError::Waiting(what)) => {
+                    waits = Some(what);
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!(volume = %name, error = %e, "this volume could not be brought into line");
                     pass.failures += 1;
@@ -876,7 +885,16 @@ impl PoolAgent {
                     &why,
                     stored.meta.generation,
                 ),
-                None => volume_condition(stored, after),
+                None => match waits {
+                    Some(what) => Condition::new(
+                        "Ready",
+                        ConditionStatus::Unknown,
+                        "FetchingImage",
+                        &what,
+                        stored.meta.generation,
+                    ),
+                    None => volume_condition(stored, after),
+                },
             },
         );
         // The pool cannot drop its own finalizer — `meta` belongs to a
@@ -1903,19 +1921,16 @@ impl PoolAgent {
                     // backend has neither.
                     VolumeSource::Image(image) => {
                         let object = copies.known(image, copies.image(image))?;
-                        if object.is_some_and(|image| image.status.is_outdated_for(&image.spec)) {
-                            return Err(HostError::failed(format!(
-                                "{image} was changed after it was verified, and is used once it \
-                                 is again"
-                            )));
+                        if let Some(object) = object.filter(|i| !i.status.is_verified_for(&i.spec))
+                        {
+                            return Err(HostError::failed(not_verified(object)));
                         }
                         Origin::Image {
                             name: image,
                             stored: stored.as_deref(),
                             digest: object.map(|object| object.spec.digest.as_str()),
-                            source: object.map(|object| ImageSource {
-                                url: &object.spec.source_url,
-                                local_roots: &local_roots,
+                            source: object.and_then(|object| {
+                                ImageSource::of(object, &local_roots, &self.config.fetching)
                             }),
                             format: object.map(|object| object.spec.format).unwrap_or_default(),
                         }
@@ -2213,6 +2228,8 @@ struct FakeInner {
     volumes: BTreeMap<String, u64>,
     capacity_gib: u64,
     faults: BTreeMap<String, String>,
+    /// Volumes whose image is on its way.
+    waiting: std::collections::BTreeSet<String>,
     /// What each volume was cloned from, so a test can prove a bootable volume
     /// was never briefly blank.
     from_image: BTreeMap<String, String>,
@@ -2266,6 +2283,15 @@ impl FakePool {
             .unwrap()
             .faults
             .remove(&format!("{what}:{target}"));
+    }
+
+    /// Whether the image of this volume is still on its way.
+    pub fn image_is_slow(&self, volume: &str, is_slow: bool) {
+        let waiting = &mut self.inner.lock().unwrap().waiting;
+        match is_slow {
+            true => waiting.insert(volume.to_string()),
+            false => waiting.remove(volume),
+        };
     }
 
     /// Say that this volume's space is being cleared, or that it no longer is.
@@ -2353,6 +2379,9 @@ impl Storage for FakePool {
     ) -> Result<()> {
         self.fault("provision", volume)?;
         let mut inner = self.inner.lock().unwrap();
+        if inner.waiting.contains(volume) {
+            return Err(HostError::Waiting("its image is on its way".into()));
+        }
         // A volume made from a snapshot that this pool does not hold is not an
         // empty volume, it is a mistake — and a fake that quietly made one
         // anyway could not be used to prove the platform refuses it.
@@ -2558,31 +2587,28 @@ mod tests {
         let url = format!("file://{}", source.display());
         let from = ImageSource {
             url: &url,
+            size_bytes: 3,
             local_roots: std::slice::from_ref(&root),
+            fetching: &Fetching::new(velstra_cloud_fetch::Fetcher::new(Vec::new()), 0),
         };
-        let result = image_on_disk(
-            &cache,
-            "images/test",
-            Some(&stored),
-            Some(digest),
-            Some(from),
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read(&result).unwrap(), b"abc");
-        std::fs::remove_file(source).unwrap();
-        assert_eq!(
+        let ask = || {
             image_on_disk(
                 &cache,
                 "images/test",
                 Some(&stored),
                 Some(digest),
-                Some(from)
+                Some(from),
             )
-            .await
-            .unwrap(),
-            result
-        );
+        };
+        // The pass goes on meanwhile, and is told when it is here.
+        assert!(matches!(ask().await, Err(HostError::Waiting(_))));
+        let ended = from.fetching.has_ended_one();
+        let in_time = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        in_time.expect("it ends");
+        let result = ask().await.unwrap();
+        assert_eq!(std::fs::read(&result).unwrap(), b"abc");
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(ask().await.unwrap(), result);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3223,6 +3249,30 @@ mod tests {
             .expect("it says whether it has let go");
         assert_eq!(still.status, ConditionStatus::False);
         assert_eq!(still.reason, "Destroying");
+    }
+
+    /// Waiting for an image is no failure, and says so once.
+    #[tokio::test]
+    async fn a_volume_waits_for_an_image_that_is_on_its_way() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.image_is_slow(VOLUME, true);
+        agent.resync().await;
+        let pass = agent.resync().await;
+        assert_eq!(pass.failures, 0, "{pass:?}");
+        let waits = cell.reload().await;
+        assert!(!waits.status.provisioned);
+        let conditions = &waits.status.conditions;
+        let ready = conditions.iter().find(|c| c.kind == "Ready").unwrap();
+        assert_eq!(ready.status, ConditionStatus::Unknown);
+        assert_eq!(ready.reason, "FetchingImage");
+        agent.resync().await;
+        assert_eq!(cell.reload().await.meta.revision, waits.meta.revision);
+
+        cell.fake.image_is_slow(VOLUME, false);
+        agent.resync().await;
+        assert!(cell.reload().await.status.provisioned);
     }
 
     #[tokio::test]
@@ -4055,7 +4105,7 @@ mod tests {
     async fn an_image_may_only_come_from_a_file_on_a_target() {
         let (cell, agent) = cell("nvme");
         cell.target("archive", true, true).await;
-        let image: velstra_cloud_model::resources::Image = Resource::new(
+        let mut image: velstra_cloud_model::resources::Image = Resource::new(
             Meta::new(
                 ResourceName::parse("images/golden").unwrap(),
                 Placement::new("eu", "cell-1"),
@@ -4063,6 +4113,9 @@ mod tests {
             Default::default(),
             Default::default(),
         );
+        image.spec.digest = format!("sha256:{}", "a".repeat(64));
+        image.spec.source_url = "https://example.invalid/golden".into();
+        image.status.was_verified(&image.spec, 1);
         let mut copies = agent.copies(&mut Pass::default()).await;
         copies.images.push(image);
         agent

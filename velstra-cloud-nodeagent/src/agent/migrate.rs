@@ -48,7 +48,10 @@ use velstra_cloud_model::{
     resources::{Instance, InstanceState},
 };
 
-use super::{Agent, Ownership, Pass, status::host_condition};
+use super::{
+    Agent, Ownership, Pass, Undone,
+    status::{fetching_condition, host_condition},
+};
 use crate::host::{HostState, Transfer};
 
 /// What this node did as the source of a migration, for the instance pass to
@@ -815,6 +818,7 @@ impl Agent {
             );
 
             let mut outcome = Ok(());
+            let mut waits = None;
             for action in actions {
                 let result = match action {
                     DestinationAction::PrepareReceiver { instance: _, mode } => {
@@ -833,11 +837,15 @@ impl Agent {
                         .tear_down_receiver(&instance)
                         .await
                         .map(|()| true)
-                        .map_err(|e| e.to_string()),
+                        .map_err(Undone::from),
                 };
                 match result {
                     Ok(acted) => pass.actions += usize::from(acted),
-                    Err(why) => {
+                    Err(Undone::Waits(what)) => {
+                        waits = Some(what);
+                        break;
+                    }
+                    Err(Undone::Failed(why)) => {
                         outcome = Err(why);
                         break;
                     }
@@ -886,10 +894,12 @@ impl Agent {
             // Whether the guest has moved is computed by whoever reads the two
             // objects; a node writing it would be writing about a machine it is
             // not.
-            set_condition(
-                &mut next.status.conditions,
-                host_condition(&outcome, migration.meta.generation),
-            );
+            let generation = migration.meta.generation;
+            let said = match &waits {
+                Some(what) => fetching_condition("HostActions", what, generation),
+                None => host_condition(&outcome, generation),
+            };
+            set_condition(&mut next.status.conditions, said);
             if outcome.is_err() {
                 pass.failures += 1;
             }
@@ -915,14 +925,14 @@ impl Agent {
         host: &HostState,
         taps: &BTreeMap<String, String>,
         cell: &super::CellView,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Undone> {
         let name = migration.spec.instance.as_str();
         let from_node = migration.spec.from_node.as_str();
         let ports = &cell.ports;
         let Some(instance) = instance else {
             // Not an error on the machine — a thing to wait for, said out loud
             // so nobody has to guess which half is late.
-            return Err(format!("{name} is not in this cell's store yet"));
+            return Err(format!("{name} is not in this cell's store yet").into());
         };
         if host.vms.contains_key(name) {
             // It is already here: the transfer landed and this node has not yet
@@ -932,7 +942,7 @@ impl Agent {
             return Ok(false);
         }
         if let Some(stranger) = stranger_in(instance) {
-            return Err(stranger.to_string());
+            return Err(stranger.to_string().into());
         }
         self.has_memory_for(instance, host, cell).await?;
 
@@ -950,14 +960,12 @@ impl Agent {
             // an ordinary pass does. Finding out here that it cannot — before a
             // receiver is opened — is what keeps a half-prepared destination
             // from waiting for a transfer that will never be usable.
-            let image = cell.image(&instance.spec.image)?;
+            let image = cell.verified_image(&instance.spec.image)?;
             let (source, digest) = (image.source_url.clone(), image.digest.clone());
-            self.fetch(&instance.spec.image, &digest, &source)
-                .await
-                .map_err(|e| e.to_string())?;
+            self.fetch(&instance.spec.image, &digest, &source).await?;
         }
         if instance.spec.boot_volume.is_empty() && !host.disks.contains(name) {
-            let image_format = cell.image(&instance.spec.image)?.format;
+            let image_format = cell.verified_image(&instance.spec.image)?.format;
             self.vmm
                 // A destination makes the same disk from the same image, so it
                 // needs the same format — a raw copy of a qcow2 here would land
@@ -986,7 +994,8 @@ impl Agent {
                 return Err(match cell.unread_ports.contains_key(port) {
                     true => format!("{port} cannot be read"),
                     false => format!("{port} is not in the store yet"),
-                });
+                }
+                .into());
             };
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
@@ -1056,7 +1065,8 @@ impl Agent {
             return Err(format!(
                 "{} has no network migration address; configure one before moving a guest from {}",
                 self.config.node, from_node
-            ));
+            )
+            .into());
         }
         tracing::info!(instance = %name, %url, "listening for a guest");
         Ok(true)

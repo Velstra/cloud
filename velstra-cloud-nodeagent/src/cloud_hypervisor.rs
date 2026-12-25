@@ -79,7 +79,8 @@ use crate::{
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
     },
-    hostfs::{self, Boot, ImageSource, slug, unslug},
+    hostfs::{self, Boot, slug, unslug},
+    image_fetch::{self, ImageSource},
     options::{Options, checked_path},
     release_gate::ReleaseGate,
 };
@@ -667,7 +668,7 @@ impl Vmm for CloudHypervisorVmm {
     /// digest. Fetching them is somebody else's job — this node's job is to
     /// refuse to boot anything it has not hashed itself.
     async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
-        hostfs::fetch_image(&self.layout, image, digest, source).await
+        image_fetch::fetch_image(&self.layout, image, digest, source).await
     }
 
     /// A sparse file of the asked-for size. Real, and covered by a test.
@@ -1418,10 +1419,27 @@ fn open_volumes(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    /// Ask until there is an answer.
+    async fn pulled(vmm: &CloudHypervisorVmm, image: &str, digest: &str, url: &str) -> Result<()> {
+        let source = from_url(url);
+        loop {
+            match vmm.pull_image(image, digest, source).await {
+                Err(HostError::Waiting(_)) => {
+                    let ended = source.fetching.has_ended_one();
+                    let in_time = tokio::time::timeout(Duration::from_secs(20), ended).await;
+                    in_time.expect("it ends");
+                }
+                answer => return answer,
+            }
+        }
+    }
+
     fn from_url(url: &str) -> ImageSource<'_> {
         ImageSource {
             url,
+            size_bytes: 1 << 20,
             local_roots: &[],
+            fetching: Box::leak(Box::default()),
         }
     }
 
@@ -1730,7 +1748,7 @@ mod tests {
         // The source names a file that does not exist: the copy already in
         // `incoming` must be what is verified and published, and if the fetch
         // were attempted anyway this would fail rather than pass quietly.
-        vmm.pull_image(image, &value, from_url("file:///nonexistent"))
+        pulled(&vmm, image, &value, "file:///nonexistent")
             .await
             .unwrap();
         assert!(vmm.observe().await.unwrap().images.contains(&stored));
@@ -1751,8 +1769,7 @@ mod tests {
         let arrived = vmm.layout.incoming_dir.join(format!("sha256-{digest}"));
         std::fs::write(&arrived, b"something else entirely").unwrap();
 
-        let err = vmm
-            .pull_image(image, &value, from_url("file:///nonexistent"))
+        let err = pulled(&vmm, image, &value, "file:///nonexistent")
             .await
             .unwrap_err();
         let said = err.to_string();
@@ -1813,12 +1830,7 @@ mod tests {
         // A directory where the rejected copy would go: the rename cannot win.
         std::fs::create_dir_all(arrived.with_extension("rejected")).unwrap();
 
-        let err = vmm
-            .pull_image(
-                "projects/p1/images/x",
-                &value,
-                from_url("file:///nonexistent"),
-            )
+        let err = pulled(&vmm, "projects/p1/images/x", &value, "file:///nonexistent")
             .await
             .unwrap_err();
         assert!(

@@ -30,7 +30,8 @@ use crate::{
         Datapath, HostError, HostState, OpenDisk, ProgrammedPort, Receiver, Result, Transfer,
         VmObservation, VmRequest, Vmm,
     },
-    hostfs::ImageSource,
+    hostfs::Layout,
+    image_fetch::ImageSource,
 };
 
 /// How much a single `send` copies before it either lands or fails.
@@ -137,6 +138,8 @@ struct Machine {
     /// know an action did not happen twice asks here.
     counts: BTreeMap<(Fault, String), usize>,
     faults: BTreeMap<(Fault, String), String>,
+    /// Images whose server says nothing.
+    slow_images: BTreeSet<String>,
     next_pid: u32,
     next_port: u16,
     capacity: Capacity,
@@ -201,6 +204,8 @@ pub struct FakeVmm {
     disks_on_disk: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
     /// Why this fake starts nothing, for a test about a refused hypervisor.
     refusing: Arc<Mutex<Option<String>>>,
+    /// Where it really brings images to, for a test about their servers.
+    fetches_to: Option<Layout>,
 }
 
 impl Default for FakeVmm {
@@ -245,6 +250,7 @@ impl FakeVmm {
             })),
             disks_on_disk: Arc::new(Mutex::new(BTreeMap::new())),
             refusing: Arc::new(Mutex::new(None)),
+            fetches_to: None,
         }
     }
 
@@ -345,13 +351,30 @@ impl FakeVmm {
         self
     }
 
-    /// Make the next attempt at `what` on `target` fail, until healed.
+    /// Fetch images as a real node does.
+    pub fn fetching_to(self, layout: Layout) -> Self {
+        Self {
+            fetches_to: Some(layout),
+            ..self
+        }
+    }
+
+    /// Whether the server of this image says nothing, so that it stays on its way.
+    pub fn image_is_slow(&self, image: &str, is_slow: bool) {
+        let slow = &mut self.machine.lock().unwrap().slow_images;
+        match is_slow {
+            true => slow.insert(image.to_string()),
+            false => slow.remove(image),
+        };
+    }
+
     /// The same for hardware that can be handed to a guest.
     pub fn with_pci_devices(self, devices: Vec<velstra_cloud_model::pci::PciDevice>) -> Self {
         self.machine.lock().unwrap().pci_devices = devices;
         self
     }
 
+    /// Make the next attempt at `what` on `target` fail, until healed.
     pub fn fail(&self, what: Fault, target: &str, why: &str) {
         self.machine
             .lock()
@@ -678,15 +701,24 @@ impl Vmm for FakeVmm {
     }
 
     async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
-        // Recorded, so a test can assert the node was told *where* to fetch
-        // from and not merely that it tried: passing the wrong source is the
-        // failure this whole path exists to make impossible.
+        {
+            // Recorded, so a test can assert the node was told *where* to fetch
+            // from and not merely that it tried: passing the wrong source is the
+            // failure this whole path exists to make impossible.
+            let mut m = self.machine.lock().unwrap();
+            m.pulled_from
+                .insert(image.to_string(), source.url.to_string());
+            m.pulled_with_roots
+                .insert(image.to_string(), source.local_roots.to_vec());
+            check(&mut m, Fault::Pull, image)?;
+            if m.slow_images.contains(image) {
+                return Err(HostError::Waiting(format!("{image} is on its way")));
+            }
+        }
+        if let Some(layout) = &self.fetches_to {
+            crate::image_fetch::fetch_image(layout, image, digest, source).await?;
+        }
         let mut m = self.machine.lock().unwrap();
-        m.pulled_from
-            .insert(image.to_string(), source.url.to_string());
-        m.pulled_with_roots
-            .insert(image.to_string(), source.local_roots.to_vec());
-        check(&mut m, Fault::Pull, image)?;
         // Filed the way a real backend files it — under the digest — so a test
         // cell answers the same question the same way as a machine does.
         m.images
@@ -1250,7 +1282,9 @@ mod tests {
     fn from_url(url: &str) -> ImageSource<'_> {
         ImageSource {
             url,
+            size_bytes: 1 << 20,
             local_roots: &[],
+            fetching: Box::leak(Box::default()),
         }
     }
 

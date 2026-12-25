@@ -18,16 +18,19 @@ use std::{
 };
 
 use clap::{Parser, ValueEnum};
+use velstra_cloud_fetch::Fetcher;
 use velstra_cloud_nodeagent::{
     api_cell::ApiCell,
     cell::{PoolReader, StorePool},
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
     disk_image::{Recorded, check_cached},
+    image_fetch::Fetching,
+    keeping,
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
-use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
+use velstra_cloud_store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Backend {
@@ -86,6 +89,22 @@ struct Args {
     /// one copy rather than keeping two.
     #[arg(long, default_value = "/var/lib/velstra/images")]
     images: PathBuf,
+
+    /// Servers that images may be fetched from without being at a public address:
+    /// a name or an address, with a port unless it is 80 or 443. Repeat the flag,
+    /// or separate them with commas in the variable. The controller, which reads
+    /// every image first, needs the same list.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
+
+    /// Ranges of the cell or its operator, separated by commas. No image is fetched
+    /// from there. The API and the node agents have the same list.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
+
+    /// How much stays free on the disk that images are fetched to, in GiB.
+    #[arg(long, env = "VELSTRA_IMAGE_RESERVE_GIB", default_value_t = 5)]
+    image_reserve_gib: u64,
 
     /// The LVM volume group volumes are made in, for the lvm backend.
     #[arg(long, env = "VELSTRA_LVM_GROUP")]
@@ -314,6 +333,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = PoolConfig::new(&args.pool, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
     config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
+    config.fetching = Fetching::new(
+        keeping::keeping_off_and_looking(
+            Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+            kept_off(&args)?,
+        ),
+        args.image_reserve_gib.saturating_mul(1 << 30),
+    );
     let agent = match &args.api {
         Some(url) => {
             let token = api_token(&args)?;
@@ -332,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             PoolAgent::reading(nowhere, config, storage, cell.clone()).through(cell)
         }
         None => {
-            let store: Arc<dyn Store> = open_store(&args.store).await?;
+            let store: Arc<dyn Store> = velstra_cloud_store::open(&args.store).await?;
             PoolAgent::new(store, config, storage)
         }
     };
@@ -382,7 +408,7 @@ async fn recorded_images(args: &Args) -> Result<Vec<Recorded>, Box<dyn std::erro
             PoolReader::images(&ApiCell::for_pool(url, &api_token(args)?, &args.pool)?).await?
         }
         None if args.store != "memory" => {
-            let store = open_store(&args.store).await?;
+            let store = velstra_cloud_store::open(&args.store).await?;
             StorePool::new(store, &args.cell).images().await?
         }
         None => Default::default(),
@@ -424,20 +450,6 @@ async fn check_images(args: &Args, dir: &Path) -> Result<(), Box<dyn std::error:
     }
 }
 
-async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {
-    if spec == "memory" {
-        tracing::warn!(
-            "using the in-memory store: this process shares state with nobody \
-             and forgets everything when it stops"
-        );
-        return Ok(Arc::new(MemoryStore::new()));
-    }
-    let endpoints: Vec<&str> = spec.split(',').map(str::trim).collect();
-    let store = EtcdStore::connect(&endpoints).await?;
-    tracing::info!(endpoints = %spec, "state store connected");
-    Ok(Arc::new(store))
-}
-
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Format {
     Raw,
@@ -457,6 +469,25 @@ impl From<Format> for velstra_cloud_model::resources::ImageFormat {
 ///
 /// One place, because the import path and the agent path both need it and two
 /// copies would be two chances to point them at different pools.
+/// Where no image comes from: what this agent and its machine talk to themselves.
+fn kept_off(args: &Args) -> Result<keeping::Told, String> {
+    let api = args.api.as_deref().unwrap_or_default();
+    let endpoints = [api, args.store.as_str()].into_iter();
+    let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
+    let ceph = ceph.unwrap_or_else(|| PathBuf::from("/etc/ceph/ceph.conf"));
+    Ok(keeping::Told {
+        endpoints: endpoints
+            .flat_map(velstra_cloud_fetch::endpoints_of)
+            .collect(),
+        resolv_confs: vec![PathBuf::from("/etc/resolv.conf")],
+        ceph_confs: vec![ceph],
+        reserved: velstra_cloud_model::network::networks(
+            "--reserved-network",
+            &args.reserved_network,
+        )?,
+    })
+}
+
 fn ceph_config(args: &Args) -> CephConfig {
     let mut config = CephConfig::new(&args.ceph_pool, &args.ceph_image_pool);
     config.user = args.ceph_user.clone();

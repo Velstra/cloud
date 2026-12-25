@@ -15,6 +15,37 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **Images are fetched from public addresses, or from servers you allow.** That
+  holds for the controller, the nodes and the pools, and for redirects.
+  `VELSTRA_IMAGE_SERVERS` names the servers inside your network. The cell takes
+  images of up to 100 GiB (`VELSTRA_LARGEST_IMAGE_GIB`), and nodes and pools keep
+  5 GiB free beside them (`VELSTRA_IMAGE_RESERVE_GIB`). See *Say where images may
+  come from* in `docs/operating.md`. *Upgrading:* if images are on a server
+  without a public address, set `VELSTRA_IMAGE_SERVERS` first, on every control
+  plane, node and pool; with the NixOS modules it is `imageServers` of each. Proxy
+  settings of a machine are not used for images.
+- **No image comes from an address of the cell.** That is a node, the machine that
+  fetches, what it connects to itself, and every range in
+  `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address
+  that images are not fetched from. *Upgrading:* if a machine of the cell serves
+  images at a public address, name it in `VELSTRA_IMAGE_SERVERS`.
+- **Every image names in `sourceUrl` where its bytes are.** A capture writes that
+  down by itself. *Upgrading:* an image that names a guest only is not `Ready` any
+  more. Give it the `sourceUrl` of the file with its bytes, which the guests made
+  from it need for a move or a new root disk, or capture the guest again for new ones.
+- **The controller verifies several images at once.** Two of one project and eight
+  of the cell, so a slow server holds up its own project first. An image whose turn
+  has not come, or that is being read, says `Verifying`. *Upgrading:* nothing to do.
+- **Nodes and pools fetch images beside their other work.** A slow server holds up
+  only what needs its image, which says `FetchingImage`. An image has 30 minutes to
+  arrive and a second more for each MiB. *Upgrading:* nothing to do.
+- **An image comes from a source that sends at least 256 KiB a second.** The
+  controller, nodes and pools end a download that stays below that for a minute,
+  say so, and try again later. *Upgrading:* on a slower line, put the images on a
+  server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
+- **Nodes and pools use an image only once the controller has verified it.** A
+  guest that names one before then waits, and says so. *Upgrading:* nothing to do
+  for images that are `Ready`.
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
@@ -136,6 +167,11 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- All stores and all Fabric controllers that a setting names count as addresses that the
+  machine connects to. One whose name does not resolve any more counts for where it was.
+  While one never has since the controller started, no image is read from a public
+  address, and the controller's log says which name it is. *Upgrading:* take servers out
+  of `VELSTRA_STORE` and `VELSTRA_FABRIC` that no longer exist.
 - **A volume is released when the hypervisor says that the guest has let it go.** While
   it does not answer, or answers with an error, the volume stays with its node, the
   attachment says so in `HostActions`, and the node asks again. A guest that has ended

@@ -11,7 +11,7 @@
 //! handle, a key layout, or the revision's arithmetic. A caller that computes
 //! `revision + 1` has already made the swap impossible.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use velstra_cloud_model::meta::Revision;
@@ -26,6 +26,24 @@ pub use cache::{Cached, Engine, Refused, Source, View};
 pub use etcd::EtcdStore;
 pub use memory::MemoryStore;
 pub use typed::{Accounted, TypedPage, TypedStore};
+
+/// Open what a process was told to keep its records in: `memory`, or the members of an
+/// etcd with commas between them.
+pub async fn open(setting: &str) -> Result<Arc<dyn Store>> {
+    if setting == "memory" {
+        // Said out loud: a process whose state dies with it should not be a surprise to
+        // whoever started it.
+        tracing::warn!(
+            "using the in-memory store: this process shares state with nobody and forgets \
+             everything when it stops"
+        );
+        return Ok(Arc::new(MemoryStore::new()));
+    }
+    let members: Vec<&str> = velstra_cloud_model::network::servers(setting).collect();
+    let store = EtcdStore::connect(&members).await?;
+    tracing::info!(endpoints = %setting, "state store connected");
+    Ok(Arc::new(store))
+}
 
 /// How far a watcher may fall behind before the store gives up on it.
 ///

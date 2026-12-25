@@ -27,6 +27,7 @@ pub mod idempotency;
 pub mod identity;
 pub mod images;
 pub mod installed;
+pub mod internet;
 pub mod ipam;
 pub mod limit;
 pub mod loadbalancer;

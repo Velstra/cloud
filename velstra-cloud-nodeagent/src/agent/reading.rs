@@ -217,6 +217,18 @@ impl CellView {
         )
     }
 
+    /// The same to make something from: only as the controller has verified it. A
+    /// guest can name an image before there is one, and waits for it here.
+    pub fn verified_image(&self, name: &str) -> Result<&ImageSpec, String> {
+        let spec = self.image(name)?;
+        match self.images.get(name) {
+            Some(image) if !image.status.is_verified_for(&image.spec) => {
+                Err(crate::image_fetch::not_verified(image))
+            }
+            _ => Ok(spec),
+        }
+    }
+
     /// Whether everything the routing daemon announces from can be told.
     pub fn announces_whole(&self) -> bool {
         self.floating.is_known()

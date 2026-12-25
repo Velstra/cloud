@@ -477,3 +477,58 @@ async fn only_an_operator_names_a_file_as_a_source() {
     let form = json!({"spec": {"source_url": local, "version": "2"}});
     api.patch(&theirs, &form, None, &ada).await.unwrap();
 }
+
+/// What no machine of the cell would fetch is refused where it is written, for everybody.
+#[tokio::test]
+async fn a_source_that_nobody_would_fetch_is_refused() {
+    let reserved = velstra_cloud_model::network::Cidr::parse("8.8.0.0/16").unwrap();
+    let api = cell().await;
+    let image = |id: &str, source: &str| {
+        json!({"id": id, "spec": {
+            "family": "debian-13",
+            "version": "3",
+            "digest": format!("sha256:{}", "c".repeat(64)),
+            "source_url": source,
+            "format": "Qcow2"
+        }})
+    };
+    // From before the range was reserved. Sent back as it is, it changes nothing.
+    let before = image("before", "http://8.8.8.8/x");
+    api.create("", "images", &before, &who()).await.unwrap();
+    let api = api
+        .with_reserved_networks(vec![reserved])
+        .with_image_servers(vec!["10.0.0.5:8080".parse().unwrap()]);
+    let same = json!({"spec": {"source_url": "http://8.8.8.8/x", "version": "4"}});
+    let name = "images/before".parse().unwrap();
+    api.patch(&name, &same, None, &who()).await.unwrap();
+
+    let old: ResourceName = "images/old".parse().unwrap();
+    for source in [
+        "http://127.0.0.1/x",
+        "http://169.254.169.254/latest",
+        "http://10.0.0.5/x",
+        "http://[::ffff:10.0.0.6]/x",
+        "http://8.8.8.8/x",
+        "ftp://images.example/x",
+        "images",
+    ] {
+        let made = api.create("", "images", &image("no", source), &who()).await;
+        let refused = made.err().expect(source);
+        assert_eq!(
+            refused.field.as_deref(),
+            Some("spec.source_url"),
+            "{source}"
+        );
+        let change = json!({"spec": {"source_url": source}});
+        let changed = api.patch(&old, &change, None, &who()).await;
+        assert!(changed.is_err(), "{source}");
+    }
+    for (id, source) in [
+        ("a", "https://images.example/x"),
+        ("b", "http://10.0.0.5:8080/x"),
+        ("c", "http://1.1.1.1/x"),
+    ] {
+        let made = api.create("", "images", &image(id, source), &who()).await;
+        assert!(made.is_ok(), "{source}: {:?}", made.err());
+    }
+}

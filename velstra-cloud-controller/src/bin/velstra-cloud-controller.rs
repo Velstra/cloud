@@ -16,7 +16,7 @@ use velstra_cloud_controller::{
     election::{ElectionConfig, elect},
     signals::asked_to_stop,
 };
-use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
+use velstra_cloud_store::Store;
 
 /// Loopback: what these numbers say about a cell is not for whoever asks.
 const METRICS_ADDR: &str = "127.0.0.1:9310";
@@ -114,6 +114,22 @@ struct Args {
     #[arg(long)]
     no_leader_election: bool,
 
+    /// Servers that images may be fetched from without being at a public address:
+    /// a name or an address, with a port unless it is 80 or 443. Repeat the flag,
+    /// or separate them with commas in the variable. The nodes and pools that
+    /// fetch images need the same list.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
+
+    /// Ranges of the cell or its operator, separated by commas. No image is fetched
+    /// from there. The API and the node agents have the same list.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
+
+    /// The largest image this cell takes, in GiB.
+    #[arg(long, env = "VELSTRA_LARGEST_IMAGE_GIB", default_value_t = 100)]
+    largest_image_gib: u64,
+
     /// Where to POST an alert — one JSON object per transition, `firing` or
     /// `resolved`. Nothing is posted without it.
     #[arg(long, env = "VELSTRA_ALERT_WEBHOOK")]
@@ -166,6 +182,23 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    let image_servers = match velstra_cloud_fetch::internal_servers(&args.image_server) {
+        Ok(servers) => servers,
+        Err(error) => {
+            error!(%error, "refusing this --image-server");
+            std::process::exit(2);
+        }
+    };
+    let reserved = match velstra_cloud_model::network::networks(
+        "--reserved-network",
+        &args.reserved_network,
+    ) {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            error!(%error, "refusing to start");
+            std::process::exit(2);
+        }
+    };
     // Checked before anything is opened, so a timing under which a healthy
     // leader would flap is a refusal to start rather than an incident.
     let election_config = ElectionConfig::for_lease(Duration::from_secs(args.lease_seconds));
@@ -185,7 +218,7 @@ async fn main() {
     // Everything above the `Store` trait is written against etcd semantics —
     // monotonic revisions, compare-and-swap, watch from a revision — which is
     // why choosing a backend here changes nothing below it.
-    let store: Arc<dyn Store> = match open_store(&args.store).await {
+    let store: Arc<dyn Store> = match velstra_cloud_store::open(&args.store).await {
         Ok(store) => store,
         Err(error) => {
             error!(%error, store = %args.store, "cannot reach the state store");
@@ -239,6 +272,17 @@ async fn main() {
         fabric: args.fabric.clone(),
         releases_dir: args.releases_dir.clone(),
         node: args.node.clone().filter(|n| !n.trim().is_empty()),
+        images: velstra_cloud_controller::image::HttpVerifier::new(
+            velstra_cloud_fetch::Fetcher::new(image_servers)
+                .reserving(reserved)
+                .keeping_off_endpoints(talks_to(&args))
+                .await
+                .keeping_off(velstra_cloud_controller::image::nodes_at(
+                    store.clone(),
+                    &args.cell,
+                )),
+            args.largest_image_gib.saturating_mul(1 << 30),
+        ),
     };
     let alerts = velstra_cloud_controller::alerts::Config {
         targets: velstra_cloud_controller::alerts::Targets {
@@ -344,23 +388,56 @@ async fn serve_metrics(addr: String, metrics: Metrics, mut shutdown: watch::Rece
     }
 }
 
-/// Open whichever store the operator asked for.
-///
-/// One function in each binary rather than a shared helper, because the two
-/// have different error types and a shared one would exist only to be
-/// converted twice. If a third appears, that is the moment to extract it.
-async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {
-    if spec == "memory" {
-        // Said out loud: a process whose state dies with it should not be a
-        // surprise to whoever started it.
-        tracing::warn!(
-            "using the in-memory store: this process shares state with nobody \
-             and forgets everything when it stops"
-        );
-        return Ok(Arc::new(MemoryStore::new()));
+/// What this process connects to, as `host:port`.
+fn talks_to(args: &Args) -> Vec<String> {
+    let fabric = args.fabric.as_deref().unwrap_or_default();
+    [args.store.as_str(), fabric]
+        .into_iter()
+        .flat_map(velstra_cloud_fetch::endpoints_of)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_talks_to_each_store_and_each_fabric_controller() {
+        let args = |fabric: &str| {
+            let store = "https://10.0.0.1:2379, https://10.0.0.2:2379";
+            Args::parse_from(["controller", "--store", store, "--fabric", fabric])
+        };
+        let stores = ["10.0.0.1:2379", "10.0.0.2:2379"];
+        let three = args("https://a.example:50052,https://b.example:50052, https://10.0.0.3:50052");
+        let fabric = ["a.example:50052", "b.example:50052", "10.0.0.3:50052"];
+        assert_eq!(talks_to(&three), [&stores[..], &fabric].concat());
+        assert_eq!(talks_to(&args("")), stores);
     }
-    let endpoints: Vec<&str> = spec.split(',').map(str::trim).collect();
-    let store = EtcdStore::connect(&endpoints).await?;
-    tracing::info!(endpoints = %spec, "state store connected");
-    Ok(Arc::new(store))
+
+    /// Public addresses, so nothing but this keeps an image from coming from there. The
+    /// one name nobody knows may be that of any address.
+    #[tokio::test]
+    async fn no_image_comes_from_any_of_three_fabric_controllers() {
+        const LOST: &str = "http://lost.velstra.invalid:50052";
+        let refused = async |fabric: &str, url: &str| {
+            let args = Args::parse_from(["controller", "--fabric", fabric]);
+            let fetcher = velstra_cloud_fetch::Fetcher::new(vec![]);
+            let fetcher = fetcher.keeping_off_endpoints(talks_to(&args)).await;
+            let refused = fetcher.open(url, 1).await.err().expect(url);
+            refused.detail().to_string()
+        };
+        let known = "http://8.8.4.4:50052,http://9.9.9.9:50052, http://[2620:fe::fe]:50052";
+        for fabric in [known.to_string(), format!("{LOST},{known}")] {
+            for (url, which) in [
+                ("http://8.8.4.4/image", "8.8.4.4:50052"),
+                ("http://9.9.9.9/image", "9.9.9.9:50052"),
+                ("http://[2620:fe::fe]/image", "[2620:fe::fe]:50052"),
+            ] {
+                let why = refused(&fabric, url).await;
+                assert!(why.contains(which), "{url}: {why}");
+            }
+        }
+        let why = refused(&format!("{LOST},{known}"), "http://8.8.8.8/image").await;
+        assert!(why.contains("lost.velstra.invalid:50052 does not"), "{why}");
+    }
 }

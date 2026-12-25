@@ -7,6 +7,7 @@ members = [
     "velstra-cloud-controller",
     "velstra-cloud-e2e",
     "velstra-cloud-fabric",
+    "velstra-cloud-fetch",
     "velstra-cloud-model",
     "velstra-cloud-node",
     "velstra-cloud-nodeagent",
@@ -27,6 +28,7 @@ homepage = "https://github.com/Velstra/cloud"
 [workspace.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
 velstra-cloud-fabric = { path = "velstra-cloud-fabric" }
+velstra-cloud-fetch = { path = "velstra-cloud-fetch" }
 velstra-cloud-model = { path = "velstra-cloud-model" }
 velstra-cloud-proto = { path = "velstra-cloud-proto" }
 velstra-cloud-store = { path = "velstra-cloud-store" }

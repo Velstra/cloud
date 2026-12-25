@@ -918,6 +918,116 @@ async fn a_node_is_told_where_to_fetch_an_image_from() {
     );
 }
 
+/// An image whose server says nothing holds up the guest that needs it, and no other.
+/// That is no failure, and saying it once is enough.
+#[tokio::test]
+async fn an_image_that_is_on_its_way_holds_up_only_its_own_guest() {
+    const SLOW: &str = "projects/p1/images/slow";
+    const FIRST: &str = "projects/p1/instances/a-first";
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    register_image_with(&store, SLOW, |image| {
+        image.digest = format!("sha256:{}", "5".repeat(64));
+    })
+    .await;
+    create_instance(&store, FIRST, Some("node-a"), Some("node-a"), &[]).await;
+    let mut first = read_instance(&store, FIRST).await;
+    first.spec.image = SLOW.to_string();
+    first.meta.generation += 1;
+    let writer = velstra_cloud_model::access::Writer::controller("test");
+    instances(&store).update(&first, &writer).await.unwrap();
+    vmm.image_is_slow(SLOW, true);
+
+    let pass = agent.resync().await;
+    assert_eq!(pass.failures, 0, "{pass:?}");
+    assert!(vmm.is_running(I1), "the other guest had to wait");
+    assert!(!vmm.is_running(FIRST));
+    let node = read_node(&store, "node-a").await;
+    let ready = condition(&node.status.conditions, "Ready");
+    assert_eq!(ready.status, ConditionStatus::True);
+
+    let waiting = read_instance(&store, FIRST).await;
+    for kind in ["Ready", "HostActions"] {
+        let said = condition(&waiting.status.conditions, kind);
+        assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
+        assert_eq!(said.reason, "FetchingImage");
+        assert!(said.message.contains(SLOW), "{said:?}");
+    }
+    agent.resync().await;
+    let again = read_instance(&store, FIRST).await;
+    assert_eq!(again.meta.revision, waiting.meta.revision);
+
+    vmm.image_is_slow(SLOW, false);
+    agent.resync().await;
+    assert!(vmm.is_running(FIRST));
+    let there = read_instance(&store, FIRST).await;
+    let said = condition(&there.status.conditions, "HostActions");
+    assert_eq!(said.status, ConditionStatus::True);
+}
+
+/// What a guest may have is judged when it is given, not when its image was asked for.
+#[tokio::test]
+async fn a_guest_is_judged_again_once_its_image_is_here() {
+    const THEIRS: &str = "projects/p2/volumes/v";
+    for names_a_strangers in [false, true] {
+        let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+        vmm.image_is_slow(IMAGE, true);
+        agent.resync().await;
+        assert!(!vmm.is_running(I1));
+        if names_a_strangers {
+            edit_instance(&store, I1, |spec| spec.volumes = vec![THEIRS.into()]).await;
+        }
+        vmm.image_is_slow(IMAGE, false);
+        for _ in 0..2 {
+            agent.resync().await;
+        }
+        assert_eq!(vmm.is_running(I1), !names_a_strangers);
+        if names_a_strangers {
+            let guest = read_instance(&store, I1).await;
+            let said = condition(&guest.status.conditions, "HostActions");
+            assert_eq!(said.status, ConditionStatus::False);
+            assert!(said.message.contains(THEIRS), "{said:?}");
+        }
+    }
+}
+
+/// The same of its network, whose number turns out to be an older one's meanwhile.
+#[tokio::test]
+async fn a_wire_is_judged_again_once_the_image_is_here() {
+    use velstra_cloud_model::{
+        meta::Timestamp,
+        resources::{NetworkSpec, NetworkStatus},
+    };
+    const PORT: &str = "projects/p1/ports/waits";
+    const GUEST: &str = "projects/p1/instances/waits";
+    let (store, vmm, datapath, agent) = one_instance_on("node-a").await;
+    create_port(&store, PORT, "10.0.0.9", "node-a").await;
+    create_instance(&store, GUEST, Some("node-a"), Some("node-a"), &[PORT]).await;
+    vmm.image_is_slow(IMAGE, true);
+    agent.resync().await;
+    assert!(!vmm.is_running(GUEST) && !datapath.is_programmed(PORT));
+
+    let networks: velstra_cloud_store::TypedStore<NetworkSpec, NetworkStatus> =
+        velstra_cloud_store::TypedStore::new(store.clone(), CELL, "networks");
+    let of = read_port(&store, PORT).await.spec.network;
+    let own = networks.get(&of).await.unwrap().unwrap();
+    let mut older = own.clone();
+    older.meta = meta("projects/p2/networks/older");
+    older.meta.created_at = Timestamp(own.meta.created_at.0.saturating_sub(1));
+    older.meta.uid = String::new();
+    let writer = velstra_cloud_model::access::Writer::controller("test");
+    networks.create(&older, &writer).await.unwrap();
+
+    vmm.image_is_slow(IMAGE, false);
+    for _ in 0..2 {
+        agent.resync().await;
+    }
+    assert!(!vmm.is_running(GUEST) && !datapath.is_programmed(PORT));
+    let port = read_port(&store, PORT).await;
+    let ready = condition(&port.status.conditions, "Ready");
+    assert_eq!(ready.reason, "NumberTaken", "{ready:?}");
+}
+
 /// And with it the only directories a file:// source may be in: the cell's
 /// backup targets, which is where captures are written.
 #[tokio::test]
@@ -989,31 +1099,57 @@ async fn an_image_changed_after_its_check_is_not_fetched() {
     assert!(vmm.is_running(I1));
 }
 
-/// Nor is one whose record cannot be read now: it may have been changed.
+/// A guest can name an image before there is one, and then one nobody has read
+/// yet. It waits for the controller, also when the bytes are here already.
 #[tokio::test]
-async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
+async fn an_image_that_was_never_checked_is_not_used() {
     use velstra_cloud_model::{
         access::Writer,
         resources::{ImageSpec, ImageStatus},
     };
+    for is_here in [false, true] {
+        let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+        let images: velstra_cloud_store::TypedStore<ImageSpec, ImageStatus> =
+            velstra_cloud_store::TypedStore::new(store.clone(), CELL, "images");
+        let set = async |status: ImageStatus| {
+            let mut image = images.get(IMAGE).await.unwrap().unwrap();
+            image.status = status;
+            let controller = Writer::controller("image-verifier");
+            images.update(&image, &controller).await.unwrap();
+        };
+        let image = images.get(IMAGE).await.unwrap().unwrap();
+        if is_here {
+            vmm.cache_image(&image.spec.digest);
+        }
+        set(ImageStatus::default()).await;
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(vmm.pulled_from(IMAGE).is_none());
+        assert!(!vmm.is_running(I1), "cached: {is_here}");
+        let said = read_instance(&store, I1).await;
+        let why = &condition(&said.status.conditions, "HostActions").message;
+        assert!(why.contains("not been verified yet"), "{why}");
+
+        set(image.status).await;
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(vmm.is_running(I1), "cached: {is_here}");
+    }
+}
+
+/// Nor is one whose record cannot be read now: it may have been changed.
+#[tokio::test]
+async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
     use velstra_cloud_store::Expect;
 
     let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
-    let images = velstra_cloud_store::TypedStore::<ImageSpec, ImageStatus>::new(
-        store.clone(),
-        CELL,
-        "images",
-    );
-    // Known from a pass before, which did not fetch it.
-    let mut image = images.get(IMAGE).await.unwrap().unwrap();
-    image.status.verified_digest = image.spec.digest.clone();
-    image.status.verified_source_url = "https://example.invalid/verified".into();
-    images
-        .update(&image, &Writer::controller("image-verifier"))
-        .await
-        .unwrap();
+    // Known from a pass before, which could not fetch it.
+    vmm.fail(Fault::Pull, IMAGE, "nobody answers");
     agent.resync().await;
-    assert!(vmm.pulled_from(IMAGE).is_none());
+    vmm.heal(Fault::Pull, IMAGE);
+    let tried = vmm.count(Fault::Pull, IMAGE);
 
     let key = velstra_cloud_store::key_for(CELL, "images", IMAGE);
     let entry = store.get(&key).await.unwrap().unwrap();
@@ -1022,7 +1158,7 @@ async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
         .await
         .unwrap();
     agent.resync().await;
-    assert!(vmm.pulled_from(IMAGE).is_none());
+    assert_eq!(vmm.count(Fault::Pull, IMAGE), tried);
     let said = read_instance(&store, I1).await;
     let why = &condition(&said.status.conditions, "HostActions").message;
     assert!(why.contains("cannot be read"), "{why}");
@@ -1573,8 +1709,8 @@ async fn a_gateway_announces_what_the_cell_claims_and_a_settled_one_is_quiet() {
         )
         .await
         .unwrap();
-    let networks: TypedStore<NetworkSpec, NetworkStatus> =
-        TypedStore::new(store.clone(), CELL, "networks");
+    let networks: velstra_cloud_store::TypedStore<NetworkSpec, NetworkStatus> =
+        velstra_cloud_store::TypedStore::new(store.clone(), CELL, "networks");
     let public = NetworkSpec {
         external: true,
         ..Default::default()

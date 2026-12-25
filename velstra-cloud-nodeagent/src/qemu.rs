@@ -50,7 +50,8 @@ use crate::{
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
     },
-    hostfs::{self, Boot, ImageSource, Layout, unslug},
+    hostfs::{self, Boot, Layout, unslug},
+    image_fetch::{self, ImageSource},
     options::{Options, checked_path, checked_transfer_url},
 };
 
@@ -785,7 +786,7 @@ impl Vmm for QemuVmm {
     }
 
     async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
-        hostfs::fetch_image(&self.layout, image, digest, source).await
+        image_fetch::fetch_image(&self.layout, image, digest, source).await
     }
 
     async fn create_disk(

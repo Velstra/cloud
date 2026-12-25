@@ -77,7 +77,9 @@ mod writing;
 
 use migrate::Moving;
 use reading::{CellView, Known, NoWire};
-use status::{attachment_condition, host_condition, observe_instance, release_condition};
+use status::{
+    attachment_condition, fetching_condition, host_condition, observe_instance, release_condition,
+};
 
 /// How often a single object may be pushed forward within one pass.
 ///
@@ -141,6 +143,8 @@ pub struct AgentConfig {
     pub image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
     /// Refuse to fetch an image that carries no signature at all.
     pub require_signed_images: bool,
+    /// How this node fetches the images its guests are made from.
+    pub fetching: crate::image_fetch::Fetching,
     /// How long a cached image nothing here needs is kept, in seconds.
     ///
     /// Zero keeps everything, which is what this node did before there was a
@@ -181,6 +185,7 @@ impl AgentConfig {
             disk_transfer: None,
             image_signing_keys: Vec::new(),
             require_signed_images: false,
+            fetching: Default::default(),
             // A month. Long enough that a base image booted now and then is
             // never re-fetched in practice; short enough that a node does not
             // carry a year of one-off images.
@@ -817,6 +822,7 @@ impl Agent {
         loop {
             enum Next {
                 Tick,
+                /// By the cell, or by an image that has arrived or will not.
                 Woken,
                 Nothing,
             }
@@ -826,6 +832,7 @@ impl Agent {
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
                 }
+                () = self.config.fetching.has_ended_one() => Next::Woken,
             };
             // A pass is level-triggered, so a burst collapses into one sweep
             // rather than one sweep each.
@@ -1666,6 +1673,8 @@ impl Agent {
         let acted_on = stored.meta.generation;
         let mut host = host.clone();
         let mut outcome = Ok(());
+        // What it waits for that ends by itself. Not a failure, and as little ready.
+        let mut waits = None;
         let mut previous: Option<Vec<Action>> = None;
         // Outside the round loop: the note has to survive to the report below,
         // which is where the status this pass publishes is assembled.
@@ -1758,7 +1767,7 @@ impl Agent {
             }
             previous = Some(work.clone());
 
-            let mut failed = None;
+            let mut undone = None;
             for action in &work {
                 match self
                     .perform_instance(action, stored, &taps, cell, &host)
@@ -1780,14 +1789,21 @@ impl Agent {
                         // a failed step stops the rest: a guest started without
                         // the port that failed to program is worse than a guest
                         // that has not started.
-                        failed = Some(why);
+                        undone = Some(why);
                         break;
                     }
                 }
             }
-            if let Some(why) = failed {
-                outcome = Err(why);
-                break;
+            match undone {
+                None => {}
+                Some(Undone::Waits(what)) => {
+                    waits = Some(what);
+                    break;
+                }
+                Some(Undone::Failed(why)) => {
+                    outcome = Err(why);
+                    break;
+                }
             }
 
             host = match self.vmm.observe().await {
@@ -1852,20 +1868,23 @@ impl Agent {
         // failure nobody fixes.
         if let (Ok(()), Some(why)) = (&outcome, moving.trouble.get(&name)) {
             outcome = Err(why.clone());
+            waits = None;
         }
 
-        if let Some(progress) = moving.progress.get(&name).filter(|_| outcome.is_ok()) {
+        let copying = moving.progress.get(&name).filter(|_| outcome.is_ok());
+        if copying.is_some() || waits.is_some() {
             for kind in ["Ready", "HostActions"] {
-                set_condition(
-                    &mut next.status.conditions,
-                    velstra_cloud_model::meta::Condition::new(
+                let said = match (copying, &waits) {
+                    (None, Some(what)) => fetching_condition(kind, what, acted_on),
+                    (what, _) => velstra_cloud_model::meta::Condition::new(
                         kind,
                         velstra_cloud_model::meta::ConditionStatus::Unknown,
                         "CopyingDisk",
-                        progress,
+                        what.map_or("", String::as_str),
                         acted_on,
                     ),
-                );
+                };
+                set_condition(&mut next.status.conditions, said);
             }
         } else {
             set_condition(
@@ -1923,14 +1942,14 @@ impl Agent {
         // This machine as it was observed at the top of the pass. Needed to
         // choose PCI devices, which is a question about the hardware here.
         host: &crate::host::HostState,
-    ) -> Result<(), String> {
+    ) -> Result<(), Undone> {
         let ports = &cell.ports;
         may_be_given(action, instance)?;
         let result = match action {
             // Resolved from the cell, exactly as ProgramPort resolves its port:
             // the decision names what must be present, the agent looks up what
             // it needs to make that true.
-            Action::PullImage { digest } => match cell.image(digest) {
+            Action::PullImage { digest } => match cell.verified_image(digest) {
                 // `digest` is the image's *name* — what the decision refers to.
                 // What verifies the download is `spec.digest`, which is why it
                 // is passed separately: the two used to be the same string, and
@@ -1959,7 +1978,7 @@ impl Agent {
                 let (digest, format) = if image.is_empty() {
                     ("", Default::default())
                 } else {
-                    let spec = cell.image(image)?;
+                    let spec = cell.verified_image(image)?;
                     // The same judgement the fetch makes, here too. A cached
                     // image is one no `PullImage` is ever emitted for, so this
                     // is the only door left: without it, turning signature
@@ -1988,10 +2007,10 @@ impl Agent {
                             tracing::warn!(%port, "made with no allowances for now: {why}");
                             Vec::new()
                         }
-                        Err(why) => return Err(format!("{port} gets no wire yet: {why}")),
+                        Err(why) => return Err(format!("{port} gets no wire yet: {why}").into()),
                     };
                     match self.datapath.program(port, &p.spec, network, &rules).await {
-                        Ok(_) => return self.far_end(cell, port).await,
+                        Ok(_) => return Ok(self.far_end(cell, port).await?),
                         Err(e) => Err(e),
                     }
                 }
@@ -2010,7 +2029,7 @@ impl Agent {
                     // Said on the instance rather than logged: an operator
                     // asking why their guest will not start should not have to
                     // find the agent's log on whichever machine ran it.
-                    Err(why) => return Err(why),
+                    Err(why) => return Err(why.into()),
                 };
                 let image_digest = cell
                     .image(instance.spec.image.as_str())
@@ -2022,7 +2041,7 @@ impl Agent {
                     // whose root disk is not open yet is waiting for the pool,
                     // and the operator should read that on the object rather
                     // than in an agent's journal.
-                    Err(why) => return Err(why),
+                    Err(why) => return Err(why.into()),
                 };
                 let cloud_init = self.cloud_init_seed(instance, ports, taps, cell)?;
                 match self.vm_request(
@@ -2052,7 +2071,7 @@ impl Agent {
                 "{other:?} is not an instance action"
             ))),
         };
-        result.map_err(|e| e.to_string())
+        result.map_err(Undone::from)
     }
 
     fn vm_request(
@@ -3039,6 +3058,28 @@ struct PortFacts<'a> {
     uplink: Option<&'a (String, u32)>,
 }
 
+/// Why the rest of what a guest needs has to wait.
+enum Undone {
+    /// For something that was begun and ends by itself.
+    Waits(String),
+    Failed(String),
+}
+
+impl From<String> for Undone {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<crate::host::HostError> for Undone {
+    fn from(error: crate::host::HostError) -> Self {
+        match error {
+            crate::host::HostError::Waiting(what) => Self::Waits(what),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
 /// Whether a guest gets this from its node. One that names something of another
 /// project is given nothing. What it has is still taken down when it is asked for.
 fn may_be_given(action: &Action, instance: &Instance) -> Result<(), String> {
@@ -3075,11 +3116,9 @@ impl Agent {
             )));
         }
         let record = images.iter().find(|i| i.meta.name.to_string() == image);
-        if record.is_some_and(|i| i.status.is_outdated_for(&i.spec) || i.spec.source_url != url) {
-            return Err(crate::host::HostError::failed(format!(
-                "{image} was changed after it was verified, and is fetched once it is again"
-            )));
-        }
+        let record = record.ok_or_else(|| {
+            crate::host::HostError::failed(format!("{image} is not in the cell any more"))
+        })?;
         // Asked for only when it matters, so an image from the network does not
         // wait for a list it has no use for.
         let local_roots: Vec<std::path::PathBuf> = if url.starts_with("file://") {
@@ -3092,10 +3131,12 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let source = crate::hostfs::ImageSource {
-            url,
-            local_roots: &local_roots,
-        };
+        let source =
+            crate::image_fetch::ImageSource::of(record, &local_roots, &self.config.fetching)
+                .filter(|_| record.spec.digest == digest && record.spec.source_url == url)
+                .ok_or_else(|| {
+                    crate::host::HostError::failed(crate::image_fetch::not_verified(record))
+                })?;
         self.vmm.pull_image(image, digest, source).await
     }
 

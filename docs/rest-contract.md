@@ -323,7 +323,7 @@ nevertheless:
 - **Every address the node itself has to reach**: the API, the store, the other nodes
   as far as they report where they are reached (`status.consoleEndpoint` and
   `status.reachedAt`, which has the address for migrations and the one the fabric's
-  tunnels use), the fabric controller, the machines of
+  tunnels use), every fabric controller, the machines of
   `VELSTRA_DISK_TRANSFER_CONFIG`, its resolvers, and the monitors in its `ceph.conf`.
   Names are resolved again with every pass, and one that does not resolve leads where it
   led last;
@@ -1330,6 +1330,25 @@ booted before.
 
 Creating outside a project is a cell operator's, so publishing is too. Anybody
 may boot from the catalogue; only the cell may put something in it.
+
+### Where the bytes come from
+
+`spec.sourceUrl` is read by the controller first, which holds the bytes against
+`digest`, `sizeBytes` and `format`. Nodes and pools fetch and use an image only
+once that is done and `Ready` is `True`, and again after the record was changed. A
+guest or a volume that names an image before then waits, and says for what.
+
+An `http` or `https` source has to be at a public address, or on a server the
+operator of the cell allows; so does everything it redirects to. Addresses of the
+cell itself are not for images. A URL that is neither `http` nor `https`, or that
+names such an address, is refused: `400 INVALID_ARGUMENT` at `spec.sourceUrl`.
+What a name leads to is judged when the image is read. `https` does not go on as
+`http`. The image may be as large as `sizeBytes` says, and without it as
+large as the cell takes. Whatever is wrong with the server, the answer is the
+same: the source could not be fetched. The operator finds the reason in the log.
+
+While a node or a pool fetches an image, the guest or the volume that needs it has
+`Ready` at `Unknown` with the reason `FetchingImage`. Others do not wait for it.
 
 ### Signed images
 

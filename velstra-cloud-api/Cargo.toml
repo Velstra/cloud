@@ -32,6 +32,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde_urlencoded = "0.7"
 velstra-cloud-console = { path = "../velstra-cloud-console" }
 base64 = { workspace = true }
+velstra-cloud-fetch = { workspace = true }
 velstra-cloud-model = { workspace = true }
 velstra-cloud-proto = { workspace = true }
 velstra-cloud-store = { workspace = true }

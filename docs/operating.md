@@ -151,6 +151,10 @@ same on every machine of the cell, and restart the API and the node agents:
 VELSTRA_RESERVED_NETWORKS=10.20.0.0/16,fd00:20::/32
 ```
 
+With the NixOS modules it is `reservedNetworks` of `velstra.cloud.controlPlane`,
+`velstra.cloud.node` and `velstra.cloud.pool`. If the machine's `node.env` names ranges
+too, those are used instead, not in addition.
+
 The API refuses a subnet that overlaps one, and a node sets up no new segment there. On a
 fabric no guest gets an address in it. What runs already goes on until its machine is
 restarted.
@@ -278,6 +282,43 @@ If a detached volume remains pending deletion, check the pool agent and its back
 Set the backup target’s `verifyEveryHours` to enable periodic read-back. Its default, zero, schedules no verification. Inspect the **Read back** result and **Trouble** field after a verification pass. Old backups without an original digest can be restorable but unverifiable. Retention counts copies independently of verification; choose an interval that leaves time to react before older good copies expire.
 
 To change a volume's backing pool, take a backup to a different target, create a volume in the new pool using `spec.sourceBackup`, then test the restored data before switching attachments. Retain the original volume until the owner confirms the new one.
+
+## Say where images may come from
+
+The controller reads an image once and verifies it, two of one project and eight of the cell at a time. An image has 30 minutes, so four projects whose servers are slow can keep the images of the others waiting for that long; those say `Verifying`. Nodes and pools fetch it afterwards from the same source, and use it only as it was verified. All three connect to public addresses only, for a name that leads elsewhere and for every redirect as well. A source that starts with `https` does not go on as `http`. Proxy settings of the machine are not used.
+
+Some addresses are public and still not for images: those of the cell's nodes, of the machine that fetches and of what it connects to itself, and every range in `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address outside these rules. What a name leads to is judged when it is fetched.
+
+If images are on a server inside your network, or on a machine of the cell, name it in `node.env` on every control plane, node and pool, and restart the services there:
+
+```sh
+VELSTRA_IMAGE_SERVERS=images.example.internal,10.0.0.5:8080
+```
+
+With the NixOS modules it is an option of each of the three:
+
+```nix
+velstra.cloud.controlPlane.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+velstra.cloud.node.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+velstra.cloud.pool.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+```
+
+If the machine's `node.env` names servers too, those are used instead, not in addition.
+
+The name has to be the one in the image's URL. Without a port, 80 and 443 are meant. Everybody who may create an image can then have files of that server fetched, so name only servers whose files all projects may read.
+
+| Setting | On | Says |
+| --- | --- | --- |
+| `VELSTRA_IMAGE_SERVERS` | control planes, nodes, pools | the servers these rules do not hold for |
+| `VELSTRA_RESERVED_NETWORKS` | control planes, nodes, pools | [ranges](#keep-ranges-from-guests) that no image comes from either |
+| `VELSTRA_LARGEST_IMAGE_GIB` | control planes | the largest image the cell takes, 100 without it |
+| `VELSTRA_IMAGE_RESERVE_GIB` | nodes, pools | what stays free on the disk of the images, 5 without it |
+
+Nodes and pools fetch images beside their other work, two at a time for each project. A guest or a volume that waits for one says `FetchingImage`. An image has 30 minutes to arrive, and one second more for each MiB. After a failure the next attempt follows in 30 seconds, and later in up to 5 minutes. An image is used only when all of it has arrived and matches its digest.
+
+A source has to send at least 256 KiB a second. The controller, a node and a pool measure that over a minute of waiting for it, and end a download that stays below. The image, or what waits for it, then says that `the source sent less than 256 KiB a second for a minute`, and a later attempt starts from the beginning. Each download counts by itself, so the eight that the controller may read at once need 2 MiB a second together. If the line of the cell is slower than that, put the images on a server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
+
+If a source cannot be fetched, the image and the guest say only that. Why is in the log of the machine that tried, the leading controller's first.
 
 ## Know what an image signature covers
 

@@ -342,21 +342,7 @@ pub(crate) async fn resolve(endpoint: &str) -> Option<Vec<SocketAddr>> {
     }
 }
 
-/// `host:port` of a URL, or of something that already is one.
-pub fn endpoint_of(url: &str) -> String {
-    let url = url.trim();
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    let host = rest.split('/').next().unwrap_or_default();
-    let has_port = host
-        .rsplit_once(':')
-        .is_some_and(|(before, port)| port.parse::<u16>().is_ok() && !before.ends_with(':'))
-        && (!host.starts_with('[') || host.contains("]:"));
-    match (has_port, scheme) {
-        (true, _) => host.to_string(),
-        (false, "http") => format!("{host}:80"),
-        (false, _) => format!("{host}:443"),
-    }
-}
+pub use velstra_cloud_fetch::{endpoint_of, endpoints_of};
 
 /// A named set of addresses with a port, which unlike an anonymous one may be
 /// empty.

@@ -280,6 +280,18 @@ pub(super) fn host_condition(outcome: &Result<(), String>, at_generation: u64) -
     }
 }
 
+/// What waits for an image that is on its way. It ends by itself, so this is said
+/// once and not with how far it is: every change of a status wakes who watches it.
+pub(super) fn fetching_condition(kind: &str, what: &str, at_generation: u64) -> Condition {
+    Condition::new(
+        kind,
+        ConditionStatus::Unknown,
+        "FetchingImage",
+        what,
+        at_generation,
+    )
+}
+
 /// Whether this node still holds anything of an object that is being deleted.
 ///
 /// The agent cannot drop the finalizer — metadata belongs to a controller — so

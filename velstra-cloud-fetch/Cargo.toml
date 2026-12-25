@@ -1,0 +1,21 @@
+[package]
+name = "velstra-cloud-fetch"
+version = "0.1.0"
+description = "Fetching what a record names, from the servers it may name"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = "1"
+futures = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+velstra-cloud-model = { workspace = true }
+
+[dev-dependencies]
+http = "1"
+tokio = { workspace = true, features = ["test-util"] }
