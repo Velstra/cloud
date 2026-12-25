@@ -244,16 +244,20 @@ async fn a_line_in_the_audit_is_that_of_one_account() {
     let may_read = async |who: &Identity| api.get(&its_name, who).await.is_ok();
     assert!(!may_read(&other).await);
     assert!(!may_read(&Identity::new("ada")).await);
+    make(&api, "users", "bob", json!({})).await;
+    let bob = signed_in(&api, "bob").await;
+    assert!(!may_read(&bob).await);
 
     // One from before that was written down is of whoever had the name at the time.
     let at = other.account.as_ref().unwrap().since.0;
-    for (at, is_theirs) in [(at - 1, false), (at, true)] {
+    for (at, is_theirs) in [(at - 1, false), (at, true), (at + 60_000, true)] {
         let mut old: Value = serde_json::from_slice(&line.value).unwrap();
         old["spec"].as_object_mut().unwrap().remove("subject_uid");
         old["spec"]["at"] = json!(at);
         let bytes = old.to_string().into_bytes();
         store.put(&line.key, bytes, Expect::Any).await.unwrap();
         assert_eq!(may_read(&other).await, is_theirs);
+        assert!(!may_read(&bob).await);
     }
 }
 
@@ -324,10 +328,64 @@ async fn a_name_is_given_again_once_nothing_of_the_one_before_is_left() {
     assert_eq!(bindings().await, hers);
 }
 
-/// A role that is given before there is an account waits for it.
+/// A console that was opened is for the account that opened it.
+#[tokio::test]
+async fn a_console_is_that_of_one_account() {
+    use velstra_cloud_model::{console::ConsoleKind, meta::Meta, resources::Instance};
+    let (store, api, ada) = with_ada().await;
+    let guest = name("projects/p1/instances/i1");
+    let placement = velstra_cloud_model::meta::Placement::new("eu", "cell-1");
+    let mut running = Instance::new(
+        Meta::new(guest.clone(), placement),
+        Default::default(),
+        Default::default(),
+    );
+    running.status.node = Some("hv-1".into());
+    let key = format!("/cell-1/instances/{guest}");
+    let bytes = serde_json::to_vec(&running).unwrap();
+    store.put(&key, bytes, Expect::Any).await.unwrap();
+
+    let opened = api.open_console(&guest, ConsoleKind::Serial, &ada).await;
+    let opened = opened.unwrap();
+    let session = name(opened["session"].as_str().unwrap());
+    let ticket = opened["ticket"].as_str().unwrap();
+    api.judge_console(&session, &guest, &ada).await.unwrap();
+    let holder = api.identity_from_console_ticket(&session, ticket).await;
+    api.judge_console(&session, &guest, &holder.unwrap())
+        .await
+        .unwrap();
+
+    let other = another_ada(&api).await;
+    let refused = api.judge_console(&session, &guest, &other).await;
+    assert_eq!(refused.unwrap_err().code, Code::PermissionDenied);
+    let refused = api.identity_from_console_ticket(&session, ticket).await;
+    assert_eq!(refused.unwrap_err().code, Code::Unauthenticated);
+}
+
+/// A role that is given before there is an account waits for it, also after somebody
+/// else had the name.
 #[tokio::test]
 async fn a_role_may_be_there_before_the_account() {
-    let (_, api) = cell().await;
+    for deletes in 0..3 {
+        role_before_account(deletes).await;
+    }
+}
+
+async fn role_before_account(deletes: usize) {
+    let (store, api) = cell().await;
+    if deletes > 0 {
+        make(&api, "users", "ada", json!({})).await;
+        if deletes > 1 {
+            // The first cannot be finished, and the second does that.
+            let key = "/cell-1/projects/projects/p2";
+            let spoilt = br#"{ "spec": { "quota": 7, "bindings": 7 } }"#.to_vec();
+            store.put(key, spoilt, Expect::Any).await.unwrap();
+            let ada = name("users/ada");
+            api.delete(&ada, None, &ops()).await.err().unwrap();
+            store.delete(key, Expect::Any).await.unwrap();
+        }
+        let _ = api.delete(&name("users/ada"), None, &ops()).await;
+    }
     let roles = json!({ "bindings": [{ "role": "viewer", "members": ["ada"] }] });
     make(&api, "projects", "p1", roles.clone()).await;
     make(&api, "users", "ada", json!({})).await;
