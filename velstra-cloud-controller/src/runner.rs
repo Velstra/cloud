@@ -310,6 +310,11 @@ pub async fn run_when_leading<R: Reconciler>(
         if *shutdown.borrow() {
             break;
         }
+        // Here and not where the lease is lost: that may be on any way out of the
+        // loop below, a store that does not answer included.
+        if !*leader.borrow() {
+            reconciler.stand_down();
+        }
         // Nothing is read, watched or queued while another process leads.
         while !*leader.borrow() {
             if *shutdown.borrow() {
@@ -391,7 +396,6 @@ pub async fn run_when_leading<R: Reconciler>(
                 _ = leader.changed() => {
                     if !*leader.borrow() {
                         related.abort_all();
-                        reconciler.stand_down();
                         info!(controller, "stood down; another process leads");
                         continue 'establish;
                     }
@@ -607,6 +611,7 @@ mod tests {
     struct Recorder {
         seen: Mutex<Vec<String>>,
         passes: AtomicUsize,
+        stood_down: AtomicUsize,
         poison: Option<String>,
     }
 
@@ -615,6 +620,7 @@ mod tests {
             Arc::new(Self {
                 seen: Mutex::new(Vec::new()),
                 passes: AtomicUsize::new(0),
+                stood_down: AtomicUsize::new(0),
                 poison: None,
             })
         }
@@ -623,6 +629,7 @@ mod tests {
             Arc::new(Self {
                 seen: Mutex::new(Vec::new()),
                 passes: AtomicUsize::new(0),
+                stood_down: AtomicUsize::new(0),
                 poison: Some(key.to_string()),
             })
         }
@@ -655,6 +662,10 @@ mod tests {
                 return Err(crate::Error::Refused("this object can never work".into()));
             }
             Ok(())
+        }
+
+        fn stand_down(&self) {
+            self.stood_down.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -912,6 +923,39 @@ mod tests {
             "the controller died with the watch instead of re-listing: saw {} of 1500",
             distinct.len()
         );
+    }
+
+    /// The lease goes most easily when the store does not answer, and then the loop
+    /// is not where it waits for events.
+    #[tokio::test]
+    async fn who_loses_the_lease_while_listing_stands_down() {
+        let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (held, reached, release) =
+            crate::testing::Held::over(raw.clone(), "/cell-1/instances/".into());
+        let recorder = Recorder::new();
+        let (_stop, stopped) = watch::channel(false);
+        let (lead, leads) = watch::channel(true);
+        let running = tokio::spawn(run_when_leading(
+            recorder.clone(),
+            TypedStore::new(held, "cell-1", "instances"),
+            raw,
+            config(),
+            Metrics::new(),
+            stopped,
+            leads,
+        ));
+        reached.await.unwrap();
+        lead.send(false).unwrap();
+        drop(release);
+
+        let stands_down = async {
+            while recorder.stood_down.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(20), stands_down).await;
+        in_time.expect("it stands down");
+        running.abort();
     }
 
     #[tokio::test]
