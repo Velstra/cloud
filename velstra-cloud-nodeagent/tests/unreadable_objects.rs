@@ -439,6 +439,39 @@ async fn a_balancer_that_says_where_it_is_keeps_its_address() {
     assert!(done.contains("addr replace 10.0.0.9/32"), "{done}");
 }
 
+/// It counts for what is of its own project. One that says it is on something of
+/// another project does nothing there, as when it can be read.
+#[tokio::test]
+async fn an_unreadable_address_of_another_project_is_left_alone() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("strangers");
+    let stored = async |kind: &str, id: &str, spec: serde_json::Value| {
+        let name = format!("projects/p2/{kind}/{id}");
+        let bytes = serde_json::to_vec(&json!({ "spec": spec })).unwrap();
+        let key = velstra_cloud_store::key_for(CELL, kind, &name);
+        let absent = velstra_cloud_store::Expect::Absent;
+        cell.store.put(&key, bytes, absent).await.unwrap();
+    };
+    let subnet = "projects/p1/subnets/s1";
+    let on_ours = json!({ "subnet": subnet, "vip": "10.0.0.99" });
+    stored("load-balancers", "says-it", on_ours).await;
+    let somewhere = json!({ "subnet": subnet, "vip": 7 });
+    stored("load-balancers", "does-not", somewhere).await;
+    let to_our_port = |address| json!({ "subnet": PUBLIC, "port": PORT, "address": address, "delivery": "Routed" });
+    stored("floatingips", "says-it", to_our_port(json!("203.0.113.99"))).await;
+    stored("floatingips", "does-not", to_our_port(json!(7))).await;
+
+    settle(&first_hop_agent(&cell, &machine)).await;
+    let done = machine.done();
+    assert!(!done.contains("10.0.0.99"), "{done}");
+    assert!(!done.contains("203.0.113.99"), "{done}");
+    // The guest does not wait for it, and has what is its own.
+    assert!(cell.vmm.is_running(GUEST), "{done}");
+    for own in ["addr replace 10.0.0.9/32", "route replace 203.0.113.7/32"] {
+        assert!(done.contains(own), "{done}");
+    }
+}
+
 /// Where every node reaches the guests' directory, each sees all of them, and
 /// keeps only the wires of its own.
 #[tokio::test]

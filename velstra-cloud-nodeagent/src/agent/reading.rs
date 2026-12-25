@@ -28,7 +28,7 @@ use velstra_cloud_model::{
     migration::Migration,
     numbers::Numbers,
     public::Delivery,
-    references::{NOT_OF_THIS_PROJECT, stranger_in},
+    references::{NOT_OF_THIS_PROJECT, stranger_in, stranger_in_unread},
     resources::{
         FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Resource, Subnet,
     },
@@ -480,6 +480,8 @@ fn of_one_project<S: serde::Serialize, T>(
         }
         stranger.is_none()
     });
+    read.unseen
+        .retain(|_, unread| stranger_in_unread(unread).is_none());
     read
 }
 

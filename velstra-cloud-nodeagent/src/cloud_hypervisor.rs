@@ -253,6 +253,11 @@ impl CloudHypervisorVmm {
         Answer::Guest(body)
     }
 
+    /// Whether no VMM of this guest is left in either of its units.
+    async fn has_ended(&self, instance: &str) -> bool {
+        guest_units::are_over(self.layout.scope, &self.units(instance)).await
+    }
+
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
@@ -626,8 +631,12 @@ impl Vmm for CloudHypervisorVmm {
                 _ => self.failures.seen(self.layout.scope, &unit).await,
             };
             if !socket.exists() && why.is_none() {
-                // No socket: nothing of this guest is running. The disk stays,
-                // which is why a stopped instance keeps its data.
+                // No socket: nothing of this guest is running, unless its unit
+                // says otherwise. The disk stays, which is why a stopped instance
+                // keeps its data.
+                if !self.has_ended(&instance).await {
+                    host.silent_on_disks.insert(instance);
+                }
                 continue;
             }
             let started_at = hostfs::started_at(socket.parent().unwrap_or(&dir))
@@ -723,7 +732,9 @@ impl Vmm for CloudHypervisorVmm {
                     started_at,
                 },
             };
-            if observation.state == InstanceState::Failed {
+            // One that has ended has nothing open, also when it is shown as failed.
+            let is_failed = observation.state == InstanceState::Failed;
+            if is_failed && !self.has_ended(&instance).await {
                 host.silent_on_disks.insert(instance.clone());
             }
             host.vms.insert(instance, observation);

@@ -178,6 +178,12 @@ impl QemuVmm {
         Ok(())
     }
 
+    /// Whether no VMM of this guest is left in either of its units.
+    async fn has_ended(&self, instance: &str) -> bool {
+        let units = [self.unit(instance), self.incoming_unit(instance)];
+        guest_units::are_over(self.layout.scope, &units).await
+    }
+
     /// Which of the two VMMs is this guest's, right now. The ordinary pair wins
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
@@ -658,8 +664,10 @@ impl Vmm for QemuVmm {
                         .seen(self.layout.scope, &self.unit(&instance))
                         .await
                 };
-                if let Some(why) = failure {
+                if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance.clone());
+                }
+                if let Some(why) = failure {
                     host.vms.insert(
                         instance,
                         VmObservation {
@@ -696,7 +704,9 @@ impl Vmm for QemuVmm {
                 // different things done about them.
                 let (unit, _) = self.live(&instance).await;
                 let why = self.failures.seen(self.layout.scope, &unit).await;
-                host.silent_on_disks.insert(instance.clone());
+                if !self.has_ended(&instance).await {
+                    host.silent_on_disks.insert(instance.clone());
+                }
                 host.vms.insert(
                     instance,
                     VmObservation {

@@ -154,5 +154,11 @@ mod tests {
             whose(unread(5001)).as_deref(),
             Some("projects/p2/networks/odd")
         );
+        // Also to a node that hears of it from the API.
+        let told = unread(5001).told();
+        assert_eq!(
+            whose(Unread::document("projects/p2/networks/odd", told)).as_deref(),
+            Some("projects/p2/networks/odd")
+        );
     }
 }

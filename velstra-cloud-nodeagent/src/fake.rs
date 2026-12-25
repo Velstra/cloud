@@ -645,7 +645,20 @@ impl Vmm for FakeVmm {
             disk_gib: m.disk_gib.clone(),
             images: m.images.clone(),
             fetching: m.fetching.clone(),
-            volumes: m.volumes.clone(),
+            volumes: {
+                // One that does not say its disks names no volume either.
+                let unsaid = |volume: &String| {
+                    let has = |disks: &Vec<OpenDisk>| {
+                        disks.iter().any(|d| d.volume.as_ref() == Some(volume))
+                    };
+                    m.silent_on_disks
+                        .iter()
+                        .any(|guest| m.open_disks.get(guest).is_some_and(has))
+                };
+                let said = m.volumes.iter().filter(|(volume, _)| !unsaid(volume));
+                said.map(|(volume, device)| (volume.clone(), device.clone()))
+                    .collect()
+            },
             silent_on_disks: m.silent_on_disks.clone(),
             open_disks: {
                 let says =

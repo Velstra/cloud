@@ -145,13 +145,19 @@ impl Node {
         }
     }
 
-    fn kill_it(&self) {
+    /// Until systemd says so as well: before that it only does not answer.
+    async fn kill_it(&self) {
         let killed = std::process::Command::new("systemctl")
             .args(["kill", "--signal=KILL"])
             .arg(format!("velstra-vm-{}.service", unit_slug(self.instance())))
             .status()
             .unwrap();
         assert!(killed.success());
+        let started = Instant::now();
+        while self.property("velstra-vm-", "ActiveState").await != "failed" {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn receive(&self) -> String {
@@ -245,6 +251,35 @@ async fn a_guest_that_cannot_start_says_why_and_is_not_tried_all_the_time() {
     }
 }
 
+/// One that has failed is still shown, and has nothing open: its volumes are free,
+/// whether it left a socket behind or never made one.
+#[tokio::test]
+async fn a_guest_that_failed_holds_no_volume() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, option, _) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-6", &guest).await;
+        let holds = async || {
+            node.until(InstanceState::Failed).await;
+            let seen = node.vmm.observe().await.unwrap();
+            seen.silent_on_disks.contains(node.instance())
+        };
+        node.vmm.start(&node.request).await.unwrap();
+        node.until(InstanceState::Running).await;
+        node.kill_it().await;
+        assert!(!holds().await, "{hypervisor}: it was killed");
+
+        node.vmm.kill(node.instance()).await.unwrap();
+        node.add_option(option);
+        node.start().await;
+        assert!(!holds().await, "{hypervisor}: it failed at once");
+        node.vmm.delete(node.instance()).await.unwrap();
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
 #[tokio::test]
 async fn a_receiver_that_cannot_start_says_why() {
     let Some(guest) = guest() else {
@@ -309,7 +344,7 @@ async fn a_guest_that_was_killed_is_started_again_at_once() {
         let node = Node::new(hypervisor, "fails-4", &guest).await;
         node.vmm.start(&node.request).await.unwrap();
         node.until(InstanceState::Running).await;
-        node.kill_it();
+        node.kill_it().await;
         let shown = node.until(InstanceState::Failed).await;
         assert!(shown.contains(OTHER), "{hypervisor}: {shown}");
         node.vmm.start(&node.request).await.unwrap();
@@ -340,7 +375,7 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     };
     node.vmm.send(&transfer).await.unwrap();
     node.until(InstanceState::Running).await;
-    node.kill_it();
+    node.kill_it().await;
     let started = Instant::now();
     while !node.vmm.observe().await.unwrap().vms.is_empty() {
         assert!(started.elapsed() < Duration::from_secs(10));
