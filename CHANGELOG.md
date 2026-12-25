@@ -30,7 +30,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   images at a public address, name it in `VELSTRA_IMAGE_SERVERS`.
 - **Every image names in `sourceUrl` where its bytes are.** A capture writes that
   down by itself. *Upgrading:* an image that names a guest only is not `Ready` any
-  more; capture the guest again.
+  more. Give it the `sourceUrl` of the file with its bytes, which the guests made
+  from it need for a move or a new root disk, or capture the guest again for new ones.
 - **The controller verifies several images at once.** Two of one project and eight
   of the cell, so a slow server holds up its own project first. An image whose turn
   has not come, or that is being read, says `Verifying`. *Upgrading:* nothing to do.
