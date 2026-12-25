@@ -2593,6 +2593,22 @@ async fn a_second_migration_waits_for_the_destinations_completion_receipt() {
     assert!(duplicate.body.to_string().contains("still active"));
 }
 
+/// A migration names its guest by name. So that it is never carried out on a newer
+/// guest of the same name, the guest stays for as long as the migration does.
+#[tokio::test]
+async fn a_guest_that_is_being_moved_is_not_deleted() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    running_guest(&h).await;
+    migrate(&h).await;
+    let guest = "projects/p1/instances/i1";
+    let refused = h.send("DELETE", guest, None, &[]).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    let said = refused.body.to_string();
+    assert!(said.contains("projects/p1/migrations/m1"), "{said}");
+    assert_eq!(h.get(guest).await.status, StatusCode::OK);
+}
+
 /// Until a deleted one is gone, its two nodes have not agreed where the guest
 /// is, and a second one would move it on a guess.
 #[tokio::test]
