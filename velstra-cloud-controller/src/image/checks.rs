@@ -94,21 +94,27 @@ struct Jobs {
 }
 
 impl Jobs {
-    fn running(&self, project: &str) -> usize {
-        let of_it = |job: &&Job| job.is_running() && job.project == project;
-        self.of.values().filter(of_it).count()
+    /// How many run, by project.
+    fn running(&self) -> BTreeMap<&str, usize> {
+        let mut running = BTreeMap::new();
+        for job in self.of.values().filter(|job| job.is_running()) {
+            *running.entry(job.project.as_str()).or_default() += 1;
+        }
+        running
     }
 
     /// Whose turn it is: of the project with the fewest that run, the one that has
-    /// waited longest.
+    /// waited longest. Counted once for all of them, as there may be many.
     fn next(&self) -> Option<String> {
-        if self.of.values().filter(|job| job.is_running()).count() >= IN_THE_CELL {
+        let running = self.running();
+        if running.values().sum::<usize>() >= IN_THE_CELL {
             return None;
         }
+        let of = |project: &str| running.get(project).copied().unwrap_or(0);
         let waiting = self.of.iter();
         let waiting = waiting.filter(|(_, job)| matches!(job.state, State::Waiting));
         let (_, _, name) = waiting
-            .map(|(name, job)| (self.running(&job.project), job.nth, name))
+            .map(|(name, job)| (of(&job.project), job.nth, name))
             .filter(|(running, _, _)| *running < OF_ONE_PROJECT)
             .min()?;
         Some(name.clone())

@@ -140,7 +140,7 @@ async fn one_that_breaks_off_gives_its_place_up() {
     let checks = checks();
     let broken = outcome(&checks, "a", "", "broken").await;
     assert!(broken.unwrap_err().contains("broken off"));
-    assert_eq!(checks.jobs().running(""), 0);
+    assert!(checks.jobs().running().is_empty());
 }
 
 #[tokio::test]
@@ -162,4 +162,22 @@ async fn what_nobody_needs_any_more_is_stopped() {
     checks.forget_all();
     until_held_by(1).await;
     assert!(checks.jobs().of.is_empty());
+}
+
+/// All of them are asked about after a restart, and the loop has the other images of
+/// the cell to look at. It takes well under a second, and minutes when what runs is
+/// counted anew for each that waits.
+#[tokio::test]
+async fn thousands_of_one_project_do_not_hold_up_the_loop() {
+    let checks = checks();
+    let began = std::time::Instant::now();
+    let ask = |n: usize| checks.ask(&format!("i{n}"), "projects/p1", at("slow"));
+    let standing: Vec<_> = (0..3000).map(ask).collect();
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+
+    let running = |standing: &&Standing| **standing == Standing::Running;
+    assert_eq!(standing.iter().filter(running).count(), OF_ONE_PROJECT);
+    let other = checks.ask("x", "projects/p2", at("fast"));
+    assert_eq!(other, Standing::Running);
 }
