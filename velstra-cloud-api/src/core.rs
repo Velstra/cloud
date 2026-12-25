@@ -58,6 +58,7 @@ mod consoles;
 mod fields;
 mod half_done;
 mod maintenance;
+mod monitors;
 mod offboarding;
 mod places;
 mod ranges;
@@ -4959,6 +4960,7 @@ impl Api {
             }
             if name.collection() == "ceph-clusters" {
                 self.refuse_a_disk_that_is_not_free(spec).await?;
+                self.refuse_only_new_monitors(name, spec).await?;
             }
             if name.collection() == "images" {
                 // A patch may restate the digest and may not change it, so the

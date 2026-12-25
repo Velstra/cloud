@@ -3943,6 +3943,69 @@ async fn a_ceph_cluster_naming_a_disk_that_is_not_free_is_refused_with_the_reaso
     assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.body);
 }
 
+/// A monitor holds the key to the cluster. So one that runs stays until a new one
+/// does, or nobody is left who could add the new ones.
+#[tokio::test]
+async fn the_monitors_are_not_all_exchanged_at_once() {
+    use velstra_cloud_model::{
+        ceph::{NODE_STALE_AFTER_MS, NodeCeph},
+        meta::Timestamp,
+    };
+
+    let long_ago = Timestamp(Timestamp::now().0 - NODE_STALE_AFTER_MS - 1);
+    for (running, last_heartbeat, monitors, is_taken) in [
+        // Nothing is there yet: the first monitor may be chosen again.
+        (&[][..], Timestamp::now(), &["hv-2"][..], true),
+        (&["hv-1"], Timestamp::now(), &["hv-2"], false),
+        (&["hv-1"], Timestamp::now(), &["hv-1", "hv-2"], true),
+        (&["hv-1"], Timestamp::now(), &["hv-2", "hv-3"], false),
+        (&["hv-1", "hv-2"], Timestamp::now(), &["hv-2"], true),
+        // It is one of the cluster by its own word only.
+        (&["hv-9"], Timestamp::now(), &["hv-2"], true),
+        // It is gone and will not add anybody.
+        (&["hv-1"], long_ago, &["hv-2"], true),
+    ] {
+        let h = Harness::new();
+        let spec = json!({ "publicNetwork": "10.0.0.0/24", "monitors": ["hv-1"] });
+        let body = json!({ "id": "ceph", "spec": spec });
+        let made = h.post("ceph-clusters", body).await;
+        assert_eq!(made.status, StatusCode::ACCEPTED, "{:?}", made.body);
+        for node in running {
+            let ceph = NodeCeph {
+                installed: true,
+                monitor: true,
+                ..Default::default()
+            };
+            let name = ResourceName::parse(&format!("nodes/{node}")).unwrap();
+            let node = Resource::new(
+                Meta::new(name, Placement::new("eu-central", "cell-1")),
+                NodeSpec::default(),
+                NodeStatus {
+                    last_heartbeat,
+                    ceph: Some(ceph),
+                    ..Default::default()
+                },
+            );
+            let writer = velstra_cloud_model::access::Writer::controller("test");
+            h.nodes().create(&node, &writer).await.unwrap();
+        }
+        let change = json!({ "spec": { "monitors": monitors } });
+        let answer = h.patch("ceph-clusters/ceph", change).await;
+        let case = format!("{running:?} to {monitors:?}: {:?}", answer.body);
+        assert_eq!(answer.status.is_success(), is_taken, "{case}");
+        if !is_taken {
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{case}");
+            assert_eq!(answer.field(), "spec.monitors", "{case}");
+            let message = answer.body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("hv-1"), "{case}");
+        }
+        // What does not touch them is no matter of theirs.
+        let change = json!({ "spec": { "paused": true } });
+        let answer = h.patch("ceph-clusters/ceph", change).await;
+        assert!(answer.status.is_success(), "{:?}", answer.body);
+    }
+}
+
 /// A disk on a machine that has not reported yet is not refused.
 ///
 /// "I cannot see it" is not "it is not free". Refusing a cluster because a node

@@ -535,6 +535,10 @@ async fn a_node_of_the_ceph_cluster_is_told_what_its_steps_are_worked_out_from()
     let status = json!({ "last_heartbeat": 77, "ceph": seen, "agent_version": "9" });
     cell.put::<NodeSpec, NodeStatus>("nodes/node-b", json!({}), status)
         .await;
+    // Its own word does not make it one of the cluster.
+    let says_so = json!({ "ceph": seen });
+    cell.put::<NodeSpec, NodeStatus>("nodes/node-a", json!({}), says_so)
+        .await;
     for (monitors, is_told) in [(json!(["node-b"]), false), (json!(["node-a"]), true)] {
         cell.put::<CephClusterSpec, CephClusterStatus>(
             "ceph-clusters/ceph",

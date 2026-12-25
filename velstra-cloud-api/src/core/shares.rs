@@ -14,7 +14,7 @@ use serde_json::Value;
 use velstra_cloud_model::{
     assignment::{Assignee, concerns, is_assigned_to, reads},
     authz::Verb,
-    ceph::{CephClusterSpec, NodeCeph},
+    ceph::CephClusterSpec,
     meta::{ResourceName, Revision, Timestamp},
     security::{Remote, SecurityGroupSpec},
     share::{Extent, Page, Share},
@@ -453,13 +453,10 @@ impl Api {
         Ok(())
     }
 
-    /// Whether this node is one the Ceph pass runs on: the cluster names it, or it
-    /// still has a monitor.
+    /// Whether the cluster names this node. What the node says of itself does not
+    /// count: it is told more for this.
     async fn is_in_ceph(&self, node: &str) -> ApiResult<bool> {
         let clusters = self.read_stored("ceph-clusters").await?;
-        if clusters.objects.is_empty() && clusters.unread.is_empty() {
-            return Ok(false);
-        }
         let is_named = |cluster: &Arc<Value>| {
             let spec: Option<CephClusterSpec> =
                 serde_json::from_value(cluster["spec"].clone()).ok();
@@ -468,12 +465,7 @@ impl Api {
                     || spec.osds.iter().any(|osd| osd.node == node)
             })
         };
-        if !clusters.unread.is_empty() || clusters.objects.iter().any(is_named) {
-            return Ok(true);
-        }
-        let status = self.node_status(node).await?;
-        let ceph = status.map(|status| serde_json::from_value::<NodeCeph>(status["ceph"].clone()));
-        Ok(ceph.is_none_or(|ceph| ceph.is_ok_and(|ceph| ceph.monitor)))
+        Ok(!clusters.unread.is_empty() || clusters.objects.iter().any(is_named))
     }
 
     /// Say once which object does not say what it needs, and what follows.
