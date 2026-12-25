@@ -55,6 +55,19 @@ impl Identity {
         }
     }
 
+    /// Whoever was written down, for a line that names them. They may be gone by now, so
+    /// nothing that was stored without an account is taken for theirs.
+    pub fn recorded(subject: &str, uid: &str) -> Self {
+        let account = (!uid.is_empty()).then(|| Account {
+            uid: uid.to_string(),
+            since: Timestamp(u64::MAX),
+        });
+        Self {
+            account,
+            ..Self::new(subject)
+        }
+    }
+
     /// Empty without an account.
     pub fn uid(&self) -> &str {
         self.account.as_ref().map_or("", |account| &account.uid)

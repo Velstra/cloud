@@ -3545,7 +3545,8 @@ Seven things about these two are deliberate.
   `velstra-enrollment-claim:v1:<id>`. Without the id in the message one
   machine's signature would open every row.
 - **Nobody registers themselves.** The API records *who approved* on the
-  enrolment's status — a field the platform writes and no caller can send —
+  enrolment's status, as `approvedBy` with the `meta.uid` of their account in
+  `approvedByUid` — fields the platform writes and no caller can send —
   and mints the node's credential as that person. A machine cannot create a
   node, and the API does not act on its own behalf; it acts on the recorded
   authority of somebody who may already create nodes, once, for the one node

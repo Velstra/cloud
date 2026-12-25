@@ -4381,7 +4381,7 @@ impl Api {
         // collections as the platform, the way the announce did, and names the
         // person in the audit — the same shape as every controller acting on a
         // spec somebody was allowed to write.
-        let approver = Identity::new(status.approved_by.trim().to_string());
+        let approver = Identity::recorded(status.approved_by.trim(), &status.approved_by_uid);
 
         let node_id = spec.node.trim().to_string();
         let node = ResourceName::parse(&format!("nodes/{node_id}"))
@@ -5319,6 +5319,7 @@ impl Api {
         }
         Ok(Some(json!({
             "approved_by": who.subject,
+            "approved_by_uid": who.uid(),
             "phase": velstra_cloud_model::enrollment::EnrollmentPhase::Approved,
         })))
     }
