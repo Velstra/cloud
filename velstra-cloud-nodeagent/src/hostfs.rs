@@ -1072,6 +1072,9 @@ pub fn started_at(dir: &Path) -> Option<Timestamp> {
 /// Everything a node starts goes through here, and the reason is the same every
 /// time: the unit's parent is systemd, so restarting or upgrading the agent
 /// cannot take a tenant's workload — or a transfer half way through — with it.
+///
+/// A unit that fails stays known, with the reason: see [`crate::guest_failures`].
+/// One of the same name that has failed before is forgotten here.
 pub async fn systemd_run(
     scope: Scope,
     unit: &str,
@@ -1080,12 +1083,12 @@ pub async fn systemd_run(
     program: &str,
     args: &[OsString],
 ) -> Result<()> {
+    forget_failure(scope, unit).await;
     let mut command = tokio::process::Command::new("systemd-run");
     if let Some(flag) = scope.flag() {
         command.arg(flag);
     }
     command
-        .arg("--collect")
         .arg(format!("--unit={unit}"))
         .arg(format!("--slice={slice}"))
         // The unit gets its own cgroup subtree, which is where a node's limits
@@ -1146,6 +1149,58 @@ pub async fn unit_property(scope: Scope, unit: &str, property: &str) -> Option<S
         .ok()?;
     let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!value.is_empty()).then_some(value)
+}
+
+/// Several properties of a unit, by name. `None` when systemd was not asked.
+///
+/// **Untested:** needs systemd.
+pub async fn unit_properties(
+    scope: Scope,
+    unit: &str,
+    properties: &[&str],
+) -> Option<BTreeMap<String, String>> {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    let output = command
+        .args(["show", "--timestamp=us+utc"])
+        .arg(format!("--property={}", properties.join(",")))
+        .arg(format!("{unit}.service"))
+        .output()
+        .await
+        .ok()?;
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let of = shown.lines().filter_map(|line| line.split_once('='));
+    Some(of.map(|(k, v)| (k.to_string(), v.to_string())).collect())
+}
+
+/// The last lines a unit's own processes wrote since `start`, which is one of its
+/// timestamps. Neither what systemd says about the unit is among them, nor what
+/// an earlier run said.
+///
+/// Not by the run's invocation ID: the journal does not know it for a process
+/// that ends within milliseconds.
+///
+/// **Untested here:** needs systemd.
+pub async fn unit_output(scope: Scope, unit: &str, start: &str) -> String {
+    let mut command = tokio::process::Command::new("journalctl");
+    let field = match scope.flag() {
+        Some(flag) => {
+            command.arg(flag);
+            "_SYSTEMD_USER_UNIT"
+        }
+        None => "_SYSTEMD_UNIT",
+    };
+    let output = command
+        .args(["-n", "20", "--no-pager", "-o", "cat", "--since", start])
+        .arg(format!("{field}={unit}.service"))
+        .output()
+        .await;
+    output.map_or_else(
+        |_| String::new(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
 }
 
 /// Ask systemd for the process, rather than remembering it.
@@ -1223,85 +1278,6 @@ pub async fn known_units(scope: Scope, prefixes: &[&str]) -> Option<BTreeSet<Str
     })
 }
 
-/// Why a guest's unit is not running, when systemd knows and nothing else does.
-///
-/// **The case this exists for is a VMM that died before it opened its monitor.**
-/// A guest is observed by connecting to that socket, and a QEMU that exits at
-/// argument-parsing never creates one — so the whole instance directory is
-/// skipped, `host.vms` has no entry, and the control plane is told the guest is
-/// stopped with no reason attached. Found live: a CPU baseline the platform
-/// itself advised produced
-///
-/// ```text
-/// qemu-system-x86_64: unable to find CPU model 'x86-64-v1'
-/// ```
-///
-/// and every screen said `Stopped`, `HostActions: Done`, empty console. The only
-/// place the reason existed was the guest unit's journal, which is not somewhere
-/// a tenant can look and not somewhere an operator thinks to look first.
-///
-/// `None` when the unit is fine, absent, or systemd cannot be asked — all three
-/// mean "nothing to say here", and inventing a failure would be worse than
-/// saying nothing.
-pub async fn unit_failure(scope: Scope, unit: &str) -> Option<String> {
-    if unit_property(scope, unit, "Result").await? == "success" {
-        return None;
-    }
-    let status = unit_property(scope, unit, "ExecMainStatus")
-        .await
-        .unwrap_or_default();
-    let result = unit_property(scope, unit, "Result")
-        .await
-        .unwrap_or_default();
-    // The last thing it said, which is the part somebody actually needs. A
-    // status code alone sends people to the journal; this saves the trip.
-    let said = last_words(scope, unit).await;
-    Some(match said {
-        Some(words) if !words.is_empty() => words,
-        _ => format!("the hypervisor exited ({result}, status {status}) without saying why"),
-    })
-}
-
-/// The last line a failed unit logged.
-async fn last_words(scope: Scope, unit: &str) -> Option<String> {
-    let mut command = tokio::process::Command::new("journalctl");
-    if scope.flag() == Some("--user") {
-        command.arg("--user");
-    }
-    let out = command
-        .args([
-            "-u",
-            &format!("{unit}.service"),
-            "-n",
-            "20",
-            "--no-pager",
-            "-o",
-            "cat",
-        ])
-        .output()
-        .await
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    hypervisor_failure_line(&text)
-}
-
-/// Keep the VMM diagnostic rather than the systemd summary logged after it.
-/// Only VMM error lines are surfaced: a unit journal can also contain unrelated
-/// service output, which should never become a tenant-visible failure message.
-fn hypervisor_failure_line(journal: &str) -> Option<String> {
-    journal.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let vmm = line.starts_with("qemu-system-") || line.starts_with("cloud-hypervisor:");
-        let lower = line.to_ascii_lowercase();
-        if !vmm
-            || !(lower.contains("error") || lower.contains("failed") || lower.contains("unable"))
-        {
-            return None;
-        }
-        Some(line.chars().filter(|c| !c.is_control()).take(500).collect())
-    })
-}
-
 /// **Untested:** needs systemd. The `velstra-vm-*` units that are actually
 /// running, by unit name (without `.service`).
 ///
@@ -1332,6 +1308,40 @@ pub async fn vm_units(scope: Scope, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Have systemd forget that a unit failed. It does nothing to one that runs.
+///
+/// **Untested:** needs systemd.
+pub async fn forget_failure(scope: Scope, unit: &str) {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    // It says no when there is no such unit, and that is what was wanted.
+    let _ = command
+        .arg("reset-failed")
+        .arg(format!("{unit}.service"))
+        .output()
+        .await;
+}
+
+/// End a unit's processes without asking them.
+///
+/// **Untested:** needs systemd.
+pub async fn kill_unit(scope: Scope, unit: &str) {
+    let mut command = tokio::process::Command::new("systemctl");
+    if let Some(flag) = scope.flag() {
+        command.arg(flag);
+    }
+    // Whether it is over is asked afterwards.
+    let _ = command
+        .args(["kill", "--signal=KILL"])
+        .arg(format!("{unit}.service"))
+        .output()
+        .await;
+}
+
+/// Stop a unit, and forget how it ended.
+///
 /// **Untested:** needs systemd. A unit that is already gone is the state that
 /// was wanted, so this reports nothing rather than failing.
 pub async fn stop_unit(scope: Scope, unit: &str) {
@@ -1353,6 +1363,7 @@ pub async fn stop_unit(scope: Scope, unit: &str) {
             );
         }
     }
+    forget_failure(scope, unit).await;
 }
 
 /// The migration URL inside a unit's command line.
@@ -2190,30 +2201,5 @@ mod usage_tests {
     fn a_device_name_cannot_escape_its_directory() {
         assert_eq!(link_counters("../../etc"), None);
         assert_eq!(link_counters(""), None);
-    }
-}
-
-#[cfg(test)]
-mod failure_tests {
-    use super::hypervisor_failure_line;
-
-    #[test]
-    fn early_rbd_failure_survives_following_systemd_messages() {
-        let journal = "Started velstra-vm-test.service.\n\
-qemu-system-x86_64: -drive file.driver=rbd,file.pool=volumes: error connecting: Input/output error\n\
-velstra-vm-test.service: Main process exited, code=exited, status=1/FAILURE\n\
-velstra-vm-test.service: Failed with result 'exit-code'.\n";
-        assert_eq!(
-            hypervisor_failure_line(journal).as_deref(),
-            Some(
-                "qemu-system-x86_64: -drive file.driver=rbd,file.pool=volumes: error connecting: Input/output error"
-            )
-        );
-        assert_eq!(
-            hypervisor_failure_line(
-                "Started velstra-vm-test.service.\nFailed with result 'exit-code'.\n"
-            ),
-            None
-        );
     }
 }

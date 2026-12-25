@@ -247,6 +247,7 @@ mod tests {
                     range: "10.0.0.0/24".into(),
                 }],
                 vmm: "qemu".into(),
+                hypervisor: None,
                 datapath: "local-network".into(),
                 console_tls: true,
                 balancers: vec!["projects/p1/load-balancers/web".into()],

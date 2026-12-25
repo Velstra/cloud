@@ -157,6 +157,11 @@ pub struct HostState {
     /// slots, package, or the NixOS module. Read off the filesystem and the
     /// partition table, never from a label; see `installed`.
     pub installed: velstra_cloud_model::installed::Installed,
+    /// The hypervisor on this machine, as a guest started now would get it.
+    pub hypervisor: Option<velstra_cloud_model::hypervisor::NodeHypervisor>,
+    /// The hypervisor process each running guest is in, keyed like `vms`. One
+    /// that could not be asked is missing.
+    pub hypervisors: BTreeMap<String, velstra_cloud_model::hypervisor::GuestHypervisor>,
     /// This machine's processor, and whether its VMM can present another.
     ///
     /// `None` only before the first pass. Read centrally — see
@@ -226,6 +231,10 @@ pub struct VmRequest {
     /// this same request, so both ends of a transfer describe the same machine
     /// without either side reading configuration the other cannot see.
     pub cpu_baseline: Option<velstra_cloud_model::cpu::CpuLevel>,
+    /// The QEMU machine type this guest is meant to have. A start takes this
+    /// node's newest where it does not have that one; a receiver has to have it,
+    /// because the guest that arrives runs with it already.
+    pub machine_type: Option<String>,
     /// PCI addresses to pass into the guest, chosen by the agent from what its
     /// node has free.
     ///

@@ -148,6 +148,7 @@ impl Agent {
         // from a shared list every node would have to write into.
         next.status.images = host.images.iter().cloned().collect();
         next.status.vmm = self.vmm.vmm_name().to_string();
+        next.status.hypervisor = host.hypervisor.clone();
         // What carries this node's guests' traffic. `local-network` rather
         // than `tap` when this node also holds the segments' gateways: from a
         // guest's point of view those are two different machines, and only one

@@ -242,6 +242,7 @@ impl Cell {
         let mut image = self.images.get(name).await.unwrap().unwrap();
         image.status.observed_generation = image.meta.generation;
         image.status.verified_digest = image.spec.digest.clone();
+        image.status.verified_format = Some(image.spec.format);
         image.status.verified_source_url = image.spec.source_url.clone();
         image.status.verified_size_bytes = image.spec.size_bytes;
         set_condition(

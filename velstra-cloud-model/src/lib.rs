@@ -23,6 +23,7 @@ pub mod filtering;
 pub mod ha;
 pub mod hierarchy;
 pub mod holdings;
+pub mod hypervisor;
 pub mod idempotency;
 pub mod identity;
 pub mod images;

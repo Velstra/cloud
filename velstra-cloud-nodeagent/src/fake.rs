@@ -660,6 +660,9 @@ impl Vmm for FakeVmm {
             devices: m.devices.clone(),
             ceph: m.ceph.clone(),
             cpu: m.cpu.clone(),
+            // It has none, so there is nothing to compare when a guest moves.
+            hypervisor: None,
+            hypervisors: BTreeMap::new(),
             pci_devices: m.pci_devices.clone(),
         })
     }
@@ -1253,6 +1256,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }

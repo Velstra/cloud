@@ -1246,6 +1246,14 @@ impl Api {
                 part.remove("node");
             }
         }
+        // A guest sees its own hardware, so the machine type stays. Which
+        // release the cell runs is for those who upgrade it.
+        if let Some(process) = document
+            .pointer_mut("/status/hypervisor")
+            .and_then(Value::as_object_mut)
+        {
+            process.remove("version");
+        }
         // The fifth door, found live in a tenant's own list after the other
         // four were shut: a port carries the machine's name twice — the two
         // `node` fields above, and again in the words of the computed Ready
@@ -2086,8 +2094,8 @@ impl Api {
         .at("spec.devices"))
     }
 
-    /// The same for a guest that is there. One it has already stays, also after
-    /// the leave was taken back.
+    /// The same for a guest that is there. What it has already stays, also after
+    /// the leave was taken back, and may be given up one by one.
     async fn refuse_hardware_added_without_leave(
         &self,
         name: &ResourceName,
@@ -2098,7 +2106,13 @@ impl Api {
             return Ok(());
         };
         let stored: Instance = self.typed(name).await?;
-        if *asked == json!(stored.spec.devices) {
+        let mut has = stored.spec.devices;
+        let asked = asked.as_array().map(Vec::as_slice).unwrap_or_default();
+        let is_more = asked.iter().any(|class| {
+            let kept = has.iter().position(|one| class == one);
+            kept.map(|at| has.swap_remove(at)).is_none()
+        });
+        if !is_more {
             return Ok(());
         }
         let project = governing_project(name);
@@ -2117,6 +2131,20 @@ impl Api {
         Ok(sizes
             .iter()
             .any(|size| spec.get(size).is_some_and(|asked| *asked != stored[*size])))
+    }
+
+    /// A guest that is made on a node of the operator's choice passes the
+    /// scheduler by, which gives the others their machine type. Without a node
+    /// that says what it has, it keeps the one it is started with.
+    async fn settle_machine_type(&self, spec: &mut Value) {
+        let has = |field: &str| spec.get(field).is_some_and(|value| !value.is_null());
+        if !has("node") || has("machine_type") {
+            return;
+        }
+        let nodes: Vec<Node> = self.typed_list("", "nodes").await.unwrap_or_default();
+        if let Some(newest) = velstra_cloud_model::hypervisor::newest_shared(&nodes) {
+            spec["machine_type"] = json!(newest);
+        }
     }
 
     /// Whether this caller may claim an address the world can reach.
@@ -3464,6 +3492,10 @@ impl Api {
             };
             self.refuse_a_pool_this_cell_does_not_have(project, &spec)
                 .await?;
+        }
+        if kind == "instances" {
+            refuse_an_unknown_machine_type(&spec)?;
+            self.settle_machine_type(&mut spec).await;
         }
         if kind == "attachments" {
             self.refuse_an_attachment_to_something_that_is_not_there(&spec)
@@ -5045,6 +5077,7 @@ impl Api {
                 }
             }
             if name.collection() == "instances" {
+                refuse_an_unknown_machine_type(spec)?;
                 self.refuse_hardware_added_without_leave(name, spec, who)
                     .await?;
             }
@@ -5264,8 +5297,7 @@ impl Api {
         let Ok(spec) = serde_json::from_value::<ImageSpec>(merged) else {
             return Ok(None);
         };
-        let is_checked = stored.status.verified_format.is_some() && stored.status.covers(&spec);
-        if is_checked || stored.spec.names_the_same_bytes_as(&spec) {
+        if stored.status.covers(&spec) || stored.spec.names_the_same_bytes_as(&spec) {
             return Ok(None);
         }
         let mut conditions = stored.status.conditions.clone();
@@ -11146,6 +11178,25 @@ fn refuse_a_local_source_from_a_tenant(
          Give an http:// or https:// source, or make an image of a guest with a capture.",
     )
     .at("spec.source_url"))
+}
+
+/// Which machine types there are for a guest. Who may choose one is said in
+/// [`fields`].
+fn refuse_an_unknown_machine_type(spec: &Value) -> ApiResult<()> {
+    let Some(stated) = spec.get("machine_type").filter(|t| !t.is_null()) else {
+        return Ok(());
+    };
+    let is_known = stated
+        .as_str()
+        .is_some_and(|t| velstra_cloud_model::hypervisor::board_version(t).is_some());
+    if is_known {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        Code::InvalidArgument,
+        format!("{stated} is not a machine type guests are started with; one is `pc-i440fx-10.0`"),
+    )
+    .at("spec.machineType"))
 }
 
 /// A ratio that would promise a cell's worth of processor out of one machine.

@@ -355,6 +355,11 @@ survives_the_wire!(
         host_networks: vec![resources::HostNetwork { interface: "eth0".into(), range: "10.0.0.0/24".into() }],
         reached_at: vec!["10.9.0.2".into()],
         vmm: "qemu".into(),
+        hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+            version: "11.1.2".into(),
+            machine_types: vec!["pc-i440fx-11.1".into(), "pc-i440fx-10.0".into()],
+            deprecated_machine_types: vec!["pc-i440fx-6.0".into()],
+        }),
         datapath: "fabric".into(),
         console_tls: true,
         balancers: vec!["projects/p1/load-balancers/web".into()],
@@ -501,7 +506,7 @@ survives_the_wire!(
     {
         observed_generation, conditions, capacity, allocated, agent_version,
         console_endpoint, last_heartbeat, images, devices, ceph, cpu, pci_devices,
-        vmm, datapath, console_tls, balancers, fetching, shared_state, local_migration_targets, host_networks, reached_at, installed,
+        vmm, hypervisor, datapath, console_tls, balancers, fetching, shared_state, local_migration_targets, host_networks, reached_at, installed,
     }
 );
 
@@ -606,6 +611,7 @@ survives_the_wire!(
     resources::InstanceSpec {
         flavor: Some("flavors/m1-small".into()),
         start_order: 2,
+        machine_type: Some("pc-i440fx-10.0".into()),
         start_delay_s: 30,
         on_node_loss: velstra_cloud_model::ha::OnNodeLoss::Restart,
         console: true,
@@ -635,7 +641,7 @@ survives_the_wire!(
     {
         vcpus, memory_mib, image, root_disk_gib, boot_volume, desired_state, ports, networks,
         volumes, ssh_keys, user_data, node, placement_policy, devices, console, on_node_loss,
-        start_order, start_delay_s, flavor,
+        start_order, machine_type, start_delay_s, flavor,
     }
 );
 
@@ -649,6 +655,10 @@ survives_the_wire!(
             vcpus: 4,
             memory_mib: 8192,
             root_disk_gib: 40,
+        }),
+        hypervisor: Some(velstra_cloud_model::hypervisor::GuestHypervisor {
+            version: "11.1.2".into(),
+            machine_type: "pc-i440fx-10.0".into(),
         }),
         console_tail: "[    0.000000] Linux version 6.12.63\n".into(),
         console_bytes: 4096,
@@ -684,7 +694,7 @@ survives_the_wire!(
     },
     {
         observed_generation, conditions, state, node, addresses, vmm_pid, started_at,
-        cpu, devices, console_tail, console_bytes, running_size, stop_requested_at, usage,
+        cpu, devices, console_tail, console_bytes, running_size, hypervisor, stop_requested_at, usage,
     }
 );
 
@@ -1038,6 +1048,7 @@ whole_object_survives!(
         host_networks: vec![],
         reached_at: vec![],
         vmm: "qemu".into(),
+        hypervisor: None,
         datapath: "fabric".into(),
         console_tls: true,
         balancers: vec!["projects/p1/load-balancers/web".into()],
@@ -1298,6 +1309,7 @@ whole_object_survives!(
     resources::InstanceSpec {
         flavor: Some("flavors/m1-small".into()),
         start_order: 0,
+        machine_type: None,
         start_delay_s: 0,
         on_node_loss: Default::default(),
         console: false,
@@ -1326,6 +1338,7 @@ whole_object_survives!(
     resources::InstanceStatus {
         stop_requested_at: None,
         running_size: None,
+        hypervisor: None,
         console_tail: String::new(),
         console_bytes: 0,
         devices: Vec::new(),

@@ -3,16 +3,34 @@
     "fabric": {
       "flake": false,
       "locked": {
-        "lastModified": 1787733053,
-        "narHash": "sha256-7kvKUrR+CQ243f3ilI++kXTOtmgzM+eoNzXmahcZUgc=",
+        "lastModified": 1797694843,
+        "narHash": "sha256-YiUXA8MEQj3Hf0dxLmC+PkNywmpWulBTXTr4SvDVy44=",
         "owner": "Velstra",
         "repo": "fabric",
-        "rev": "dbe6eca51dff0aca3b952b439ffa6984a25ce288",
+        "rev": "1f27efa7aff781c3588f081b788a7a29f245ead6",
         "type": "github"
       },
       "original": {
         "owner": "Velstra",
         "repo": "fabric",
+        "rev": "1f27efa7aff781c3588f081b788a7a29f245ead6",
+        "type": "github"
+      }
+    },
+    "fabric-legacy-napt": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793892576,
+        "narHash": "sha256-ibNKTWpaGFhRblorrwKCK1sBgbcDYFLsTcJOi/eucYM=",
+        "owner": "Velstra",
+        "repo": "fabric",
+        "rev": "f72cf32c001293ee1a1d9873f4e145cdc1a7287d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Velstra",
+        "repo": "fabric",
+        "rev": "f72cf32c001293ee1a1d9873f4e145cdc1a7287d",
         "type": "github"
       }
     },
@@ -20,16 +38,16 @@
       "inputs": {
         "nixpkgs": [
           "sentinel",
-          "nixpkgs"
+          "nixpkgs-ebpf"
         ],
         "rust-analyzer-src": "rust-analyzer-src"
       },
       "locked": {
-        "lastModified": 1782208688,
-        "narHash": "sha256-oEax2Unvaq0wD8tZs+Kk3zzeUduOegVYW8R9nM5S3Os=",
+        "lastModified": 1793018157,
+        "narHash": "sha256-kArfwGR+jBZHzYf2+4Bp9SIfYikKlM8GfxlvO/TV1Oo=",
         "owner": "nix-community",
         "repo": "fenix",
-        "rev": "5d0542f6ba83f9366095b0e9966b0377c4c1cb31",
+        "rev": "39ed929ecdac73f1d4f6adeb416399f1eb052ab4",
         "type": "github"
       },
       "original": {
@@ -40,51 +58,50 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1767313136,
-        "narHash": "sha256-16KkgfdYqjaeRGBaYsNrhPRRENs0qzkQVUooNHtoy2w=",
+        "lastModified": 1797808816,
+        "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "ac62194c3917d5f474c1a844b6fd6da2db95077d",
+        "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
-        "ref": "nixos-25.05",
+        "ref": "nixos-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }
     },
-    "nixpkgs-rust": {
+    "nixpkgs-ebpf": {
       "locked": {
-        "lastModified": 1787498568,
-        "narHash": "sha256-9i/VTdusq/+NM/tz+J1Re+ojkMB8MBf0QshnYfzHz30=",
+        "lastModified": 1792898606,
+        "narHash": "sha256-Mg3rRjsbMqhSMxop5PYMXos8SwAjejrxSgVThTvP9eg=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "56c02bc00adcf003215cc4bd996d6efaf4cff188",
+        "rev": "1f607aa79b6356ed45d3cd3c8079c196e79efa2c",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
-        "ref": "nixos-unstable",
         "repo": "nixpkgs",
+        "rev": "1f607aa79b6356ed45d3cd3c8079c196e79efa2c",
         "type": "github"
       }
     },
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
-        "nixpkgs-rust": "nixpkgs-rust",
         "sentinel": "sentinel"
       }
     },
     "rust-analyzer-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1782126558,
-        "narHash": "sha256-HLXplzCGoc5mBVXdJriEsfX0gLDNXZ+O5urcdTmLP+E=",
+        "lastModified": 1792691653,
+        "narHash": "sha256-3/DMV3Lpmthk6OV2b7bJSJ5Okouyvl755YZENyLwllo=",
         "owner": "rust-lang",
         "repo": "rust-analyzer",
-        "rev": "ff5fcc70d9bcdc54db365114e2f7b1c18056ed4f",
+        "rev": "0c4d74686b21f2b3bd8872b6d3cf36ad2e740d49",
         "type": "github"
       },
       "original": {
@@ -97,18 +114,20 @@
     "sentinel": {
       "inputs": {
         "fabric": "fabric",
+        "fabric-legacy-napt": "fabric-legacy-napt",
         "fenix": "fenix",
         "nixpkgs": [
           "nixpkgs"
         ],
+        "nixpkgs-ebpf": "nixpkgs-ebpf",
         "wren": "wren"
       },
       "locked": {
-        "lastModified": 1788638511,
-        "narHash": "sha256-K93zRAouM7FHj4k3eQkwdO6AV7WL2kwHvRE36A29Vp0=",
+        "lastModified": 1797977641,
+        "narHash": "sha256-4U6fFveB5LqOEJ+zsIJ0cK7xNlsOPsB5Um8fPW6qoeo=",
         "owner": "Velstra",
         "repo": "sentinel",
-        "rev": "53b0130a38807d310f77f5ca8f931e54cc84690b",
+        "rev": "a985f5d90e102c09af4c419880e19c2487ce66e4",
         "type": "github"
       },
       "original": {
@@ -120,16 +139,17 @@
     "wren": {
       "flake": false,
       "locked": {
-        "lastModified": 1788538001,
-        "narHash": "sha256-YjblmCQjlGT1LinZe32MvWz2mQMspDDV8IGUyjeJ1u4=",
+        "lastModified": 1797943884,
+        "narHash": "sha256-r/PEQ1wXvshlrJxt6P+UMjGbo/Rezae3uUkdN+S4qZ8=",
         "owner": "Velstra",
         "repo": "wren",
-        "rev": "3afee7a911d2e8a59a7ca987354e001bb97c6ec3",
+        "rev": "4528944b6ad069555d4b11229a393c3f8b90d01f",
         "type": "github"
       },
       "original": {
         "owner": "Velstra",
         "repo": "wren",
+        "rev": "4528944b6ad069555d4b11229a393c3f8b90d01f",
         "type": "github"
       }
     }

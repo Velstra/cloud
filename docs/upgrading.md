@@ -41,3 +41,9 @@ If a node reports `Updating=False` with reason `Failed`, read the condition befo
 | Other install kind | No automatic artifact for this kind | Manage the update through its declared host lifecycle. |
 
 Before a group rollout, verify quorum and spare capacity for the configured unavailable count. After an interruption, inspect `velstra.io/rollout-owner` and the node’s existing maintenance state before clearing a cordon. The rollout must not release maintenance that another operator owns.
+
+## Going back to an older node agent
+
+An older agent does not clear the units of guests whose hypervisor has failed, and
+systemd starts no second unit of the same name. If such a guest does not start after
+a downgrade, run `systemctl reset-failed 'velstra-*'` on the node.

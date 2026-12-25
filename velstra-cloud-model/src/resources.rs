@@ -1152,6 +1152,10 @@ pub struct NodeStatus {
     /// was possible and knowing which you had was not.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vmm: String,
+    /// The release of that hypervisor and the machine types it has. Absent when
+    /// it could not be asked, and then no running guest is sent here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypervisor: Option<crate::hypervisor::NodeHypervisor>,
     /// What carries this node's guests' traffic: `tap`, `local-network`,
     /// `fabric` or `fake`.
     ///
@@ -1683,7 +1687,7 @@ pub struct ImageStatus {
     pub verified_size_bytes: u64,
     /// What `spec.format` said when the bytes were read and held against it.
     /// Another format is another claim about the same bytes, and is checked
-    /// again. Absent on an image verified before this was written down.
+    /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_format: Option<ImageFormat>,
 }
@@ -1706,15 +1710,12 @@ impl ImageSpec {
 impl ImageStatus {
     /// Whether the bytes that were verified are the ones `spec` describes now.
     ///
-    /// Everything it says about them counts, the place they come from too. An
-    /// image verified before the format was written down is not asked for it.
+    /// Everything it says about them counts, the place they come from too.
     pub fn covers(&self, spec: &ImageSpec) -> bool {
         self.verified_digest == spec.digest
             && self.verified_source_url == spec.source_url
             && (spec.size_bytes == 0 || self.verified_size_bytes == spec.size_bytes)
-            && self
-                .verified_format
-                .is_none_or(|format| format == spec.format)
+            && self.verified_format == Some(spec.format)
     }
 
     /// Whether `spec` was changed after its bytes were verified, and those it
@@ -1843,6 +1844,13 @@ pub struct InstanceSpec {
     /// Set by the scheduler, once. Moving it is a migration, which is a
     /// deliberate act with its own resource — never a silent re-place.
     pub node: Option<String>,
+    /// The QEMU machine type this guest is started with: `pc-i440fx-10.0`.
+    ///
+    /// Set once by the scheduler, to the newest one every node has at that
+    /// time, and kept: the hardware a guest sees stays the same over restarts
+    /// and upgrades. An operator can raise it, and the next start takes it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_type: Option<String>,
     pub placement_policy: PlacementPolicy,
     /// When this guest starts, relative to others on the same node.
     ///
@@ -2014,6 +2022,10 @@ pub struct InstanceStatus {
     /// text box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_size: Option<RunningSize>,
+    /// The hypervisor process this guest runs in: its release and the machine
+    /// type it was started with. Cleared when the guest stops, like the size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypervisor: Option<crate::hypervisor::GuestHypervisor>,
     /// When this node asked the guest to shut down, while a stop is still
     /// waiting on it.
     ///
@@ -3248,6 +3260,7 @@ mod tests {
             meta,
             InstanceSpec {
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,
@@ -3258,6 +3271,7 @@ mod tests {
             },
             InstanceStatus {
                 running_size: None,
+                hypervisor: None,
                 console_tail: String::new(),
                 console_bytes: 0,
                 devices: Vec::new(),

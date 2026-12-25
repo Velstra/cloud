@@ -969,6 +969,7 @@ async fn an_image_changed_after_its_check_is_not_fetched() {
         async move {
             let mut image = images.get(IMAGE).await.unwrap().unwrap();
             image.status.verified_digest = image.spec.digest.clone();
+            image.status.verified_format = Some(image.spec.format);
             image.status.verified_source_url = source.into();
             image.status.verified_size_bytes = image.spec.size_bytes;
             images
@@ -1007,6 +1008,7 @@ async fn an_image_whose_record_cannot_be_read_now_is_not_fetched() {
     // Known from a pass before, which did not fetch it.
     let mut image = images.get(IMAGE).await.unwrap().unwrap();
     image.status.verified_digest = image.spec.digest.clone();
+    image.status.verified_format = Some(image.spec.format);
     image.status.verified_source_url = "https://example.invalid/verified".into();
     images
         .update(&image, &Writer::controller("image-verifier"))

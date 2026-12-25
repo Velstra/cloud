@@ -249,6 +249,13 @@ pub enum Refusal {
     /// enough to report, not by finding another node.
     #[error("this guest has not reported its cpu, so {node} cannot be shown to match it")]
     GuestCpuUnknown { node: String },
+    /// Its hypervisor cannot take the running guest over. Only for a transfer:
+    /// `Reboot` starts the guest anew.
+    #[error("{node} cannot receive this guest: {why}")]
+    HypervisorCannotReceive {
+        node: String,
+        why: crate::hypervisor::HypervisorMismatch,
+    },
     /// The destination is its guests' first hop, and a guest there is already
     /// on a different subnet whose range overlaps this guest's `range`.
     ///
@@ -462,6 +469,13 @@ pub fn may_migrate(
                 });
             }
         }
+    }
+    if let Err(why) = crate::hypervisor::may_receive(instance.status.hypervisor.as_ref(), from, to)
+    {
+        return Err(Refusal::HypervisorCannotReceive {
+            node: to_id.to_string(),
+            why,
+        });
     }
     if !versions_compatible(&from.status.agent_version, &to.status.agent_version) {
         return Err(Refusal::VersionsTooFarApart {
@@ -1001,6 +1015,7 @@ pub fn should_reassign(migration: &Migration, instance: &Instance) -> bool {
 mod tests {
     use super::*;
     use crate::{
+        hypervisor::{GuestHypervisor, HypervisorMismatch, NodeHypervisor},
         meta::{Condition, Meta, Placement, ResourceName, Timestamp, set_condition},
         resources::{Capacity as Cap, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
     };
@@ -1013,6 +1028,7 @@ mod tests {
             ),
             InstanceSpec {
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,
@@ -1026,6 +1042,10 @@ mod tests {
             InstanceStatus {
                 state,
                 node: on.map(str::to_string),
+                hypervisor: Some(GuestHypervisor {
+                    version: "11.1.2".into(),
+                    machine_type: "pc-i440fx-11.1".into(),
+                }),
                 ..Default::default()
             },
         );
@@ -1053,6 +1073,11 @@ mod tests {
             },
             NodeStatus {
                 vmm: "qemu".into(),
+                hypervisor: Some(NodeHypervisor {
+                    version: "11.1.2".into(),
+                    machine_types: vec!["pc-i440fx-11.1".into()],
+                    ..Default::default()
+                }),
                 // Every test in this file is about a refusal *downstream* of
                 // being able to move a guest at all, so these nodes are the kind
                 // where that is possible: one state directory both machines
@@ -1143,6 +1168,38 @@ mod tests {
             );
             ask(&refusing("node-a"), &node("node-b", 16384, "0.1.0"), mode).unwrap();
         }
+    }
+
+    #[test]
+    fn a_running_guest_goes_only_where_its_machine_type_is_and_a_stopped_one_anywhere() {
+        let a = node("node-a", 16384, "0.1.0");
+        let mut b = node("node-b", 16384, "0.1.0");
+        b.status.hypervisor = Some(NodeHypervisor {
+            version: "10.0.13".into(),
+            machine_types: vec!["pc-i440fx-10.0".into()],
+            ..Default::default()
+        });
+        let cached = vec!["node-b".to_string()];
+        let move_of =
+            |guest: &Instance, mode| may_migrate(guest, &a, &b, &cached, mode, &Default::default());
+
+        let mut guest = instance(InstanceState::Running, Some("node-a"));
+        let refused = move_of(&guest, MigrationMode::Live).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "node-b cannot receive this guest: QEMU 10.0.13 there does not have its machine type \
+             pc-i440fx-11.1"
+        );
+        assert_eq!(move_of(&guest, MigrationMode::Reboot), Ok(()));
+
+        guest.status.hypervisor = None;
+        assert_eq!(
+            move_of(&guest, MigrationMode::Live),
+            Err(Refusal::HypervisorCannotReceive {
+                node: "node-b".into(),
+                why: HypervisorMismatch::GuestUnknown,
+            })
+        );
     }
 
     #[test]

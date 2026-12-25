@@ -657,6 +657,7 @@ mod tests {
             NodeStatus {
                 shared_state: false,
                 vmm: "qemu".into(),
+                hypervisor: None,
                 fetching: Vec::new(),
                 ceph,
                 devices: vec![disk("/dev/sdb", DeviceUse::Free)],

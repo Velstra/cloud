@@ -307,6 +307,7 @@ pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
             "start_delay_s",
             "on_node_loss",
             "console",
+            "machine_type",
         ],
     ),
     ("load-balancers", &["vip", "listeners", "session_affinity"]),

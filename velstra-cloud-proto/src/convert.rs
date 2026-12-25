@@ -15,7 +15,9 @@
 //!   honest value — `Unknown` for a condition, `Unknown` for an instance state
 //!   — never to a plausible-looking one.
 
-use velstra_cloud_model::{ceph, cpu, installed, meta, migration, pci, release, resources};
+use velstra_cloud_model::{
+    ceph, cpu, hypervisor, installed, meta, migration, pci, release, resources,
+};
 
 use crate::v1;
 
@@ -449,6 +451,7 @@ impl From<&resources::NodeStatus> for v1::NodeStatus {
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
             local_migration_targets: s.local_migration_targets.clone(),
+            hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
             reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
@@ -542,6 +545,44 @@ impl From<&v1::RunningSize> for resources::RunningSize {
             vcpus: s.vcpus,
             memory_mib: s.memory_mib,
             root_disk_gib: s.root_disk_gib,
+        }
+    }
+}
+
+impl From<&hypervisor::GuestHypervisor> for v1::GuestHypervisor {
+    fn from(h: &hypervisor::GuestHypervisor) -> Self {
+        Self {
+            version: h.version.clone(),
+            machine_type: h.machine_type.clone(),
+        }
+    }
+}
+
+impl From<&v1::GuestHypervisor> for hypervisor::GuestHypervisor {
+    fn from(h: &v1::GuestHypervisor) -> Self {
+        Self {
+            version: h.version.clone(),
+            machine_type: h.machine_type.clone(),
+        }
+    }
+}
+
+impl From<&hypervisor::NodeHypervisor> for v1::NodeHypervisor {
+    fn from(h: &hypervisor::NodeHypervisor) -> Self {
+        Self {
+            version: h.version.clone(),
+            machine_types: h.machine_types.clone(),
+            deprecated_machine_types: h.deprecated_machine_types.clone(),
+        }
+    }
+}
+
+impl From<&v1::NodeHypervisor> for hypervisor::NodeHypervisor {
+    fn from(h: &v1::NodeHypervisor) -> Self {
+        Self {
+            version: h.version.clone(),
+            machine_types: h.machine_types.clone(),
+            deprecated_machine_types: h.deprecated_machine_types.clone(),
         }
     }
 }
@@ -995,6 +1036,7 @@ impl From<&v1::NodeStatus> for resources::NodeStatus {
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
             local_migration_targets: s.local_migration_targets.clone(),
+            hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
             reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
@@ -1231,6 +1273,7 @@ impl From<&resources::InstanceSpec> for v1::InstanceSpec {
             devices: s.devices.clone(),
             console: s.console,
             start_order: s.start_order,
+            machine_type: s.machine_type.clone(),
             start_delay_s: s.start_delay_s,
             on_node_loss: match s.on_node_loss {
                 velstra_cloud_model::ha::OnNodeLoss::Restart => "restart".to_string(),
@@ -1264,6 +1307,7 @@ impl From<&v1::InstanceSpec> for resources::InstanceSpec {
             devices: s.devices.clone(),
             console: s.console,
             start_order: s.start_order,
+            machine_type: s.machine_type.clone(),
             start_delay_s: s.start_delay_s,
             // Anything this build does not recognise reads as `leave`, which
             // is the answer that does nothing — a policy nobody can parse must
@@ -1291,6 +1335,7 @@ impl From<&resources::InstanceStatus> for v1::InstanceStatus {
             console_tail: s.console_tail.clone(),
             console_bytes: s.console_bytes,
             running_size: s.running_size.as_ref().map(Into::into),
+            hypervisor: s.hypervisor.as_ref().map(Into::into),
             stop_requested_at: s.stop_requested_at.map(|t| t.0 as i64).unwrap_or(0),
             usage: s.usage.as_ref().map(Into::into),
         }
@@ -1304,6 +1349,7 @@ impl From<&v1::InstanceStatus> for resources::InstanceStatus {
             console_tail: s.console_tail.clone(),
             console_bytes: s.console_bytes,
             running_size: s.running_size.as_ref().map(Into::into),
+            hypervisor: s.hypervisor.as_ref().map(Into::into),
             stop_requested_at: (s.stop_requested_at != 0).then_some(
                 velstra_cloud_model::meta::Timestamp(s.stop_requested_at as u64),
             ),
@@ -1969,6 +2015,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // have avoided the restart.
         Refusal::DestinationCpuIncompatible { .. } => "DestinationCpuIncompatible",
         Refusal::GuestCpuUnknown { .. } => "GuestCpuUnknown",
+        Refusal::HypervisorCannotReceive { .. } => "HypervisorCannotReceive",
         Refusal::HoldsDevices { .. } => "HoldsDevices",
         // Its own name, and not folded into anything: it is the only
         // refusal whose remedy is a decision about *storage*, taken above
@@ -2176,6 +2223,7 @@ mod tests {
                 boot_volume: "projects/p1/volumes/root-1".into(),
                 volumes: Vec::new(),
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,
@@ -2199,6 +2247,7 @@ mod tests {
             },
             InstanceStatus {
                 running_size: None,
+                hypervisor: None,
                 stop_requested_at: None,
                 usage: None,
                 console_tail: String::new(),

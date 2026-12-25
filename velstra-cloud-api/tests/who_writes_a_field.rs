@@ -76,6 +76,12 @@ fn of_the_cell() -> Vec<Field> {
             json!("folders/eng"),
             json!("folders/own"),
         ),
+        field(
+            GUEST,
+            "machine_type",
+            json!("pc-i440fx-10.0"),
+            json!("pc-i440fx-11.1"),
+        ),
         field(JOIN, "at", json!("/dev/vg/data"), json!("/dev/vg/other")),
         field(JOIN, "limits", slow, json!({ "iops": 0 })),
         field(NET, "vni", json!(5001), json!(5002)),
@@ -468,6 +474,20 @@ async fn hardware_is_not_added_later_without_leave() {
     assert_eq!(refused.err().map(|e| e.code), Some(Code::PermissionDenied));
     cell.changed(GUEST, json!({ "devices": ["gpu"] })).await;
     cell.patch(GUEST, json!({ "devices": ["gpu"] }), TENANT)
+        .await
+        .unwrap();
+    // One of two is given up, and neither a second nor another one taken for it.
+    cell.changed(GUEST, json!({ "devices": ["gpu", "nic"] }))
+        .await;
+    for more in [
+        json!(["gpu", "gpu"]),
+        json!(["gpu", "nic", "gpu"]),
+        json!(["fpga"]),
+    ] {
+        let refused = cell.patch(GUEST, json!({ "devices": more }), TENANT).await;
+        assert_eq!(refused.err().map(|e| e.code), Some(Code::PermissionDenied));
+    }
+    cell.patch(GUEST, json!({ "devices": ["nic"] }), TENANT)
         .await
         .unwrap();
     cell.patch(GUEST, json!({ "devices": [] }), TENANT)

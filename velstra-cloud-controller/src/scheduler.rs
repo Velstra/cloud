@@ -18,6 +18,7 @@ use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
     holdings::{Read, groups_of_unread},
+    hypervisor::{self, GuestHypervisor, board_version},
     meta::{condition, set_condition},
     migration::{MigrationSpec, MigrationStatus},
     reconcile::{needs_placement, place, scheduled_condition, unschedulable_condition},
@@ -268,6 +269,27 @@ impl Scheduler {
         together
     }
 
+    /// A guest that was put on its node by hand has no machine type until it
+    /// runs. The one it got there is its own from then on.
+    async fn keep_its_machine_type(&self, instance: &Instance) -> Result<()> {
+        let runs_with = instance.status.hypervisor.as_ref();
+        // Said by the node, so only what is a machine type becomes the guest's.
+        let is_one = |h: &&GuestHypervisor| board_version(&h.machine_type).is_some();
+        let Some(runs_with) = runs_with.filter(is_one) else {
+            return Ok(());
+        };
+        if instance.spec.machine_type.is_some() || instance.meta.is_deleting() {
+            return Ok(());
+        }
+        let mut kept = instance.clone();
+        kept.spec.machine_type = Some(runs_with.machine_type.clone());
+        kept.meta.generation += 1;
+        self.instances
+            .update(&kept, &Writer::controller("scheduler"))
+            .await?;
+        Ok(())
+    }
+
     /// A group is a project's: another one may use the same word.
     fn groups_by(
         instance: &Instance,
@@ -317,7 +339,7 @@ impl Reconciler for Scheduler {
         };
         if !needs_placement(instance) {
             self.pending.lock().unwrap().remove(name);
-            return Ok(());
+            return self.keep_its_machine_type(instance).await;
         }
 
         // In this order: see [`with_promises`].
@@ -373,6 +395,10 @@ impl Reconciler for Scheduler {
                 }
 
                 assigned.spec.node = Some(node.clone());
+                // Once. A guest that is placed again keeps the hardware it has.
+                if assigned.spec.machine_type.is_none() {
+                    assigned.spec.machine_type = hypervisor::newest_shared(&nodes);
+                }
                 assigned.meta.generation += 1;
                 // The compare-and-swap is the entire race protocol: whoever
                 // writes second is told the object moved, reads it again, and
@@ -437,6 +463,7 @@ mod tests {
                 ),
                 InstanceSpec {
                     start_order: 0,
+                    machine_type: None,
                     start_delay_s: 0,
                     on_node_loss: Default::default(),
                     console: false,
@@ -483,6 +510,7 @@ mod tests {
                     last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                     shared_state: false,
                     vmm: "qemu".into(),
+                    hypervisor: None,
                     fetching: Vec::new(),
                     capacity: Capacity {
                         vcpus: 16,
@@ -513,6 +541,92 @@ mod tests {
                 .unwrap()
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn a_guest_gets_the_newest_machine_type_all_nodes_have_and_keeps_it() {
+        let f = fixture();
+        let has = |types: &[&str]| {
+            Some(hypervisor::NodeHypervisor {
+                version: String::new(),
+                machine_types: types.iter().map(|t| t.to_string()).collect(),
+                ..Default::default()
+            })
+        };
+        for (id, types) in [
+            ("a", has(&["pc-i440fx-11.1", "pc-i440fx-10.0"])),
+            ("b", has(&["pc-i440fx-10.0", "pc-i440fx-9.2"])),
+        ] {
+            f.node(id, 16384, true).await;
+            let node = f.nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();
+            let mut told = node.clone();
+            told.status.hypervisor = types;
+            f.nodes
+                .update(&told, &velstra_cloud_model::access::Writer::agent(id))
+                .await
+                .unwrap();
+        }
+        let place = async |i: &Instance| {
+            let name = i.meta.name.to_string();
+            f.scheduler().reconcile(&name, Some(i)).await.unwrap();
+            f.reload(i.meta.name.id()).await
+        };
+
+        let first = place(&f.instance("i1", 2048).await).await;
+        assert_eq!(first.spec.machine_type.as_deref(), Some("pc-i440fx-10.0"));
+
+        // Placed again after its node was lost, it has the hardware it had.
+        let mut again = first.clone();
+        again.spec.node = None;
+        again.spec.machine_type = Some("pc-i440fx-9.2".into());
+        again.meta.generation += 1;
+        f.instances
+            .update(&again, &Writer::controller("recovery"))
+            .await
+            .unwrap();
+        let again = place(&f.reload("i1").await).await;
+        assert!(again.spec.node.is_some());
+        assert_eq!(again.spec.machine_type.as_deref(), Some("pc-i440fx-9.2"));
+    }
+
+    #[tokio::test]
+    async fn a_guest_without_a_machine_type_keeps_the_one_it_runs_with() {
+        let f = fixture();
+        let mut guest = f.instance("i1", 2048).await;
+        guest.spec.node = Some("a".into());
+        guest.meta.generation += 1;
+        f.instances
+            .update(&guest, &Writer::controller("scheduler"))
+            .await
+            .unwrap();
+        let name = guest.meta.name.to_string();
+        let pass = async || {
+            let now = f.reload("i1").await;
+            f.scheduler().reconcile(&name, Some(&now)).await.unwrap();
+            f.reload("i1").await
+        };
+        assert_eq!(pass().await.spec.machine_type, None, "it does not run yet");
+
+        let runs_with = async |machine_type: &str| {
+            let mut running = f.reload("i1").await;
+            running.status.hypervisor = Some(GuestHypervisor {
+                version: "10.0.13".into(),
+                machine_type: machine_type.into(),
+            });
+            let agent = Writer::agent("a");
+            f.instances.update(&running, &agent).await.unwrap();
+            running
+        };
+        for odd in ["", "q35", "pc-i440fx-10.0,accel=tcg"] {
+            runs_with(odd).await;
+            assert_eq!(pass().await.spec.machine_type, None, "{odd}");
+        }
+        let running = runs_with("pc-i440fx-10.0").await;
+        let kept = pass().await;
+        assert_eq!(kept.spec.machine_type.as_deref(), Some("pc-i440fx-10.0"));
+        assert_eq!(kept.meta.generation, running.meta.generation + 1);
+        // And that was it.
+        assert_eq!(pass().await.meta.revision, kept.meta.revision);
     }
 
     #[tokio::test]

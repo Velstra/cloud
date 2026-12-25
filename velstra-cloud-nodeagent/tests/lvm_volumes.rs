@@ -392,81 +392,30 @@ async fn a_volume_is_made_and_grown_over_several_passes() {
     assert_eq!(group.volumes(), "");
 }
 
-/// As every volume was called before: with `-` for each `/`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_volume_with_an_earlier_name_stays_what_it_is() {
+async fn no_empty_volume_is_made_next_to_one_of_0_1_0() {
     let Some(group) = Group::new().await else {
         return;
     };
     let pool = group.pool();
-    let lv = "velstra-projects-p1-volumes-data";
-    group.make(lv, "1G");
-    fill(&group.device(lv), 0, MIB as u64);
-    done(
-        "lvcreate",
-        &[
-            "--yes",
-            "--snapshot",
-            "--size",
-            "1G",
-            "--name",
-            "velstrasnap-projects-p1-volumes-data-snapshots-s1",
-            &group.device(lv),
-        ],
-    );
+    let earlier = "velstra-projects-p1-volumes-data";
+    group.make(earlier, "1G");
+    fill(&group.device(earlier), 0, MIB as u64);
     let name = "projects/p1/volumes/data";
-    let snapshot = "projects/p1/volumes/data/snapshots/s1";
-    let seen = pool.observe().await.unwrap();
-    assert_eq!(seen.volumes.get(name), Some(&1));
-    assert_eq!(seen.snapshots[snapshot].volume, name);
-    assert_eq!(pool.at(name).await.unwrap(), group.device(lv));
+    let ours = velstra_cloud_nodeagent::lvm_pool::lv_name(name);
 
-    let copy = group.dir.path().join("copy");
-    let written = pool
-        .copy_out_snapshot(snapshot, copy.to_str().unwrap())
-        .await
-        .unwrap();
-    assert!(written > 0);
-    pool.destroy_snapshot(snapshot).await.unwrap();
-    grown(&pool, name, 2).await;
-    assert_eq!(size_of(&group.device(lv)), 2 * GIB);
-    assert_eq!(first_not_zero(&group.device(lv), 0), Some((0, EARLIER)));
-    pool.destroy(name).await.unwrap();
-    assert_eq!(group.volumes(), "");
-}
+    let refused = pool.provision(name, 1, Origin::Blank, None).await;
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains(name) && why.contains("0.1.0"), "{why}");
+    // Whose volume it is learns nothing about the machine.
+    assert!(!why.contains(&group.name), "{why}");
+    assert_eq!(group.volumes(), earlier, "nothing is made");
+    assert!(pool.observe().await.unwrap().volumes.is_empty());
+    volume(&pool, "projects/p1/volumes/other", 1, Origin::Blank).await;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_earlier_name_that_fits_two_volumes_is_nobodys() {
-    let Some(group) = Group::new().await else {
-        return;
-    };
-    let pool = group.pool();
-    let lv = "velstra-projects-a-volumes-b-volumes-c";
-    group.make(lv, "1G");
-    fill(&group.device(lv), 0, MIB as u64);
-    let name = "projects/a/volumes/b-volumes-c";
-    let other = "projects/a-volumes-b/volumes/c";
-    for name in [name, other] {
-        for refused in [
-            pool.provision(name, 1, Origin::Blank, None).await,
-            pool.grow(name, 2).await,
-            pool.destroy(name).await,
-            pool.clear_unfinished(name).await,
-            pool.take_snapshot(&format!("{name}/snapshots/s1"), name)
-                .await,
-        ] {
-            let why = refused.unwrap_err().to_string();
-            assert!(why.contains(lv) && why.contains("lvrename"), "{why}");
-        }
-        assert!(!pool.observe().await.unwrap().volumes.contains_key(name));
-    }
-    assert_eq!(group.volumes(), lv);
-
-    // Whoever knows whose it is says so, as the refusal tells them.
-    let named = velstra_cloud_nodeagent::lvm_pool::lv_name(name);
-    done("lvrename", &[&group.name, lv, &named]);
+    // As the log says.
+    done("lvrename", &[&group.name, earlier, &ours]);
     assert_eq!(pool.observe().await.unwrap().volumes.get(name), Some(&1));
     let device = pool.at(name).await.unwrap();
     assert_eq!(first_not_zero(&device, 0), Some((0, EARLIER)));
-    volume(&pool, other, 1, Origin::Blank).await;
 }

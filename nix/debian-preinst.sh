@@ -2,13 +2,13 @@
 # Two things have to be settled before dpkg unpacks anything.
 #
 # 1. Before an upgrade: would the new node agent still start guests here? It
-# starts none with a Cloud Hypervisor older than MIN_MAJOR.MIN_MINOR, or with
-# one that does not say what it is. Found out here the old package stays in
+# starts none with a Cloud Hypervisor older than MIN_MAJOR.MIN_MINOR, with
+# REFUSED, or with one that does not say what it is. Found out here the old package stays in
 # place and keeps working. Found out later, it is after a reboot, with every
 # guest of this machine down.
 #
 # A shell script, because nothing of the new package is unpacked yet. A test in
-# velstra-cloud-node holds the two numbers to the agent's own.
+# velstra-cloud-node holds the numbers to the agent's own.
 #
 # 2. A unit of an operator's own, under a name this package began to use, is
 # kept. See keep_their_unit.
@@ -16,6 +16,7 @@ set -e
 
 MIN_MAJOR=54
 MIN_MINOR=2
+REFUSED=55.0
 
 # Overridden by the test, and by nothing else.
 root="${VELSTRA_PREINST_ROOT:-}"
@@ -44,7 +45,7 @@ refuse_an_unsafe_hypervisor() {
   said=$("$binary" --version 2>/dev/null | head -n 1) || said=""
   version=$(printf '%s\n' "$said" |
     sed -nE 's/^cloud-hypervisor v?([0-9]{1,6}\.[0-9]{1,6})(\.[0-9]{1,6})?$/\1/p')
-  if [ -n "$version" ]; then
+  if [ -n "$version" ] && [ "$version" != "$REFUSED" ]; then
     major=${version%.*}
     minor=${version#*.}
     if [ "$major" -gt "$MIN_MAJOR" ] ||
@@ -56,8 +57,8 @@ refuse_an_unsafe_hypervisor() {
   cat >&2 <<MESSAGE
 velstra-cloud was not upgraded: this machine runs its guests with
 $binary, which says "${said:-nothing}".
-The new version starts guests only with Cloud Hypervisor v$MIN_MAJOR.$MIN_MINOR or later,
-because older ones have known holes between guest and host.
+The new version starts guests only with Cloud Hypervisor v$MIN_MAJOR.$MIN_MINOR or later, and
+not with v$REFUSED. Older ones have known holes between guest and host.
 
 Install a supported release at that path and run the upgrade again. The guests
 that are running now are not touched by either step; each of them needs one

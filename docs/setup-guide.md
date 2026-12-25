@@ -33,7 +33,7 @@ Use [Join a node](joining.md) for registration. A remote compute agent uses its 
 
 ### Volumes on LVM
 
-A volume is one logical volume, named `velstra+` and the volume's name with `+` for each `/`. Volumes with a name from version 0.1.0 (`velstra-projects-p1-volumes-data`) keep it and stay in use. Where such a name fits more than one volume, the pool does nothing with it and says so on the volume. `lvrename` it to the name in that message if it is this volume, or `lvremove` it if nobody needs it.
+A volume is one logical volume, named `velstra+` and the volume's name with `+` for each `/`.
 
 A new or grown volume begins empty. Without a thin pool its space is cleared first:
 

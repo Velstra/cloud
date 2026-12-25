@@ -328,6 +328,7 @@ in
 
     services.etcd = lib.mkIf (cfg.fromSeed || cfg.store.bundledEtcd) {
       enable = true;
+      package = lib.mkDefault (import ./etcd.nix { inherit pkgs; });
       listenClientUrls = [ "http://127.0.0.1:2379" ];
       advertiseClientUrls = [ "http://127.0.0.1:2379" ];
     };

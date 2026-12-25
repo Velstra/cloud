@@ -18,6 +18,13 @@ pub const CLOUD_HYPERVISOR_MINIMUM: Version = Version {
     minor: 2,
 };
 
+/// Later than the minimum and refused all the same. The next one after it counts
+/// again.
+pub const CLOUD_HYPERVISOR_REFUSED: Version = Version {
+    major: 55,
+    minor: 0,
+};
+
 /// How long `--version` may take. It prints one line and exits.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_INTERVAL: Duration = Duration::from_millis(10);
@@ -86,6 +93,12 @@ pub fn judge(said: &str) -> Result<Version, String> {
              {CLOUD_HYPERVISOR_MINIMUM} or later is needed"
         ));
     }
+    if version == CLOUD_HYPERVISOR_REFUSED {
+        return Err(format!(
+            "Cloud Hypervisor {version} is not supported; use {CLOUD_HYPERVISOR_MINIMUM}, or a \
+             release after {version}"
+        ));
+    }
     Ok(version)
 }
 
@@ -117,7 +130,7 @@ mod tests {
             "cloud-hypervisor v54.2\n",
             "cloud-hypervisor v54.2\nMigration Protocol Versions: 0\n",
             "cloud-hypervisor v54.10",
-            "cloud-hypervisor v55.0",
+            "cloud-hypervisor v55.1",
             "cloud-hypervisor 54.2.0",
             "cloud-hypervisor v100.0",
         ] {
@@ -136,6 +149,15 @@ mod tests {
         ] {
             let why = judge(said).expect_err(said);
             assert!(why.contains("v54.2 or later"), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_one_release_after_it_that_is_not_supported_is_refused() {
+        for said in ["cloud-hypervisor v55.0", "cloud-hypervisor 55.0.0"] {
+            let why = judge(said).expect_err(said);
+            assert!(why.contains("v55.0 is not supported"), "{why}");
+            assert!(why.contains("use v54.2"), "{why}");
         }
     }
 

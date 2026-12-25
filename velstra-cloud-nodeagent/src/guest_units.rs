@@ -43,6 +43,18 @@ pub async fn end(scope: Scope, units: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// End a VMM that has no guest. There is nothing in it to save, and one that
+/// waited for a guest does not end when it is asked to.
+pub async fn end_empty(scope: Scope, unit: String) -> Result<()> {
+    hostfs::kill_unit(scope, &unit).await;
+    end(scope, &[unit]).await
+}
+
+/// How long a guest that was just started is watched for a VMM that fails at
+/// once. A later failure, or one of a VMM that hangs until then, is read by the
+/// next pass; the other guests of this node do not wait for it.
+pub const FAILS_WITHIN: Duration = Duration::from_secs(1);
+
 /// Questions that have to stay unanswered, however long they took. One that is
 /// asked twice in an hour was not silent for an hour.
 const UNANSWERED: u32 = 4;
@@ -66,6 +78,16 @@ impl Silences {
     /// It showed its guest, or it has ended: the next one there waits anew.
     pub fn heard(&self, socket: &Path) {
         self.0.lock().unwrap().remove(socket);
+    }
+
+    /// None of these did, once more. Each is counted before the first of them is
+    /// answered for, so that two silent ones are waited for at the same time.
+    pub fn all_missed(&self, sockets: &[PathBuf], patience: Duration) -> Result<()> {
+        let waits: Vec<Result<()>> = sockets
+            .iter()
+            .map(|socket| self.missed(socket, patience))
+            .collect();
+        waits.into_iter().collect()
     }
 
     /// It did not, once more. An error until that has been so for `patience`.
@@ -149,6 +171,15 @@ mod tests {
         assert!(is_enough(&silences, &[0, 60, 120, 180]));
         silences.heard(Path::new("api.sock"));
         assert!(!is_enough(&silences, &[0]));
+    }
+
+    #[test]
+    fn two_silent_ones_are_waited_for_at_the_same_time() {
+        let silences = Silences::default();
+        let both = [PathBuf::from("api.sock"), PathBuf::from("incoming.sock")];
+        assert!(silences.all_missed(&both, PATIENCE).is_err());
+        assert_eq!(silences.0.lock().unwrap().len(), 2);
+        assert!(silences.all_missed(&[], PATIENCE).is_ok());
     }
 
     #[test]

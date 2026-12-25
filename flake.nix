@@ -11,11 +11,7 @@
   #   nix build .#checks.x86_64-linux.maintenance -L   # a window closes a node, and expiry reopens it
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
-    # Rust only: the workspace's tonic 0.14 needs rustc >= 1.88, which 25.05
-    # (1.86) does not carry. The OS side of every image stays on 25.05 — this
-    # input supplies nothing but the toolchain that builds the binaries.
-    nixpkgs-rust.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     # The Sentinel appliance factory: A/B slots, dm-verity store, Secure Boot,
     # installer ISO — the node image is a different package set in the SAME
     # machinery (docs/deployment-and-devices.md §2A), so the machinery is an
@@ -44,13 +40,12 @@
     {
       self,
       nixpkgs,
-      nixpkgs-rust,
       sentinel,
     }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      rustPlatform = nixpkgs-rust.legacyPackages.${system}.rustPlatform;
+      inherit (pkgs) rustPlatform;
       lib = nixpkgs.lib;
 
       # From the api crate's Cargo.toml, so the image tag and `--version`
@@ -93,6 +88,9 @@
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.protobuf ];
         PROTOC = "${pkgs.protobuf}/bin/protoc";
+        # The AWS-LC that Cargo.lock names, built from its source like in every
+        # other build of these binaries. nixpkgs asks for one from the system.
+        preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
         # The workspace tests need etcd, QEMU, /dev/kvm and a user session bus
         # — they are the repository's CI gate (`cargo test --workspace`), not a
         # sandbox's. This derivation exists for the binaries.
@@ -233,7 +231,7 @@
         services.etcd.dataDir = "/var/lib/velstra/etcd";
         systemd.services.etcd.serviceConfig.ExecStartPre =
           "+${pkgs.coreutils}/bin/install -d -o etcd -g etcd -m 0700 /var/lib/velstra/etcd";
-        system.stateVersion = "25.05";
+        system.stateVersion = "26.11";
       };
 
       nodeImageRaw =
@@ -483,7 +481,7 @@
           pkgs.clippy
           pkgs.rustfmt
           pkgs.protobuf
-          pkgs.etcd
+          (import ./nix/etcd.nix { inherit pkgs; })
           pkgs.nodejs
         ];
         PROTOC = "${pkgs.protobuf}/bin/protoc";
@@ -619,7 +617,7 @@
               subprocess.run([
                 "${nodes.machine.virtualisation.qemu.package}/bin/qemu-img",
                 "create", "-f", "qcow2",
-                "-b", "${nodes.machine.system.build.finalImage}/${nodes.machine.image.filePath}",
+                "-b", "${nodes.machine.system.build.image}/${nodes.machine.image.filePath}",
                 "-F", "raw", tmp.name,
               ], check=True)
               os.environ["NIX_DISK_IMAGE"] = tmp.name
@@ -978,6 +976,16 @@
                 ]:
                     home.wait_for_unit(unit)
                 home.wait_until_succeeds(f"curl -fsS {auth} {api}/pools")
+
+            with subtest("the store stays in the etcd series it has"):
+                # Written out, and not read from ci/etcd.version: whoever moves
+                # it has to look here. One minor release at a time, and there is
+                # no way back.
+                store = json.loads(home.succeed(
+                    "curl -fsS http://127.0.0.1:2379/version"
+                ))
+                for part in ["etcdserver", "etcdcluster"]:
+                    assert store[part].startswith("3.5."), store
 
             with subtest("the box registers as its own node"):
                 created = json.loads(home.succeed(

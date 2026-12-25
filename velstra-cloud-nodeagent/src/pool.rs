@@ -164,15 +164,6 @@ fn free_gib(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// What a pool of this backend writes a backup as.
-fn format_written_by(backend: &str) -> Option<ImageFormat> {
-    match backend {
-        "directory" | "lvm" => Some(ImageFormat::Qcow2),
-        "ceph" => Some(ImageFormat::Raw),
-        _ => None,
-    }
-}
-
 /// The cell's backups and targets, as one pass has them.
 #[derive(Default)]
 struct Copies {
@@ -462,8 +453,6 @@ pub struct PoolConfig {
     pub placement: Placement,
     pub resync: Duration,
     pub agent_version: String,
-    /// What a backup is when neither it nor the pool that made it can say.
-    pub unrecorded_backups: Option<ImageFormat>,
 }
 
 impl PoolConfig {
@@ -473,7 +462,6 @@ impl PoolConfig {
             placement: Placement::new(region, cell),
             resync: Duration::from_secs(30),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            unrecorded_backups: None,
         }
     }
 }
@@ -1853,30 +1841,14 @@ impl PoolAgent {
     }
 
     /// What a backup is, from its record.
-    ///
-    /// One made before the record said so is what its pool writes: this one, or
-    /// the one that is named on it.
-    async fn format_of(&self, name: &str, copies: &Copies) -> Result<ImageFormat> {
+    fn format_of(&self, name: &str, copies: &Copies) -> Result<ImageFormat> {
         let backup = copies
             .backup(name)
             .ok_or_else(|| HostError::failed(format!("{name} is not a backup in this cell")))?;
-        if let Some(format) = backup.status.format {
-            return Ok(format);
-        }
-        let pool = &backup.spec.pool;
-        if *pool == self.config.pool {
-            return Ok(self.storage.backup_format());
-        }
-        let theirs = self.cell.pool(pool).await?.map(|pool| pool.status.backend);
-        format_written_by(theirs.as_deref().unwrap_or_default())
-            .or(self.config.unrecorded_backups)
-            .ok_or_else(|| {
-                HostError::failed(format!(
-                    "{name} does not say what format it is in, and neither does the pool that \
-                     made it ({pool:?}); restore it into that pool, or start this pool agent with \
-                     --unrecorded-backups"
-                ))
-            })
+        backup
+            .status
+            .format
+            .ok_or_else(|| HostError::failed(format!("{name} does not say what format it is in")))
     }
 
     async fn perform(&self, action: &VolumeAction, copies: &Copies) -> Result<()> {
@@ -1936,7 +1908,7 @@ impl PoolAgent {
                         };
                         let copy = Disk {
                             path: std::path::Path::new(&path),
-                            format: self.format_of(backup, copies).await?,
+                            format: self.format_of(backup, copies)?,
                         };
                         return self
                             .storage
@@ -4094,6 +4066,7 @@ mod tests {
         image.spec.digest = "sha256:abc".into();
         image.spec.source_url = "https://example.invalid/verified".into();
         image.status.verified_digest = image.spec.digest.clone();
+        image.status.verified_format = Some(image.spec.format);
         image.status.verified_source_url = image.spec.source_url.clone();
         let mut changed = image.clone();
         changed.spec.source_url = "https://example.invalid/other".into();
@@ -4140,63 +4113,24 @@ mod tests {
             .expect("an empty volume needs no list");
     }
 
-    /// A copy from before the format was recorded is what its pool writes.
     #[tokio::test]
-    async fn a_backup_is_what_its_record_says_or_what_its_pool_writes() {
+    async fn a_backup_is_what_its_record_says() {
         let (cell, agent) = cell("nvme");
         cell.register_pool("nvme").await;
         cell.backup("b1", "nvme", "archive").await;
-        cell.backup("b2", "gone", "archive").await;
         let name = |id: &str| format!("projects/p1/backups/{id}");
 
-        let copies = agent.copies(&mut Pass::default()).await;
-        let ours = agent.format_of(&name("b1"), &copies).await.unwrap();
-        assert_eq!(ours, ImageFormat::Qcow2);
-        let why = agent.format_of(&name("b2"), &copies).await.unwrap_err();
+        let mut copies = agent.copies(&mut Pass::default()).await;
+        let why = agent.format_of(&name("b1"), &copies).unwrap_err();
         assert!(
             why.to_string().contains("does not say what format"),
             "{why}"
         );
-        assert!(agent.format_of(&name("b3"), &copies).await.is_err());
+        assert!(agent.format_of(&name("b2"), &copies).is_err());
 
-        // Another pool that is still there says it, and an operator says it for
-        // one that is not. Neither has a word in what is known.
-        cell.register_pool("other").await;
-        let mut other = cell.reload_pool("other").await;
-        other.status.backend = "ceph".into();
-        cell.pools
-            .update(&other, &Writer::agent("other"))
-            .await
-            .unwrap();
-        cell.backup("b4", "other", "archive").await;
-        let told = PoolAgent {
-            config: PoolConfig {
-                unrecorded_backups: Some(ImageFormat::Qcow2),
-                ..agent.config.clone()
-            },
-            ..agent.clone()
-        };
-        let copies = told.copies(&mut Pass::default()).await;
-        for (agent, id, format) in [
-            (&agent, "b4", ImageFormat::Raw),
-            (&told, "b4", ImageFormat::Raw),
-            (&told, "b2", ImageFormat::Qcow2),
-        ] {
-            let said = agent.format_of(&name(id), &copies).await.unwrap();
-            assert_eq!(said, format, "{id}");
-        }
-
-        let mut recorded = copies;
-        for backup in &mut recorded.backups {
-            backup.status.format = Some(ImageFormat::Raw);
-        }
-        let raw = agent.format_of(&name("b2"), &recorded).await.unwrap();
-        assert_eq!(raw, ImageFormat::Raw);
-
-        assert_eq!(format_written_by("ceph"), Some(ImageFormat::Raw));
-        assert_eq!(format_written_by("lvm"), Some(ImageFormat::Qcow2));
-        assert_eq!(format_written_by("directory"), Some(ImageFormat::Qcow2));
-        assert_eq!(format_written_by("fake"), None);
+        copies.backups[0].status.format = Some(ImageFormat::Raw);
+        let said = agent.format_of(&name("b1"), &copies).unwrap();
+        assert_eq!(said, ImageFormat::Raw);
     }
 
     #[tokio::test]

@@ -1167,6 +1167,11 @@ async fn explain_placement_answers_with_the_chain_of_rejections() {
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
             vmm: "qemu".into(),
+            hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                version: "11.1.2".into(),
+                machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
+            }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
             cpu: Some(a_cpu()),
@@ -1966,6 +1971,11 @@ async fn two_nodes(h: &Harness) {
                 // so a fixture without a heartbeat is a fixture nothing schedules on.
                 last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                 vmm: "qemu".into(),
+                hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                    version: "11.1.2".into(),
+                    machine_types: vec!["pc-i440fx-11.1".into()],
+                    ..Default::default()
+                }),
                 // The fixture's two machines share one state directory, which is
                 // what makes a guest movable between them at all. Every
                 // migration test in this file is about a refusal downstream of
@@ -2031,6 +2041,11 @@ async fn two_nodes(h: &Harness) {
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
             vmm: "qemu".into(),
+            hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                version: "11.1.2".into(),
+                machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
+            }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
             cpu: Some(a_cpu()),
@@ -2091,6 +2106,7 @@ async fn running_guest(h: &Harness) -> String {
         .unwrap();
     verified.status.observed_generation = verified.meta.generation;
     verified.status.verified_digest = verified.spec.digest.clone();
+    verified.status.verified_format = Some(verified.spec.format);
     verified.status.verified_source_url = verified.spec.source_url.clone();
     velstra_cloud_model::meta::set_condition(
         &mut verified.status.conditions,
@@ -2124,6 +2140,10 @@ async fn running_guest(h: &Harness) -> String {
     let mut running = instances.get(&name).await.unwrap().unwrap();
     running.status.node = Some("node-a".into());
     running.status.state = velstra_cloud_model::resources::InstanceState::Running;
+    running.status.hypervisor = Some(velstra_cloud_model::hypervisor::GuestHypervisor {
+        version: "11.1.2".into(),
+        machine_type: "pc-i440fx-11.1".into(),
+    });
     running.status.observed_generation = running.meta.generation;
     h.store
         .put(
@@ -2448,6 +2468,26 @@ async fn a_guest_that_was_moved_before_is_among_those_that_will_move() {
     let who = velstra_cloud_model::access::Writer::controller("test");
     migrations.create(&finished, &who).await.unwrap();
     who_moves_off_node_a(&h, &name).await;
+}
+
+#[tokio::test]
+async fn a_guest_made_on_a_node_by_name_has_a_machine_type_from_the_start() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    for (id, spec, expected) in [
+        ("on-a", json!({ "node": "node-a" }), json!("pc-i440fx-11.1")),
+        (
+            "older",
+            json!({ "node": "node-a", "machineType": "pc-i440fx-10.0" }),
+            json!("pc-i440fx-10.0"),
+        ),
+        // The scheduler gives this one its own, together with the node.
+        ("anywhere", json!({}), Value::Null),
+    ] {
+        let name = h.instance("p1", id, spec).await;
+        let made = h.get(&name).await;
+        assert_eq!(made.body["spec"]["machineType"], expected, "{id}");
+    }
 }
 
 async fn who_moves_off_node_a(h: &Harness, name: &str) {
@@ -2831,6 +2871,11 @@ async fn a_destination_without_the_image_is_refused_with_the_sentence() {
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
             vmm: "qemu".into(),
+            hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                version: "11.1.2".into(),
+                machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
+            }),
             fetching: Vec::new(),
             pci_devices: Vec::new(),
             cpu: Some(a_cpu()),
@@ -3872,6 +3917,11 @@ async fn a_ceph_cluster_naming_a_disk_that_is_not_free_is_refused_with_the_reaso
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
             vmm: "qemu".into(),
+            hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+                version: "11.1.2".into(),
+                machine_types: vec!["pc-i440fx-11.1".into()],
+                ..Default::default()
+            }),
             fetching: Vec::new(),
             devices: vec![
                 BlockDevice {
