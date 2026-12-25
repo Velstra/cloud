@@ -168,8 +168,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 ### Fixed
 
 - **A volume is released when the hypervisor says that the guest has let it go.** While
-  it does not answer, the volume stays with its node, the attachment says so in
-  `HostActions`, and the node asks again. A guest that has ended has nothing open.
+  it does not answer, or answers with an error, the volume stays with its node, the
+  attachment says so in `HostActions`, and the node asks again. A guest that has ended
+  has nothing open.
 - **A backup schedule counts and expires its own copies only.** They are those of its
   volume that carry its uid in the new `spec.scheduleUid`, and not those with its name.
   *Upgrading:* copies made before carry no uid. The youngest still says when the next one

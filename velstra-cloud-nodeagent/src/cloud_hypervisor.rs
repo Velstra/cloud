@@ -107,10 +107,33 @@ pub struct CloudHypervisorVmm {
 enum Answer {
     /// `vm.info`.
     Guest(String),
-    /// It answers and shows none: before there is one, and at the very end of
-    /// sending one away.
+    /// It answers that there is none: before there is one.
     Empty,
+    /// It answers, and not whether there is one: an error, as at the very end of
+    /// sending one away, or what nobody can read.
+    Unclear,
     Silent,
+}
+
+impl Answer {
+    fn of(raw: &[u8]) -> Self {
+        match parse_response(raw) {
+            Ok(body) if serde_json::from_str::<serde_json::Value>(&body).is_ok() => {
+                Self::Guest(body)
+            }
+            Err(_) if says_no_guest(raw) => Self::Empty,
+            _ => Self::Unclear,
+        }
+    }
+}
+
+/// Whether this is the refusal of a VMM without a guest. Its status is that of
+/// other refusals too, so it is known by its reason.
+fn says_no_guest(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let reasons: Vec<String> = serde_json::from_str(body).unwrap_or_default();
+    reasons.iter().any(|reason| reason == "VM is not created")
 }
 
 impl CloudHypervisorVmm {
@@ -232,11 +255,11 @@ impl CloudHypervisorVmm {
         let Ok(raw) = self.exchange(socket, "GET", "/api/v1/vm.info", "").await else {
             return Answer::Silent;
         };
-        let Ok(body) = parse_response(&raw) else {
-            return Answer::Empty;
-        };
-        self.silences.heard(socket);
-        Answer::Guest(body)
+        let answer = Answer::of(&raw);
+        if matches!(answer, Answer::Guest(_)) {
+            self.silences.heard(socket);
+        }
+        answer
     }
 
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
@@ -549,6 +572,7 @@ impl Vmm for CloudHypervisorVmm {
             // One beside the disk may be another machine's, and only systemd can
             // say that it is not.
             let is_here = socket.starts_with(self.layout.sockets(&instance));
+            let is_unclear = matches!(answer, Answer::Unclear);
             let observation = match answer {
                 Answer::Guest(body) => {
                     // Which volumes this guest has open, out of the same answer.
@@ -600,14 +624,19 @@ impl Vmm for CloudHypervisorVmm {
                     continue;
                 }
                 _ if is_over.is_none() && !is_here => continue,
+                Answer::Unclear if unit == self.incoming_unit(&instance) => {
+                    host.silent_on_disks.insert(instance);
+                    continue;
+                }
                 // A receiver that is only being made, or has just been left.
                 Answer::Empty if unit == self.incoming_unit(&instance) => continue,
                 // A VMM that is running and not answering. That is a failure, and
                 // it is reported as one rather than as "stopped", because the two
-                // want different things done about them. One that answers and has
-                // no guest is no failure: that is how one looks that has just sent
-                // its guest away, and a failed guest would be started again.
-                Answer::Empty | Answer::Silent => VmObservation {
+                // want different things done about them. One that answers without
+                // showing a guest is no failure: that is how one looks that has
+                // just sent its guest away, and a failed guest would be started
+                // again.
+                Answer::Empty | Answer::Unclear | Answer::Silent => VmObservation {
                     // A VMM that will not answer cannot say what it is running,
                     // and guessing would report a size that may not be true.
                     // Unreported reads as "nothing pending", which is the safe
@@ -619,14 +648,14 @@ impl Vmm for CloudHypervisorVmm {
                     // backend never passes a device, so a guest here holds none.
                     devices: Vec::new(),
                     state: match answer {
-                        Answer::Empty => InstanceState::Stopped,
+                        Answer::Empty | Answer::Unclear => InstanceState::Stopped,
                         _ => InstanceState::Failed,
                     },
                     pid: None,
                     started_at,
                 },
             };
-            if observation.state == InstanceState::Failed {
+            if is_unclear || observation.state == InstanceState::Failed {
                 host.silent_on_disks.insert(instance.clone());
             }
             host.vms.insert(instance, observation);
@@ -920,7 +949,7 @@ impl Vmm for CloudHypervisorVmm {
             && match self.ask(&socket).await {
                 Answer::Guest(body) => state_of(&body) != InstanceState::Failed,
                 Answer::Empty => false,
-                Answer::Silent => {
+                Answer::Unclear | Answer::Silent => {
                     // Silent is what one is that waits. One whose transfer is
                     // over may have the guest and be busy with it.
                     if !self.is_receiving(instance).await {
@@ -1485,6 +1514,38 @@ mod tests {
 
     use super::*;
     use crate::host::Nic;
+
+    /// As v54.2 says them. The error is what a VMM answers at the very end of
+    /// sending its guest away.
+    #[test]
+    fn only_a_vmm_that_says_so_has_no_guest() {
+        const NONE: &str =
+            r#"["Error from API","The VM info is not available","VM is not created"]"#;
+        const ERROR: &str =
+            r#"["Error from API","API response receive error","receiving on a closed channel"]"#;
+        let of = |status: &str, body: &str| {
+            let length = body.len();
+            let raw = format!("HTTP/1.1 {status} \r\nContent-Length: {length}\r\n\r\n{body}");
+            Answer::of(raw.as_bytes())
+        };
+        assert!(matches!(
+            of("200", r#"{"state":"Running"}"#),
+            Answer::Guest(_)
+        ));
+        assert!(matches!(of("404", NONE), Answer::Empty));
+        for (status, body) in [
+            ("500", ERROR),
+            ("404", r#"["Not Found"]"#),
+            ("404", ""),
+            ("200", "not json"),
+        ] {
+            assert!(
+                matches!(of(status, body), Answer::Unclear),
+                "{status} {body}"
+            );
+        }
+        assert!(matches!(Answer::of(b"what?"), Answer::Unclear));
+    }
 
     #[test]
     fn a_disk_outside_the_guests_directory_is_said_with_its_place() {
