@@ -95,6 +95,10 @@ pub(super) struct CellView {
     /// The ones whose number belongs to another network, where this node goes by
     /// numbers. See [`velstra_cloud_model::numbers`].
     pub without_a_number: BTreeSet<String>,
+    /// The ones whose number may be another's that cannot be read.
+    in_doubt: BTreeSet<String>,
+    /// The ports that had a wire here when this was read.
+    wired: BTreeSet<String>,
     /// What guests here have open that is not their volume's own.
     pub misplaced: Misplaced,
     /// The segments those networks are cut into — where a port's address, mask
@@ -178,7 +182,10 @@ impl CellView {
             });
         }
         let network = &port.spec.network;
-        self.without_a_number.contains(network).then(|| NoWire {
+        let is_in_doubt =
+            self.in_doubt.contains(network) && !self.wired.contains(&port.meta.name.to_string());
+        let has_none = is_in_doubt || self.without_a_number.contains(network);
+        has_none.then(|| NoWire {
             reason: "NumberTaken",
             why: number_taken(network),
         })
@@ -266,6 +273,8 @@ impl CellView {
             turned_away: _,
             doubts_addresses: _,
             without_a_number: _,
+            in_doubt: _,
+            wired: _,
             misplaced: _,
         } = self;
         let mut asked = Vec::new();
@@ -499,19 +508,29 @@ pub(super) fn number_taken(network: &str) -> String {
 }
 
 impl Agent {
-    /// The networks this node gives no port a wire on.
-    fn without_a_number(&self, networks: &Reading<Network>) -> BTreeSet<String> {
+    /// The networks this node gives no port a wire on, and those on which it only
+    /// keeps the wires it has.
+    fn without_a_number(
+        &self,
+        networks: &Reading<Network>,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut without, mut in_doubt) = (BTreeSet::new(), BTreeSet::new());
         if !self.datapath.goes_by_number() {
-            return BTreeSet::new();
+            return (without, in_doubt);
         }
         let numbers = Numbers::of(networks.objects.values(), networks.unseen.values());
-        let without = networks.objects.iter().filter_map(|(name, network)| {
-            let whose = numbers.belongs_to(network)?;
+        for (name, network) in &networks.objects {
+            let Some(whose) = numbers.belongs_to(network) else {
+                continue;
+            };
             tracing::warn!(network = %name, vni = network.spec.vni, %whose,
                 "the number is another network's, so no port on this one gets a wire");
-            Some(name.clone())
-        });
-        without.collect()
+            match numbers.is_an_older_ones(network) {
+                Some(_) => without.insert(name.clone()),
+                None => in_doubt.insert(name.clone()),
+            };
+        }
+        (without, in_doubt)
     }
 
     /// Read the cell, or `None` when there is no plan to be made from what
@@ -548,7 +567,7 @@ impl Agent {
                 pass,
             )
             .await;
-        let migrations = self
+        let mut migrations = self
             .assigned(
                 &known.migrations,
                 self.cell.migrations().await,
@@ -557,6 +576,11 @@ impl Agent {
                 pass,
             )
             .await;
+        // The move of a guest of another project is none. One that was begun is still
+        // known: nothing starts the guest a second time beside it.
+        migrations
+            .objects
+            .retain(|_, m| stranger_in(m).is_none() || m.status.node.is_some());
         let balancers =
             of_one_project(self.shared(&known.balancers, self.cell.load_balancers().await, pass));
         let floating =
@@ -591,6 +615,7 @@ impl Agent {
         self.add_arrivals(migrations.fresh(), &ports.objects, &mut found, pass)
             .await;
 
+        let (without_a_number, in_doubt) = self.without_a_number(&networks);
         let rules = Rulebook::new(&groups, &ports.objects, &found.unread_ports);
         let view = CellView {
             place: self.look_at_itself().await,
@@ -605,7 +630,9 @@ impl Agent {
                 .iter()
                 .map(|(name, network)| (name.clone(), network.spec.clone()))
                 .collect(),
-            without_a_number: self.without_a_number(&networks),
+            without_a_number,
+            in_doubt,
+            wired: carried.clone(),
             network_objects: networks.objects,
             misplaced: Misplaced::default(),
             unread_segments: networks

@@ -38,8 +38,8 @@ struct Wrong {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Misplaced {
     wrong: BTreeMap<String, Vec<Wrong>>,
-    /// Guests with a disk nobody can tell anything of this time. What was said
-    /// of them stays.
+    /// Guests with a disk nobody can tell anything of this time, or whose
+    /// hypervisor does not answer. What was said of them stays.
     unsure: BTreeSet<String>,
 }
 
@@ -207,7 +207,10 @@ impl Agent {
                 }
             },
         };
-        let mut misplaced = Misplaced::default();
+        let mut misplaced = Misplaced {
+            unsure: host.silent_on_disks.clone(),
+            ..Default::default()
+        };
         for (instance, disks) in &host.open_disks {
             let its = its(instance, guests, &attachments);
             misplaced.judge(instance, disks, &its);

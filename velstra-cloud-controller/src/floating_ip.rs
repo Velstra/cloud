@@ -31,6 +31,7 @@ use velstra_cloud_model::{
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{Condition, ConditionStatus, condition, set_condition},
     reconcile::{FinalizerStep, finalizer_step},
+    references::{NOT_OF_THIS_PROJECT, Stranger},
     resources::{
         FABRIC_RELEASE_FINALIZER, FloatingIp, FloatingIpSpec, FloatingIpStatus, NodeSpec,
         NodeStatus, Port, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
@@ -426,6 +427,17 @@ impl FloatingIpController {
 impl Reconciler for FloatingIpController {
     type Spec = FloatingIpSpec;
     type Status = FloatingIpStatus;
+
+    async fn take_off(&self, fip: &FloatingIp, stranger: &Stranger) -> Result<()> {
+        if let Err(error) = self.withdraw(fip).await {
+            warn!(floating_ip = %fip.meta.name, %error, "cannot take back the address yet");
+            return Ok(());
+        }
+        let nothing = Some((String::new(), String::new()));
+        let (no, why) = (ConditionStatus::False, stranger.to_string());
+        self.settle(fip, no, NOT_OF_THIS_PROJECT, &why, nothing)
+            .await
+    }
 
     fn name(&self) -> &'static str {
         "floating-ip"

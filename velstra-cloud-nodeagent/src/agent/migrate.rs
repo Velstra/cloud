@@ -308,6 +308,11 @@ impl Agent {
                 moving.stalled.insert(name.clone());
             }
 
+            if let Some(stranger) = stranger_in(migration) {
+                tracing::warn!(migration = %migration.meta.name, %stranger, "this guest is not moved");
+                continue;
+            }
+
             // A guest takes its open disks along, by their places.
             let misplaced = cell.misplaced.of(&name);
             for action in reconcile_source(migration, here) {
@@ -716,6 +721,7 @@ impl Agent {
             .migrations
             .iter()
             .filter(|m| m.spec.to_node == self.config.node && m.status.completed_at.is_none())
+            .filter(|m| stranger_in(m).is_none())
             .collect();
 
         // A receiver with no migration behind it belongs to nobody. It happens

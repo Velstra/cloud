@@ -191,6 +191,10 @@ opens the volume's own place or nothing. Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are
 open nowhere else.
 
+A hypervisor that does not answer says nothing about the disks of its guest. The
+condition and the alert stay as they were until it answers or the guest is started
+again.
+
 ## When two networks have one number
 
 The number of a network is its segment on the fabric, so it belongs to one network:
@@ -205,7 +209,8 @@ fabric does not let go of an old subnet, because an address of it is still in us
 `Mirrored` on the network that keeps the number is `False` with the reason
 `CleanupFailed`, and the controller's log names the subnet.
 
-A network that cannot be read keeps the number it says. A node that filters by
+A network that cannot be read keeps the number it says: no new wire is made on another
+network with that number, and the wires that are there stay. A node that filters by
 itself, without the fabric, does not go by the number and wires both.
 
 ## When an object cannot be read

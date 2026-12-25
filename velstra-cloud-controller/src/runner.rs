@@ -31,7 +31,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use velstra_cloud_model::{
-    references::stranger_in,
+    references::{Stranger, stranger_in},
     resources::{Observed, Resource},
 };
 use velstra_cloud_store::{Store, TypedStore, parse_key};
@@ -206,23 +206,36 @@ pub trait Reconciler: Send + Sync + 'static {
         name: &str,
         object: Option<&Resource<Self::Spec, Self::Status>>,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Take away what this controller made elsewhere for an object that it is not
+    /// handed, because of what the object names. It may be there from before
+    /// anybody asked. The object itself stays.
+    fn take_off(
+        &self,
+        _object: &Resource<Self::Spec, Self::Status>,
+        _stranger: &Stranger,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
 }
 
-/// Whether this object is left as it is because of what it names. The API says
-/// so on the object. One on its way out is let go, whatever it named.
-fn is_left_alone<R: Reconciler>(
+/// Do what there is to do about one object. One that names what its project may not
+/// name is left as it is, and only what was made for it elsewhere is taken away. The
+/// API says so on the object. One on its way out is let go, whatever it named.
+async fn act<R: Reconciler>(
     reconciler: &R,
+    name: &str,
     object: Option<&Resource<R::Spec, R::Status>>,
-) -> bool {
-    if reconciler.asks_what_it_names() {
-        return false;
+) -> Result<()> {
+    let standing =
+        object.filter(|object| !object.meta.is_deleting() && !reconciler.asks_what_it_names());
+    if let Some(object) = standing
+        && let Some(stranger) = stranger_in(object)
+    {
+        warn!(controller = reconciler.name(), field = stranger.field, %stranger, "left alone");
+        return reconciler.take_off(object, &stranger).await;
     }
-    let standing = object.filter(|object| !object.meta.is_deleting());
-    let Some(stranger) = standing.and_then(stranger_in) else {
-        return false;
-    };
-    warn!(controller = reconciler.name(), field = stranger.field, %stranger, "left alone");
-    true
+    reconciler.reconcile(name, object).await
 }
 
 /// One pass over every object of this kind, with no watch and no queue.
@@ -238,11 +251,8 @@ pub async fn sweep<R: Reconciler>(
     store: &TypedStore<R::Spec, R::Status>,
 ) -> Result<()> {
     for object in store.list().await? {
-        if is_left_alone(reconciler, Some(&object)) {
-            continue;
-        }
         let name = object.meta.name.to_string();
-        reconciler.reconcile(&name, Some(&object)).await?;
+        act(reconciler, &name, Some(&object)).await?;
     }
     Ok(())
 }
@@ -461,13 +471,8 @@ async fn reconcile_one<R: Reconciler>(
         }
     };
 
-    if is_left_alone(reconciler.as_ref(), object.as_ref()) {
-        queue.done(name);
-        return;
-    }
-
     metrics.count("controller_reconcile_total", &[("controller", controller)]);
-    match reconciler.reconcile(name, object.as_ref()).await {
+    match act(reconciler.as_ref(), name, object.as_ref()).await {
         Ok(()) => {
             queue.done(name);
             if let Some(delay) = reconciler.requeue_after(object.as_ref()) {
