@@ -289,7 +289,8 @@ async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
         std::fs::rename(&aside, &socket).unwrap();
         assert!(!is_silent().await, "{hypervisor}: it answers again");
 
-        node.systemctl(&["kill", "--signal=KILL"], unit);
+        // Only the VMM: systemd fails if the rest of the unit is gone by its turn.
+        node.systemctl(&["kill", "--signal=KILL", "--kill-whom=main"], unit);
         let started = Instant::now();
         while node.is_up(unit).await {
             assert!(started.elapsed() < PATIENCE, "{hypervisor}: still up");
