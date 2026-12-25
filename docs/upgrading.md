@@ -26,6 +26,8 @@ velstra get rollouts
 
 An appliance writes the new image to its inactive slot. A package installation follows the package path. Nodes without a supported apply method need their installation managed externally.
 
+If the release brings another hypervisor, its order and what a running guest can be moved to are in [While a cell is updated](cpu-heterogeneity.md#while-a-cell-is-updated).
+
 ## Verify or pause
 
 Inspect the rollout and node status. Continue once the intended build is installed and the node is usable. The rollout owns only its own cordons. A pre-existing cordon or an operator edit needs inspection before retrying.
