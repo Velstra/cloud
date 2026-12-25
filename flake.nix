@@ -336,6 +336,10 @@
       # TEST-NET-3 (RFC 5737) is nobody's network and routes nowhere.
       testImageServer = "203.0.113.10";
 
+      # The disk, in MiB, of a check VM that fetches an image. Nodes and pools keep
+      # 5 GiB free beside their images, which is more than a check VM usually has.
+      diskWithImages = 8192;
+
       # A VM node running the full control plane with a static operator token —
       # the shared base of the register and guest checks.
       controlPlaneNode = {
@@ -963,7 +967,7 @@
             # would not be the thing this claims to be.
             virtualisation = {
               memorySize = 2048;
-              diskSize = 4096;
+              diskSize = diskWithImages;
             };
           };
           testScript = ''
@@ -1693,6 +1697,7 @@
             virtualisation = {
               memorySize = 4096;
               cores = 2;
+              diskSize = diskWithImages;
               # Expose the host CPU's virtualisation extension to this VM so
               # the guest-of-a-guest can be KVM, matching the agent's backend.
               qemu.options = [
@@ -1887,6 +1892,7 @@
             virtualisation = {
               memorySize = 2048;
               cores = 2;
+              diskSize = diskWithImages;
             };
           };
           testScript = ''
