@@ -300,8 +300,6 @@ The name has to be the one in the image's URL. Without a port, 80 and 443 are me
 | `VELSTRA_LARGEST_IMAGE_GIB` | control planes | the largest image the cell takes, 100 without it |
 | `VELSTRA_IMAGE_RESERVE_GIB` | nodes, pools | what stays free on the disk of the images, 5 without it |
 
-The controller reads one image after another, and gives each 30 minutes.
-
 Nodes and pools fetch images beside their other work, two at a time for each project. A guest or a volume that waits for one says `FetchingImage`. An image has 30 minutes to arrive, and one second more for each MiB. After a failure the next attempt follows in 30 seconds, and later in up to 5 minutes. An image is used only when all of it has arrived and matches its digest.
 
 If a source cannot be fetched, the image and the guest say only that. Why is in the log of the machine that tried, the leading controller's first.
