@@ -3349,7 +3349,11 @@ after the move is over. In addition:
 
 - A node with a BGP session of its own is a gateway: it is told the external
   networks, their subnets, and every floating IP that has a port.
-- A node that a Ceph cluster names, or that still has a monitor, is also told of
+- A network that is older than one of these and has the same `spec.vni` is told in
+  short: `meta` with the name, the uid, the revision and `createdAt`, and `spec.vni`.
+  The number belongs to the older one, and a node gives a port on the other no wire.
+  One that has the number and cannot be read is in `unreadable`.
+- A node that a Ceph cluster names in `spec.monitors` or `spec.osds` is also told of
   the other nodes `status.ceph` without the client files, `status.devices` and
   `status.lastHeartbeat`. Each node works out from these which step is its own.
 - Of an image that is only in its cache a node is told `spec.digest` and
