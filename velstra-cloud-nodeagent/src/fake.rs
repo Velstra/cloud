@@ -369,11 +369,17 @@ impl FakeVmm {
     }
 
     /// The guest died in a way the machine could not repair — the VMM exited
-    /// and the object it left behind says so.
+    /// and the object it left behind says so. It has nothing open any more.
     pub fn crash(&self, instance: &str) {
-        if let Some(vm) = self.machine.lock().unwrap().vms.get_mut(instance) {
+        let mut m = self.machine.lock().unwrap();
+        if let Some(vm) = m.vms.get_mut(instance) {
             vm.state = InstanceState::Failed;
             vm.pid = None;
+        }
+        for disk in m.open_disks.remove(instance).unwrap_or_default() {
+            if let Some(volume) = disk.volume {
+                m.volumes.remove(&volume);
+            }
         }
     }
 
