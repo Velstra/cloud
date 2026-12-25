@@ -108,7 +108,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   arrive and a second more for each MiB. *Upgrading:* nothing to do.
 - **An image comes from a source that sends at least 256 KiB a second.** The
   controller, nodes and pools end a download that stays below that for a minute,
-  say so, and try again later. *Upgrading:* on a slower line, put the images on a
+  say so, and try again later. The first byte has to come within a minute,
+  redirects included. *Upgrading:* on a slower line, put the images on a
   server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
