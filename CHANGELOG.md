@@ -198,7 +198,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   another machine that has the same name, or gets it later, and a node's agent does not
   report on volumes, nor a pool's on guests. *Upgrading:* nothing to do. A pool agent
   that was given the token of a node needs one of its own
-  (`POST /api/v1/pools/{id}:issueCredential`).
+  (`POST /api/v1/pools/{id}:issueCredential`). A token from before this version counts if
+  it is no more than ten seconds older than its node or pool, so the clocks of several
+  API servers may differ by that much. An agent that is refused after the upgrade needs a
+  new token the same way.
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is

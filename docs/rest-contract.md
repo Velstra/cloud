@@ -3363,6 +3363,10 @@ the name of a node: the node's agent reports on the node, instances, ports,
 attachments, migrations, captures, console sessions and BGP peers, the pool's on the
 pool, volumes, snapshots, backups and backup targets, and everything else is refused `403
 PERMISSION_DENIED`. A node made again under the same name needs its own token.
+A token from before tokens said which machine they are for counts if it is no more
+than ten seconds older than the node or pool, which is what the clocks of several
+API servers may differ by. An agent it does not count for needs a new one, see
+`:issueCredential`.
 
 **A machine that already exists can be issued a fresh credential**, with
 `:issueCredential`. Minting only at registration is the right shape for a secret
