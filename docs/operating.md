@@ -151,6 +151,9 @@ same on every machine of the cell, and restart the API and the node agents:
 VELSTRA_RESERVED_NETWORKS=10.20.0.0/16,fd00:20::/32
 ```
 
+With the NixOS modules it is `reservedNetworks` of `velstra.cloud.controlPlane`,
+`velstra.cloud.node` and `velstra.cloud.pool`.
+
 The API refuses a subnet that overlaps one, and a node sets up no new segment there. On a
 fabric no guest gets an address in it. What runs already goes on until its machine is
 restarted.
@@ -290,6 +293,16 @@ If images are on a server inside your network, or on a machine of the cell, name
 ```sh
 VELSTRA_IMAGE_SERVERS=images.example.internal,10.0.0.5:8080
 ```
+
+With the NixOS modules it is an option of each of the three:
+
+```nix
+velstra.cloud.controlPlane.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+velstra.cloud.node.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+velstra.cloud.pool.imageServers = [ "images.example.internal" "10.0.0.5:8080" ];
+```
+
+If the machine's `node.env` names servers too, those are used instead.
 
 The name has to be the one in the image's URL. Without a port, 80 and 443 are meant. Everybody who may create an image can then have files of that server fetched, so name only servers whose files all projects may read.
 

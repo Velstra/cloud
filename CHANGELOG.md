@@ -22,7 +22,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   5 GiB free beside them (`VELSTRA_IMAGE_RESERVE_GIB`). See *Say where images may
   come from* in `docs/operating.md`. *Upgrading:* if images are on a server
   without a public address, set `VELSTRA_IMAGE_SERVERS` first, on every control
-  plane, node and pool. Proxy settings of a machine are not used for images.
+  plane, node and pool; with the NixOS modules it is `imageServers` of each. Proxy
+  settings of a machine are not used for images.
 - **No image comes from an address of the cell.** That is a node, the machine that
   fetches, what it connects to itself, and every range in
   `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address

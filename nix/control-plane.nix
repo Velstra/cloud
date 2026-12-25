@@ -17,9 +17,10 @@
 }:
 let
   cfg = config.velstra.cloud.controlPlane;
+  addresses = import ./addresses.nix { inherit lib; };
 in
 {
-  options.velstra.cloud.controlPlane = {
+  options.velstra.cloud.controlPlane = addresses.options // {
     enable = lib.mkEnableOption "the Velstra Cloud control plane (api + controllers)";
 
     fromSeed = lib.mkEnableOption ''
@@ -370,7 +371,7 @@ in
         EnvironmentFile = "-${cfg.seedFile}";
         ExecCondition = "${cfg.package}/bin/velstra-cloud-node has-role control-plane";
       };
-      environment = lib.optionalAttrs (!cfg.fromSeed && cfg.store.caFile != null) {
+      environment = addresses.environment cfg // lib.optionalAttrs (!cfg.fromSeed && cfg.store.caFile != null) {
         VELSTRA_STORE_CA = toString cfg.store.caFile;
       } // lib.optionalAttrs (!cfg.fromSeed && cfg.store.certFile != null) {
         VELSTRA_STORE_CERT = toString cfg.store.certFile;
@@ -471,7 +472,7 @@ in
           ++ lib.optional (cfg.alerts.mailTo != [ ]) "--alert-sendmail ${lib.escapeShellArg cfg.alerts.sendmail}"
         );
       };
-      environment = lib.optionalAttrs (!cfg.fromSeed && cfg.store.caFile != null) {
+      environment = addresses.environment cfg // lib.optionalAttrs (!cfg.fromSeed && cfg.store.caFile != null) {
         VELSTRA_STORE_CA = toString cfg.store.caFile;
       } // lib.optionalAttrs (!cfg.fromSeed && cfg.store.certFile != null) {
         VELSTRA_STORE_CERT = toString cfg.store.certFile;

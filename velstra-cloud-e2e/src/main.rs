@@ -64,6 +64,16 @@ async fn main() {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let token = std::env::var("VELSTRA_TOKEN").unwrap_or_else(|_| "devtoken".to_string());
+    // As the services of a real cell read it: the server a developer has their images on.
+    let image_servers = std::env::var("VELSTRA_IMAGE_SERVERS").unwrap_or_default();
+    let image_servers: Vec<String> = image_servers.split(',').map(str::to_string).collect();
+    let image_servers = match velstra_cloud_fetch::internal_servers(&image_servers) {
+        Ok(servers) => servers,
+        Err(error) => {
+            eprintln!("VELSTRA_IMAGE_SERVERS: {error}");
+            std::process::exit(2);
+        }
+    };
 
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     // The dev cell's one token is its operator. It registers nodes and pools,
@@ -79,7 +89,8 @@ async fn main() {
     let verifier = velstra_cloud_api::sessions::StoreTokenVerifier::new(identity)
         .with_fallback(Arc::new(StaticTokenVerifier::single(&token)));
     let api = Api::new(store.clone(), REGION, CELL, Arc::new(verifier))
-        .with_cell_admins(vec!["dev".into()]);
+        .with_cell_admins(vec!["dev".into()])
+        .with_image_servers(image_servers.clone());
 
     let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
     let metrics = Metrics::default();
@@ -104,7 +115,7 @@ async fn main() {
         releases_dir: std::env::temp_dir().join("velstra-e2e-releases"),
         node: None,
         images: velstra_cloud_controller::image::HttpVerifier::new(
-            velstra_cloud_fetch::Fetcher::new(Vec::new()),
+            velstra_cloud_fetch::Fetcher::new(image_servers),
             100 << 30,
         ),
     };
