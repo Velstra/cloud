@@ -317,3 +317,69 @@ fn a_source_is_judged_by_what_its_url_says() {
         assert_eq!(cell.may_name(url).unwrap_err().why, Why::NotAUrl, "{url}");
     }
 }
+
+const KIB: usize = 1 << 10;
+
+/// An answer whose pieces have these sizes, each this long after the one before.
+fn sending(pieces: impl IntoIterator<Item = (Duration, usize)>) -> Response {
+    let pieces: Vec<_> = pieces.into_iter().collect();
+    let body = stream::iter(pieces).then(|(after, size)| async move {
+        tokio::time::sleep(after).await;
+        Ok::<_, io::Error>(Bytes::from(vec![0u8; size]))
+    });
+    http::Response::new(reqwest::Body::wrap_stream(body)).into()
+}
+
+/// How much arrives, for somebody who needs this long for each piece.
+async fn arrives(answer: Response, each: Duration) -> Result<usize, Failed> {
+    let mut pieces = Box::pin(no_more_than(u64::MAX, answer));
+    let mut all = 0;
+    while let Some(piece) = pieces.next().await {
+        all += piece?.len();
+        tokio::time::sleep(each).await;
+    }
+    Ok(all)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_only_trickles_is_left_after_a_minute() {
+    let began = Instant::now();
+    let answer = sending(vec![(Duration::from_secs(1), 255 * KIB); 600]);
+    let failed = arrives(answer, Duration::ZERO).await.unwrap_err();
+    assert_eq!(failed.why, Why::TooSlow);
+    let took = began.elapsed();
+    assert!(took >= MEASURED_OVER, "{took:?}");
+    assert!(took < MEASURED_OVER + Duration::from_secs(2), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_line_is_fast_enough() {
+    let answer = sending(vec![(Duration::from_secs(1), 256 * KIB); 1200]);
+    let all = arrives(answer, Duration::ZERO).await;
+    assert_eq!(all, Ok(1200 * 256 * KIB));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fast_beginning_does_not_count_for_later() {
+    let began = Instant::now();
+    let first = [(Duration::ZERO, 64 << 20)];
+    let rest = vec![(Duration::from_secs(20), 1); 600];
+    let answer = sending(first.into_iter().chain(rest));
+    let failed = arrives(answer, Duration::ZERO).await.unwrap_err();
+    assert_eq!(failed.why, Why::TooSlow);
+    assert!(began.elapsed() < 3 * MEASURED_OVER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_takes_less_than_a_minute_may_be_small() {
+    let answer = sending(vec![(Duration::from_secs(5), 1); 11]);
+    assert_eq!(arrives(answer, Duration::ZERO).await, Ok(11));
+}
+
+/// A disk that is slow here says nothing about the server.
+#[tokio::test(start_paused = true)]
+async fn only_the_waiting_for_the_source_counts() {
+    let answer = sending(vec![(Duration::ZERO, KIB); 100]);
+    let all = arrives(answer, Duration::from_secs(10)).await;
+    assert_eq!(all, Ok(100 * KIB));
+}

@@ -32,6 +32,7 @@ use reqwest::{
     redirect::Policy,
 };
 pub use servers::{InternalServer, internal_servers};
+use tokio::time::Instant;
 use velstra_cloud_model::{
     internet::{carried_by, is_public},
     network::Cidr,
@@ -42,6 +43,9 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 /// Between two pieces, and not for the whole: a large image on a slow line is not
 /// a fault, and a server that has gone quiet is.
 const STALLED_AFTER: Duration = Duration::from_secs(30);
+const MEASURED_OVER: Duration = Duration::from_secs(60);
+/// In that time. A server that sends less holds a place that others wait for.
+const AT_LEAST: u64 = 60 * (256 << 10);
 
 /// Why something was not fetched, in words for whoever wrote the URL.
 ///
@@ -59,6 +63,8 @@ pub enum Why {
     NotFetched,
     #[error("the source is larger than the {0} bytes it may have")]
     TooLarge(u64),
+    #[error("the source sent less than 256 KiB a second for a minute")]
+    TooSlow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -364,14 +370,20 @@ fn no_more_than(
     let from = answer.url().clone();
     let pieces = Box::pin(answer.bytes_stream());
     stream::try_unfold(
-        (pieces, most, from),
-        move |(mut pieces, left, from)| async move {
+        (pieces, most, from, Pace::default()),
+        move |(mut pieces, left, from, pace)| async move {
+            let asked = Instant::now();
             let Some(piece) = pieces.next().await else {
                 return Ok(None);
             };
             let piece = piece.map_err(|e| Failed::not_fetched(whole(&e)))?;
-            match left.checked_sub(piece.len() as u64) {
-                Some(left) => Ok(Some((piece, (pieces, left, from)))),
+            let size = piece.len() as u64;
+            let Some(pace) = pace.after(asked.elapsed(), size) else {
+                let detail = format!("{from} sent less than {AT_LEAST} bytes in a minute");
+                return Err(Failed::new(Why::TooSlow, detail));
+            };
+            match left.checked_sub(size) {
+                Some(left) => Ok(Some((piece, (pieces, left, from, pace)))),
                 None => {
                     let detail = format!("{from} goes on after {most} bytes");
                     Err(Failed::new(Why::TooLarge(most), detail))
@@ -379,6 +391,28 @@ fn no_more_than(
             }
         },
     )
+}
+
+/// What a source has sent since it was last measured, and how long it was waited
+/// for. What the reader does between two pieces is not the source's time.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    waited: Duration,
+    bytes: u64,
+}
+
+impl Pace {
+    /// With one piece more, or `None` if the source is too slow.
+    fn after(self, waited: Duration, bytes: u64) -> Option<Self> {
+        let sum = Self {
+            waited: self.waited + waited,
+            bytes: self.bytes.saturating_add(bytes),
+        };
+        if sum.waited < MEASURED_OVER {
+            return Some(sum);
+        }
+        (sum.bytes >= AT_LEAST).then(Self::default)
+    }
 }
 
 /// An error with what caused it, which reqwest leaves out.

@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(look(its).await, Ok(Some("nodes/hv-1".into())));
     }
 
-    /// Images are read one after another, so a server that never comes to an end
+    /// Only a few images are read at once, so a server that never comes to an end
     /// is left some time. Each piece it sends is in time by itself.
     #[tokio::test]
     async fn a_server_that_goes_on_for_ever_does_not_hold_up_the_others() {

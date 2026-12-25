@@ -302,6 +302,8 @@ The name has to be the one in the image's URL. Without a port, 80 and 443 are me
 
 Nodes and pools fetch images beside their other work, two at a time for each project. A guest or a volume that waits for one says `FetchingImage`. An image has 30 minutes to arrive, and one second more for each MiB. After a failure the next attempt follows in 30 seconds, and later in up to 5 minutes. An image is used only when all of it has arrived and matches its digest.
 
+A source has to send at least 256 KiB a second. The controller, a node and a pool measure that over a minute of waiting for it, and end a download that stays below. The image, or what waits for it, then says that `the source sent less than 256 KiB a second for a minute`, and a later attempt starts from the beginning. Each download counts by itself, so the eight that the controller may read at once need 2 MiB a second together. If the line of the cell is slower than that, put the images on a server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
+
 If a source cannot be fetched, the image and the guest say only that. Why is in the log of the machine that tried, the leading controller's first.
 
 ## Know what an image signature covers

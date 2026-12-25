@@ -38,6 +38,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **Nodes and pools fetch images beside their other work.** A slow server holds up
   only what needs its image, which says `FetchingImage`. An image has 30 minutes to
   arrive and a second more for each MiB. *Upgrading:* nothing to do.
+- **An image comes from a source that sends at least 256 KiB a second.** The
+  controller, nodes and pools end a download that stays below that for a minute,
+  say so, and try again later. *Upgrading:* on a slower line, put the images on a
+  server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
   for images that are `Ready`.
