@@ -88,7 +88,19 @@ const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(6);
 const SIGN_OF_LIFE: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn options() -> Result<etcd_client::ConnectOptions> {
+/// The address a member's certificate has to name, where the URL alone does not
+/// say it: IPv6 is in brackets there, and the TLS library takes those as a part
+/// of the name.
+fn certificate_name(endpoint: &str) -> Option<&str> {
+    let host = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let (address, _) = host.strip_prefix('[')?.split_once(']')?;
+    Some(address)
+}
+
+/// How to connect to the member at `endpoint`.
+fn options(endpoint: &str) -> Result<etcd_client::ConnectOptions> {
     // Deliberately **not** `with_timeout`: that applies per request, and a
     // watch is a request that is meant to last for hours. The deadline is
     // applied to the calls that should finish, in `bounded` below.
@@ -123,6 +135,9 @@ fn options() -> Result<etcd_client::ConnectOptions> {
             ))
         })?;
         let mut tls = TlsOptions::new().ca_certificate(Certificate::from_pem(pem));
+        if let Some(name) = certificate_name(endpoint) {
+            tls = tls.domain_name(name);
+        }
         if let (Some(cert), Some(key)) = (cert, key) {
             let cert_pem = std::fs::read(&cert).map_err(|e| {
                 StoreError::Backend(format!(
@@ -191,11 +206,11 @@ impl EtcdStore {
     /// zero — which would replay the entire history — or from "now", which
     /// would race.
     pub async fn connect<E: AsRef<str>, S: AsRef<[E]>>(endpoints: S) -> Result<Self> {
-        let options = options()?;
         let mut clients = Vec::new();
         for endpoint in endpoints.as_ref() {
             // Opens nothing yet; the first call to a member does.
-            let client = Client::connect([endpoint.as_ref()], Some(options.clone()))
+            let endpoint = endpoint.as_ref();
+            let client = Client::connect([endpoint], Some(options(endpoint)?))
                 .await
                 .map_err(backend)?;
             clients.push(client);
@@ -731,6 +746,19 @@ fn backend(e: etcd_client::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ipv6_member_is_verified_by_its_address() {
+        for (endpoint, name) in [
+            ("https://[fd00::11]:2379", Some("fd00::11")),
+            ("[fd00::11]:2379", Some("fd00::11")),
+            ("https://10.0.0.11:2379", None),
+            ("https://cp1.example.net:2379", None),
+            ("127.0.0.1:2379", None),
+        ] {
+            assert_eq!(certificate_name(endpoint), name, "{endpoint}");
+        }
+    }
 
     #[tokio::test]
     async fn only_a_change_can_have_been_made() {
