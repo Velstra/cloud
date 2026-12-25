@@ -1299,6 +1299,69 @@ async fn a_guest_is_moved_by_its_own_project_only() {
     }
 }
 
+/// The guest has arrived and nobody has assigned it to its new node yet. That the
+/// migration is deleted at this moment does not bring it back: the node it left does
+/// not start it, not even after a restart of its agent, and the new one keeps it.
+#[tokio::test]
+async fn a_guest_that_has_arrived_stays_there_when_its_migration_is_deleted() {
+    const THEIRS: &str = "projects/p2/migrations/m1";
+    let test = velstra_cloud_model::Writer::controller("test");
+    for (is_foreign, has_let_go) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("of another project: {is_foreign}, let go: {has_let_go}");
+        let cell = two_nodes(MigrationStatus::default()).await;
+        cell.destination_listens().await;
+        cell.source_sends().await;
+        cell.destination.resync().await;
+        if has_let_go {
+            cell.source.resync().await;
+        }
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.is_none(), has_let_go, "{what}");
+        assert_eq!(guest.spec.node.as_deref(), Some(SOURCE));
+
+        let mut name = M1;
+        if is_foreign {
+            // Begun by an agent that did not ask whose it is.
+            let own = read_migration(&cell.store, M1).await;
+            let all = migrations(&cell.store);
+            all.delete(M1, own.meta.revision, &test).await.unwrap();
+            let mut theirs = own.clone();
+            theirs.meta.name = THEIRS.parse().unwrap();
+            all.create(&theirs, &test).await.unwrap();
+            name = THEIRS;
+        }
+        request_delete_migration(&cell.store, name).await;
+
+        let starts = cell.source_vmm.count(Fault::Start, I1);
+        let (vmm, datapath) = (&cell.source_vmm, &cell.source_datapath);
+        let restarted = node_agent(cell.store.clone(), SOURCE, vmm, datapath);
+        for agent in [&cell.source, &restarted, &cell.destination, &restarted] {
+            agent.resync().await;
+            agent.resync().await;
+        }
+        assert!(!cell.source_vmm.is_running(I1), "{what}");
+        assert!(cell.destination_vmm.is_running(I1), "{what}");
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node, None, "{what}");
+        let left = read_migration(&cell.store, name).await;
+        assert!(velstra_cloud_model::migration::should_reassign(
+            &left, &guest
+        ));
+
+        // What the controller does then, and the migration may go.
+        reassign_instance(&cell.store, I1, DESTINATION).await;
+        for agent in [&restarted, &cell.destination, &cell.destination, &restarted] {
+            agent.resync().await;
+        }
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(DESTINATION), "{what}");
+        assert!(cell.destination_vmm.is_running(I1), "{what}");
+        assert_eq!(cell.destination_vmm.count(Fault::Start, I1), 0, "{what}");
+        assert!(!cell.source_vmm.is_running(I1), "{what}");
+        assert_eq!(cell.source_vmm.count(Fault::Start, I1), starts, "{what}");
+    }
+}
+
 /// The destination of a cold move is off, and somebody has confirmed that. The guest
 /// is an ordinary guest of its node again, whether it had been stopped already or not.
 #[tokio::test]
