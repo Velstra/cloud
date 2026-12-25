@@ -1,5 +1,7 @@
 //! Verify image bytes as soon as an image is published.
 
+mod checks;
+
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, TryStreamExt, future::BoxFuture};
@@ -19,6 +21,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Store, TypedStore};
 
+use self::checks::{Asked, Checks, Standing};
 use crate::{Result, runner::Reconciler, status::StatusWriter};
 
 pub const READY: &str = "Ready";
@@ -35,9 +38,37 @@ pub trait Verify: Send + Sync + 'static {
 
 pub struct ImageController<V: Verify> {
     status: StatusWriter<ImageSpec, ImageStatus>,
-    verifier: Arc<V>,
+    checks: Arc<Checks<V>>,
     captures: Captures,
     targets: Targets,
+}
+
+/// What there is to say about an image.
+struct Verdict {
+    status: ConditionStatus,
+    reason: &'static str,
+    message: String,
+    /// How many there are, once they are verified.
+    bytes: Option<u64>,
+}
+
+impl Verdict {
+    fn new(status: ConditionStatus, reason: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            status,
+            reason,
+            message,
+            bytes: None,
+        }
+    }
+
+    fn verified(reason: &'static str, bytes: u64, message: String) -> Self {
+        Self {
+            bytes: Some(bytes),
+            ..Self::new(ConditionStatus::True, reason, message)
+        }
+    }
 }
 
 impl<V: Verify> ImageController<V> {
@@ -49,10 +80,69 @@ impl<V: Verify> ImageController<V> {
     ) -> Self {
         Self {
             status,
-            verifier,
+            checks: Checks::new(verifier),
             captures,
             targets,
         }
+    }
+
+    async fn verdict(&self, name: &str, image: &Image) -> Result<Verdict> {
+        use ConditionStatus::{False, Unknown};
+        if let Some(verdict) = self.without_reading(image).await? {
+            self.checks.forget(name);
+            return Ok(verdict);
+        }
+        let spec = &image.spec;
+        let Some(digest) = Digest::parse(&spec.digest) else {
+            self.checks.forget(name);
+            let why = format!("{} is not a supported content digest", spec.digest);
+            return Ok(Verdict::new(False, "InvalidDigest", why));
+        };
+        let against = digest.value();
+        let asked = Asked {
+            url: spec.source_url.clone(),
+            digest,
+            size_bytes: spec.size_bytes,
+            format: spec.format,
+        };
+        let project = image.meta.name.parent();
+        let project = project.map_or_else(String::new, |project| project.to_string());
+        Ok(match self.checks.ask(name, &project, asked) {
+            Standing::Waiting => {
+                let turn = "its bytes are read and verified after those of other images";
+                Verdict::new(Unknown, "Verifying", turn)
+            }
+            Standing::Running => {
+                let now = "its bytes are being read and verified";
+                Verdict::new(Unknown, "Verifying", now)
+            }
+            Standing::Ended(Ok(bytes)) => {
+                let message = format!("verified {bytes} bytes against {against}");
+                Verdict::verified("Verified", bytes, message)
+            }
+            Standing::Ended(Err(why)) => Verdict::new(False, "VerificationFailed", why),
+        })
+    }
+
+    /// What there is to say when its bytes are not to be read by this process.
+    async fn without_reading(&self, image: &Image) -> Result<Option<Verdict>> {
+        let spec = &image.spec;
+        if image.status.covers(spec) {
+            // For one verified before the format was written down. The place its bytes
+            // came from may be long gone, and a node holds its own copy against the
+            // format before it uses it.
+            let bytes = image.status.verified_size_bytes;
+            let message = format!("verified {bytes} bytes against {}", spec.digest);
+            return Ok(Some(Verdict::verified("Verified", bytes, message)));
+        }
+        if spec.source_url.is_empty() {
+            let why = "the image has no source URL whose bytes can be checked";
+            return Ok(Some(Verdict::new(ConditionStatus::False, "NoSource", why)));
+        }
+        if spec.source_url.starts_with("file://") {
+            return self.captured(image).await.map(Some);
+        }
+        Ok(None)
     }
 
     /// Whether a `file://` image is what a capture wrote.
@@ -60,15 +150,22 @@ impl<V: Verify> ImageController<V> {
     /// Not read here: the file is on a target, which this process may not
     /// reach. The node that wrote it hashed it, and every node that fetches it
     /// does so again.
-    async fn captured(&self, image: &Image) -> Result<std::result::Result<u64, String>> {
+    async fn captured(&self, image: &Image) -> Result<Verdict> {
         let captures = self.captures.list().await?;
         let targets = self.targets.list().await?;
-        Ok(captured_size(image, &captures, &targets).ok_or_else(|| {
-            "a file:// source is what a capture wrote, and there is no capture in this \
+        Ok(match captured_size(image, &captures, &targets) {
+            Some(bytes) => {
+                let message = format!("{bytes} bytes that a capture wrote and hashed");
+                Verdict::verified("Captured", bytes, message)
+            }
+            None => Verdict::new(
+                ConditionStatus::False,
+                "NotCaptured",
+                "a file:// source is what a capture wrote, and there is no capture in this \
                  image's project that wrote this one: capture the guest again, or give an \
-                 http(s) source"
-                .to_string()
-        }))
+                 http(s) source",
+            ),
+        })
     }
 }
 
@@ -80,88 +177,67 @@ impl<V: Verify> Reconciler for ImageController<V> {
         "images"
     }
 
+    /// What is being read may go on without the loop, and says here that it has ended.
+    async fn woken(&self) -> String {
+        self.checks.moved().await
+    }
+
+    fn stand_down(&self) {
+        self.checks.forget_all();
+    }
+
     async fn reconcile(
         &self,
-        _name: &str,
+        name: &str,
         object: Option<&Resource<ImageSpec, ImageStatus>>,
     ) -> Result<()> {
-        let Some(image) = object else { return Ok(()) };
-        let already_verified = image.status.covers(&image.spec);
-        if image.status.observed_generation == image.meta.generation
-            && already_verified
-            && image.status.verified_format.is_some()
-            && image.status.conditions.iter().any(|c| c.kind == READY)
-        {
+        let Some(image) = object else {
+            self.checks.forget(name);
+            return Ok(());
+        };
+        if is_settled(image) {
+            self.checks.forget(name);
             return Ok(());
         }
-
+        let verdict = self.verdict(name, image).await?;
+        if verdict.status == ConditionStatus::Unknown && has_failed(image) {
+            // Tried again, and still what it was found to be until that is over.
+            return Ok(());
+        }
         let mut next = image.clone();
         next.status.observed_generation = image.meta.generation;
-        let (status, reason, message) = if already_verified {
-            // For one verified before the format was written down. Its bytes are
-            // not read again: the place they came from may be long gone, and a
-            // node holds its own copy against the format before it uses it.
-            next.status.verified_format = Some(image.spec.format);
-            (
-                ConditionStatus::True,
-                "Verified",
-                format!(
-                    "verified {} bytes against {}",
-                    image.status.verified_size_bytes, image.spec.digest
-                ),
-            )
-        } else if image.spec.source_url.is_empty() {
-            (
-                ConditionStatus::False,
-                "NoSource",
-                "the image has no source URL whose bytes can be checked".to_string(),
-            )
-        } else if image.spec.source_url.starts_with("file://") {
-            match self.captured(image).await? {
-                Ok(bytes) => {
-                    next.status.was_verified(&image.spec, bytes);
-                    (
-                        ConditionStatus::True,
-                        "Captured",
-                        format!("{bytes} bytes that a capture wrote and hashed"),
-                    )
-                }
-                Err(why) => (ConditionStatus::False, "NotCaptured", why),
-            }
-        } else if let Some(digest) = Digest::parse(&image.spec.digest) {
-            match self
-                .verifier
-                .verify(
-                    &image.spec.source_url,
-                    &digest,
-                    image.spec.size_bytes,
-                    image.spec.format,
-                )
-                .await
-            {
-                Ok(bytes) => {
-                    next.status.was_verified(&image.spec, bytes);
-                    (
-                        ConditionStatus::True,
-                        "Verified",
-                        format!("verified {} bytes against {}", bytes, digest.value()),
-                    )
-                }
-                Err(why) => (ConditionStatus::False, "VerificationFailed", why),
-            }
-        } else {
-            (
-                ConditionStatus::False,
-                "InvalidDigest",
-                format!("{} is not a supported content digest", image.spec.digest),
-            )
-        };
+        if let Some(bytes) = verdict.bytes {
+            next.status.was_verified(&image.spec, bytes);
+        }
         set_condition(
             &mut next.status.conditions,
-            Condition::new(READY, status, reason, &message, image.meta.generation),
+            Condition::new(
+                READY,
+                verdict.status,
+                verdict.reason,
+                &verdict.message,
+                image.meta.generation,
+            ),
         );
         self.status.write(image, &next).await.map(|_| ())
     }
+}
+
+/// Whether this image, as it is now, was verified and says so.
+fn is_settled(image: &Image) -> bool {
+    image.status.observed_generation == image.meta.generation
+        && image.status.covers(&image.spec)
+        && image.status.verified_format.is_some()
+        && image.status.conditions.iter().any(|c| c.kind == READY)
+}
+
+/// Whether this image, as it is now, was found not to be what it says.
+fn has_failed(image: &Image) -> bool {
+    image.status.conditions.iter().any(|c| {
+        c.kind == READY
+            && c.status == ConditionStatus::False
+            && c.observed_generation == image.meta.generation
+    })
 }
 
 type Captures = TypedStore<CaptureSpec, CaptureStatus>;
@@ -223,7 +299,7 @@ pub struct HttpVerifier {
     /// For an image whose record does not say how large it is, and the most that
     /// one may say.
     largest: u64,
-    /// For the whole of one image. The next one waits for it.
+    /// For the whole of one image. Others of its project wait for it.
     within: Duration,
 }
 
@@ -556,7 +632,7 @@ mod tests {
         )
     }
 
-    /// One pass over what is stored, by a verifier that answers `answer`.
+    /// What is stored once it has been looked at, by a verifier that answers `answer`.
     async fn pass(
         store: &Arc<dyn Store>,
         answer: std::result::Result<u64, String>,
@@ -569,17 +645,30 @@ mod tests {
         verifier: impl Verify,
     ) -> Resource<ImageSpec, ImageStatus> {
         let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
-        let stored = images.list().await.unwrap().remove(0);
+        let controller = controller(store, verifier);
+        loop {
+            let stored = images.list().await.unwrap().remove(0);
+            controller.reconcile("image", Some(&stored)).await.unwrap();
+            let now = images.list().await.unwrap().remove(0);
+            let ready = now.status.conditions.iter().find(|c| c.kind == READY);
+            if ready.is_some_and(|c| c.status != ConditionStatus::Unknown) && now == stored {
+                return now;
+            }
+            if now == stored {
+                let woken = controller.woken();
+                let in_time = tokio::time::timeout(Duration::from_secs(20), woken).await;
+                in_time.expect("it ends");
+            }
+        }
+    }
+
+    fn controller<V: Verify>(store: &Arc<dyn Store>, verifier: V) -> ImageController<V> {
         ImageController::new(
             StatusWriter::new(store.clone(), "cell-1", "images", "image-verifier"),
             Arc::new(verifier),
             TypedStore::new(store.clone(), "cell-1", "captures"),
             TypedStore::new(store.clone(), "cell-1", "backup-targets"),
         )
-        .reconcile("image", Some(&stored))
-        .await
-        .unwrap();
-        images.list().await.unwrap().remove(0)
     }
 
     async fn stored(image: &Resource<ImageSpec, ImageStatus>) -> Arc<dyn Store> {
@@ -694,6 +783,8 @@ mod tests {
         assert_eq!(image.status.verified_digest, image.spec.digest);
         assert_eq!(image.status.verified_source_url, image.spec.source_url);
         assert_eq!(image.status.verified_size_bytes, 1 << 20);
+        // However often it is looked at.
+        assert_eq!(image.status.conditions[0].reason, "Captured");
 
         // And stays so when the capture is tidied away.
         let captures: Captures = TypedStore::new(store.clone(), "cell-1", "captures");
@@ -754,6 +845,132 @@ mod tests {
             .unwrap();
         assert_eq!(ready.status, ConditionStatus::True);
         assert_eq!(ready.reason, "Verified");
+    }
+
+    /// Answers for a URL with `slow` in it once it is let.
+    struct SomeSlow(Arc<tokio::sync::Semaphore>);
+
+    impl Verify for SomeSlow {
+        async fn verify(
+            &self,
+            url: &str,
+            _: &Digest,
+            size_bytes: u64,
+            _: ImageFormat,
+        ) -> std::result::Result<u64, String> {
+            // Held for as long as it reads.
+            let _reading = self.0.clone();
+            if url.contains("slow") {
+                self.0.acquire().await.unwrap().forget();
+            }
+            Ok(size_bytes)
+        }
+    }
+
+    fn named(name: &str, url: &str) -> Image {
+        let mut image = image();
+        image.meta.name = ResourceName::parse(name).unwrap();
+        image.spec.source_url = format!("https://example.invalid/{url}");
+        image
+    }
+
+    /// Until this image says so.
+    async fn says(images: &Images, name: &str, status: ConditionStatus, message: &str) {
+        let said = async {
+            loop {
+                let image = images.get(name).await.unwrap().unwrap();
+                let mut ready = image.status.conditions.iter();
+                if ready
+                    .any(|c| c.kind == READY && c.status == status && c.message.contains(message))
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(20), said).await;
+        in_time.unwrap_or_else(|_| panic!("{name} never says {message:?}"));
+    }
+
+    /// Two servers of one project that do not answer hold up its third image, and no
+    /// image of anybody else. Who no longer leads stops reading.
+    #[tokio::test]
+    async fn a_slow_server_holds_up_no_other_project() {
+        use ConditionStatus::{True, Unknown};
+        let who = velstra_cloud_model::Writer::controller("test");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        let slow = ["a", "b", "c"].map(|id| format!("projects/p1/images/{id}"));
+        for name in &slow {
+            images.create(&named(name, "slow"), &who).await.unwrap();
+        }
+        let let_go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let (lead, leads) = tokio::sync::watch::channel(true);
+        let running = tokio::spawn(crate::run_when_leading(
+            Arc::new(controller(&store, SomeSlow(let_go.clone()))),
+            TypedStore::new(store.clone(), "cell-1", "images"),
+            store.clone(),
+            crate::LoopConfig::default(),
+            crate::Metrics::default(),
+            stopped,
+            leads,
+        ));
+        says(&images, &slow[0], Unknown, "being read").await;
+        says(&images, &slow[1], Unknown, "being read").await;
+        says(&images, &slow[2], Unknown, "after those of other").await;
+
+        let other = "projects/p2/images/x";
+        images.create(&named(other, "fast"), &who).await.unwrap();
+        says(&images, other, True, "verified 12 bytes").await;
+
+        // The third is read once one of the others is there, and says so.
+        let_go.add_permits(1);
+        says(&images, &slow[2], Unknown, "being read").await;
+
+        lead.send(false).unwrap();
+        let stopped = async {
+            while Arc::strong_count(&let_go) > 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), stopped)
+            .await
+            .unwrap();
+        lead.send(true).unwrap();
+        // One that was read, and whose end nobody wrote down any more, is read again.
+        let_go.add_permits(3);
+        for name in &slow {
+            says(&images, name, True, "verified 12 bytes").await;
+        }
+        running.abort();
+    }
+
+    /// While it is tried again, an image is still what it was found to be.
+    #[tokio::test]
+    async fn a_failed_image_says_so_until_it_is_verified() {
+        let store = stored(&image()).await;
+        let failed = pass(&store, Err("a bad mirror".into())).await;
+        let slow = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut url = failed.clone();
+        url.spec.source_url = "https://example.invalid/slow".into();
+        let again = controller(&store, SomeSlow(slow));
+        again.reconcile("image", Some(&url)).await.unwrap();
+        let images: Images = TypedStore::new(store.clone(), "cell-1", "images");
+        assert_eq!(images.list().await.unwrap().remove(0), failed);
+
+        // One that was changed since is another one, and nothing is known of it yet.
+        let mut changed = failed.clone();
+        changed.spec.source_url = "https://example.invalid/slow".into();
+        changed.meta.generation += 1;
+        let who = velstra_cloud_model::Writer::controller("test");
+        images.update(&changed, &who).await.unwrap();
+        let changed = images.list().await.unwrap().remove(0);
+        again.reconcile("image", Some(&changed)).await.unwrap();
+        let now = images.list().await.unwrap().remove(0);
+        let ready = now.status.conditions.iter().find(|c| c.kind == READY);
+        assert_eq!(ready.unwrap().status, ConditionStatus::Unknown);
+        assert_eq!(ready.unwrap().observed_generation, now.meta.generation);
     }
 
     #[tokio::test]

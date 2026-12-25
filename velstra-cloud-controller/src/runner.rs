@@ -207,6 +207,15 @@ pub trait Reconciler: Send + Sync + 'static {
         object: Option<&Resource<Self::Spec, Self::Status>>,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// The next object to look at again for work of this controller that goes on beside
+    /// the loop. Dropped and called anew at any time, and loses no name by that.
+    fn woken(&self) -> impl Future<Output = String> + Send {
+        std::future::pending()
+    }
+
+    /// Another process leads from now on: stop what goes on beside the loop.
+    fn stand_down(&self) {}
+
     /// Take away what this controller made elsewhere for an object that it is not
     /// handed, because of what the object names. It may be there from before
     /// anybody asked. The object itself stays.
@@ -382,6 +391,7 @@ pub async fn run_when_leading<R: Reconciler>(
                 _ = leader.changed() => {
                     if !*leader.borrow() {
                         related.abort_all();
+                        reconciler.stand_down();
                         info!(controller, "stood down; another process leads");
                         continue 'establish;
                     }
@@ -432,6 +442,7 @@ pub async fn run_when_leading<R: Reconciler>(
                         }
                     }
                 }
+                name = reconciler.woken() => queue.add(&name),
                 key = queue.next() => {
                     let Some(key) = key else { return };
                     reconcile_one(&reconciler, &store, &queue, &metrics, &key).await;

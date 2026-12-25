@@ -31,6 +31,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **Every image names in `sourceUrl` where its bytes are.** A capture writes that
   down by itself. *Upgrading:* an image that names a guest only is not `Ready` any
   more; capture the guest again.
+- **The controller verifies several images at once.** Two of one project and eight
+  of the cell, so a slow server holds up its own project first. An image whose turn
+  has not come, or that is being read, says `Verifying`. *Upgrading:* nothing to do.
 - **Nodes and pools fetch images beside their other work.** A slow server holds up
   only what needs its image, which says `FetchingImage`. An image has 30 minutes to
   arrive and a second more for each MiB. *Upgrading:* nothing to do.

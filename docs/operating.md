@@ -273,7 +273,7 @@ To change a volume's backing pool, take a backup to a different target, create a
 
 ## Say where images may come from
 
-The controller reads an image once and verifies it. Nodes and pools fetch it afterwards from the same source, and use it only as it was verified. All three connect to public addresses only, for a name that leads elsewhere and for every redirect as well. A source that starts with `https` does not go on as `http`. Proxy settings of the machine are not used.
+The controller reads an image once and verifies it, two of one project and eight of the cell at a time. Nodes and pools fetch it afterwards from the same source, and use it only as it was verified. All three connect to public addresses only, for a name that leads elsewhere and for every redirect as well. A source that starts with `https` does not go on as `http`. Proxy settings of the machine are not used.
 
 Some addresses are public and still not for images: those of the cell's nodes, of the machine that fetches and of what it connects to itself, and every range in `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address outside these rules. What a name leads to is judged when it is fetched.
 
