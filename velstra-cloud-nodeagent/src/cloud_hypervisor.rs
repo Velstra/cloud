@@ -647,7 +647,7 @@ impl Vmm for CloudHypervisorVmm {
         // device is *not* known here and is deliberately left blank: a device
         // passed to a guest is bound to `vfio-pci` exactly like a free one, so
         // sysfs cannot tell them apart. The agent overlays that from the
-        // instances it holds — see `Agent::mark_held_devices`.
+        // instances it holds — see `agent::hardware`.
         host.pci_devices = crate::pcidev::observe(&Default::default());
         host.installed = crate::installed::observe();
 

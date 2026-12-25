@@ -125,6 +125,13 @@ pub(super) fn observe_instance(
     // How often a reading is *reported*, in milliseconds. See below.
     every_ms: u64,
 ) {
+    // What it holds as the machine says it, whatever the guest itself is doing: a
+    // device is free again when the hypervisor has ended. As long as nobody can tell,
+    // what was recorded stays.
+    let held = host.devices_of(name);
+    if !held.is_empty() || !host.is_silent_on_devices(name) {
+        status.devices = held;
+    }
     let now = Timestamp::now();
     match host.vms.get(name) {
         Some(vm) => {
@@ -146,16 +153,6 @@ pub(super) fn observe_instance(
             if vm.state != InstanceState::Running {
                 status.stop_requested_at = None;
             }
-
-            // The devices this guest holds. Reported by the VMM rather than
-            // re-chosen, and cleared when the guest is not running, for the
-            // same reason the CPU is: while it runs, what it holds is a fact;
-            // while it does not, holding a claim on a piece of hardware
-            // nobody is using would keep it out of everyone else's reach.
-            status.devices = match vm.state {
-                InstanceState::Running => vm.devices.clone(),
-                _ => Vec::new(),
-            };
 
             // Two rules, and the second one is why this is not simply
             // `if watched`.
@@ -244,7 +241,6 @@ pub(super) fn observe_instance(
             status.vmm_pid = None;
             status.started_at = None;
             status.cpu = None;
-            status.devices = Vec::new();
             // Nothing of this guest is here, so this node has nothing to say
             // about what it wrote. Whatever it did say went with the machine.
             status.console_tail = String::new();

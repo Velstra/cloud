@@ -251,10 +251,12 @@ is. A tag makes that revision a real one instead of `dirty`.
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - **A guest gets the devices it asks for in `spec.devices`.** The agent of its node
   reads the device classes of its own guests, from the API or the store, and gives
-  each guest a device that no other guest on the machine holds. A machine that runs
-  Cloud Hypervisor gives guests no devices: such a guest does not start there and
-  says so. *Upgrading:* upgrade the control planes before the nodes. A guest whose
-  device class could not be read starts by itself then.
+  each guest a device that no other guest on the machine holds. A device is free again
+  when the hypervisor of its guest has ended, and not while that does not answer. A
+  machine that runs Cloud Hypervisor gives guests no devices: such a guest does not
+  start there and says so. We have not tried a real device yet. *Upgrading:* upgrade
+  the control planes before the nodes. A guest whose device class could not be read
+  starts by itself then.
 - **A field that names an object by its id takes nothing but an id.** That holds for
   `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
   cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
