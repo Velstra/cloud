@@ -124,6 +124,16 @@ impl ResourceName {
         Ok(Self { segments })
     }
 
+    /// The object of the cell that a field names by its id alone: `node-a` of the
+    /// `nodes`. An id is one segment. `a/instances/b` would be a name as well, of
+    /// something else.
+    pub fn of_the_cell(collection: &str, id: &str) -> Result<Self, NameError> {
+        if id.contains('/') {
+            return Err(NameError::BadCharacter(id.to_string()));
+        }
+        Self::parse(&format!("{collection}/{id}"))
+    }
+
     /// The collection this resource is in — `instances` for an instance.
     pub fn collection(&self) -> &str {
         &self.segments[self.segments.len() - 2]
@@ -355,6 +365,15 @@ mod tests {
             );
         }
         assert!(ResourceName::parse("projects/p1/images/debian-13.1").is_ok());
+    }
+
+    #[test]
+    fn an_id_names_one_object_of_the_cell() {
+        let named = |id: &str| ResourceName::of_the_cell("nodes", id);
+        assert_eq!(named("node-a.1").unwrap().to_string(), "nodes/node-a.1");
+        for refused in ["", ".", "..", "a/instances/b", "a/b", "nodes/a", "a?b", "A"] {
+            assert!(named(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

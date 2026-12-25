@@ -207,6 +207,12 @@ impl ApiCell {
         self.list_at(kind, &format!("/api/v1/{kind}")).await
     }
 
+    /// One object of the cell by its id. See [`Self::get_one`].
+    async fn get_by_id<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>> {
+        let name = ResourceName::of_the_cell(kind, id).map_err(HostError::failed)?;
+        self.get_one(&name.to_string()).await
+    }
+
     /// One object by name, or `None` if it is not there.
     ///
     /// A 404 is an answer, not a failure: an agent starting before its node is
@@ -215,7 +221,11 @@ impl ApiCell {
     /// The **status**, and the API's own word for it: the text of an error
     /// quotes the path and the start of the body, and a proxy in front of the
     /// API has pages of its own.
+    ///
+    /// Most names come out of a spec. What is not one goes into no path, and that it is
+    /// none does not say that something is gone.
     async fn get_one<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        ResourceName::parse(name).map_err(HostError::failed)?;
         let path = format!("/api/v1/{name}");
         let (status, body) = self.ask(&path).await?;
         if status == StatusCode::NOT_FOUND && says_not_found(&body) {
@@ -667,7 +677,7 @@ impl CellReader for ApiCell {
         &self,
         id: &str,
     ) -> Result<Option<velstra_cloud_model::resources::DeviceClass>> {
-        self.get_one(&format!("device-classes/{id}")).await
+        self.get_by_id("device-classes", id).await
     }
 
     async fn captures(&self) -> Result<Listed<velstra_cloud_model::resources::Capture>> {
@@ -700,7 +710,7 @@ impl CellReader for ApiCell {
         self.list_cell("nodes").await
     }
     async fn node(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Node>> {
-        self.get_one(&format!("nodes/{id}")).await
+        self.get_by_id("nodes", id).await
     }
     async fn instance(
         &self,
@@ -889,7 +899,7 @@ impl crate::cell::PoolReader for ApiCell {
         self.list("backup-targets").await
     }
     async fn pool(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Pool>> {
-        self.get_one(&format!("pools/{id}")).await
+        self.get_by_id("pools", id).await
     }
     fn describe(&self) -> String {
         format!(

@@ -255,6 +255,10 @@ is. A tag makes that revision a real one instead of `dirty`.
   Cloud Hypervisor gives guests no devices: such a guest does not start there and
   says so. *Upgrading:* upgrade the control planes before the nodes. A guest whose
   device class could not be read starts by itself then.
+- **A field that names an object by its id takes nothing but an id.** That holds for
+  `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
+  cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
+  `spec.devices` has `device-classes/gpu` does not start; write `gpu`.
 - All stores and all Fabric controllers that a setting names count as addresses that the
   machine connects to. One whose name does not resolve any more counts for where it was.
   While one never has since the controller started, no image is read from a public

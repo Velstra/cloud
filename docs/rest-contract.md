@@ -1093,6 +1093,9 @@ POST /api/v1/projects/p1/instances
 { "spec": { "devices": ["gpu-a100"], ... } }
 ```
 
+Each entry is the id of a class, the last part of its name. Anything else is a 400
+at `spec.devices[…]`, as for every field that names an object by its id.
+
 An address (`0000:41:00.0`) belongs to one machine, so an instance naming one
 could only ever be scheduled there. Two entries of the same class mean two
 different devices. A device is offered only when **everything in its IOMMU
