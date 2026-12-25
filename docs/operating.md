@@ -226,7 +226,9 @@ To change a volume's backing pool, take a backup to a different target, create a
 
 The controller reads an image once and verifies it. Nodes and pools fetch it afterwards from the same source, and use it only as it was verified. All three connect to public addresses only, for a name that leads elsewhere and for every redirect as well. A source that starts with `https` does not go on as `http`. Proxy settings of the machine are not used.
 
-If images are on a server inside your network, name it in `node.env` on every control plane, node and pool, and restart the services there:
+Some addresses are public and still not for images: those of the cell's nodes, of the machine that fetches and of what it connects to itself, and every range in `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address outside these rules. What a name leads to is judged when it is fetched.
+
+If images are on a server inside your network, or on a machine of the cell, name it in `node.env` on every control plane, node and pool, and restart the services there:
 
 ```sh
 VELSTRA_IMAGE_SERVERS=images.example.internal,10.0.0.5:8080
@@ -236,11 +238,14 @@ The name has to be the one in the image's URL. Without a port, 80 and 443 are me
 
 | Setting | On | Says |
 | --- | --- | --- |
-| `VELSTRA_IMAGE_SERVERS` | control planes, nodes, pools | the servers that need no public address |
+| `VELSTRA_IMAGE_SERVERS` | control planes, nodes, pools | the servers these rules do not hold for |
+| `VELSTRA_RESERVED_NETWORKS` | control planes, nodes, pools | [ranges](#keep-ranges-from-guests) that no image comes from either |
 | `VELSTRA_LARGEST_IMAGE_GIB` | control planes | the largest image the cell takes, 100 without it |
 | `VELSTRA_IMAGE_RESERVE_GIB` | nodes, pools | what stays free on the disk of the images, 5 without it |
 
 The controller reads one image after another, and gives each 30 minutes.
+
+Nodes and pools fetch images beside their other work, two at a time for each project. A guest or a volume that waits for one says `FetchingImage`. An image has 30 minutes to arrive, and one second more for each MiB. After a failure the next attempt follows in 30 seconds, and later in up to 5 minutes. An image is used only when all of it has arrived and matches its digest.
 
 If a source cannot be fetched, the image and the guest say only that. Why is in the log of the machine that tried, the leading controller's first.
 

@@ -23,6 +23,14 @@ is. A tag makes that revision a real one instead of `dirty`.
   come from* in `docs/operating.md`. *Upgrading:* if images are on a server
   without a public address, set `VELSTRA_IMAGE_SERVERS` first, on every control
   plane, node and pool. Proxy settings of a machine are not used for images.
+- **No image comes from an address of the cell.** That is a node, the machine that
+  fetches, what it connects to itself, and every range in
+  `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address
+  that images are not fetched from. *Upgrading:* if a machine of the cell serves
+  images at a public address, name it in `VELSTRA_IMAGE_SERVERS`.
+- **Nodes and pools fetch images beside their other work.** A slow server holds up
+  only what needs its image, which says `FetchingImage`. An image has 30 minutes to
+  arrive and a second more for each MiB. *Upgrading:* nothing to do.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
   for images that are `Ready`.

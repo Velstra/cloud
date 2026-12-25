@@ -1329,10 +1329,16 @@ once that is done and `Ready` is `True`, and again after the record was changed.
 guest or a volume that names an image before then waits, and says for what.
 
 An `http` or `https` source has to be at a public address, or on a server the
-operator of the cell allows; so does everything it redirects to. `https` does not
-go on as `http`. The image may be as large as `sizeBytes` says, and without it as
+operator of the cell allows; so does everything it redirects to. Addresses of the
+cell itself are not for images. A URL that is neither `http` nor `https`, or that
+names such an address, is refused: `400 INVALID_ARGUMENT` at `spec.sourceUrl`.
+What a name leads to is judged when the image is read. `https` does not go on as
+`http`. The image may be as large as `sizeBytes` says, and without it as
 large as the cell takes. Whatever is wrong with the server, the answer is the
 same: the source could not be fetched. The operator finds the reason in the log.
+
+While a node or a pool fetches an image, the guest or the volume that needs it has
+`Ready` at `Unknown` with the reason `FetchingImage`. Others do not wait for it.
 
 ### Signed images
 
