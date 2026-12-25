@@ -168,7 +168,41 @@ Mount the same durable `VELSTRA_RELEASES_DIR` on all API and controller replicas
 
 ## If etcd reports database space exceeded
 
-Inspect the write rate and available disk space first. Take a verified snapshot, then plan compaction and per-member defragmentation for the affected cluster. Defragmentation blocks that member while it runs. Recheck health and disk use before clearing a space alarm. Use the deployment's TLS credentials for all `etcdctl` calls. A production quorum restore must use the intended membership and the same snapshot for each member.
+Inspect the write rate and available disk space first. Take a verified snapshot, then plan compaction and per-member defragmentation for the affected cluster. Defragment one member at a time, and only while all members are healthy and none is catching up. Defragmentation blocks that member while it runs. Recheck health and disk use before clearing a space alarm. Use the deployment's TLS credentials for all `etcdctl` calls. A production quorum restore must use the intended membership and the same snapshot for each member.
+
+## Move etcd to another release series
+
+A cell on NixOS runs on etcd 3.7, one on Debian on 3.5. Cloud works with 3.5, 3.6 and 3.7, and you only need this for a cell that has data in an older series. Go from one series to the next and leave none out, also with a single member. For the etcd of the NixOS module, see [the steps before an update](upgrading.md#before-you-update-a-nixos-control-plane).
+
+| Step | Every member first has at least |
+| --- | --- |
+| 3.5 to 3.6 | 3.5.32 |
+| 3.6 to 3.7 | 3.6.11 |
+
+Debian 13 ships etcd 3.5.16, which is too old for the first step. Stay on 3.5, or [install 3.5.37](install.md#several-control-planes-on-debian) before you go on.
+
+1. Check that all members are healthy, and save a snapshot from one of them. Keep it with the etcd release it came from: an older series may not start from it; 3.6 does not start from one of 3.7.
+2. Replace the etcd program on one member, the leader last. Keep its data directory and its settings, and restart it.
+3. Wait until all members are healthy again before you go to the next one. The API and the controllers keep running. Single requests can be refused while a member restarts, and with one member all of them are.
+4. After the last member, wait until `etcdcluster` names the new series on every member. Only then begin the next step.
+
+```sh
+etcdctl --endpoints="$ALL_MEMBERS" endpoint health
+etcdctl --endpoints="$ONE_MEMBER" snapshot save before-the-step.db
+curl "$ONE_MEMBER/version"
+```
+
+With mutual TLS, give `etcdctl` the credentials of the deployment, and `curl` the same files with `--cacert`, `--cert` and `--key`.
+
+While one member still runs the old series, you can put the old program back on the others. Once all of them run the new one, an older etcd refuses to start on their data. To go back then, announce it first, here from 3.7 to 3.6:
+
+```sh
+etcdctl --endpoints="$ALL_MEMBERS" downgrade validate 3.6
+etcdctl --endpoints="$ALL_MEMBERS" downgrade enable 3.6
+etcdctl --endpoints="$ALL_MEMBERS" endpoint status --write-out=table
+```
+
+Once `STORAGE VERSION` is 3.6 for all of them, put back the release you came from, member by member as above. Go back one series at a time, and begin the next one when `DOWNGRADE ENABLED` is `false` again. If an older etcd does not start because nobody announced it, put the newer one back: it goes on with the same data.
 
 ## Connect Ceph clients
 
