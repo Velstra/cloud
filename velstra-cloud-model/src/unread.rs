@@ -121,6 +121,11 @@ impl Unread {
             .try_fold(&self.seen, |value, field| value.get(field))
     }
 
+    /// What there is of its spec.
+    pub(crate) fn spec(&self) -> Option<&Value> {
+        self.at("spec")
+    }
+
     /// A text field, by its path: `spec/subnet`. An empty text is nothing.
     pub fn text(&self, path: &str) -> Told<&str> {
         match self.at(path) {

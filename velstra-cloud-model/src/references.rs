@@ -14,7 +14,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{meta::ResourceName, resources::Resource};
+use crate::{meta::ResourceName, resources::Resource, unread::Unread};
 
 /// How a field spells what it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,12 +462,16 @@ impl fmt::Display for Stranger {
 /// `spec` may be a part of one. What the cell's objects are used for is asked
 /// elsewhere, and so is whether an image is shared: see [`images_elsewhere`].
 pub fn stranger(object: &ResourceName, spec: &Value) -> Option<Stranger> {
+    first_stranger(object, spec, true)
+}
+
+fn first_stranger(object: &ResourceName, spec: &Value, or_no_name: bool) -> Option<Stranger> {
     of(object.collection())
         .filter(|reference| reference.whose != Whose::TheCells)
         .find_map(|reference| {
             let is_strange = |text: &&str| match ResourceName::parse(text) {
                 Ok(named) => !reference.takes(object, &named) && !may_be_shared(reference, &named),
-                Err(_) => true,
+                Err(_) => or_no_name,
             };
             let named = reference.named(spec).into_iter().find(is_strange)?;
             Some(Stranger::new(reference, object, named))
@@ -478,6 +482,13 @@ pub fn stranger(object: &ResourceName, spec: &Value) -> Option<Stranger> {
 pub fn stranger_in<S: Serialize, T>(object: &Resource<S, T>) -> Option<Stranger> {
     let spec = serde_json::to_value(&object.spec).ok()?;
     stranger(&object.meta.name, &spec)
+}
+
+/// [`stranger`] for one nobody can read, as far as it says. What is there and is no
+/// name may be the spelling of another version, and says nothing.
+pub fn stranger_in_unread(object: &Unread) -> Option<Stranger> {
+    let name = ResourceName::parse(&object.name).ok()?;
+    first_stranger(&name, object.spec()?, false)
 }
 
 fn may_be_shared(reference: &Reference, named: &ResourceName) -> bool {
@@ -555,6 +566,31 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A name says whose it is also where the rest cannot be read. No name is no
+    /// evidence.
+    #[test]
+    fn what_can_be_made_out_is_judged() {
+        let judged = |subnet: Value| {
+            let document = json!({ "spec": { "subnet": subnet, "vip": 7 } });
+            let unread = Unread::document("projects/p1/load-balancers/lb", document);
+            stranger_in_unread(&unread).map(|stranger| stranger.name)
+        };
+        let theirs = "projects/p2/subnets/s";
+        assert_eq!(judged(json!(theirs)).as_deref(), Some(theirs));
+        for own in [
+            json!("projects/p1/subnets/s"),
+            json!("subnets/public"),
+            json!("s of another spelling"),
+            json!(""),
+            json!(null),
+            json!(7),
+        ] {
+            assert_eq!(judged(own.clone()), None, "{own}");
+        }
+        let named = Unread::named("projects/p1/load-balancers/lb");
+        assert!(stranger_in_unread(&named).is_none());
     }
 
     #[test]
