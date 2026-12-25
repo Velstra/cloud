@@ -59,6 +59,8 @@ both_ways!(
     a_disk_that_is_open_at_another_place_is_left_and_said,
     a_disk_nobody_can_ask_about_is_not_called_right,
     a_disk_at_another_place_goes_when_the_volume_is_detached,
+    a_volume_is_not_released_while_the_hypervisor_does_not_answer,
+    a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer,
     a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong,
     a_port_on_a_network_with_anothers_number_gets_no_wire,
     a_wire_on_a_network_with_anothers_number_is_taken_out,
@@ -289,6 +291,63 @@ async fn a_disk_at_another_place_goes_when_the_volume_is_detached(way: Way) {
     request_delete_attachment(&cell.store, ATTACHMENT).await;
     cell.settle().await;
     assert_eq!(cell.vmm.open_places(GUEST), Vec::<String>::new());
+}
+
+/// A volume is let go of when the hypervisor says that the guest has it no longer. No
+/// answer means not yet, and nobody else gets the volume meanwhile.
+async fn a_volume_is_not_released_while_the_hypervisor_does_not_answer(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
+    cell.place_is(&place(VOLUME)).await;
+    cell.settle().await;
+    assert!(
+        read_attachment(&cell.store, ATTACHMENT)
+            .await
+            .status
+            .attached
+    );
+
+    cell.vmm.does_not_say_its_disks(GUEST, true);
+    request_delete_attachment(&cell.store, ATTACHMENT).await;
+    cell.settle().await;
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    let released = condition(&stored.status.conditions, "Released");
+    assert_ne!(released.status, ConditionStatus::True, "{released:?}");
+    assert!(stored.status.attached, "nobody said that it is closed");
+    let said = condition(&stored.status.conditions, "HostActions");
+    assert!(said.message.contains("does not answer"), "{said:?}");
+
+    cell.vmm.does_not_say_its_disks(GUEST, false);
+    cell.settle().await;
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    assert!(!stored.status.attached);
+    let released = condition(&stored.status.conditions, "Released");
+    assert_eq!(released.status, ConditionStatus::True, "{released:?}");
+}
+
+/// The same when the attachment has become another node's.
+async fn a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
+    cell.place_is(&place(VOLUME)).await;
+    cell.settle().await;
+    let mut stored = read_attachment(&cell.store, ATTACHMENT).await;
+    assert_eq!(stored.status.node.as_deref(), Some(NODE));
+
+    cell.vmm.does_not_say_its_disks(GUEST, true);
+    stored.spec.node = "node-b".into();
+    stored.meta.generation += 1;
+    let writer = Writer::controller("test");
+    attachments(&cell.store)
+        .update(&stored, &writer)
+        .await
+        .unwrap();
+    cell.settle().await;
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    assert_eq!(stored.status.node.as_deref(), Some(NODE));
+
+    cell.vmm.does_not_say_its_disks(GUEST, false);
+    cell.settle().await;
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    assert_eq!(stored.status.node, None);
 }
 
 /// A guest that has just arrived has its disks before the attachments are this

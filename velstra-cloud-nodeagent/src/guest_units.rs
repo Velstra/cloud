@@ -27,6 +27,16 @@ pub async fn is_over(scope: Scope, unit: &str) -> Result<bool> {
     }
 }
 
+/// Whether nothing runs in any of these units. Not when systemd does not say.
+pub async fn are_over(scope: Scope, units: &[String]) -> bool {
+    for unit in units {
+        if !is_over(scope, unit).await.unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A unit nobody has heard of is `inactive`.
 fn is_over_in(state: &str) -> bool {
     matches!(state, "inactive" | "failed")

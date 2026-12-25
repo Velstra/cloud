@@ -522,8 +522,13 @@ impl Vmm for CloudHypervisorVmm {
             }
             let (unit, socket) = self.live(&instance).await;
             if !socket.exists() {
-                // No socket: nothing of this guest is running. The disk stays,
-                // which is why a stopped instance keeps its data.
+                // No socket: nothing of this guest is running, unless its unit
+                // says otherwise. The disk stays, which is why a stopped instance
+                // keeps its data.
+                let its = [self.unit(&instance), self.incoming_unit(&instance)];
+                if !guest_units::are_over(self.layout.scope, &its).await {
+                    host.silent_on_disks.insert(instance);
+                }
                 continue;
             }
             let started_at = hostfs::started_at(socket.parent().unwrap_or(&dir))
