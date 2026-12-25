@@ -60,7 +60,12 @@ const TEXTS: &[&str] = &[
     "status/pool",
 ];
 const LISTS: &[&str] = &["spec/ports", "spec/security_groups", "status/devices"];
-const NUMBERS: &[&str] = &["spec/vcpus", "spec/memory_mib", "spec/root_disk_gib"];
+const NUMBERS: &[&str] = &[
+    "spec/vcpus",
+    "spec/memory_mib",
+    "spec/root_disk_gib",
+    "spec/vni",
+];
 
 /// A stored object this build cannot read: its name, and what can be made out.
 #[derive(Clone, PartialEq, Eq)]
