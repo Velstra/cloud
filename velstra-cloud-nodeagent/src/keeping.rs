@@ -385,7 +385,11 @@ mod tests {
     #[tokio::test]
     async fn no_image_comes_from_what_is_kept_free() {
         let told = || Told {
-            endpoints: vec!["8.8.4.4:443".into()],
+            endpoints: vec![
+                "8.8.4.4:443".into(),
+                "lost.velstra.invalid:443".into(),
+                "1.0.0.1:443".into(),
+            ],
             reserved: vec![cidr("9.9.9.0/24")],
             ..Told::default()
         };
@@ -398,6 +402,7 @@ mod tests {
             for (url, what) in [
                 ("http://8.8.4.4:8080/image", "8.8.4.4:443"),
                 ("http://[64:ff9b::808:404]/image", "8.8.4.4:443"),
+                ("http://1.0.0.1/image", "1.0.0.1:443"),
                 ("http://9.9.9.9/image", "Reserved"),
             ] {
                 let failed = fetcher.open(url, 1).await.err().expect(url);

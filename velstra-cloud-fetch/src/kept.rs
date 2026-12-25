@@ -4,11 +4,17 @@
 //! What listens there may answer a machine of the cell otherwise than a stranger.
 
 use std::{
+    collections::BTreeMap,
+    io,
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
+use velstra_cloud_model::network::servers;
+
+use crate::Resolve;
 
 /// What is at an address, if it is one of the cell's. An error is that nobody can tell.
 pub type Found = Result<Option<String>, String>;
@@ -34,6 +40,90 @@ pub fn endpoint_of(url: &str) -> String {
         (true, _) => host.to_string(),
         (false, "http") => format!("{host}:80"),
         (false, _) => format!("{host}:443"),
+    }
+}
+
+/// The same for each of a list with commas, which is how several stores or Fabric
+/// controllers are named. The store in memory is nowhere.
+pub fn endpoints_of(urls: &str) -> impl Iterator<Item = String> + '_ {
+    let somewhere = servers(urls).filter(|url| !url.is_empty() && *url != "memory");
+    somewhere.map(endpoint_of)
+}
+
+/// How long one name may take. A resolver that is away is left after five seconds for
+/// the next one.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What this machine talks to, each `host:port`, and where that was when its name last
+/// resolved.
+pub(crate) struct Endpoints {
+    named: Vec<String>,
+    resolve: Resolve,
+    were_at: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+}
+
+impl Endpoints {
+    pub(crate) fn new(named: Vec<String>, resolve: Resolve) -> Self {
+        Self {
+            named,
+            resolve,
+            were_at: Mutex::default(),
+        }
+    }
+
+    /// The one that is at this address. While a name does not resolve, it counts for
+    /// where it was. One that never did may be anywhere, so then nobody can tell.
+    pub(crate) async fn at(&self, ip: IpAddr) -> Found {
+        let mut nowhere = Vec::new();
+        for (endpoint, are_at) in self.look().await {
+            match are_at {
+                Ok(are_at) if are_at.contains(&ip) => return Ok(Some(endpoint.to_string())),
+                Ok(_) => {}
+                Err(why) => nowhere.push(format!("{endpoint} does not resolve: {why}")),
+            }
+        }
+        match nowhere.is_empty() {
+            true => Ok(None),
+            false => Err(nowhere.join("; ")),
+        }
+    }
+
+    pub(crate) async fn look(&self) -> Vec<(&str, io::Result<Vec<IpAddr>>)> {
+        let all = self.named.iter();
+        join_all(all.map(async |endpoint| (endpoint.as_str(), self.addresses(endpoint).await)))
+            .await
+    }
+
+    async fn addresses(&self, endpoint: &str) -> io::Result<Vec<IpAddr>> {
+        let found = self.found(endpoint).await;
+        let mut were_at = self.were_at.lock().expect("never poisoned");
+        match found {
+            Ok(are_at) => {
+                were_at.insert(endpoint.to_string(), are_at.clone());
+                Ok(are_at)
+            }
+            Err(error) => {
+                let before = were_at.get(endpoint).cloned().ok_or(error)?;
+                tracing::warn!(%endpoint, "does not resolve; it counts for where it was");
+                Ok(before)
+            }
+        }
+    }
+
+    async fn found(&self, endpoint: &str) -> io::Result<Vec<IpAddr>> {
+        let named = endpoint.rsplit_once(':');
+        let named = named.and_then(|(host, port)| Some((host, port.parse().ok()?)));
+        let (host, port) = named.ok_or(io::ErrorKind::InvalidInput)?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![ip.to_canonical()]);
+        }
+        let asked = (self.resolve)(host.to_string(), port);
+        let found = tokio::time::timeout(PATIENCE, asked).await??;
+        match found.is_empty() {
+            true => Err(io::ErrorKind::NotFound.into()),
+            false => Ok(found.iter().map(|at| at.ip().to_canonical()).collect()),
+        }
     }
 }
 
@@ -69,6 +159,17 @@ pub(crate) fn is_of_this_machine(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_of_several_urls_is_an_endpoint() {
+        let all = |urls| endpoints_of(urls).collect::<Vec<_>>();
+        assert_eq!(
+            all("https://a:50052,https://b, http://[fd00::1]:2379,"),
+            ["a:50052", "b:443", "[fd00::1]:2379"]
+        );
+        assert_eq!(all("https://a:50052"), ["a:50052"]);
+        assert!(all("memory").is_empty() && all("").is_empty());
+    }
 
     #[test]
     fn this_machine_knows_its_own_addresses() {

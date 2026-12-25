@@ -30,7 +30,7 @@ use velstra_cloud_nodeagent::{
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
-use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
+use velstra_cloud_store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Backend {
@@ -358,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             PoolAgent::reading(nowhere, config, storage, cell.clone()).through(cell)
         }
         None => {
-            let store: Arc<dyn Store> = open_store(&args.store).await?;
+            let store: Arc<dyn Store> = velstra_cloud_store::open(&args.store).await?;
             PoolAgent::new(store, config, storage)
         }
     };
@@ -408,7 +408,7 @@ async fn recorded_images(args: &Args) -> Result<Vec<Recorded>, Box<dyn std::erro
             PoolReader::images(&ApiCell::for_pool(url, &api_token(args)?, &args.pool)?).await?
         }
         None if args.store != "memory" => {
-            let store = open_store(&args.store).await?;
+            let store = velstra_cloud_store::open(&args.store).await?;
             StorePool::new(store, &args.cell).images().await?
         }
         None => Default::default(),
@@ -450,20 +450,6 @@ async fn check_images(args: &Args, dir: &Path) -> Result<(), Box<dyn std::error:
     }
 }
 
-async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {
-    if spec == "memory" {
-        tracing::warn!(
-            "using the in-memory store: this process shares state with nobody \
-             and forgets everything when it stops"
-        );
-        return Ok(Arc::new(MemoryStore::new()));
-    }
-    let endpoints: Vec<&str> = spec.split(',').map(str::trim).collect();
-    let store = EtcdStore::connect(&endpoints).await?;
-    tracing::info!(endpoints = %spec, "state store connected");
-    Ok(Arc::new(store))
-}
-
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Format {
     Raw,
@@ -485,12 +471,14 @@ impl From<Format> for velstra_cloud_model::resources::ImageFormat {
 /// copies would be two chances to point them at different pools.
 /// Where no image comes from: what this agent and its machine talk to themselves.
 fn kept_off(args: &Args) -> Result<keeping::Told, String> {
-    let store = args.store.split(',').filter(|at| *at != "memory");
-    let endpoints = args.api.as_deref().into_iter().chain(store);
+    let api = args.api.as_deref().unwrap_or_default();
+    let endpoints = [api, args.store.as_str()].into_iter();
     let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
     let ceph = ceph.unwrap_or_else(|| PathBuf::from("/etc/ceph/ceph.conf"));
     Ok(keeping::Told {
-        endpoints: endpoints.map(velstra_cloud_fetch::endpoint_of).collect(),
+        endpoints: endpoints
+            .flat_map(velstra_cloud_fetch::endpoints_of)
+            .collect(),
         resolv_confs: vec![PathBuf::from("/etc/resolv.conf")],
         ceph_confs: vec![ceph],
         reserved: velstra_cloud_model::network::networks(

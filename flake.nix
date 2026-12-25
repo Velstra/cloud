@@ -1147,6 +1147,10 @@
                   exec sleep infinity
                 '';
               };
+              networking.hosts = {
+                "10.9.0.1" = [ "fab-a" ];
+                "10.9.0.2" = [ "fab-b" ];
+              };
             };
           testScript = ''
             node.wait_for_unit("multi-user.target")
@@ -1247,6 +1251,25 @@
                 assert "--datapath fabric" in body, body
                 assert "fabric-vtep" in body, body
                 assert "fabric-underlay" in body, body
+
+            with subtest("no guest gets an address of any fabric controller"):
+                # The node agent says in its log what it keeps free, before it asks the
+                # cell anything, and here no cell answers. One of the three controllers
+                # has a name that nobody knows.
+                node.succeed(
+                    f"printf '{seed}VELSTRA_FABRIC=http://fab-a:50052,http://fab-c:50052,http://fab-b:50052\n"
+                    "VELSTRA_FABRIC_CONTROL=http://10.9.0.3:50051\n"
+                    "VELSTRA_FABRIC_VTEP=10.0.0.7\nVELSTRA_FABRIC_UNDERLAY=eth1\n'"
+                    " > /var/lib/velstra/node.env"
+                )
+                node.succeed("echo none > /var/lib/velstra/node-token")
+                node.succeed("systemctl restart velstra-cloud-nodeagent.service")
+                for address in ["10.9.0.1", "10.9.0.2", "10.9.0.3"]:
+                    node.wait_until_succeeds(
+                        "journalctl -u velstra-cloud-nodeagent --no-pager -o cat"
+                        f" | grep 'kept free of guests' | grep -F '{address}'",
+                        timeout=60,
+                    )
 
             with subtest("the data plane is ordered before the ports are asked for"):
                 # A port programmed against a data plane that is not loaded yet

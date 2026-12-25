@@ -323,7 +323,7 @@ nevertheless:
 - **Every address the node itself has to reach**: the API, the store, the other nodes
   as far as they report where they are reached (`status.consoleEndpoint` and
   `status.reachedAt`, which has the address for migrations and the one the fabric's
-  tunnels use), the fabric controller, the machines of
+  tunnels use), every fabric controller, the machines of
   `VELSTRA_DISK_TRANSFER_CONFIG`, its resolvers, and the monitors in its `ceph.conf`.
   Names are resolved again with every pass, and one that does not resolve leads where it
   led last;

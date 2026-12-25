@@ -264,7 +264,8 @@ async fn an_address_of_the_cell_is_not_asked() {
         let unknown = |_| async { Err("the store is away".to_string()) };
         refused(cell(vec![]).keeping_off(unknown), "the store is away").await;
         let store = vec!["9.9.9.9:2379".to_string(), "8.8.4.4:2379".to_string()];
-        refused(cell(vec![]).keeping_off_endpoints(store), "8.8.4.4:2379").await;
+        let off = cell(vec![]).keeping_off_endpoints(store).await;
+        refused(off, "8.8.4.4:2379").await;
         let mut own = cell(vec![]);
         own.is_own = |ip| ip == IpAddr::from([8, 8, 4, 4]);
         refused(own, "this machine").await;
@@ -276,6 +277,61 @@ async fn an_address_of_the_cell_is_not_asked() {
     }
     let elsewhere = at("9.9.9.9", vec![]).reserving(vec![Cidr::parse("8.8.0.0/16").unwrap()]);
     assert!(elsewhere.addresses("images.test", 443).await.is_ok());
+}
+
+/// Three controllers with a name each, and the resolver forgets one of them.
+#[tokio::test]
+async fn an_endpoint_counts_for_where_it_was_while_its_name_does_not_resolve() {
+    const ALL: [(&str, [u8; 4]); 3] = [
+        ("a", [8, 8, 4, 1]),
+        ("b", [8, 8, 4, 2]),
+        ("c", [8, 8, 4, 3]),
+    ];
+    let forgotten = Arc::new(AtomicUsize::new(0));
+    let fetcher = || {
+        let forgotten = forgotten.clone();
+        let fetcher = Fetcher::with_resolver(vec![], move |host, port| {
+            let known = match ALL.iter().position(|(name, _)| *name == host) {
+                Some(n) if forgotten.load(Ordering::SeqCst) == n + 1 => None,
+                Some(n) => Some(ALL[n].1.into()),
+                None => host.parse::<IpAddr>().ok(),
+            };
+            let known = known.map(|ip| vec![SocketAddr::new(ip, port)]);
+            Box::pin(async move { known.ok_or(io::ErrorKind::NotFound.into()) })
+        });
+        let named = ALL.map(|(name, _)| format!("{name}:50052"));
+        fetcher.keeping_off_endpoints(named.to_vec())
+    };
+    let why = async |fetcher: &Fetcher, ip: IpAddr| {
+        let asked = fetcher.addresses(&ip.to_string(), 443).await;
+        asked.err().map(|failed| failed.detail().to_string())
+    };
+    let elsewhere = IpAddr::from([9, 9, 9, 9]);
+
+    // Whichever of them it is, and although no image was asked for before.
+    let from_the_start = fetcher().await;
+    for lost in 0..=3 {
+        forgotten.store(lost, Ordering::SeqCst);
+        for (name, ip) in ALL {
+            let why = why(&from_the_start, ip.into()).await.expect(name);
+            assert!(why.contains(&format!("{name}:50052")), "{why}");
+        }
+        assert_eq!(why(&from_the_start, elsewhere).await, None);
+    }
+
+    // Nobody can tell where one is that never resolved, until it does.
+    forgotten.store(2, Ordering::SeqCst);
+    let without = fetcher().await;
+    for (name, ip) in [ALL[0], ALL[2]] {
+        let why = why(&without, ip.into()).await.expect(name);
+        assert!(why.contains(&format!("{name}:50052")), "{why}");
+    }
+    for ip in [ALL[1].1.into(), elsewhere] {
+        let why = why(&without, ip).await.unwrap();
+        assert!(why.contains("b:50052 does not resolve"), "{why}");
+    }
+    forgotten.store(0, Ordering::SeqCst);
+    assert_eq!(why(&without, elsewhere).await, None);
 }
 
 /// What the API says of a source before anybody asks for it.

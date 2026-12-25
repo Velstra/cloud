@@ -24,7 +24,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
-pub use kept::{Found, endpoint_of};
+pub use kept::{Found, endpoint_of, endpoints_of};
 use reqwest::{
     Client, Response, Url,
     dns::{Addrs, Name, Resolving},
@@ -178,22 +178,15 @@ impl Fetcher {
     }
 
     /// Take nothing from where these are, each `host:port`: what the machine that asks
-    /// talks to itself. One whose name does not resolve now cannot be told apart.
-    pub fn keeping_off_endpoints(self, endpoints: Vec<String>) -> Self {
-        let endpoints: Arc<[String]> = endpoints.into();
+    /// talks to itself. They are looked up now and for each connection. A name that does
+    /// not resolve any more counts for where it was; while one never has, there is
+    /// nothing from a public address, and the log says which one.
+    pub async fn keeping_off_endpoints(self, endpoints: Vec<String>) -> Self {
+        let endpoints = Arc::new(kept::Endpoints::new(endpoints, self.resolve.clone()));
+        endpoints.look().await;
         self.keeping_off(move |ip| {
             let endpoints = endpoints.clone();
-            async move {
-                for endpoint in endpoints.iter() {
-                    let found = tokio::net::lookup_host(endpoint).await;
-                    let mut found =
-                        found.map_err(|e| format!("{endpoint} does not resolve: {e}"))?;
-                    if found.any(|at| at.ip().to_canonical() == ip) {
-                        return Ok(Some(endpoint.clone()));
-                    }
-                }
-                Ok(None)
-            }
+            async move { endpoints.at(ip).await }
         })
     }
 

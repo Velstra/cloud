@@ -2676,6 +2676,7 @@ dependencies = [
  "tokio",
  "tonic 0.12.3",
  "tonic-build 0.12.3",
+ "velstra-cloud-model",
 ]
 
 [[package]]
@@ -2688,6 +2689,7 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "velstra-cloud-model",
 ]
 

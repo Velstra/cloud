@@ -167,6 +167,11 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- All stores and all Fabric controllers that a setting names count as addresses that the
+  machine connects to. One whose name does not resolve any more counts for where it was.
+  While one never has since the controller started, no image is read from a public
+  address, and the controller's log says which name it is. *Upgrading:* take servers out
+  of `VELSTRA_STORE` and `VELSTRA_FABRIC` that no longer exist.
 - **A volume is released when the hypervisor says that the guest has let it go.** While
   it does not answer, or answers with an error, the volume stays with its node, the
   attachment says so in `HostActions`, and the node asks again. A guest that has ended

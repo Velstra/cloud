@@ -26,7 +26,7 @@ use velstra_cloud_nodeagent::{
     qemu::QemuVmm,
     signals::{GRACE, stop_within},
 };
-use velstra_cloud_store::{EtcdStore, MemoryStore, Store};
+use velstra_cloud_store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum VmmKind {
@@ -445,6 +445,11 @@ struct Args {
     #[arg(long)]
     fabric: Option<String>,
 
+    /// Where the Fabric agent of this machine has its configuration from. No guest gets
+    /// an address of that.
+    #[arg(long, env = "VELSTRA_FABRIC_CONTROL")]
+    fabric_control: Option<String>,
+
     /// The address other hosts send this one's encapsulated frames to.
     ///
     /// Stated rather than guessed at, for the same reason `--migration-address`
@@ -642,7 +647,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // belongs to the API crate — so this process currently reconciles against
     // an empty in-process store and is useful for exercising the loop, the
     // metadata service and the VMM backends, not for running a cell.
-    let store: Arc<dyn Store> = open_store(&args.store).await?;
+    let store: Arc<dyn Store> = velstra_cloud_store::open(&args.store).await?;
 
     let mut config = AgentConfig::new(&args.node, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
@@ -890,32 +895,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Open whichever store the operator asked for.
-///
-/// One function in each binary rather than a shared helper, because the two
-/// have different error types and a shared one would exist only to be
-/// converted twice. If a third appears, that is the moment to extract it.
-async fn open_store(spec: &str) -> Result<Arc<dyn Store>, velstra_cloud_store::StoreError> {
-    if spec == "memory" {
-        // Said out loud: a process whose state dies with it should not be a
-        // surprise to whoever started it.
-        tracing::warn!(
-            "using the in-memory store: this process shares state with nobody \
-             and forgets everything when it stops"
-        );
-        return Ok(Arc::new(MemoryStore::new()));
-    }
-    let endpoints: Vec<&str> = spec.split(',').map(str::trim).collect();
-    let store = EtcdStore::connect(&endpoints).await?;
-    tracing::info!(endpoints = %spec, "state store connected");
-    Ok(Arc::new(store))
-}
-
 /// What this node keeps its guests from.
 fn host_guard(args: &Args, kind: DatapathKind) -> Result<hostguard::HostGuard, String> {
-    let api = args.api.as_deref().map(hostguard::endpoint_of);
-    let store = args.store.split(',').map(str::trim);
-    let store = store.filter(|at| !at.is_empty() && *at != "memory");
+    let api = args.api.as_deref().unwrap_or_default();
+    let api: Vec<String> = hostguard::endpoints_of(api).collect();
     let guard = hostguard::HostGuard {
         taps: args.tap_prefix.clone(),
         bridges: args.local_network.then(|| args.bridge_prefix.clone()),
@@ -923,11 +906,10 @@ fn host_guard(args: &Args, kind: DatapathKind) -> Result<hostguard::HostGuard, S
         metadata: args.metadata_listen,
         denied: networks("--guest-deny-network", &args.guest_deny_network)?,
         allowed: networks("--guest-allow-network", &args.guest_allow_network)?,
-        cell: store
-            .map(hostguard::endpoint_of)
+        cell: hostguard::endpoints_of(&args.store)
             .chain(api.clone())
             .collect(),
-        open_api: api.filter(|_| args.guest_api),
+        open_api: api.into_iter().next().filter(|_| args.guest_api),
     };
     guard.check()?;
     Ok(guard)
@@ -941,15 +923,13 @@ fn kept_free(args: &Args) -> Result<keeping::Told, String> {
     let machines = transfers.into_iter().flat_map(|t| t.peers.into_values());
     let resolvers = args.dns_forward_to.iter();
     let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
+    let fabric = [&args.fabric, &args.fabric_control].into_iter().flatten();
     Ok(keeping::Told {
-        endpoints: (args
-            .fabric
-            .as_deref()
-            .map(hostguard::endpoint_of)
-            .into_iter())
-        .chain(machines.map(|m| keeping::with_port(&m.host, 22)))
-        .chain(resolvers.map(|at| SocketAddr::new(*at, 53).to_string()))
-        .collect(),
+        endpoints: fabric
+            .flat_map(|urls| hostguard::endpoints_of(urls))
+            .chain(machines.map(|m| keeping::with_port(&m.host, 22)))
+            .chain(resolvers.map(|at| SocketAddr::new(*at, 53).to_string()))
+            .collect(),
         // The second names the resolvers behind the one that listens on loopback.
         resolv_confs: ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
             .map(PathBuf::from)
@@ -1002,5 +982,28 @@ mod seed_spellings {
         // as a no — a node silently not being a first hop is the failure this
         // whole module exists to stop.
         assert!(truthy("maybe").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_fabric_controller_is_kept_free_of_guests() {
+        let endpoints = |fabric: &str| {
+            let named = ["--node", "a", "--cell", "c", "--region", "r"];
+            let named = ["agent"].into_iter().chain(named);
+            let control = "https://10.0.1.3:50051";
+            let fabric = ["--fabric", fabric, "--fabric-control", control];
+            let mut kept = kept_free(&Args::parse_from(named.chain(fabric))).unwrap();
+            assert_eq!(kept.endpoints.pop().as_deref(), Some("10.0.1.3:50051"));
+            kept.endpoints
+        };
+        assert_eq!(
+            endpoints("https://a.example:50052,https://b.example:50052, https://10.0.0.3:50052"),
+            ["a.example:50052", "b.example:50052", "10.0.0.3:50052"]
+        );
+        assert_eq!(endpoints("http://10.0.0.3:50052"), ["10.0.0.3:50052"]);
     }
 }

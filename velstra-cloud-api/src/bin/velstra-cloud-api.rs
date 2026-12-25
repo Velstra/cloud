@@ -9,7 +9,6 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use velstra_cloud_api::{StaticTokenVerifier, TokenVerifier};
-use velstra_cloud_store::Store;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -250,18 +249,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let store: Arc<dyn Store> = if args.store == "memory" {
-        tracing::warn!(
-            "using the in-memory store: objects created here are visible to no \
-             other process, and go when this one does"
-        );
-        Arc::new(velstra_cloud_store::MemoryStore::new())
-    } else {
-        let endpoints: Vec<&str> = args.store.split(',').map(str::trim).collect();
-        let store = velstra_cloud_store::EtcdStore::connect(&endpoints).await?;
-        tracing::info!(endpoints = %args.store, "state store connected");
-        Arc::new(store)
-    };
+    let store = velstra_cloud_store::open(&args.store).await?;
     // Kept for the cross-cell router below, which watches the projects to learn
     // which cell owns what. Cloned rather than re-connected: two connections to
     // one etcd for one process is one too many.

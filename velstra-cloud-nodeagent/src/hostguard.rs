@@ -342,7 +342,7 @@ pub(crate) async fn resolve(endpoint: &str) -> Option<Vec<SocketAddr>> {
     }
 }
 
-pub use velstra_cloud_fetch::endpoint_of;
+pub use velstra_cloud_fetch::{endpoint_of, endpoints_of};
 
 /// A named set of addresses with a port, which unlike an anonymous one may be
 /// empty.
