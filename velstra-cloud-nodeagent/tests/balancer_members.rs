@@ -219,7 +219,7 @@ async fn a_member_is_asked_on_its_own_wire() {
 }
 
 /// A balancer asks and serves the guests of its own project. One that was stored with
-/// others goes on with its own.
+/// another project's serves nobody, until that one is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_is_of_the_project_of_its_balancer() {
     if !in_a_namespace("a_member_is_of_the_project_of_its_balancer") {
@@ -243,16 +243,44 @@ async fn a_member_is_of_the_project_of_its_balancer() {
     assert_eq!(web.status.answering, [0u32; 0]);
     assert!(!is_reached);
 
-    let mut stored = balancers(&site).get(LB).await.unwrap().unwrap();
-    stored.spec.members.push(OWN.into());
-    stored.meta.generation += 1;
-    let writer = Writer::controller("test");
-    balancers(&site).update(&stored, &writer).await.unwrap();
+    for (members, serves) in [(vec![WEB, OWN], false), (vec![OWN], true)] {
+        let mut stored = balancers(&site).get(LB).await.unwrap().unwrap();
+        stored.spec.members = members.iter().map(|m| m.to_string()).collect();
+        stored.meta.generation += 1;
+        let writer = Writer::controller("test");
+        balancers(&site).update(&stored, &writer).await.unwrap();
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert_eq!(site.outside.reaches(THEIR_VIP, 8443), serves, "{members:?}");
+        let own = read_port(&site.store, OWN).await.status.answering;
+        assert_eq!(own == [80], serves, "{members:?}");
+    }
+    let web = read_port(&site.store, WEB).await;
+    assert_eq!(web.status.answering, [0u32; 0]);
+}
+
+/// A port of its own project that was stored on another project's subnet leads to no
+/// guest there, whatever address it has.
+#[tokio::test]
+async fn a_member_is_on_a_network_of_its_project() {
+    if !in_a_namespace("a_member_is_on_a_network_of_its_project") {
+        return;
+    }
+    const ASTRAY: &str = "projects/p2/ports/astray";
+    const LB: &str = "projects/p2/load-balancers/lb";
+    const THEIR_VIP: &str = "10.1.0.9";
+    let site = Site::new().await;
+    let _web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    let guest = "projects/p2/instances/astray";
+    let _astray = site.plug(V4, guest, ASTRAY, "10.0.0.5", &[]).await;
+    balancer_in(&site, THEIRS4, LB, THEIR_VIP, &[ASTRAY]).await;
+    let agent = first_hop(&site.store, &site.vmm);
     for _ in 0..3 {
         agent.resync().await;
     }
-    assert!(site.outside.reaches(THEIR_VIP, 8443));
-    assert_eq!(read_port(&site.store, OWN).await.status.answering, [80]);
-    let web = read_port(&site.store, WEB).await;
-    assert_eq!(web.status.answering, [0u32; 0]);
+    assert!(site.lets_in(FRIEND, "10.0.0.5"));
+    let astray = read_port(&site.store, ASTRAY).await;
+    assert_eq!(astray.status.answering, [0u32; 0]);
+    assert!(!site.outside.reaches(THEIR_VIP, 8443));
 }

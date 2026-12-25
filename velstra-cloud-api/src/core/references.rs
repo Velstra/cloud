@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use velstra_cloud_model::{
     Condition, ConditionStatus,
     meta::{ResourceName, set_condition},
-    references::{REFERENCES_CONDITION, Stranger, Whose, images_elsewhere, of, stranger},
+    references::{
+        NOT_OF_THIS_PROJECT, REFERENCES_CONDITION, Stranger, Whose, images_elsewhere, of, stranger,
+    },
     resources::{Network, SHARED_WITH_EVERY_PROJECT, Subnet, shared_with_project},
 };
 
@@ -41,7 +43,7 @@ pub(super) fn answer(document: &mut Value) {
         Condition::new(
             REFERENCES_CONDITION,
             ConditionStatus::False,
-            "NotOfThisProject",
+            NOT_OF_THIS_PROJECT,
             &why,
             generation,
         ),

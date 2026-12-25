@@ -383,8 +383,8 @@ port, the `spec.vip` of a balancer, and a public one.
 - **A member of a balancer has the address of a guest.** One whose address is not in its
   subnet, or is one that no guest may have, is refused at `spec.members`, and so is a port
   on a network with a `hostBridge`. A node and the controller look again on every pass and
-  leave such a member out, and the others go on. On a node a member is of the project of
-  its balancer, whatever is stored, and it is asked and served only through the bridge or the wire of its guest, and never through a network of the
+  leave such a member out, and the others go on. On a node a member is asked and served
+  only through the bridge or the wire of its guest, and never through a network of the
   node.
 - `169.254.169.254` and `169.254.1.1` belong to every node, and no subnet may contain them.
 - A node looks once more before it carries one. It takes no address that is its own, one
@@ -1240,9 +1240,14 @@ it names. It says so in `status.conditions`:
   "message": "`projects/p2/ports/a` is not one of the ports of projects/p1, so …" }
 ```
 
-Change the field, or delete the object. What was on a node or on the fabric before
-stays there until then, except that a node which balances itself leads to members of the
-balancer's own project only.
+A node does not go by it either. The port gets no wire, and one that is there is
+taken out; its `Ready` has the same reason. The guest is not started and not
+received from another node, and one that runs goes on. The disk is not opened. A
+floating IP or a load balancer counts as if it were not there, a load balancer also when
+only one of its members is of another project.
+
+Change the field, or delete the object. What is on the fabric already, and a guest
+that runs, stay until then.
 
 ### Withdrawing an image
 

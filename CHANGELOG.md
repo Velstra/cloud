@@ -170,10 +170,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A balancer leads to guests only.** The address of each member is judged like that of
   any guest: when it is named, when it is programmed, and on the node with every pass.
   The node asks and serves a member through the bridge or the wire of its guest, so
-  `status.answering` of a port is about that guest, and it takes members of the
-  balancer's own project only. A member that may not have its address is left out and
-  named in the condition of the balancer, and the others go on; with none left the reason
-  is `MembersNotAllowed`. *Upgrading:* a port on a network with a `hostBridge` is no
+  `status.answering` of a port is about that guest. A member that may not have its
+  address is left out and named in the condition of the balancer, and the others go on;
+  with none left the reason is `MembersNotAllowed`. *Upgrading:* a port on a network with a `hostBridge` is no
   longer a member anywhere, and a new one is refused.
 - A node reports in `status.reachedAt` where the others reach it for migrations and
   through a fabric's tunnels, and every node keeps those addresses free of guests.
@@ -243,6 +242,19 @@ is. A tag makes that revision a real one instead of `dirty`.
 - The affinity and anti-affinity groups of guests, and the members of a security
   group, are counted within one project.
 - A pool with volumes, snapshots or backups in it cannot be deleted.
+- **A node checks what it opens and wires.** It opens a volume only at the place its
+  pool named after it, for an attachment, for the disk a guest boots from and for a
+  guest that arrives. A disk that is open elsewhere stays open, is said in
+  `DisksInPlace` on the guest and the node, raises the alert `disk-out-of-place`, and
+  keeps the guest from being moved. A port on a network whose number is an older
+  network's gets no wire on the fabric and says `NumberTaken`. A capture of another
+  project's guest is refused. What names something of another project is given
+  nothing by a node: no wire, no start, no place for a guest that arrives. A balancer
+  leads to no port without a wire, and to nobody while it names something of another
+  project.
+  `docs/operating.md` says what to do.
+- An old subnet under a network's number is taken off the fabric also when the
+  network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
 - **A guest that has its root disk starts without its image.** The node fetched

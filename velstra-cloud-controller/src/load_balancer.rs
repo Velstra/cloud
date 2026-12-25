@@ -51,7 +51,7 @@ use velstra_cloud_store::{Accounted, TypedStore};
 use crate::{
     Result,
     address::{NOT_ALLOWED, beside_unread, not_for_a_project},
-    numbers::{NOT_ITS_OWN, Numbers},
+    numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
@@ -611,7 +611,7 @@ impl Reconciler for LoadBalancerController {
                 )
                 .await;
         };
-        let numbers = Numbers::read(&self.networks).await?;
+        let numbers = numbers::read(&self.networks).await?;
         if numbers.belongs_to(&network).is_some() {
             let why = format!("{} cannot be served: {NOT_ITS_OWN}", lb.spec.network);
             return self

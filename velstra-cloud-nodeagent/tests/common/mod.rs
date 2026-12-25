@@ -352,17 +352,28 @@ pub async fn create_network(store: &Arc<dyn Store>, cidr: &str, gateway: &str) {
 /// the agent used to not notice — which is what the trait taking only the
 /// network's *name* had been hiding.
 ///
-/// Idempotent, because several ports share one segment and each of them asks.
-async fn ensure_segment(store: &Arc<dyn Store>) {
+/// One per project of `port`, named with its subnet. Idempotent, because several ports
+/// share one segment and each of them asks.
+pub async fn ensure_segment(store: &Arc<dyn Store>, port: &str) -> (String, String) {
+    let name = velstra_cloud_model::meta::ResourceName::parse(port).unwrap();
+    let project = name.parent().unwrap().to_string();
+    let (network, subnet) = (
+        format!("{project}/networks/n1"),
+        format!("{project}/subnets/s1"),
+    );
+    let vni = match project.as_str() {
+        "projects/p1" => 4711,
+        other => 5000 + other.bytes().map(u32::from).sum::<u32>(),
+    };
     let typed: TypedStore<NetworkSpec, NetworkStatus> =
         TypedStore::new(store.clone(), CELL, "networks");
     let _ = typed
         .create(
             &Resource::new(
-                meta("projects/p1/networks/n1"),
+                meta(&network),
                 NetworkSpec {
                     host_bridge: String::new(),
-                    vni: 4711,
+                    vni,
                     mtu: 1450,
                     external: false,
                     announce: Default::default(),
@@ -372,6 +383,7 @@ async fn ensure_segment(store: &Arc<dyn Store>) {
             &velstra_cloud_model::access::Writer::controller("test"),
         )
         .await;
+    (network, subnet)
 }
 
 pub async fn create_port(
@@ -380,12 +392,12 @@ pub async fn create_port(
     address: &str,
     owned_by: &str,
 ) -> Port {
-    ensure_segment(store).await;
+    let (network, subnet) = ensure_segment(store, name).await;
     let port = Resource::new(
         meta(name),
         PortSpec {
-            network: "projects/p1/networks/n1".into(),
-            subnet: "projects/p1/subnets/s1".into(),
+            network,
+            subnet,
             address: Some(address.to_string()),
             mac: Some("52:54:00:12:34:56".into()),
             ..Default::default()
@@ -427,7 +439,7 @@ pub async fn create_attachment(
             provisioned: true,
             actual_size_gib: 1,
             at: Some(format!(
-                "/srv/velstra/pool/{}",
+                "/srv/velstra/pool/{}.qcow2",
                 velstra_cloud_nodeagent::hostfs::slug(volume)
             )),
             ..Default::default()
@@ -452,7 +464,7 @@ pub async fn create_attachment(
             // Mirrored by the attachment controller on a live cell; set here
             // because these tests drive the node agent alone.
             at: format!(
-                "/srv/velstra/pool/{}",
+                "/srv/velstra/pool/{}.qcow2",
                 velstra_cloud_nodeagent::hostfs::slug(volume)
             ),
             read_only: false,
@@ -771,12 +783,12 @@ pub async fn create_port_in_groups(
     owned_by: &str,
     groups: &[&str],
 ) -> Port {
-    ensure_segment(store).await;
+    let (network, subnet) = ensure_segment(store, name).await;
     let port = Resource::new(
         meta(name),
         PortSpec {
-            network: "projects/p1/networks/n1".into(),
-            subnet: "projects/p1/subnets/s1".into(),
+            network,
+            subnet,
             address: Some(address.to_string()),
             mac: Some("52:54:00:12:34:56".into()),
             security_groups: groups.iter().map(|g| (*g).to_string()).collect(),

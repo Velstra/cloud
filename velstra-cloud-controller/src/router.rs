@@ -34,7 +34,7 @@ use velstra_cloud_store::TypedStore;
 
 use crate::{
     Result,
-    numbers::{NOT_ITS_OWN, Numbers},
+    numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
@@ -88,7 +88,7 @@ impl RouterController {
                 "no networks, so there is nothing to route between; add at least two".into(),
             ));
         }
-        let numbers = Numbers::read(&self.networks).await?;
+        let numbers = numbers::read(&self.networks).await?;
         let mut vnis = Vec::new();
         let mut missing = Vec::new();
         for name in networks {
@@ -317,19 +317,22 @@ mod tests {
         )
     }
 
+    /// Made in the order of their names, whatever the clock says.
     async fn add_network(nets: &TypedStore<NetworkSpec, NetworkStatus>, id: &str, vni: u32) {
+        let mut network = Resource::new(
+            meta(&format!("projects/p1/networks/{id}")),
+            NetworkSpec {
+                host_bridge: String::new(),
+                vni,
+                mtu: 1500,
+                external: false,
+                announce: Default::default(),
+            },
+            NetworkStatus::default(),
+        );
+        network.meta.created_at.0 = id.bytes().map(u64::from).sum();
         nets.create(
-            &Resource::new(
-                meta(&format!("projects/p1/networks/{id}")),
-                NetworkSpec {
-                    host_bridge: String::new(),
-                    vni,
-                    mtu: 1500,
-                    external: false,
-                    announce: Default::default(),
-                },
-                NetworkStatus::default(),
-            ),
+            &network,
             &velstra_cloud_model::access::Writer::controller("router"),
         )
         .await

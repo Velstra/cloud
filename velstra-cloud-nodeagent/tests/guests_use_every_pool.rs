@@ -27,6 +27,7 @@ use velstra_cloud_nodeagent::{
     directory_pool::DirectoryPool,
     hostfs,
     lvm_pool::{LvmConfig, LvmPool},
+    places,
     pool::{Origin, Storage},
 };
 
@@ -112,6 +113,20 @@ impl Machine {
         }
     }
 
+    /// Whether the hypervisor says that these volumes are open, each at the place
+    /// that is its own. The disk the agent keeps for the guest is not among them.
+    async fn has_open(&self, instance: &str, volumes: &[&str]) -> Result<(), String> {
+        let host = self.vmm.observe().await.map_err(|e| e.to_string())?;
+        let open = host.open_disks.get(instance).cloned().unwrap_or_default();
+        let mut found: Vec<_> = open.iter().map(|d| places::volume_at(&d.place)).collect();
+        found.sort();
+        let wanted: Vec<_> = volumes.iter().map(|v| Some(v.to_string())).collect();
+        match found == wanted {
+            true => Ok(()),
+            false => Err(format!("{volumes:?} are to be open, and it says {open:?}")),
+        }
+    }
+
     /// Wait for the guest to say it reads the mark on this disk.
     async fn reads(&self, instance: &str, disk: &str) -> Result<(), String> {
         let wanted = format!("DISK {disk} VELSTRA");
@@ -164,7 +179,10 @@ async fn one_case(
         made.map_err(failed)?;
         let request = machine.request(instance, None);
         machine.vmm.start(&request).await.map_err(failed)?;
-        let read = machine.reads(instance, "vda").await;
+        let mut read = machine.reads(instance, "vda").await;
+        if read.is_ok() {
+            read = machine.has_open(instance, &[]).await;
+        }
         machine.vmm.delete(instance).await.map_err(failed)?;
         return read;
     };
@@ -189,6 +207,9 @@ async fn one_case(
             Ok(_) => machine.reads(instance, "vdb").await,
             Err(e) => Err(format!("attaching: {e}")),
         };
+    }
+    if read.is_ok() {
+        read = machine.has_open(instance, &[data, root]).await;
     }
     machine.vmm.delete(instance).await.map_err(failed)?;
     for volume in [root, data] {
