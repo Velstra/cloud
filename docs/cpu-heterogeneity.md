@@ -50,7 +50,7 @@ Update one node after the other: move its guests away, update it, take guests ba
 - **QEMU:** begin with the node that has the oldest release. New guests get a machine type that every node has, so the oldest node decides which. A guest with an older machine type can go both ways.
 - **Cloud Hypervisor:** guests cannot go back to a node with the older release, so begin with a node that has none.
 
-Live moves between two different QEMU releases follow the rule above, but they are not among our tests yet. Try one with a guest that may fail, or move with `Reboot`: the guest is stopped, starts anew on the other node and depends on neither release. If a live move fails, the guest goes on where it was.
+Live moves between two different QEMU releases follow the rule above, but they are not among our tests yet. Try one with a guest that may fail, and use `Live` for it: while the memory is being sent the guest runs where it was, and stays there when the transfer fails. With `PostCopy` it can be lost. Or move with `Reboot`: the guest is stopped, starts anew on the other node and depends on neither release.
 
 Once all nodes have the new QEMU, an operator can raise the machine type of a guest; it takes effect at its next start:
 
