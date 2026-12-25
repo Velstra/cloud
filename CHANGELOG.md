@@ -131,9 +131,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
   for images that are `Ready`.
-- **The store of a cell on NixOS is etcd 3.5, whatever release NixOS brings.** It
-  moves to the next series in a step of its own. Debian nodes have the etcd of
-  their distribution, which is 3.5 as well.
+- **The store of a cell on NixOS is etcd 3.7, whatever release NixOS brings.** It
+  moves to the next series in a step of its own. *Upgrading:* a cell that already has
+  data in etcd 3.5 goes from 3.5 to 3.6 to 3.7, and never directly. Read
+  `docs/upgrading.md` before you update it. Debian nodes keep the etcd 3.5 of their
+  distribution; with several control planes, run 3.5.37 (`docs/install.md`).
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once

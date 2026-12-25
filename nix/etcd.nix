@@ -2,9 +2,11 @@
 # which CI tests the store against as well.
 #
 # Named here and not left to nixpkgs, where `etcd` is whatever is newest. etcd
-# upgrades one minor release at a time and does not go back, and all members of
-# a cluster have to agree. So a cell moves to the next series when somebody
-# decides it, and never because the system under it was updated.
+# upgrades one minor release at a time, and goes back only when that is announced
+# to it first. So a cell moves to the next series when somebody decides it, and
+# never because the system under it was updated.
+#
+# Debian nodes have the etcd of their distribution: `ci/etcd-debian.version`.
 { pkgs }:
 let
   inherit (pkgs) lib;
