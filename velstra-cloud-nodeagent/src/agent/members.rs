@@ -43,6 +43,8 @@ impl Ways<'_> {
         if port.status.node.as_deref() != Some(self.node)
             || self.cell.place.is_needed(address).is_some()
             || self.cell.is_out_of_place(name, port).is_err()
+            // What is on the segment there with this address is somebody else.
+            || self.cell.no_wire(port).is_some()
         {
             return None;
         }

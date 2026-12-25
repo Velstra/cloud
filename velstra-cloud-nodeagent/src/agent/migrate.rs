@@ -44,6 +44,7 @@ use velstra_cloud_model::{
         DestinationAction, Migration, MigrationMode, SourceAction, reconcile_destination,
         reconcile_source,
     },
+    references::stranger_in,
     resources::{Instance, InstanceState},
 };
 
@@ -310,8 +311,19 @@ impl Agent {
                 moving.stalled.insert(name.clone());
             }
 
+            if let Some(stranger) = stranger_in(migration) {
+                tracing::warn!(migration = %migration.meta.name, %stranger, "this guest is not moved");
+                continue;
+            }
+
+            // A guest takes its open disks along, by their places.
+            let misplaced = cell.misplaced.of(&name);
             for action in reconcile_source(migration, here) {
-                match self.perform_source(&action, migration, host).await {
+                let done = match (&action, &misplaced) {
+                    (SourceAction::Send { .. }, Some(why)) => Err(why.clone()),
+                    _ => self.perform_source(&action, migration, host).await,
+                };
+                match done {
                     Ok(acted) => pass.actions += usize::from(acted),
                     Err(why) => {
                         // Counted by the instance pass, which is also where it
@@ -712,6 +724,7 @@ impl Agent {
             .migrations
             .iter()
             .filter(|m| m.spec.to_node == self.config.node && m.status.completed_at.is_none())
+            .filter(|m| stranger_in(m).is_none())
             .collect();
 
         // A receiver with no migration behind it belongs to nobody. It happens
@@ -928,6 +941,9 @@ impl Agent {
             // VMM would refuse anyway.
             return Ok(false);
         }
+        if let Some(stranger) = stranger_in(instance) {
+            return Err(stranger.to_string().into());
+        }
         self.has_memory_for(instance, host, cell).await?;
 
         let want = cell
@@ -984,13 +1000,7 @@ impl Agent {
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
             // the node the guest is leaving.
-            let Some(network) = cell.networks.get(&stored.spec.network) else {
-                return Err(format!(
-                    "{port} is on {}, which is not in the store yet",
-                    stored.spec.network
-                )
-                .into());
-            };
+            let network = cell.network_for(stored)?;
             // A port the guest arrives on as it left: rules nobody can read
             // are a reason to wait, not to begin without them.
             self.may_wire(cell, &taps, port)?;

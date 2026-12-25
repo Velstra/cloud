@@ -21,20 +21,21 @@
 //! nothing to reconcile, and a collision is refused by the fabric by name
 //! rather than resolved arbitrarily.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use tracing::{info, warn};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
-    meta::{Condition, ConditionStatus, condition, set_condition},
+    meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
     network::{gateway_mac_for, l3_vni_for},
+    references::{NOT_OF_THIS_PROJECT, Stranger},
     resources::{NetworkSpec, NetworkStatus, Router, RouterSpec, RouterStatus},
 };
 use velstra_cloud_store::TypedStore;
 
 use crate::{
     Result,
-    numbers::{NOT_ITS_OWN, Numbers},
+    numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
@@ -88,7 +89,7 @@ impl RouterController {
                 "no networks, so there is nothing to route between; add at least two".into(),
             ));
         }
-        let numbers = Numbers::read(&self.networks).await?;
+        let numbers = numbers::read(&self.networks).await?;
         let mut vnis = Vec::new();
         let mut missing = Vec::new();
         for name in networks {
@@ -113,11 +114,67 @@ impl RouterController {
         vnis.dedup();
         Ok(Ok(vnis))
     }
+
+    /// The numbers of those of its networks that are of its own project. One that
+    /// may be an older network's stays: this is what takes a leg off.
+    async fn own_vnis(&self, router: &Router) -> Result<BTreeSet<u32>> {
+        let numbers = numbers::read(&self.networks).await?;
+        let mut own = BTreeSet::new();
+        for name in &router.spec.networks {
+            if !ResourceName::parse(name).is_ok_and(|name| name.is_beside(&router.meta.name)) {
+                continue;
+            }
+            if let Some(network) = self.networks.get(name).await?
+                && numbers.is_an_older_ones(&network).is_none()
+            {
+                own.insert(network.spec.vni);
+            }
+        }
+        Ok(own)
+    }
+}
+
+/// Leave this router no other networks on the fabric than these.
+async fn keep_only(
+    endpoint: &str,
+    router: &Router,
+    own: &BTreeSet<u32>,
+) -> std::result::Result<(), String> {
+    let mut client = velstra_cloud_fabric::connect(endpoint)
+        .await
+        .map_err(|e| e.to_string())?;
+    let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await;
+    let known = known.map_err(|e| e.message().to_string())?.into_inner();
+    let name = router.meta.name.to_string();
+    let Some(mut routed) = known.ip_vrfs.into_iter().find(|vrf| vrf.name == name) else {
+        return Ok(());
+    };
+    let before = routed.networks.len();
+    routed.networks.retain(|vni| own.contains(vni));
+    if routed.networks.len() == before {
+        return Ok(());
+    }
+    info!(router = %name, networks = ?routed.networks, "taking networks of others off the fabric");
+    let gone = client.add_ip_vrf(routed).await;
+    gone.map(drop).map_err(|e| e.message().to_string())
 }
 
 impl Reconciler for RouterController {
     type Spec = RouterSpec;
     type Status = RouterStatus;
+
+    /// Its own legs stay on the fabric, as far as they are there.
+    async fn take_off(&self, router: &Router, stranger: &Stranger) -> Result<()> {
+        if let Some(endpoint) = &self.fabric {
+            let own = self.own_vnis(router).await?;
+            if let Err(error) = keep_only(endpoint, router, &own).await {
+                warn!(router = %router.meta.name, %error, "cannot take the leg off the fabric yet");
+                return Ok(());
+            }
+        }
+        let (no, why) = (ConditionStatus::False, stranger.to_string());
+        self.say(router, no, NOT_OF_THIS_PROJECT, &why, None).await
+    }
 
     fn name(&self) -> &'static str {
         "router"
@@ -317,19 +374,22 @@ mod tests {
         )
     }
 
+    /// Made in the order of their names, whatever the clock says.
     async fn add_network(nets: &TypedStore<NetworkSpec, NetworkStatus>, id: &str, vni: u32) {
+        let mut network = Resource::new(
+            meta(&format!("projects/p1/networks/{id}")),
+            NetworkSpec {
+                host_bridge: String::new(),
+                vni,
+                mtu: 1500,
+                external: false,
+                announce: Default::default(),
+            },
+            NetworkStatus::default(),
+        );
+        network.meta.created_at.0 = id.bytes().map(u64::from).sum();
         nets.create(
-            &Resource::new(
-                meta(&format!("projects/p1/networks/{id}")),
-                NetworkSpec {
-                    host_bridge: String::new(),
-                    vni,
-                    mtu: 1500,
-                    external: false,
-                    announce: Default::default(),
-                },
-                NetworkStatus::default(),
-            ),
+            &network,
             &velstra_cloud_model::access::Writer::controller("router"),
         )
         .await

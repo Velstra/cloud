@@ -164,6 +164,55 @@ are on themselves:
 - a DHCP server behind a relay;
 - the machines from which operators and monitoring reach the nodes.
 
+## When a disk is open at the wrong place
+
+A pool names the place of a volume after the volume, and a node opens a volume at
+that place only: to attach it, to boot from it, and to receive a guest that boots
+from it. The guest, the volume and the attachment are of one project. Anything else
+is not opened, and `HostActions` on the attachment or the guest names the volume.
+The place itself is in the node's log.
+
+A node does not know which pool a place is in. It takes a place in another pool too
+if that carries the full name of the volume, project included, because only a copy
+of the same volume has that name.
+
+A disk that is open somewhere else already stays open, because taking it from a
+running guest can lose data. The alert `disk-out-of-place` fires for its node:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "DisksInPlace")'
+```
+
+The message names the guest, the volume and the place. The guest has the same
+condition without the place, and its attachment is `Ready=False` with the reason
+`WrongPlace`. The guest is not sent to another node until this is settled. Find out
+whose data is at the place, then stop the guest or detach the volume. The next start
+opens the volume's own place or nothing. Where the hypervisor does not say which
+volume a disk was opened as, the message names the volumes of the guest that are
+open nowhere else.
+
+A hypervisor that does not answer says nothing about the disks of its guest. The
+condition and the alert stay as they were until it answers or the guest is started
+again.
+
+## When two networks have one number
+
+The number of a network is its segment on the fabric, so it belongs to one network:
+the one that was made first. A port on the other gets no wire. It says so in `Ready`
+with the reason `NumberTaken`, and its guest does not start. A wire that is there
+already is taken out, and the guest runs on without it. Make another network, put a
+port there and give it to the guest. A guest whose wire was taken out has to be
+stopped and started to get one again.
+
+What the other network left on the fabric under the number is taken away. If the
+fabric does not let go of an old subnet, because an address of it is still in use,
+`Mirrored` on the network that keeps the number is `False` with the reason
+`CleanupFailed`, and the controller's log names the subnet.
+
+A network that cannot be read keeps the number it says: no new wire is made on another
+network with that number, and the wires that are there stay. A node that filters by
+itself, without the fabric, does not go by the number and wires both.
+
 ## When an object cannot be read
 
 An object can be stored in a shape the running version does not understand: after

@@ -26,8 +26,12 @@ use velstra_cloud_model::{
     loadbalancer::{LoadBalancer, LoadBalancerSpec},
     meta::{Meta, Placement, ResourceName},
     migration::Migration,
+    numbers::Numbers,
     public::Delivery,
-    resources::{FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Subnet},
+    references::{NOT_OF_THIS_PROJECT, stranger_in},
+    resources::{
+        FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Resource, Subnet,
+    },
     security::SecurityGroup,
     unread::{Told, Unread},
 };
@@ -37,6 +41,7 @@ use super::{
     asked::{Asked, Place},
     firewall::{Rulebook, doubted_address, made_out},
     known::{Answer, Kept, Named, Reading, Reads},
+    open_disks::Misplaced,
 };
 use crate::{host::Result as HostResult, listed::Listed, localnet::Unsure};
 
@@ -87,6 +92,15 @@ pub(super) struct CellView {
     /// port would be the same answer fetched many times.
     pub networks: BTreeMap<String, NetworkSpec>,
     pub network_objects: BTreeMap<String, Network>,
+    /// The ones whose number belongs to another network, where this node goes by
+    /// numbers. See [`velstra_cloud_model::numbers`].
+    pub without_a_number: BTreeSet<String>,
+    /// The ones whose number may be another's that cannot be read.
+    in_doubt: BTreeSet<String>,
+    /// The ports that had a wire here when this was read.
+    wired: BTreeSet<String>,
+    /// What guests here have open that is not their volume's own.
+    pub misplaced: Misplaced,
     /// The segments those networks are cut into — where a port's address, mask
     /// and gateway come from.
     ///
@@ -132,6 +146,13 @@ pub(super) struct CellView {
     pub doubts_addresses: bool,
 }
 
+/// Why a port gets no wire here.
+pub(super) struct NoWire {
+    pub reason: &'static str,
+    /// For the owner of the port, who is told nothing about other projects.
+    pub why: String,
+}
+
 /// What [`Agent::add_arrivals`] adds to.
 struct Arrivals {
     ports: BTreeMap<String, Port>,
@@ -141,6 +162,41 @@ struct Arrivals {
 }
 
 impl CellView {
+    /// The network a port is on, or why the port gets no wire.
+    pub fn network_for(&self, port: &Port) -> Result<&NetworkSpec, String> {
+        let (name, network) = (&port.meta.name, &port.spec.network);
+        if let Some(NoWire { why, .. }) = self.no_wire(port) {
+            return Err(format!("{name} gets no wire: {why}"));
+        }
+        self.networks
+            .get(network)
+            .ok_or_else(|| format!("{name} is on {network}, which is not in the store yet"))
+    }
+
+    /// Why this port has none on this node whatever its guest is, if so.
+    pub fn no_wire(&self, port: &Port) -> Option<NoWire> {
+        if let Some(stranger) = stranger_in(port) {
+            return Some(NoWire {
+                reason: NOT_OF_THIS_PROJECT,
+                why: stranger.to_string(),
+            });
+        }
+        let network = &port.spec.network;
+        let is_in_doubt =
+            self.in_doubt.contains(network) && !self.wired.contains(&port.meta.name.to_string());
+        let has_none = is_in_doubt || self.without_a_number.contains(network);
+        has_none.then(|| NoWire {
+            reason: "NumberTaken",
+            why: number_taken(network),
+        })
+    }
+
+    /// The same for one that is known by name only.
+    pub fn is_wireless(&self, port: &str) -> bool {
+        let port = self.ports.get(port).or(self.arriving_ports.get(port));
+        port.is_some_and(|port| self.no_wire(port).is_some())
+    }
+
     /// A registered image, or why there is nothing to say about it.
     pub fn image(&self, name: &str) -> Result<&ImageSpec, String> {
         if let Some(image) = self.images.get(name) {
@@ -228,6 +284,10 @@ impl CellView {
             place: _,
             turned_away: _,
             doubts_addresses: _,
+            without_a_number: _,
+            in_doubt: _,
+            wired: _,
+            misplaced: _,
         } = self;
         let mut asked = Vec::new();
         for lb in balancers.values() {
@@ -268,11 +328,10 @@ impl CellView {
         self.floating.is_known()
     }
 
-    /// With the members they may have: a guest is one for its own project only.
     pub fn balancers(&self) -> Vec<LoadBalancer> {
         let carried = self.balancers.values();
         let carried = carried.filter(|lb| self.is_carried(&lb.name()));
-        carried.map(with_its_own_members).collect()
+        carried.cloned().collect()
     }
 
     /// The balancers, with those nobody could read as far as they say which
@@ -421,17 +480,23 @@ impl CellView {
     }
 }
 
-fn names(unread: &[Unread]) -> BTreeSet<String> {
-    unread.iter().map(|u| u.name.clone()).collect()
+/// What is left of a collection without the objects that name something of
+/// another project. Nothing is done for those, as if they were not there.
+fn of_one_project<S: serde::Serialize, T>(
+    mut read: Reading<Resource<S, T>>,
+) -> Reading<Resource<S, T>> {
+    read.objects.retain(|name, object| {
+        let stranger = stranger_in(object);
+        if let Some(stranger) = &stranger {
+            tracing::debug!(object = %name, %stranger, "left alone");
+        }
+        stranger.is_none()
+    });
+    read
 }
 
-fn with_its_own_members(balancer: &LoadBalancer) -> LoadBalancer {
-    let mut found = balancer.clone();
-    let is_its_own = |member: &String| {
-        ResourceName::parse(member).is_ok_and(|member| member.is_beside(&balancer.meta.name))
-    };
-    found.spec.members.retain(is_its_own);
-    found
+fn names(unread: &[Unread]) -> BTreeSet<String> {
+    unread.iter().map(|u| u.name.clone()).collect()
 }
 
 fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {
@@ -446,7 +511,40 @@ fn balancer_at(name: &str, subnet: &str, vip: &str) -> Option<LoadBalancer> {
     ))
 }
 
+/// Whose the number is, is not said: it may be another project's.
+pub(super) fn number_taken(network: &str) -> String {
+    format!(
+        "the number of {network} belongs to another network that was there first, and with one \
+         number the two would be one segment. Make another network and put the port there"
+    )
+}
+
 impl Agent {
+    /// The networks this node gives no port a wire on, and those on which it only
+    /// keeps the wires it has.
+    fn without_a_number(
+        &self,
+        networks: &Reading<Network>,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut without, mut in_doubt) = (BTreeSet::new(), BTreeSet::new());
+        if !self.datapath.goes_by_number() {
+            return (without, in_doubt);
+        }
+        let numbers = Numbers::of(networks.objects.values(), networks.unseen.values());
+        for (name, network) in &networks.objects {
+            let Some(whose) = numbers.belongs_to(network) else {
+                continue;
+            };
+            tracing::warn!(network = %name, vni = network.spec.vni, %whose,
+                "the number is another network's, so no port on this one gets a wire");
+            match numbers.is_an_older_ones(network) {
+                Some(_) => without.insert(name.clone()),
+                None => in_doubt.insert(name.clone()),
+            };
+        }
+        (without, in_doubt)
+    }
+
     /// Read the cell, or `None` when there is no plan to be made from what
     /// answered.
     ///
@@ -481,7 +579,7 @@ impl Agent {
                 pass,
             )
             .await;
-        let migrations = self
+        let mut migrations = self
             .assigned(
                 &known.migrations,
                 self.cell.migrations().await,
@@ -490,8 +588,15 @@ impl Agent {
                 pass,
             )
             .await;
-        let balancers = self.shared(&known.balancers, self.cell.load_balancers().await, pass);
-        let floating = self.shared(&known.floating, self.cell.floating_ips().await, pass);
+        // The move of a guest of another project is none. One that was begun is still
+        // known: nothing starts the guest a second time beside it.
+        migrations
+            .objects
+            .retain(|_, m| stranger_in(m).is_none() || m.status.node.is_some());
+        let balancers =
+            of_one_project(self.shared(&known.balancers, self.cell.load_balancers().await, pass));
+        let floating =
+            of_one_project(self.shared(&known.floating, self.cell.floating_ips().await, pass));
 
         // Not made from what was known before, unlike the rest: these say what
         // this node is to *do*, and doing yesterday's work again is how a guest
@@ -522,6 +627,7 @@ impl Agent {
         self.add_arrivals(migrations.fresh(), &ports.objects, &mut found, pass)
             .await;
 
+        let (without_a_number, in_doubt) = self.without_a_number(&networks);
         let rules = Rulebook::new(&groups, &ports.objects, &found.unread_ports);
         let view = CellView {
             place: self.look_at_itself().await,
@@ -536,7 +642,11 @@ impl Agent {
                 .iter()
                 .map(|(name, network)| (name.clone(), network.spec.clone()))
                 .collect(),
+            without_a_number,
+            in_doubt,
+            wired: carried.clone(),
             network_objects: networks.objects,
+            misplaced: Misplaced::default(),
             unread_segments: networks
                 .unseen
                 .keys()

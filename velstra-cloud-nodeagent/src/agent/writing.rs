@@ -212,6 +212,7 @@ impl Agent {
 
         self.say_what_cannot_be_read(&mut next);
         self.say_what_is_not_filtered(&mut next);
+        cell.misplaced.say_on_node(&mut next);
 
         // Beside `Ready` and not instead of it: this agent is answering and the
         // guests it has keep running, and `Ready` is what recovery reads before

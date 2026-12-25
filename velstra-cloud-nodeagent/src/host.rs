@@ -112,6 +112,15 @@ pub struct DiskTraffic {
     pub write_ops: u64,
 }
 
+/// A disk a guest has open that is not the one this agent keeps for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenDisk {
+    /// The volume it was opened as, where the hypervisor keeps that beside it.
+    pub volume: Option<String>,
+    /// Where it is, spelled as an attachment spells it.
+    pub place: String,
+}
+
 /// Everything the reconcile functions need to know about this machine, gathered
 /// in one scan so a single pass sees one consistent picture of the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,6 +173,12 @@ pub struct HostState {
     /// Volume name to the device the guest sees, for the volumes this node
     /// currently holds open.
     pub volumes: BTreeMap<String, String>,
+    /// The disks each guest has open beside the one this agent keeps for it, and
+    /// where they are. As the hypervisor says it, whatever they were opened for.
+    pub open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// Guests here whose hypervisor did not answer that question. That they are
+    /// not in `open_disks` says nothing.
+    pub silent_on_disks: BTreeSet<String>,
     /// Receivers listening on this machine right now, keyed by the instance
     /// each one is waiting for. A guest that has arrived is in `vms` and no
     /// longer here: the receiver was the thing that took delivery, and once it
@@ -513,6 +528,14 @@ pub trait Datapath: Send + Sync + 'static {
     /// Port resource name to what the datapath has for it, for the ports
     /// programmed on this node right now.
     async fn observe(&self) -> Result<BTreeMap<String, ProgrammedPort>>;
+
+    /// Whether two networks with one number are one segment here.
+    ///
+    /// Not so where segments are told apart by something else, and only a
+    /// datapath that knows it does that says so.
+    fn goes_by_number(&self) -> bool {
+        true
+    }
 
     /// Whether what the datapath has for `port` is what `want` asks for.
     ///

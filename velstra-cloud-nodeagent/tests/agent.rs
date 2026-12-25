@@ -1716,17 +1716,18 @@ async fn a_gateway_announces_what_the_cell_claims_and_a_settled_one_is_quiet() {
         announce: Some(velstra_cloud_model::public::Announce::FromHost),
         ..Default::default()
     };
-    floating
-        .create(
-            &Resource::new(
-                meta("projects/p1/floatingips/a"),
-                fip,
-                FloatingIpStatus::default(),
-            ),
-            &writer,
-        )
-        .await
-        .unwrap();
+    // Another project's address does not come to this port by naming it.
+    let theirs = FloatingIpSpec {
+        address: Some("203.0.113.9".into()),
+        ..fip.clone()
+    };
+    for (name, fip) in [
+        ("projects/p1/floatingips/a", fip),
+        ("projects/p2/floatingips/b", theirs),
+    ] {
+        let fip = Resource::new(meta(name), fip, FloatingIpStatus::default());
+        floating.create(&fip, &writer).await.unwrap();
+    }
 
     bgp.answer("10.10.10.1", "Established", 2);
     agent.resync().await;

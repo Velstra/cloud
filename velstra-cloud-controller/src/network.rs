@@ -35,7 +35,7 @@ use velstra_cloud_store::TypedStore;
 
 use crate::{
     Error, Related, Result,
-    numbers::{NOT_ITS_OWN, Numbers},
+    numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
@@ -56,6 +56,22 @@ const WHO: &str = "network";
 /// "waiting".
 const MIRRORED: &str = "Mirrored";
 const NO_SUBNET: &str = "no subnet yet, so there is no range to allocate ports from";
+/// What the fabric says itself goes to the log: it names objects that need not
+/// be of this network's project.
+const SUBNET_LEFT: &str = "the fabric still has another subnet under this network's number and \
+     did not let go of it; an address of it may be in use, and the controller's log names it";
+const NETWORK_LEFT: &str = "the fabric still has this network and did not let go of it; \
+     something may be using it, and the controller's log names it";
+const NOT_REACHED: &str = "the fabric cannot be reached, so an old subnet may still be there \
+     under this network's number";
+
+/// Why a network cannot be put on the fabric.
+#[derive(Debug)]
+struct Unmirrorable {
+    why: String,
+    /// Its own subnets. What the fabric has of them stays there.
+    subnets: Vec<String>,
+}
 
 pub struct NetworkController {
     networks: TypedStore<NetworkSpec, NetworkStatus>,
@@ -110,7 +126,7 @@ impl NetworkController {
     /// first would work for one subnet's ports and refuse the other's, with an
     /// error naming a subnet the operator never asked about. So a network with
     /// more than one subnet is **not mirrored**, and says so on itself.
-    async fn subnet_for(&self, network: &str) -> Result<std::result::Result<Subnet, String>> {
+    async fn subnet_for(&self, network: &str) -> Result<std::result::Result<Subnet, Unmirrorable>> {
         let read = self.subnets.list_accounted().await?;
         // "No subnet" takes the network off the fabric, and one that cannot be
         // read may be this network's. An error, so that nothing is taken away
@@ -136,36 +152,96 @@ impl NetworkController {
             .collect();
         found.sort_by_key(|s| s.meta.name.to_string());
         Ok(match found.len() {
-            0 => Err(NO_SUBNET.into()),
+            0 => Err(Unmirrorable {
+                why: NO_SUBNET.into(),
+                subnets: vec![],
+            }),
             1 => Ok(found.remove(0)),
-            n => Err(format!(
-                "{n} subnets ({}), and the fabric's network holds one range against which it \
-                 checks every port's address; mirroring one of them would refuse the others' \
-                 ports and widening to cover both would stop the check meaning anything",
-                found
-                    .iter()
-                    .map(|s| s.spec.cidr.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            n => Err(Unmirrorable {
+                why: format!(
+                    "{n} subnets ({}), and the fabric's network holds one range against which it \
+                     checks every port's address; mirroring one of them would refuse the others' \
+                     ports and widening to cover both would stop the check meaning anything",
+                    found
+                        .iter()
+                        .map(|s| s.spec.cidr.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                subnets: found.iter().map(|s| s.meta.name.to_string()).collect(),
+            }),
         })
     }
 
-    /// Reconcile Fabric's IPAM reservations with the one Cloud subnet this VNI
+    /// Say why this network is not on the fabric, and take away what is there
+    /// under its number and is not of it: a subnet of its own that is gone, or
+    /// one of a network that had the number too.
+    async fn not_mirrored(
+        &self,
+        network: &Network,
+        endpoint: &str,
+        Unmirrorable { why, subnets }: Unmirrorable,
+    ) -> Result<()> {
+        let left = match velstra_cloud_fabric::connect(endpoint).await {
+            Ok(mut client) => self.take_away(&mut client, network, &subnets).await.err(),
+            Err(error) => {
+                warn!(network = %network.meta.name, %error, "cannot reach the fabric for subnet cleanup");
+                if subnets.is_empty() {
+                    return Ok(());
+                }
+                let why = format!("{why}; {NOT_REACHED}");
+                return self
+                    .say(network, ConditionStatus::False, "Unmirrorable", &why)
+                    .await;
+            }
+        };
+        let (reason, message) = match left {
+            Some(left) => ("CleanupFailed", format!("{left}; {why}")),
+            None => ("Unmirrorable", why),
+        };
+        self.say(network, ConditionStatus::False, reason, &message)
+            .await
+    }
+
+    /// The network goes too when it has no subnet at all. An error is what to
+    /// say about what stayed.
+    async fn take_away(
+        &self,
+        client: &mut velstra_cloud_fabric::Connected,
+        network: &Network,
+        keep: &[String],
+    ) -> std::result::Result<(), &'static str> {
+        let (name, vni) = (&network.meta.name, network.spec.vni);
+        if let Err(error) = self.retire_stale_subnets(client, vni, keep).await {
+            warn!(network = %name, %error, "the fabric kept an old subnet");
+            return Err(SUBNET_LEFT);
+        }
+        if !keep.is_empty() {
+            return Ok(());
+        }
+        let gone = client.remove_network(pb::RemoveNetworkRequest { vni });
+        if let Err(error) = gone.await {
+            warn!(network = %name, %error, "the fabric kept a network without a subnet");
+            return Err(NETWORK_LEFT);
+        }
+        Ok(())
+    }
+
+    /// Reconcile Fabric's IPAM reservations with the Cloud subnets this VNI
     /// currently owns. A deleted Cloud subnet has no object left to run a
     /// deletion controller, so the network's related watch must retire it.
     async fn retire_stale_subnets(
         &self,
         client: &mut velstra_cloud_fabric::Connected,
         vni: u32,
-        wanted: Option<&str>,
+        wanted: &[String],
     ) -> std::result::Result<(), Box<velstra_cloud_fabric::Status>> {
         let listed = client
             .list_subnets(pb::ListSubnetsRequest {})
             .await?
             .into_inner();
         for subnet in listed.subnets {
-            if subnet.vni == vni && Some(subnet.id.as_str()) != wanted {
+            if subnet.vni == vni && !wanted.contains(&subnet.id) {
                 client
                     .remove_subnet(pb::RemoveSubnetRequest { id: subnet.id })
                     .await?;
@@ -273,7 +349,7 @@ impl Reconciler for NetworkController {
                     }
                 };
                 if let Err(error) = self
-                    .retire_stale_subnets(&mut client, network.spec.vni, None)
+                    .retire_stale_subnets(&mut client, network.spec.vni, &[])
                     .await
                 {
                     warn!(network = %name, %error, "waiting to release Fabric subnets");
@@ -304,49 +380,7 @@ impl Reconciler for NetworkController {
 
         let subnet = match self.subnet_for(name).await? {
             Ok(subnet) => subnet,
-            Err(why) => {
-                if why == NO_SUBNET {
-                    match velstra_cloud_fabric::connect(&endpoint).await {
-                        Ok(mut client) => {
-                            if let Err(status) = self
-                                .retire_stale_subnets(&mut client, network.spec.vni, None)
-                                .await
-                            {
-                                return self
-                                    .say(
-                                        network,
-                                        ConditionStatus::False,
-                                        "CleanupFailed",
-                                        status.message(),
-                                    )
-                                    .await;
-                            }
-                            if let Err(status) = client
-                                .remove_network(pb::RemoveNetworkRequest {
-                                    vni: network.spec.vni,
-                                })
-                                .await
-                            {
-                                return self
-                                    .say(
-                                        network,
-                                        ConditionStatus::False,
-                                        "CleanupFailed",
-                                        status.message(),
-                                    )
-                                    .await;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(network = %name, error = %e, "cannot reach the fabric for subnet cleanup");
-                            return Ok(());
-                        }
-                    }
-                }
-                return self
-                    .say(network, ConditionStatus::False, "Unmirrorable", &why)
-                    .await;
-            }
+            Err(why) => return self.not_mirrored(network, &endpoint, why).await,
         };
 
         // Restated on every pass rather than created once. Fabric replaces a
@@ -431,7 +465,11 @@ impl Reconciler for NetworkController {
         match velstra_cloud_fabric::connect(&endpoint).await {
             Ok(mut client) => {
                 if let Err(status) = self
-                    .retire_stale_subnets(&mut client, *vni, Some(&fabric_subnet.id))
+                    .retire_stale_subnets(
+                        &mut client,
+                        *vni,
+                        std::slice::from_ref(&fabric_subnet.id),
+                    )
                     .await
                 {
                     warn!(network = %name, error = %status, "the fabric could not retire an old subnet");
@@ -440,7 +478,7 @@ impl Reconciler for NetworkController {
                             network,
                             ConditionStatus::False,
                             "CleanupFailed",
-                            status.message(),
+                            SUBNET_LEFT,
                         )
                         .await;
                 }
@@ -474,10 +512,11 @@ impl Reconciler for NetworkController {
 }
 
 impl NetworkController {
-    /// See [`crate::numbers`].
+    /// See [`velstra_cloud_model::numbers`].
     async fn is_another_ones_number(&self, network: &Network) -> Result<bool> {
-        let whose = Numbers::read(&self.networks).await?.belongs_to(network);
-        if let Some(whose) = &whose {
+        let numbers = numbers::read(&self.networks).await?;
+        let whose = numbers.belongs_to(network);
+        if let Some(whose) = whose {
             let vni = network.spec.vni;
             warn!(network = %network.meta.name, vni, %whose, "the number is another network's");
         }
@@ -664,7 +703,8 @@ mod tests {
             .subnet_for("projects/p1/networks/n1")
             .await
             .unwrap()
-            .expect_err("a network with no subnet was mirrored anyway");
+            .expect_err("a network with no subnet was mirrored anyway")
+            .why;
         assert!(why.contains("no subnet"), "{why}");
     }
 
@@ -687,7 +727,8 @@ mod tests {
             .subnet_for("projects/p1/networks/n1")
             .await
             .unwrap()
-            .expect_err("two subnets were mirrored into one range");
+            .expect_err("two subnets were mirrored into one range")
+            .why;
         assert!(
             why.contains("10.20.0.0/24") && why.contains("10.21.0.0/24"),
             "{why}"

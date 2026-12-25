@@ -40,6 +40,7 @@ use velstra_cloud_model::{
     },
     meta::{Condition, ConditionStatus, condition, set_condition},
     reconcile::{FinalizerStep, finalizer_step},
+    references::{NOT_OF_THIS_PROJECT, Stranger},
     resources::{
         FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Node, Port, PortSpec, PortStatus,
         SubnetSpec, SubnetStatus,
@@ -51,7 +52,7 @@ use velstra_cloud_store::{Accounted, TypedStore};
 use crate::{
     Result,
     address::{NOT_ALLOWED, beside_unread, not_for_a_project},
-    numbers::{NOT_ITS_OWN, Numbers},
+    numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
@@ -417,6 +418,17 @@ impl Reconciler for LoadBalancerController {
     type Spec = LoadBalancerSpec;
     type Status = LoadBalancerStatus;
 
+    async fn take_off(&self, lb: &LoadBalancer, stranger: &Stranger) -> Result<()> {
+        if let Err(error) = self.release(&lb.meta.name.to_string()).await {
+            warn!(load_balancer = %lb.meta.name, %error, "cannot take back the services yet");
+            return Ok(());
+        }
+        let nothing = Some((String::new(), Vec::new()));
+        let (no, why) = (ConditionStatus::False, stranger.to_string());
+        self.settle(lb, no, NOT_OF_THIS_PROJECT, &why, nothing)
+            .await
+    }
+
     fn name(&self) -> &'static str {
         "load-balancer"
     }
@@ -611,7 +623,7 @@ impl Reconciler for LoadBalancerController {
                 )
                 .await;
         };
-        let numbers = Numbers::read(&self.networks).await?;
+        let numbers = numbers::read(&self.networks).await?;
         if numbers.belongs_to(&network).is_some() {
             let why = format!("{} cannot be served: {NOT_ITS_OWN}", lb.spec.network);
             return self

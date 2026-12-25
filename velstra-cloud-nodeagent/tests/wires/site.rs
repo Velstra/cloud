@@ -38,6 +38,7 @@ impl Site {
         let store = store();
         create_node(&store, NODE).await;
         create_network(&store, "10.0.0.0/24", "10.0.0.1").await;
+        ensure_segment(&store, THEIRS4.name).await;
         for subnet in [V6, THEIRS4, THEIRS6] {
             create_subnet(&store, subnet).await;
         }
@@ -175,16 +176,18 @@ pub const V6: Subnet = Subnet {
     prefix_len: 64,
     ..V4
 };
-/// Another project's.
+/// Another project's, on its own network.
 pub const THEIRS4: Subnet = Subnet {
     name: "projects/p2/subnets/s1",
+    network: "projects/p2/networks/n1",
     gateway: "10.1.0.1",
     ..V4
 };
 pub const THEIRS6: Subnet = Subnet {
     name: "projects/p2/subnets/s6",
     gateway: "fd00:11::1",
-    ..V6
+    prefix_len: 64,
+    ..THEIRS4
 };
 
 /// Each port its own: a bridge that sees one MAC on two wires sends to either.

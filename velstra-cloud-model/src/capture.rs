@@ -34,7 +34,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::Timestamp;
+use crate::meta::{ResourceName, Timestamp};
 
 /// "Make an image out of this guest."
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -106,6 +106,9 @@ pub enum Refusal {
          by somebody who knows what happened."
     )]
     StillRunning { instance: String },
+    /// It is not of the project the image is made for.
+    #[error("{instance} is not of this project, and an image is made of a project's own guest")]
+    NotBeside { instance: String },
     /// It is not placed, so there is no disk anywhere to copy.
     #[error("{instance} is not on a node, so there is no disk to copy")]
     NotPlaced { instance: String },
@@ -124,6 +127,18 @@ pub struct GuestView {
     pub running: bool,
     pub node: Option<String>,
     pub deleting: bool,
+}
+
+/// Whether a capture is of a guest of its own project.
+///
+/// The image it becomes is that project's, and so are the bytes in it.
+pub fn is_of_its_own(capture: &ResourceName, instance: &str) -> Result<(), Refusal> {
+    match ResourceName::parse(instance) {
+        Ok(guest) if capture.is_beside(&guest) => Ok(()),
+        _ => Err(Refusal::NotBeside {
+            instance: instance.to_string(),
+        }),
+    }
 }
 
 /// Whether this guest may be captured, and to where.
@@ -238,6 +253,15 @@ mod tests {
             may_capture(&stopped(), false, "backup-targets/gone"),
             Err(Refusal::TargetUnusable { .. })
         ));
+    }
+
+    #[test]
+    fn a_capture_is_of_a_guest_of_its_own_project() {
+        let capture = ResourceName::parse("projects/p1/captures/c1").unwrap();
+        is_of_its_own(&capture, "projects/p1/instances/i1").unwrap();
+        for other in ["projects/p2/instances/i1", "projects/p11/instances/i1", ""] {
+            is_of_its_own(&capture, other).unwrap_err();
+        }
     }
 
     /// The name carries both halves: the digest so a fetch can be verified, the

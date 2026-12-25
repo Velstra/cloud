@@ -498,7 +498,14 @@ async fn a_router_does_not_join_a_network_of_another_project() {
     let own: Router = cell.read("routers", own).await;
     assert!(!own.status.conditions.is_empty(), "this one is taken up");
     let foreign: Router = cell.read("routers", foreign).await;
-    assert_eq!(foreign.status, RouterStatus::default());
+    let [said] = &foreign.status.conditions[..] else {
+        panic!("{:?}", foreign.status);
+    };
+    assert_eq!(
+        (said.kind.as_str(), &*said.reason),
+        ("Routed", "NotOfThisProject")
+    );
+    assert_eq!(foreign.status.l3_vni, 0, "it is not taken up");
 }
 
 /// The source has let go, which is when the guest is handed over.

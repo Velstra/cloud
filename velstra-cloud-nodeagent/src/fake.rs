@@ -27,8 +27,8 @@ use velstra_cloud_model::{
 
 use crate::{
     host::{
-        Datapath, HostError, HostState, ProgrammedPort, Receiver, Result, Transfer, VmObservation,
-        VmRequest, Vmm,
+        Datapath, HostError, HostState, OpenDisk, ProgrammedPort, Receiver, Result, Transfer,
+        VmObservation, VmRequest, Vmm,
     },
     hostfs::Layout,
     image_fetch::ImageSource,
@@ -122,6 +122,9 @@ struct Machine {
     pulled_from: BTreeMap<String, String>,
     pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
+    open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// Guests whose hypervisor does not answer what it has open.
+    silent_on_disks: BTreeSet<String>,
     /// What each open volume was throttled to, as the VMM was told.
     throttled: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
     receivers: BTreeMap<String, Receiver>,
@@ -400,7 +403,38 @@ impl FakeVmm {
     /// The whole machine forgot: a host reboot, or a VMM that vanished without
     /// leaving anything behind.
     pub fn vanish(&self, instance: &str) {
-        self.machine.lock().unwrap().vms.remove(instance);
+        let mut m = self.machine.lock().unwrap();
+        m.vms.remove(instance);
+        m.open_disks.remove(instance);
+    }
+
+    /// A disk this guest has open, whoever opened it and when.
+    pub fn has_open(&self, instance: &str, disk: OpenDisk) {
+        let mut m = self.machine.lock().unwrap();
+        if let Some(volume) = &disk.volume {
+            m.volumes.insert(volume.clone(), "/dev/vdb".into());
+        }
+        m.open_disks
+            .entry(instance.to_string())
+            .or_default()
+            .push(disk);
+    }
+
+    /// Whether the hypervisor of this guest leaves the question for its disks
+    /// unanswered.
+    pub fn does_not_say_its_disks(&self, instance: &str, is_silent: bool) {
+        let mut m = self.machine.lock().unwrap();
+        match is_silent {
+            true => m.silent_on_disks.insert(instance.to_string()),
+            false => m.silent_on_disks.remove(instance),
+        };
+    }
+
+    /// The places a guest has disks open at.
+    pub fn open_places(&self, instance: &str) -> Vec<String> {
+        let m = self.machine.lock().unwrap();
+        let open = m.open_disks.get(instance).into_iter().flatten();
+        open.map(|disk| disk.place.clone()).collect()
     }
 
     /// The images this machine has cached, for a test about the sweep.
@@ -587,6 +621,7 @@ impl FakeVmm {
         }
         let mut m = self.machine.lock().unwrap();
         m.vms.remove(instance);
+        m.open_disks.remove(instance);
         m.sending.remove(instance);
         Ok(())
     }
@@ -634,6 +669,14 @@ impl Vmm for FakeVmm {
             images: m.images.clone(),
             fetching: m.fetching.clone(),
             volumes: m.volumes.clone(),
+            silent_on_disks: m.silent_on_disks.clone(),
+            open_disks: {
+                let says =
+                    |(guest, _): &(&String, &Vec<OpenDisk>)| !m.silent_on_disks.contains(*guest);
+                let open = m.open_disks.iter().filter(says);
+                open.map(|(guest, disks)| (guest.clone(), disks.clone()))
+                    .collect()
+            },
             receivers: m.receivers.clone(),
             sending: m.sending.keys().cloned().collect(),
             migration_failures: BTreeMap::new(),
@@ -725,7 +768,7 @@ impl Vmm for FakeVmm {
         // agent that got the order wrong must fail loudly here rather than
         // produce a guest with no disk and no network for somebody to find
         // later. The image is not among them: it was for making the disk.
-        if !m.disks.contains(&request.instance) {
+        if request.boot_disk.is_none() && !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
         if m.vms
@@ -784,6 +827,7 @@ impl Vmm for FakeVmm {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Delete, instance)?;
         m.vms.remove(instance);
+        m.open_disks.remove(instance);
         m.disks.remove(instance);
         m.disk_gib.remove(instance);
         Ok(())
@@ -791,9 +835,9 @@ impl Vmm for FakeVmm {
 
     async fn open_volume(
         &self,
-        _instance: &str,
+        instance: &str,
         volume: &str,
-        _at: &str,
+        at: &str,
         _read_only: bool,
         limits: velstra_cloud_model::throttle::Limits,
     ) -> Result<String> {
@@ -812,12 +856,22 @@ impl Vmm for FakeVmm {
         }
         let device = format!("/dev/vd{}", (b'b' + m.volumes.len() as u8) as char);
         m.volumes.insert(volume.to_string(), device.clone());
+        m.open_disks
+            .entry(instance.to_string())
+            .or_default()
+            .push(OpenDisk {
+                volume: Some(volume.to_string()),
+                place: at.to_string(),
+            });
         Ok(device)
     }
 
-    async fn close_volume(&self, _instance: &str, volume: &str) -> Result<()> {
+    async fn close_volume(&self, instance: &str, volume: &str) -> Result<()> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::CloseVolume, volume)?;
+        if let Some(open) = m.open_disks.get_mut(instance) {
+            open.retain(|disk| disk.volume.as_deref() != Some(volume));
+        }
         m.volumes.remove(volume);
         m.throttled.remove(volume);
         Ok(())
@@ -837,7 +891,7 @@ impl Vmm for FakeVmm {
         }
         // A real receiver refuses this too. The guest resumes into its own disk,
         // and a destination without it takes delivery of a guest it cannot run.
-        if !m.disks.contains(&request.instance) {
+        if request.boot_disk.is_none() && !m.disks.contains(&request.instance) {
             return Err(HostError::failed("no root disk"));
         }
         if m.vms.contains_key(&request.instance) {

@@ -201,6 +201,10 @@ pub(super) fn made_out(unread: &Unread) -> Option<FloatingIp> {
     else {
         return None;
     };
+    // Of another project, it binds nothing here.
+    if !unread.is_beside(port) {
+        return None;
+    }
     let delivery = match unread.text("spec/delivery") {
         Told::Is("Routed") => Delivery::Routed,
         Told::Is("Nat") => Delivery::Nat,
@@ -228,7 +232,7 @@ pub(super) fn doubted_address<'a>(
     unread
         .into_iter()
         .filter(|fip| match fip.text("spec/port") {
-            Told::Is(of) => of == port,
+            Told::Is(of) => of == port && fip.is_beside(port),
             Told::Nothing => false,
             Told::Unknown => fip.is_beside(port),
         })

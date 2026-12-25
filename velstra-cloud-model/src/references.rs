@@ -420,6 +420,9 @@ fn walk<'a>(value: &'a Value, path: &[&str], found: &mut Vec<&'a str>) {
 /// The condition that says an object is left alone because of what it names.
 pub const REFERENCES_CONDITION: &str = "References";
 
+/// The reason in that condition, and in what a pool or a node says about one.
+pub const NOT_OF_THIS_PROJECT: &str = "NotOfThisProject";
+
 /// Something a field names and may not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stranger {

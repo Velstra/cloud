@@ -17,6 +17,7 @@
 //! |---|---|
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
+//! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
 //! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point at which its guests are certainly stopped ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
@@ -108,6 +109,7 @@ use velstra_cloud_model::{
     ha::{NodeView, is_fenced},
     meta::{ConditionStatus, Timestamp, condition},
     resources::{NodeSpec, NodeStatus, PoolSpec, PoolStatus, ProjectSpec, ProjectStatus, Resource},
+    storage::DISKS_IN_PLACE,
 };
 
 use crate::{
@@ -224,6 +226,9 @@ pub const RULES: &[(&str, Severity)] = &[
     ("node-wires-nowhere", Severity::Warning),
     // Guests wait there, or get no new neighbours. What runs keeps its rules.
     ("node-cannot-filter", Severity::Warning),
+    // A guest may be writing to what is not its own. It is left that way until
+    // somebody decides, so somebody has to know.
+    ("disk-out-of-place", Severity::Critical),
     // Data is being carried on fewer disks than it should be, or the cluster
     // says it is in trouble. One more failure is the whole point.
     ("ceph-error", Severity::Critical),
@@ -476,6 +481,20 @@ pub fn evaluate(
             rule: "node-cannot-filter",
             subject: node.meta.name.to_string(),
             message: format!("{}: {} ({})", node.meta.name, said.message, said.reason),
+        }));
+    }
+
+    for node in nodes {
+        let said = condition(&node.status.conditions, DISKS_IN_PLACE)
+            .filter(|c| c.status == ConditionStatus::False);
+        out.extend(said.map(|said| Alert {
+            rule: "disk-out-of-place",
+            subject: node.meta.name.to_string(),
+            message: format!(
+                "{}: {}. That is not the volume's own place. The disk is left as it is until \
+                 the guest is stopped or the volume is detached",
+                node.meta.name, said.message
+            ),
         }));
     }
 
@@ -1944,6 +1963,27 @@ mod tests {
         assert_eq!(alerts[0].rule, "node-cannot-filter");
         assert_eq!(alerts[0].subject, "nodes/broken");
         assert!(alerts[0].message.contains("nft is missing (NotWritten)"));
+    }
+
+    #[test]
+    fn a_disk_that_is_out_of_place_is_named_with_its_guest() {
+        let what = "projects/p1/instances/i1 has projects/p1/volumes/v1 open at /srv/x";
+        let saying = |name: &str, status: ConditionStatus| {
+            let mut node = node(name, 30, NOW.0 - 1_000);
+            let said = Condition::new(DISKS_IN_PLACE, status, "WrongPlace", what, 1);
+            node.status.conditions.push(said);
+            node
+        };
+        let nodes = [
+            saying("one", ConditionStatus::False),
+            saying("fine", ConditionStatus::True),
+        ];
+        let alerts = evaluate(&nodes, &[], &[], &[], &[], &[], &[], &Rules::default(), NOW);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, "disk-out-of-place");
+        assert_eq!(alerts[0].severity(), Severity::Critical);
+        assert_eq!(alerts[0].subject, "nodes/one");
+        assert!(alerts[0].message.contains(what), "{}", alerts[0].message);
     }
 
     /// A machine somebody declared out of service does not page anybody for

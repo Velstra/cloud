@@ -269,10 +269,10 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
     let mut site = Site::new().await;
     site.vmm = FakeNetwork::new().host(NODE);
     let theirs = Subnet {
-        name: "projects/p3/subnets/s",
+        name: "projects/p2/subnets/s",
         gateway: "10.0.0.1",
         prefix_len: 25,
-        ..V4
+        ..THEIRS4
     };
     create_subnet(&site.store, theirs).await;
     let from = "node-b";
@@ -280,7 +280,7 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
     let mut hosts = Vec::new();
     for (subnet, guest, port, migration) in [
         (V4, WEB_GUEST, WEB, "projects/p1/migrations/a"),
-        (theirs, T_GUEST, T, "projects/p1/migrations/b"),
+        (theirs, T_GUEST, T, "projects/p2/migrations/b"),
     ] {
         create_port_in_groups(&site.store, port, "10.0.0.5", from, &[]).await;
         site.change_port(port, |spec| {
@@ -298,7 +298,7 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
         agent.resync().await;
     }
     let first = read_migration(&site.store, "projects/p1/migrations/a").await;
-    let second = read_migration(&site.store, "projects/p1/migrations/b").await;
+    let second = read_migration(&site.store, "projects/p2/migrations/b").await;
     assert!(first.status.receiver_ready, "{:?}", first.status.conditions);
     assert!(!second.status.receiver_ready);
     let said = format!("{:?}", second.status.conditions);

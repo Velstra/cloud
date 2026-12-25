@@ -268,6 +268,11 @@ impl Datapath for TapDatapath {
         "tap"
     }
 
+    /// Each subnet is a bridge of its own, by its name.
+    fn goes_by_number(&self) -> bool {
+        false
+    }
+
     /// The ports this machine is carrying, read from the kernel.
     ///
     /// The rules come back empty because none are in force, and that is the
