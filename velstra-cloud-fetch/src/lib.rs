@@ -5,15 +5,26 @@
 //! rule holds for all three, and for every server on the way: it is at a public
 //! address, or it is one the operator of the cell allows by name.
 //!
+//! An address that is public and belongs to the cell is not for images either, see
+//! [`kept`].
+//!
 //! The address is judged that is connected to. A name is resolved once, here, and
-//! the connection goes to that answer.
+//! the connection goes to that answer. The API asks [`Fetcher::may_name`] when the URL
+//! is written, which says early what can be said without looking anything up.
 
+mod kept;
 mod servers;
 
-use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt, io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
+pub use kept::{Found, endpoint_of};
 use reqwest::{
     Client, Response, Url,
     dns::{Addrs, Name, Resolving},
@@ -21,7 +32,10 @@ use reqwest::{
     redirect::Policy,
 };
 pub use servers::{InternalServer, internal_servers};
-use velstra_cloud_model::internet::is_public;
+use velstra_cloud_model::{
+    internet::{carried_by, is_public},
+    network::Cidr,
+};
 
 const MOST_REDIRECTS: usize = 5;
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
@@ -88,6 +102,11 @@ impl reqwest::dns::Resolve for Judged {
 #[derive(Clone)]
 pub struct Fetcher {
     internal: Arc<[InternalServer]>,
+    /// Ranges that belong to the cell or to its operator.
+    reserved: Arc<[Cidr]>,
+    /// Who knows more addresses of the cell.
+    looks: Vec<kept::Look>,
+    is_own: fn(IpAddr) -> bool,
     resolve: Resolve,
 }
 
@@ -95,6 +114,7 @@ impl fmt::Debug for Fetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("Fetcher");
         shown.field("internal", &self.internal);
+        shown.field("reserved", &self.reserved);
         shown.finish_non_exhaustive()
     }
 }
@@ -102,7 +122,7 @@ impl fmt::Debug for Fetcher {
 /// Two that may ask the same servers.
 impl PartialEq for Fetcher {
     fn eq(&self, other: &Self) -> bool {
-        self.internal == other.internal
+        self.internal == other.internal && self.reserved == other.reserved
     }
 }
 
@@ -126,8 +146,106 @@ impl Fetcher {
         + Sync
         + 'static,
     ) -> Self {
-        let (internal, resolve) = (internal.into(), Arc::new(resolve));
-        Self { internal, resolve }
+        Self {
+            internal: internal.into(),
+            reserved: Arc::default(),
+            looks: Vec::new(),
+            is_own: kept::is_of_this_machine,
+            resolve: Arc::new(resolve),
+        }
+    }
+
+    /// Take nothing from these ranges, public or not.
+    pub fn reserving(mut self, ranges: Vec<Cidr>) -> Self {
+        self.reserved = ranges.into();
+        self
+    }
+
+    /// Take nothing from an address that `look` finds something of the cell at. It is
+    /// asked for each connection.
+    pub fn keeping_off<L>(mut self, look: impl Fn(IpAddr) -> L + Send + Sync + 'static) -> Self
+    where
+        L: Future<Output = Found> + Send + 'static,
+    {
+        self.looks.push(Arc::new(move |ip| Box::pin(look(ip))));
+        self
+    }
+
+    /// Take nothing from where these are, each `host:port`: what the machine that asks
+    /// talks to itself. One whose name does not resolve now cannot be told apart.
+    pub fn keeping_off_endpoints(self, endpoints: Vec<String>) -> Self {
+        let endpoints: Arc<[String]> = endpoints.into();
+        self.keeping_off(move |ip| {
+            let endpoints = endpoints.clone();
+            async move {
+                for endpoint in endpoints.iter() {
+                    let found = tokio::net::lookup_host(endpoint).await;
+                    let mut found =
+                        found.map_err(|e| format!("{endpoint} does not resolve: {e}"))?;
+                    if found.any(|at| at.ip().to_canonical() == ip) {
+                        return Ok(Some(endpoint.clone()));
+                    }
+                }
+                Ok(None)
+            }
+        })
+    }
+
+    /// Whether a record may have this source, as far as the URL itself says. A name is
+    /// not looked up: it may lead elsewhere by the time it is asked.
+    pub fn may_name(&self, url: &str) -> Result<(), Failed> {
+        let at = parsed(url)?;
+        let (host, port) = server_of(&at)?;
+        match host.parse() {
+            Ok(ip) if !self.is_allowed(host, port) => self.judge(host, ip),
+            _ => Ok(()),
+        }
+    }
+
+    fn is_allowed(&self, host: &str, port: u16) -> bool {
+        self.internal.iter().any(|server| server.is(host, port))
+    }
+
+    /// What holds for an address on every machine of the cell.
+    fn judge(&self, host: &str, ip: IpAddr) -> Result<(), Failed> {
+        let refused = |why: String| {
+            Err(Failed::not_fetched(format!(
+                "{host} is at {ip}, which is {why}, and the operator does not allow it"
+            )))
+        };
+        if !is_public(ip) {
+            return refused("not a public address".into());
+        }
+        match self
+            .reserved
+            .iter()
+            .find(|r| all_of(ip).any(|ip| r.contains(ip)))
+        {
+            Some(range) => refused(format!("in the reserved range {}", range.range())),
+            None => Ok(()),
+        }
+    }
+
+    /// What holds beyond that for this machine now.
+    async fn judge_here(&self, host: &str, ip: IpAddr) -> Result<(), Failed> {
+        self.judge(host, ip)?;
+        for ip in all_of(ip) {
+            if (self.is_own)(ip) {
+                let detail = format!("{host} is at {ip}, which is this machine");
+                return Err(Failed::not_fetched(detail));
+            }
+            for look in &self.looks {
+                let found = look(ip).await;
+                let is = match found {
+                    Ok(None) => continue,
+                    Ok(Some(what)) => format!("which this cell needs for {what}"),
+                    Err(why) => format!("and it cannot be told whether the cell needs it: {why}"),
+                };
+                let detail = format!("{host} is at {ip}, {is}");
+                return Err(Failed::not_fetched(detail));
+            }
+        }
+        Ok(())
     }
 
     /// The bytes behind `url`, and no more than `most` of them.
@@ -147,8 +265,7 @@ impl Fetcher {
     }
 
     async fn answer(&self, url: &str) -> Result<Response, Failed> {
-        let mut at =
-            Url::parse(url).map_err(|e| Failed::new(Why::NotAUrl, format!("{url}: {e}")))?;
+        let mut at = parsed(url)?;
         for _ in 0..=MOST_REDIRECTS {
             let answer = self.ask(&at).await?;
             if answer.status().is_success() {
@@ -169,12 +286,7 @@ impl Fetcher {
     }
 
     async fn ask(&self, at: &Url) -> Result<Response, Failed> {
-        let not_a_url = || Failed::new(Why::NotAUrl, format!("{at} names no server"));
-        if !matches!(at.scheme(), "http" | "https") {
-            return Err(not_a_url());
-        }
-        let host = at.host_str().ok_or_else(not_a_url)?;
-        let port = at.port_or_known_default().ok_or_else(not_a_url)?;
+        let (host, port) = server_of(at)?;
         let addresses = self.addresses(host, port).await?;
         let client = Client::builder()
             .connect_timeout(CONNECT_WITHIN)
@@ -192,9 +304,8 @@ impl Fetcher {
 
     /// Where `host` is, if it may be asked.
     async fn addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Failed> {
-        // An address in a URL is not looked up, and an IPv6 one has brackets there.
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let found = match bare.parse() {
+        // An address in a URL is not looked up.
+        let found = match host.parse() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
             Err(_) => (self.resolve)(host.to_string(), port)
                 .await
@@ -203,18 +314,34 @@ impl Fetcher {
         if found.is_empty() {
             return Err(Failed::not_fetched(format!("{host} has no address")));
         }
-        if self.internal.iter().any(|s| s.is(bare, port)) {
+        if self.is_allowed(host, port) {
             return Ok(found);
         }
-        match found.iter().find(|address| !is_public(address.ip())) {
-            None => Ok(found),
-            Some(address) => Err(Failed::not_fetched(format!(
-                "{host} is at {}, which is not a public address, and the operator does not allow \
-                 it",
-                address.ip()
-            ))),
+        for address in &found {
+            self.judge_here(host, address.ip()).await?;
         }
+        Ok(found)
     }
+}
+
+/// An address, and the one it leads to if it carries another.
+fn all_of(ip: IpAddr) -> impl Iterator<Item = IpAddr> {
+    std::iter::once(ip).chain(carried_by(ip).map(IpAddr::V4))
+}
+
+fn parsed(url: &str) -> Result<Url, Failed> {
+    Url::parse(url).map_err(|e| Failed::new(Why::NotAUrl, format!("{url}: {e}")))
+}
+
+/// The host a URL names, without the brackets of an IPv6 address, and the port.
+fn server_of(at: &Url) -> Result<(&str, u16), Failed> {
+    let not_a_url = || Failed::new(Why::NotAUrl, format!("{at} names no server"));
+    if !matches!(at.scheme(), "http" | "https") {
+        return Err(not_a_url());
+    }
+    let host = at.host_str().ok_or_else(not_a_url)?;
+    let port = at.port_or_known_default().ok_or_else(not_a_url)?;
+    Ok((host.trim_start_matches('[').trim_end_matches(']'), port))
 }
 
 /// Where a redirect leads. What was asked for with a certificate checked does not

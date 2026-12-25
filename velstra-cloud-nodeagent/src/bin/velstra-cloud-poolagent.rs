@@ -26,6 +26,7 @@ use velstra_cloud_nodeagent::{
     directory_pool::DirectoryPool,
     disk_image::{Recorded, check_cached},
     image_fetch::Fetching,
+    keeping,
     lvm_pool::{LvmConfig, LvmPool},
     pool::{FakePool, PoolAgent, PoolConfig, Storage},
 };
@@ -95,6 +96,11 @@ struct Args {
     /// every image first, needs the same list.
     #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
     image_server: Vec<String>,
+
+    /// Ranges of the cell or its operator, separated by commas. No image is fetched
+    /// from there. The API and the node agents have the same list.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
 
     /// How much stays free on the disk that images are fetched to, in GiB.
     #[arg(long, env = "VELSTRA_IMAGE_RESERVE_GIB", default_value_t = 5)]
@@ -328,7 +334,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.resync = Duration::from_secs(args.resync_secs);
     config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
     config.fetching = Fetching::new(
-        Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+        keeping::keeping_off_and_looking(
+            Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+            kept_off(&args)?,
+        ),
         args.image_reserve_gib.saturating_mul(1 << 30),
     );
     let agent = match &args.api {
@@ -474,6 +483,23 @@ impl From<Format> for velstra_cloud_model::resources::ImageFormat {
 ///
 /// One place, because the import path and the agent path both need it and two
 /// copies would be two chances to point them at different pools.
+/// Where no image comes from: what this agent and its machine talk to themselves.
+fn kept_off(args: &Args) -> Result<keeping::Told, String> {
+    let store = args.store.split(',').filter(|at| *at != "memory");
+    let endpoints = args.api.as_deref().into_iter().chain(store);
+    let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
+    let ceph = ceph.unwrap_or_else(|| PathBuf::from("/etc/ceph/ceph.conf"));
+    Ok(keeping::Told {
+        endpoints: endpoints.map(velstra_cloud_fetch::endpoint_of).collect(),
+        resolv_confs: vec![PathBuf::from("/etc/resolv.conf")],
+        ceph_confs: vec![ceph],
+        reserved: velstra_cloud_model::network::networks(
+            "--reserved-network",
+            &args.reserved_network,
+        )?,
+    })
+}
+
 fn ceph_config(args: &Args) -> CephConfig {
     let mut config = CephConfig::new(&args.ceph_pool, &args.ceph_image_pool);
     config.user = args.ceph_user.clone();

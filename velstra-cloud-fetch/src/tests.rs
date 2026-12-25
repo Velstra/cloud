@@ -235,3 +235,85 @@ async fn no_proxy_is_taken_from_the_environment() {
     assert!(done.status.success(), "{done:?}");
     assert_eq!((server.was_asked(), proxy.was_asked()), (1, 0));
 }
+
+/// Public, and of the cell: its ranges, its machines, what it talks to, itself.
+#[tokio::test]
+async fn an_address_of_the_cell_is_not_asked() {
+    let refused = async |fetcher: Fetcher, why: &str| {
+        let failed = fetcher.addresses("images.test", 443).await.unwrap_err();
+        assert_eq!(failed.why, Why::NotFetched);
+        assert!(failed.detail().contains(why), "{}", failed.detail());
+    };
+    for ip in [
+        "8.8.4.4",
+        "::ffff:8.8.4.4",
+        "64:ff9b::808:404",
+        "2002:808:404::1",
+    ] {
+        let cell = |allowed| at(ip, allowed);
+        let found = cell(vec![]).addresses("images.test", 443).await;
+        assert_eq!(found.unwrap().len(), 1, "{ip}");
+
+        let range = || vec![Cidr::parse("8.8.0.0/16").unwrap()];
+        refused(cell(vec![]).reserving(range()), "reserved").await;
+        let node = |ip: IpAddr| async move {
+            let is_node = ip == IpAddr::from([8, 8, 4, 4]);
+            Ok(is_node.then(|| "node hv-1".to_string()))
+        };
+        refused(cell(vec![]).keeping_off(node), "node hv-1").await;
+        let unknown = |_| async { Err("the store is away".to_string()) };
+        refused(cell(vec![]).keeping_off(unknown), "the store is away").await;
+        let store = vec!["9.9.9.9:2379".to_string(), "8.8.4.4:2379".to_string()];
+        refused(cell(vec![]).keeping_off_endpoints(store), "8.8.4.4:2379").await;
+        let mut own = cell(vec![]);
+        own.is_own = |ip| ip == IpAddr::from([8, 8, 4, 4]);
+        refused(own, "this machine").await;
+
+        // The operator says so on purpose.
+        let allowed = cell(vec!["images.test".parse().unwrap()]);
+        let allowed = allowed.reserving(range()).keeping_off(node);
+        assert!(allowed.addresses("images.test", 443).await.is_ok());
+    }
+    let elsewhere = at("9.9.9.9", vec![]).reserving(vec![Cidr::parse("8.8.0.0/16").unwrap()]);
+    assert!(elsewhere.addresses("images.test", 443).await.is_ok());
+}
+
+/// What the API says of a source before anybody asks for it.
+#[test]
+fn a_source_is_judged_by_what_its_url_says() {
+    let allowed = ["10.0.0.5:8080", "images.internal"].map(|s| s.parse().unwrap());
+    let cell = Fetcher::new(allowed.to_vec()).reserving(vec![Cidr::parse("8.8.0.0/16").unwrap()]);
+    for url in [
+        "https://images.test/a.raw",
+        "http://1.1.1.1/a.raw",
+        "http://[2606:4700::1111]/a.raw",
+        "http://10.0.0.5:8080/a.raw",
+        "http://images.internal/a.raw",
+    ] {
+        assert_eq!(cell.may_name(url), Ok(()), "{url}");
+    }
+    for url in [
+        "http://10.0.0.5/a.raw",
+        "http://127.0.0.1/a.raw",
+        "http://2130706433/a.raw",
+        "http://0x7f.1/a.raw",
+        "http://[::1]/a.raw",
+        "http://[::ffff:10.0.0.5]:8080/a.raw",
+        "http://169.254.169.254/latest",
+        "http://8.8.8.8/a.raw",
+    ] {
+        assert_eq!(
+            cell.may_name(url).unwrap_err().why,
+            Why::NotFetched,
+            "{url}"
+        );
+    }
+    for url in [
+        "ftp://images.test/a",
+        "file:///etc/hostname",
+        "images",
+        "http://",
+    ] {
+        assert_eq!(cell.may_name(url).unwrap_err().why, Why::NotAUrl, "{url}");
+    }
+}

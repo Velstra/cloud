@@ -1,10 +1,10 @@
 //! Verify image bytes as soon as an image is published.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, future::BoxFuture};
 use sha2::{Digest as _, Sha256, Sha512};
-use velstra_cloud_fetch::{Failed, Fetcher};
+use velstra_cloud_fetch::{Failed, Fetcher, Found};
 use velstra_cloud_model::{
     ConditionStatus,
     backup::{BackupTargetSpec, BackupTargetStatus},
@@ -12,9 +12,12 @@ use velstra_cloud_model::{
     disk_image::{HEAD_BYTES, check_image},
     images::{Algorithm, Digest},
     meta::{Condition, set_condition},
-    resources::{BackupTarget, Capture, Image, ImageFormat, ImageSpec, ImageStatus, Resource},
+    resources::{
+        BackupTarget, Capture, Image, ImageFormat, ImageSpec, ImageStatus, Node, NodeSpec,
+        NodeStatus, Resource,
+    },
 };
-use velstra_cloud_store::TypedStore;
+use velstra_cloud_store::{Store, TypedStore};
 
 use crate::{Result, runner::Reconciler, status::StatusWriter};
 
@@ -193,6 +196,29 @@ fn captured_size(image: &Image, captures: &[Capture], targets: &[BackupTarget]) 
     let is_as_recorded = image.spec.format == ImageFormat::Raw
         && (image.spec.size_bytes == 0 || image.spec.size_bytes == bytes);
     is_as_recorded.then_some(bytes)
+}
+
+/// Finds the machines of the cell by their addresses, for a fetcher to keep off them.
+pub fn nodes_at(
+    store: Arc<dyn Store>,
+    cell: &str,
+) -> impl Fn(IpAddr) -> BoxFuture<'static, Found> + Send + Sync + 'static {
+    let nodes: TypedStore<NodeSpec, NodeStatus> = TypedStore::new(store, cell, "nodes");
+    let nodes = Arc::new(nodes);
+    move |ip| {
+        let nodes = nodes.clone();
+        Box::pin(async move {
+            let nodes = nodes.list_accounted().await.map_err(|e| e.to_string())?;
+            let has_it = |node: &&Node| node.status.addresses().any(|at| at.to_canonical() == ip);
+            if let Some(node) = nodes.objects.iter().find(has_it) {
+                return Ok(Some(node.meta.name.to_string()));
+            }
+            match nodes.unreadable.is_empty() {
+                true => Ok(None),
+                false => Err(format!("{:?} cannot be read", nodes.unreadable)),
+            }
+        })
+    }
 }
 
 const READ_WITHIN: Duration = Duration::from_secs(30 * 60);
@@ -441,6 +467,38 @@ mod tests {
                 .contains("the 5 bytes")
         );
         assert!(read(allowed(5), 6).await.unwrap_err().contains("up to 5"));
+    }
+
+    /// At a public address or not, and also when a record of one cannot be read.
+    #[tokio::test]
+    async fn a_node_of_the_cell_is_found_by_its_address() {
+        use velstra_cloud_model::{Writer, meta::Placement};
+        use velstra_cloud_store::{Expect, MemoryStore, key_for};
+
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let nodes: TypedStore<NodeSpec, NodeStatus> =
+            TypedStore::new(store.clone(), "cell-1", "nodes");
+        let meta = velstra_cloud_model::Meta::new(
+            "nodes/hv-1".parse().unwrap(),
+            Placement::new("eu", "cell-1"),
+        );
+        let mut node = Node::new(meta, NodeSpec::default(), NodeStatus::default());
+        node.status.reached_at = vec!["hv-1.example".into(), "8.8.4.4".into()];
+        let writer = Writer::controller("test");
+        nodes.create(&node, &writer).await.unwrap();
+
+        let look = nodes_at(store.clone(), "cell-1");
+        let (its, other) = (IpAddr::from([8, 8, 4, 4]), IpAddr::from([9, 9, 9, 9]));
+        assert_eq!(look(its).await, Ok(Some("nodes/hv-1".into())));
+        assert_eq!(look(other).await, Ok(None));
+
+        let key = key_for("cell-1", "nodes", "nodes/hv-2");
+        store
+            .put(&key, b"{}".to_vec(), Expect::Absent)
+            .await
+            .unwrap();
+        assert!(look(other).await.is_err());
+        assert_eq!(look(its).await, Ok(Some("nodes/hv-1".into())));
     }
 
     /// Images are read one after another, so a server that never comes to an end

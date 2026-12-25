@@ -56,6 +56,7 @@ mod addresses;
 mod consoles;
 mod fields;
 mod half_done;
+mod image_servers;
 mod maintenance;
 mod offboarding;
 mod places;
@@ -621,6 +622,8 @@ struct Inner {
     image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
     /// Ranges no guest of this cell may have. See [`ranges`].
     reserved_networks: Vec<velstra_cloud_model::network::Cidr>,
+    /// See [`Api::with_image_servers`].
+    image_servers: Vec<velstra_cloud_fetch::InternalServer>,
     /// One watch on the store per assigned collection, however many node agents.
     ///
     /// Only the four that grow with the cell, and only reached through a
@@ -1018,6 +1021,7 @@ impl Api {
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
                 reserved_networks: Vec::new(),
+                image_servers: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
                 membership: std::sync::Mutex::new(None),
                 placement: Placement::new(region, cell),
@@ -3522,6 +3526,7 @@ impl Api {
         }
         if kind == "images" {
             refuse_a_local_source_from_a_tenant(body.get("spec"), None, self.is_operator(who))?;
+            self.refuse_a_source_nobody_fetches(body.get("spec"), None)?;
             self.refuse_to_share_with_everybody(&name, &spec, who)
                 .await?;
             self.settle_published_image(who, body.get("spec"), &mut spec)
@@ -5257,6 +5262,7 @@ impl Api {
         let stored: velstra_cloud_model::resources::Image = self.typed(name).await?;
         let before = &stored.spec.source_url;
         refuse_a_local_source_from_a_tenant(Some(changed), Some(before), self.is_operator(who))?;
+        self.refuse_a_source_nobody_fetches(Some(changed), Some(&stored.spec))?;
         let mut merged = serde_json::to_value(&stored.spec)
             .map_err(|e| ApiError::invalid(e.to_string()).at("spec"))?;
         merge(&mut merged, changed);
@@ -11134,11 +11140,7 @@ fn refuse_a_local_source_from_a_tenant(
     else {
         return Ok(());
     };
-    let is_local = source
-        .trim_start()
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
-    if !is_local || is_operator || before == Some(source) {
+    if !is_local_source(source) || is_operator || before == Some(source) {
         return Ok(());
     }
     Err(ApiError::forbidden(
@@ -11146,6 +11148,11 @@ fn refuse_a_local_source_from_a_tenant(
          Give an http:// or https:// source, or make an image of a guest with a capture.",
     )
     .at("spec.source_url"))
+}
+
+fn is_local_source(source: &str) -> bool {
+    let scheme = source.trim_start().get(..5);
+    scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
 /// A ratio that would promise a cell's worth of processor out of one machine.

@@ -43,16 +43,23 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         .any(|(block, len)| (u32::from(ip) ^ u32::from(*block)) >> (32 - len) == 0)
 }
 
+/// The IPv4 address that an IPv6 one leads to, if it carries one.
+pub fn carried_by(ip: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V6(ip) = ip else { return None };
+    match ip.segments() {
+        // Mapped, the well-known prefix of NAT64, and 6to4.
+        [0, 0, 0, 0, 0, 0xffff, high, low]
+        | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+        | [0x2002, high, low, ..] => Some(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low))),
+        _ => None,
+    }
+}
+
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    let carried = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
-    match s {
-        // Mapped, and the well-known prefix of NAT64.
-        [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
-            is_public_v4(carried(high, low))
-        }
-        // 6to4.
-        [0x2002, high, low, ..] => is_public_v4(carried(high, low)),
+    if let Some(carried) = carried_by(ip.into()) {
+        return is_public_v4(carried);
+    }
+    match ip.segments() {
         // Protocol assignments, Teredo among them, and documentation.
         [0x2001, 0..0x200, ..] | [0x2001, 0xdb8, ..] | [0x3fff, 0..0x1000, ..] => false,
         // All that is given out as global unicast. NAT64 with a prefix of one's

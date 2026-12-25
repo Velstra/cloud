@@ -669,7 +669,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, String>>()?;
     config.require_signed_images = args.require_signed_images;
     config.fetching = Fetching::new(
-        Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+        keeping::keeping_off(
+            Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+            keeping.clone(),
+        ),
         args.image_reserve_gib.saturating_mul(1 << 30),
     );
     if args.require_signed_images && config.image_signing_keys.is_empty() {

@@ -121,6 +121,11 @@ struct Args {
     #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
     image_server: Vec<String>,
 
+    /// Ranges of the cell or its operator, separated by commas. No image is fetched
+    /// from there. The API and the node agents have the same list.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
+
     /// The largest image this cell takes, in GiB.
     #[arg(long, env = "VELSTRA_LARGEST_IMAGE_GIB", default_value_t = 100)]
     largest_image_gib: u64,
@@ -181,6 +186,16 @@ async fn main() {
         Ok(servers) => servers,
         Err(error) => {
             error!(%error, "refusing this --image-server");
+            std::process::exit(2);
+        }
+    };
+    let reserved = match velstra_cloud_model::network::networks(
+        "--reserved-network",
+        &args.reserved_network,
+    ) {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            error!(%error, "refusing to start");
             std::process::exit(2);
         }
     };
@@ -258,7 +273,13 @@ async fn main() {
         releases_dir: args.releases_dir.clone(),
         node: args.node.clone().filter(|n| !n.trim().is_empty()),
         images: velstra_cloud_controller::image::HttpVerifier::new(
-            velstra_cloud_fetch::Fetcher::new(image_servers),
+            velstra_cloud_fetch::Fetcher::new(image_servers)
+                .reserving(reserved)
+                .keeping_off_endpoints(talks_to(&args))
+                .keeping_off(velstra_cloud_controller::image::nodes_at(
+                    store.clone(),
+                    &args.cell,
+                )),
             args.largest_image_gib.saturating_mul(1 << 30),
         ),
     };
@@ -364,6 +385,13 @@ async fn serve_metrics(addr: String, metrics: Metrics, mut shutdown: watch::Rece
     if let Err(error) = served.await {
         error!(%error, "the metrics server stopped");
     }
+}
+
+/// What this process connects to, as `host:port`.
+fn talks_to(args: &Args) -> Vec<String> {
+    let store = args.store.split(',').filter(|at| *at != "memory");
+    let endpoints = store.chain(args.fabric.as_deref());
+    endpoints.map(velstra_cloud_fetch::endpoint_of).collect()
 }
 
 /// Open whichever store the operator asked for.

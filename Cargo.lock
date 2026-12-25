@@ -2596,6 +2596,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "velstra-cloud-console",
+ "velstra-cloud-fetch",
  "velstra-cloud-model",
  "velstra-cloud-proto",
  "velstra-cloud-store",
