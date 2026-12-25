@@ -1353,13 +1353,30 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
             .await
             .is_err()
     );
-    let refused = cell
-        .destination
-        .program(other, spec, network, rules)
+    assert!(
+        cell.destination
+            .program(other, spec, network, rules)
+            .await
+            .is_err(),
+        "one address for two ports"
+    );
+    // Both nodes are this machine here, which had refused by itself. The fabric
+    // does as well.
+    let refused = (cell.fabric.client().await.expect("a client"))
+        .create_port(pb::CreatePortRequest {
+            network: VNI,
+            host: "node-a".into(),
+            tap: "vnother".into(),
+            mac: Some("02:ab:cd:ef:00:08".into()),
+            ip: "10.20.0.27".into(),
+            policy: None,
+        })
         .await
-        .expect_err("one address for two ports")
-        .to_string();
-    assert!(refused.contains("already allocated"), "{refused}");
+        .expect_err("one address for two ports");
+    assert!(
+        refused.message().contains("already allocated"),
+        "{refused:?}"
+    );
     let _ = cell.destination.unprogram(other).await;
     assert_eq!(cell.ports().await[0].host, "node-a");
     let _ = cell.source.unprogram(PORT).await;
