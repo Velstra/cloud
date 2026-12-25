@@ -158,7 +158,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   first (`docs/control-plane-membership.md`).
 - **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
   for every node agent. A subnet that overlaps one is refused, and no node sets up a new
-  network or gives a new guest an address there. Empty by default.
+  network or gives a new guest an address there. Empty by default. In the
+  NixOS modules it is `reservedNetworks`, and ranges in `node.env` count beside it.
 - **A script for the first etcd member with mutual TLS.**
   `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
   the Debian package installs into the member `reconcile.sh` grows a cluster

@@ -152,8 +152,8 @@ VELSTRA_RESERVED_NETWORKS=10.20.0.0/16,fd00:20::/32
 ```
 
 With the NixOS modules it is `reservedNetworks` of `velstra.cloud.controlPlane`,
-`velstra.cloud.node` and `velstra.cloud.pool`. If the machine's `node.env` names ranges
-too, those are used instead, not in addition.
+`velstra.cloud.node` and `velstra.cloud.pool`. Ranges that the machine's `node.env` names
+are reserved as well.
 
 The API refuses a subnet that overlaps one, and a node sets up no new segment there. On a
 fabric no guest gets an address in it. What runs already goes on until its machine is
