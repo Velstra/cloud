@@ -1059,3 +1059,33 @@ async fn a_destination_takes_no_guest_with_the_port_of_another_project() {
     assert!(!cell.destination_datapath.is_programmed(PORT_A));
     assert!(!cell.destination_datapath.is_programmed(THEIRS));
 }
+
+/// Nor by a move of another project: nothing listens for it, nothing is sent and
+/// nothing is stopped, also where one had been begun.
+#[tokio::test]
+async fn a_guest_is_moved_by_its_own_project_only() {
+    const THEIRS: &str = "projects/p2/migrations/m1";
+    for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+        for had_begun in [false, true] {
+            let cell = two_nodes_in(mode, MigrationStatus::default()).await;
+            let mut status = MigrationStatus::default();
+            if had_begun {
+                cell.destination_listens().await;
+                status = read_migration(&cell.store, M1).await.status;
+                assert_eq!(status.node.as_deref(), Some(DESTINATION));
+            }
+            request_delete_migration(&cell.store, M1).await;
+            create_migration(&cell.store, THEIRS, I1, SOURCE, DESTINATION, mode, status).await;
+            for _ in 0..2 {
+                cell.source.resync().await;
+                cell.destination_listens().await;
+            }
+            assert!(cell.source_vmm.is_running(I1), "{mode:?} {had_begun}");
+            assert_eq!(cell.source_vmm.count(Fault::Send, I1), 0);
+            assert!(!cell.destination_vmm.is_receiving(I1), "{mode:?}");
+            let guest = read_instance(&cell.store, I1).await;
+            let why = condition(&guest.status.conditions, "HostActions");
+            assert_eq!(why.status, ConditionStatus::True, "{why:?}");
+        }
+    }
+}

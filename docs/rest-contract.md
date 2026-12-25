@@ -1246,8 +1246,13 @@ received from another node, and one that runs goes on. The disk is not opened. A
 floating IP or a load balancer counts as if it were not there, a load balancer also when
 only one of its members is of another project.
 
-Change the field, or delete the object. What is on the fabric already, and a guest
-that runs, stay until then.
+What is on the fabric already for such an object is taken off: the address of a
+floating IP, the services of a load balancer, and of a router the networks that are
+not its own project's. The router and its other networks stay. The object stays too,
+with the same reason in its own condition, and a guest that runs goes on. A migration
+that names a guest of another project moves nothing.
+
+Change the field, or delete the object.
 
 ### Withdrawing an image
 
