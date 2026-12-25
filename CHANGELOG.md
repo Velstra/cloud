@@ -15,6 +15,14 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **A name that is given again starts with nothing.** Answers to an idempotency key,
+  lines in the audit and console sessions belong to one account, and `subjectUid`
+  says which. When an account or a project is deleted, nobody gets its name before
+  its roles, its ways in and the images shared with it are taken away; if something
+  is left, the create says what. *Upgrading:* a create that was sent before the
+  upgrade and is repeated after it with the same key is made a second time, unless it
+  names its object. A name in `--cell-admin` and in `projects` of a pool still stands
+  for whoever has it.
 - **Images are fetched from public addresses, or from servers you allow.** That
   holds for the controller, the nodes and the pools, and for redirects.
   `VELSTRA_IMAGE_SERVERS` names the servers inside your network. The cell takes
