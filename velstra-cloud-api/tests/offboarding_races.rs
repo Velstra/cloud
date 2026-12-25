@@ -139,7 +139,7 @@ async fn in_time<T>(what: impl Future<Output = T>) -> T {
 
 /// Whoever makes her while the old one goes gets the name later, or not at all.
 fn is_kept(made: ApiResult<()>) {
-    let refused = made.err().expect("her roles are still there");
+    let refused = made.expect_err("her roles are still there");
     assert!(refused.message.contains("cannot be made yet"), "{refused}");
 }
 
