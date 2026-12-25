@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::resources::{ImageFormat, InstanceState};
 use velstra_cloud_nodeagent::{
     Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
@@ -270,6 +271,47 @@ async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
         node.vmm.delete(node.instance()).await.unwrap();
         eprintln!("ok: {hypervisor}");
     }
+}
+
+/// A VMM that answers every question with this error, as v54.2 does at the very end of
+/// sending its guest away.
+async fn refuse(listener: tokio::net::UnixListener) {
+    const ERROR: &str =
+        r#"["Error from API","API response receive error","receiving on a closed channel"]"#;
+    let answer = format!(
+        "HTTP/1.1 500 \r\nContent-Length: {}\r\n\r\n{ERROR}",
+        ERROR.len()
+    );
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.read(&mut [0; 1024]).await;
+    }
+}
+
+/// An error does not say that nothing is open, and does not say that the guest has
+/// failed either: a failed one is started again, and this one may be somewhere else.
+#[tokio::test]
+async fn an_error_says_nothing_of_the_disks() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::with("cloud-hypervisor", "quiet-5", &guest).await;
+    let socket = node.layout.socket(node.instance(), "api.sock");
+    let aside = socket.with_extension("aside");
+    std::fs::rename(&socket, &aside).unwrap();
+    let server = tokio::spawn(refuse(tokio::net::UnixListener::bind(&socket).unwrap()));
+    let host = node.vmm.observe().await.unwrap();
+    let state = host.vms.get(node.instance()).map(|vm| vm.state);
+    assert_eq!(state, Some(InstanceState::Stopped));
+    assert!(host.silent_on_disks.contains(node.instance()));
+
+    server.abort();
+    std::fs::rename(&aside, &socket).unwrap();
+    node.until(InstanceState::Running).await;
+    let host = node.vmm.observe().await.unwrap();
+    assert!(!host.silent_on_disks.contains(node.instance()));
+    node.vmm.delete(node.instance()).await.unwrap();
 }
 
 /// And then it is ended before the next one begins: never two of them.
