@@ -187,7 +187,7 @@ impl ApiCell {
         self.list_at(kind, &self.path(kind, false)).await
     }
 
-    /// Read a cell-wide collection whole: no project in the path, no filter.
+    /// Read a cell-wide collection: no project in the path, no filter.
     async fn list_cell<T: DeserializeOwned>(&self, kind: &str) -> Result<Listed<T>> {
         self.list_at(kind, &format!("/api/v1/{kind}")).await
     }
@@ -664,10 +664,9 @@ impl CellReader for ApiCell {
         self.list("bgp-peers").await
     }
 
-    /// Cell-wide, so no project in the path and no `?node=` filter: these are
-    /// the two collections a node reads whole. Filtering the node list to this
-    /// node would defeat the point of reading it — the Ceph pass decides
-    /// whether a step is this node's by computing it over *everybody's*
+    /// Cell-wide, so no project in the path and no `?node=` filter. The node list
+    /// filtered to this node would defeat the point of reading it: the Ceph pass
+    /// decides whether a step is this node's by computing it over *everybody's*
     /// reports.
     async fn nodes(&self) -> Result<Listed<velstra_cloud_model::resources::Node>> {
         self.list_cell("nodes").await
@@ -857,9 +856,8 @@ impl crate::cell::PoolReader for ApiCell {
     }
     async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
         // Not filtered by pool, and it cannot be: a target belongs to the cell
-        // and is named by backups from any pool. It is a short list — one row
-        // per place copies are kept — so reading it whole costs nothing that
-        // grows.
+        // and is named by backups from any pool. The API leaves out those this
+        // pool has no part in.
         self.list("backup-targets").await
     }
     async fn pool(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Pool>> {

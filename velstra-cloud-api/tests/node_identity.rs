@@ -545,11 +545,11 @@ async fn a_machine_agent_reads_the_machine_room_and_not_the_cells_accounts() {
     let token = register_node(&api, "node-a").await;
     let machine = agent(&api, &token).await;
 
-    // The machine room: the node it is, and the collections it computes over.
+    // The node it is, and those of the cell's own collections it works with.
     api.get(&name("nodes/node-a"), &machine)
         .await
         .expect("a machine reads its own node object");
-    for kind in ["nodes", "pools", "backup-targets", "ceph-clusters"] {
+    for kind in ["nodes", "backup-targets", "bgp-peers", "ceph-clusters"] {
         api.list_for("", kind, &Default::default(), &machine)
             .await
             .unwrap_or_else(|e| panic!("a machine could not list {kind}: {e}"));
@@ -561,7 +561,7 @@ async fn a_machine_agent_reads_the_machine_room_and_not_the_cells_accounts() {
         .get(&name("users/someone"), &machine)
         .await
         .expect_err("a machine agent read a user object");
-    assert!(by_name.to_string().contains("machine agent"), "{by_name}");
+    assert_eq!(by_name.code, Code::PermissionDenied, "{by_name}");
     assert!(
         api.list_for("", "users", &Default::default(), &machine)
             .await
@@ -608,7 +608,8 @@ async fn a_machine_reads_the_stored_object_not_the_presentation() {
         "ports",
         &json!({ "id": "p", "spec": {
             "network": "projects/p1/networks/default",
-            "subnet": "projects/p1/subnets/default"
+            "subnet": "projects/p1/subnets/default",
+            "node": "node-a"
         } }),
         &who(OPERATOR),
     )

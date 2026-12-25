@@ -248,8 +248,8 @@ pub trait CellReader: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// Shared, and read whole: a group is a declaration every node reads and
-    /// none of them owns.
+    /// Those its ports are in and those their rules admit, or all of the cell's:
+    /// nobody owns one, and more of them than needed does no harm.
     async fn security_groups(&self) -> Result<Listed<SecurityGroup>>;
 
     /// The cell's load balancers, so a node knows which of its guests' ports
@@ -346,11 +346,11 @@ pub trait CellReader: Send + Sync + 'static {
 
     /// Every node in the cell, and the Ceph cluster if the cell has one.
     ///
-    /// Read by exactly one pass — the Ceph one — and read whole, because the
-    /// decision a node makes about Ceph is a function of what *every* node
-    /// reports. That is unusual here and it is the point: nothing hands a node
-    /// its step, so a node works out whether the step is its own by computing
-    /// the same answer everybody else computes, over the same facts.
+    /// The host's guard reads where their consoles answer, and the Ceph pass what
+    /// they report, because the decision a node makes about Ceph is a function of
+    /// what *every* node reports. That is unusual here and it is the point: nothing
+    /// hands a node its step, so a node works out whether the step is its own by
+    /// computing the same answer everybody else computes, over the same facts.
     ///
     /// A cell with no Ceph cluster answers with an empty list on both, and the
     /// pass does nothing at all.
@@ -358,8 +358,8 @@ pub trait CellReader: Send + Sync + 'static {
     /// One node by id — this agent's own.
     ///
     /// Beside `nodes()` rather than derived from it, because they are different
-    /// reads with different entitlements: the list is the Ceph pass's, whole and
-    /// cell-wide; this is a machine asking for the object it reports on.
+    /// reads with different entitlements: the list says of the others no more than
+    /// those two passes need; this is a machine asking for the object it reports on.
     async fn node(&self, id: &str) -> Result<Option<velstra_cloud_model::resources::Node>>;
 
     /// One instance by name, for the two questions a migration asks about a

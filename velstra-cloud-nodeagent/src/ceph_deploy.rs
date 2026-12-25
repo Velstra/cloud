@@ -626,6 +626,22 @@ mod tests {
         assert!(!owns_monitor_placement("b", &object, &nodes));
     }
 
+    /// It is told no more than the names of the others then, and the daemon goes by
+    /// the list all the same.
+    #[test]
+    fn a_node_that_was_taken_out_of_the_list_still_applies_it() {
+        let mut spec = three_node();
+        spec.monitors = vec!["b".into(), "c".into()];
+        let object = cluster(spec);
+        let nodes = [
+            node("a", reachable("a", true, &[])),
+            node("b", None),
+            node("c", None),
+        ];
+        assert!(owns_monitor_placement("a", &object, &nodes));
+        assert_eq!(my_step("a", &object, &nodes), None);
+    }
+
     fn disk(path: &str, state: DeviceUse) -> BlockDevice {
         BlockDevice {
             path: path.to_string(),

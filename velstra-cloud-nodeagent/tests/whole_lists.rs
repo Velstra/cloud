@@ -115,6 +115,20 @@ impl Cell {
         ApiCell::for_node(&self.base, &self.token, NODE).unwrap()
     }
 
+    /// A port on this node in all of these groups, so that it is told of them.
+    async fn needs_groups(&self, ids: impl Iterator<Item = String>) {
+        use velstra_cloud_model::resources::{PortSpec, PortStatus};
+        let ids: Vec<String> = ids.collect();
+        let edit = |_, port: &mut Resource<PortSpec, PortStatus>| {
+            port.spec.node = Some(NODE.into());
+            let named = ids
+                .iter()
+                .map(|id| format!("projects/p1/security-groups/{id}"));
+            port.spec.security_groups = named.collect();
+        };
+        self.fill("projects/p1/", "ports", 9999..10000, edit).await;
+    }
+
     /// Objects `from..to` of a kind, the way they are stored.
     async fn fill<S, T>(
         &self,
@@ -144,7 +158,8 @@ impl Cell {
     }
 }
 
-/// Both sides of the API's default page, for every collection a node reads.
+/// Both sides of the API's default page, for every collection a node reads. Each
+/// guest needs one object of each kind.
 #[tokio::test]
 async fn a_node_reads_all_of_every_collection() {
     use velstra_cloud_model as model;
@@ -161,15 +176,22 @@ async fn a_node_reads_all_of_every_collection() {
                 assert_eq!(read.len(), total, "{} of {total} {}", read.len(), $kind);
             };
         }
-        let mine = |_: usize, o: &mut model::resources::Instance| {
+        let its = |kind: &str, n: usize| format!("projects/p1/{kind}/x{n:05}");
+        let mine = |n: usize, o: &mut model::resources::Instance| {
             o.spec.node = Some(NODE.into());
+            o.spec.image = its("images", n);
         };
         check!("projects/p1/", "instances", instances, mine);
         check!(
             "projects/p1/",
             "ports",
             ports,
-            |_, o: &mut model::resources::Port| { o.spec.node = Some(NODE.into()) }
+            |n, o: &mut model::resources::Port| {
+                o.spec.node = Some(NODE.into());
+                o.spec.network = its("networks", n);
+                o.spec.subnet = its("subnets", n);
+                o.spec.security_groups = vec![its("security-groups", n)];
+            }
         );
         check!(
             "projects/p1/",
@@ -205,13 +227,15 @@ async fn a_node_reads_all_of_every_collection() {
             "projects/p1/",
             "load-balancers",
             load_balancers,
-            |_, _: &mut model::loadbalancer::LoadBalancer| {}
+            |n, o: &mut model::loadbalancer::LoadBalancer| {
+                o.spec.members = vec![its("ports", n)]
+            }
         );
         check!(
             "projects/p1/",
             "floatingips",
             floating_ips,
-            |_, _: &mut model::resources::FloatingIp| {}
+            |n, o: &mut model::resources::FloatingIp| { o.spec.port = its("ports", n) }
         );
         check!(
             "projects/p1/",
@@ -223,7 +247,10 @@ async fn a_node_reads_all_of_every_collection() {
             "projects/p1/",
             "captures",
             captures,
-            |_, o: &mut model::resources::Capture| { o.spec.node = NODE.into() }
+            |n, o: &mut model::resources::Capture| {
+                o.spec.node = NODE.into();
+                o.spec.target = format!("backup-targets/x{n:05}");
+            }
         );
         check!(
             "",
@@ -235,7 +262,7 @@ async fn a_node_reads_all_of_every_collection() {
             "",
             "bgp-peers",
             bgp_peers,
-            |_, _: &mut model::resources::BgpPeer| {}
+            |_, o: &mut model::resources::BgpPeer| { o.spec.node = NODE.into() }
         );
         check!(
             "",
@@ -316,8 +343,9 @@ async fn a_list_longer_than_any_answer_is_walked() {
         |_, _: &mut SecurityGroup| {},
     )
     .await;
-    cell.fill("projects/p1/", "ports", 0..2003, |_, o: &mut Port| {
-        o.spec.node = Some(NODE.into())
+    cell.fill("projects/p1/", "ports", 0..2003, |n, o: &mut Port| {
+        o.spec.node = Some(NODE.into());
+        o.spec.security_groups = vec![format!("projects/p1/security-groups/x{n:05}")];
     })
     .await;
 
@@ -345,6 +373,8 @@ async fn a_page_that_fails_in_the_middle_fails_the_read() {
         |_, _: &mut SecurityGroup| {},
     )
     .await;
+    cell.needs_groups((0..3001).map(|n| format!("x{n:05}")))
+        .await;
     for page in 1..=3 {
         cell.front.continued.store(0, Ordering::SeqCst);
         cell.front.fail.store(page, Ordering::SeqCst);
@@ -368,6 +398,9 @@ async fn what_is_there_throughout_is_in_the_list_whatever_else_changes() {
         |_, _: &mut SecurityGroup| {},
     )
     .await;
+    let between = (0..2500).map(|n| format!("x{n:05}-between"));
+    cell.needs_groups((0..2500).map(|n| format!("x{n:05}")).chain(between))
+        .await;
     let groups: TypedStore<SecurityGroupSpec, SecurityGroupStatus> =
         TypedStore::new(cell.store.clone(), "cell-1", "security-groups");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -498,10 +531,13 @@ async fn an_agent_is_told_what_a_list_had_to_leave_out() {
         |_, _: &mut SecurityGroup| {},
     )
     .await;
-    cell.fill("projects/p1/", "ports", 0..3, |_, o: &mut Port| {
+    cell.fill("projects/p1/", "ports", 0..2, |_, o: &mut Port| {
         o.spec.node = Some(NODE.into())
     })
     .await;
+    let unread = (0..1001).map(|n| format!("a{n:05}"));
+    cell.needs_groups((0..3).map(|n| format!("x{n:05}")).chain(unread))
+        .await;
     // The ports are another project's: one that cannot be read puts the groups
     // of its own project in doubt, which is another test's business.
     for (project, kind) in [("p1", "security-groups"), ("p0", "ports")] {

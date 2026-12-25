@@ -8,7 +8,9 @@ mod common;
 use std::time::Duration;
 
 use common::{scene::*, *};
-use velstra_cloud_model::{access::Writer, meta::ConditionStatus};
+use velstra_cloud_model::{
+    access::Writer, assignment::Assignee, meta::ConditionStatus, share::Share,
+};
 use velstra_cloud_nodeagent::Fault;
 
 /// Every collection a pass reads.
@@ -434,4 +436,53 @@ async fn a_rule_that_admits_an_empty_group_closes_the_port() {
         done.contains(&format!("chain {chain} {{\n    counter drop")),
         "{done}"
     );
+}
+
+/// Put this object on another node, and leave of it what the API tells this one.
+async fn give_to_another(cell: &Cell, kind: &str, name: &str) {
+    let share = Share::empty(Assignee::Node(NODE.into()));
+    let key = velstra_cloud_store::key_for(CELL, kind, name);
+    let entry = cell.store.get(&key).await.unwrap().unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&entry.value).unwrap();
+    document["spec"]["node"] = "node-b".into();
+    document["status"]["node"] = "node-b".into();
+    let short = share.shorten(kind, &document).unwrap();
+    cell.overwrite(kind, name, short.to_string().into_bytes())
+        .await;
+}
+
+/// Of a port that is another node's by now an agent is told whose it is, and not
+/// which groups it is in. While its tap is still here it lets nothing through.
+#[tokio::test]
+async fn a_port_that_is_another_nodes_is_not_taken_for_one_without_rules() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("anothers");
+    let agent = first_hop_agent(&cell, &machine);
+    agent.resync().await;
+    assert!(machine.done().contains("443"));
+    give_to_another(&cell, "ports", PORT).await;
+    give_to_another(&cell, "instances", GUEST).await;
+    agent.resync().await;
+    let done = machine.done();
+    assert!(
+        done.contains("iifname \"vt-running\" counter drop"),
+        "{done}"
+    );
+    assert!(!done.contains("203.0.113.7"), "{done}");
+}
+
+/// The same with a guest beside it that nobody can read, and that may be the one
+/// that uses it: what is in force stays.
+#[tokio::test]
+async fn a_port_told_in_short_that_may_be_in_use_keeps_its_rules() {
+    let cell = Cell::new().await;
+    let machine = Machine::new("anothers-in-use");
+    first_hop_agent(&cell, &machine).resync().await;
+    machine.done();
+    give_to_another(&cell, "ports", PORT).await;
+    cell.garble("instances", GUEST).await;
+    let agent = first_hop_agent(&cell, &machine);
+    agent.resync().await;
+    let done = machine.done();
+    assert!(!opened(&done), "{done}");
 }

@@ -15,13 +15,17 @@ use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, Placement, ResourceName},
     resources::{Port, PortSpec, PortStatus},
-    security::{SecurityGroup, SecurityGroupSpec, SecurityGroupStatus},
+    security::{
+        Direction, Protocol, Remote, SecurityGroup, SecurityGroupSpec, SecurityGroupStatus,
+        SecurityRule,
+    },
 };
 use velstra_cloud_store::{Expect, MemoryStore, Store, TypedStore, key_for};
 
 const CELL: &str = "cell-1";
 const DB: &str = "projects/p1/security-groups/db";
 const WEB: &str = "projects/p1/security-groups/web";
+const OTHER: &str = "projects/p2/security-groups/other";
 
 struct Cell {
     store: Arc<dyn Store>,
@@ -61,22 +65,34 @@ impl Cell {
             .unwrap();
         let agent = api.verifier().verify(&token).await.unwrap();
         let cell = Self { store, api, agent };
-        for name in [DB, WEB, "projects/p2/security-groups/other"] {
-            cell.group(name).await;
-        }
+        // `node-a` is told the groups its ports are in and those their rules admit.
+        cell.group(DB, &[WEB]).await;
+        cell.group(WEB, &[]).await;
+        cell.group(OTHER, &[]).await;
         cell.port("projects/p1/ports/here", "node-a", "10.0.0.5", &[DB])
             .await;
         cell.port("projects/p1/ports/there", "node-b", "10.0.0.6", &[WEB])
             .await;
         cell.port("projects/p1/ports/both", "node-c", "10.0.0.7", &[WEB, DB])
             .await;
+        cell.port_without_address("projects/p2/ports/here", "node-a", OTHER)
+            .await;
         cell
     }
 
-    async fn group(&self, name: &str) {
+    async fn group(&self, name: &str, admits: &[&str]) {
         let groups: TypedStore<SecurityGroupSpec, SecurityGroupStatus> =
             TypedStore::new(self.store.clone(), CELL, "security-groups");
-        let group = SecurityGroup::new(meta(name), Default::default(), Default::default());
+        let rules = admits.iter().map(|admitted| SecurityRule {
+            direction: Direction::Ingress,
+            protocol: Protocol::Tcp,
+            ports: None,
+            remote: Remote::Group(admitted.to_string()),
+        });
+        let spec = SecurityGroupSpec {
+            rules: rules.collect(),
+        };
+        let group = SecurityGroup::new(meta(name), spec, Default::default());
         groups
             .create(&group, &Writer::controller("test"))
             .await
@@ -95,8 +111,6 @@ impl Cell {
         mac: Option<&str>,
         groups: &[&str],
     ) {
-        let ports: TypedStore<PortSpec, PortStatus> =
-            TypedStore::new(self.store.clone(), CELL, "ports");
         let spec = PortSpec {
             address: Some(address.into()),
             mac: mac.map(str::to_string),
@@ -104,6 +118,21 @@ impl Cell {
             security_groups: groups.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
         };
+        self.port_of(name, spec).await
+    }
+
+    async fn port_without_address(&self, name: &str, node: &str, group: &str) {
+        let spec = PortSpec {
+            node: Some(node.into()),
+            security_groups: vec![group.to_string()],
+            ..Default::default()
+        };
+        self.port_of(name, spec).await
+    }
+
+    async fn port_of(&self, name: &str, spec: PortSpec) {
+        let ports: TypedStore<PortSpec, PortStatus> =
+            TypedStore::new(self.store.clone(), CELL, "ports");
         ports
             .create(
                 &Port::new(meta(name), spec, PortStatus::default()),
@@ -166,18 +195,17 @@ async fn a_port_of_another_project_is_no_member() {
 #[tokio::test]
 async fn a_node_is_told_the_address_an_ipv6_member_makes_for_itself() {
     let cell = Cell::new().await;
-    let other = "projects/p2/security-groups/other";
     let mac = Some("52:54:00:12:34:56");
     cell.port_with_mac(
         "projects/p2/ports/v6",
         "node-b",
         "fd00:10::5",
         mac,
-        &[other],
+        &[OTHER],
     )
     .await;
     let both = json!(["fd00:10::5", "fd00:10::5054:ff:fe12:3456"]);
-    assert_eq!(cell.members(other).await, both);
+    assert_eq!(cell.members(OTHER).await, both);
 }
 
 impl Cell {
