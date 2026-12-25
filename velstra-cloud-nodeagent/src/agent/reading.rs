@@ -28,11 +28,12 @@ use velstra_cloud_model::{
     migration::Migration,
     numbers::Numbers,
     public::Delivery,
-    references::{NOT_OF_THIS_PROJECT, stranger_in},
+    references::{NOT_OF_THIS_PROJECT, stranger_in, stranger_in_unread},
     resources::{
         FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Resource, Subnet,
     },
     security::SecurityGroup,
+    share::is_short,
     unread::{Told, Unread},
 };
 
@@ -492,6 +493,8 @@ fn of_one_project<S: serde::Serialize, T>(
         }
         stranger.is_none()
     });
+    read.unseen
+        .retain(|_, unread| stranger_in_unread(unread).is_none());
     read
 }
 
@@ -567,7 +570,7 @@ impl Agent {
             )
             .await;
         let groups = self.shared(&known.groups, self.cell.security_groups().await, pass);
-        let networks = self.shared(&known.networks, self.cell.networks().await, pass);
+        let mut networks = self.shared(&known.networks, self.cell.networks().await, pass);
         let subnets = self.shared(&known.subnets, self.cell.subnets().await, pass);
         let images = self.shared(&known.images, self.cell.images().await, pass);
         let instances = self
@@ -628,6 +631,11 @@ impl Agent {
             .await;
 
         let (without_a_number, in_doubt) = self.without_a_number(&networks);
+        // Others that have the number of one of its own. They are told for the
+        // question above, and say nothing a wire could be made from.
+        networks
+            .objects
+            .retain(|_, network| !is_short(&network.meta));
         let rules = Rulebook::new(&groups, &ports.objects, &found.unread_ports);
         let view = CellView {
             place: self.look_at_itself().await,

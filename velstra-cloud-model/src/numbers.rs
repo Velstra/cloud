@@ -11,6 +11,9 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+use serde_json::Value;
+
 use crate::{
     meta::Timestamp,
     resources::Network,
@@ -25,6 +28,50 @@ type Since = (Timestamp, String, String);
 fn since(network: &Network) -> Since {
     let meta = &network.meta;
     (meta.created_at, meta.uid.clone(), meta.name.to_string())
+}
+
+/// The numbers of some networks, each with the youngest of them that has it: every
+/// network that is older has a say in whose the number is.
+///
+/// This is what somebody has to be told who asks [`Numbers`] about these and does
+/// not see the others.
+#[derive(Clone, Debug, Default)]
+pub struct Contested(BTreeMap<u32, Since>);
+
+impl Contested {
+    /// `false` when the document is no network.
+    pub fn add(&mut self, network: &Value) -> bool {
+        let Ok(network) = Network::deserialize(network) else {
+            return false;
+        };
+        let since = since(&network);
+        self.0
+            .entry(network.spec.vni)
+            .and_modify(|last| *last = since.clone().max(last.clone()))
+            .or_insert(since);
+        true
+    }
+
+    /// Whether this network may have the number of one of these.
+    pub fn may_be_of(&self, network: &Value) -> bool {
+        let number = network["spec"]["vni"].as_u64();
+        let Some(last) = number.and_then(|number| self.last(number)) else {
+            return false;
+        };
+        Network::deserialize(network).map_or(true, |network| since(&network) < *last)
+    }
+
+    /// The same of one that nobody can read. It counts whenever it says the number.
+    pub fn may_be_of_unread(&self, network: &Unread) -> bool {
+        match network.number("spec/vni") {
+            Told::Is(number) => self.last(number).is_some(),
+            _ => false,
+        }
+    }
+
+    fn last(&self, number: u64) -> Option<&Since> {
+        self.0.get(&u32::try_from(number).ok()?)
+    }
 }
 
 /// The numbers that are taken, and by which network.
@@ -152,6 +199,12 @@ mod tests {
         assert_eq!(whose(Unread::named("projects/p2/networks/odd")), None);
         assert_eq!(
             whose(unread(5001)).as_deref(),
+            Some("projects/p2/networks/odd")
+        );
+        // Also to a node that hears of it from the API.
+        let told = unread(5001).told();
+        assert_eq!(
+            whose(Unread::document("projects/p2/networks/odd", told)).as_deref(),
             Some("projects/p2/networks/odd")
         );
     }

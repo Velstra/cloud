@@ -43,6 +43,17 @@ pub(super) struct Misplaced {
     unsure: BTreeSet<String>,
 }
 
+/// Whether the hypervisor of this guest said what the guest has open, or the guest is
+/// not here. Without that a volume may be open whatever the list of them says.
+pub fn is_answered(host: &HostState, instance: &str) -> Result<(), String> {
+    match host.silent_on_disks.contains(instance) {
+        true => Err(format!(
+            "the hypervisor of {instance} does not answer, so nobody knows which volumes are open"
+        )),
+        false => Ok(()),
+    }
+}
+
 impl Misplaced {
     fn judge(&mut self, instance: &str, disks: &[OpenDisk], its: &BTreeSet<String>) {
         let elsewhere = |volume: &&String| {

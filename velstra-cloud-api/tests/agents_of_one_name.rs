@@ -112,6 +112,14 @@ async fn a_token_is_good_for_the_machine_it_was_made_for() {
         unsaid["issued_at"] = json!(1);
         keep(unsaid.clone()).await;
         assert!(!is_good(&old).await, "{kind}: older than the machine");
+        let machine = api.get(&one(kind).name().clone(), &ops()).await.unwrap();
+        let recorded = machine["meta"]["created_at"].as_u64().unwrap();
+        for (earlier, is_its) in [(10_000, true), (10_001, false)] {
+            unsaid["issued_at"] = json!(recorded - earlier);
+            keep(unsaid.clone()).await;
+            let good = is_good(&old).await;
+            assert_eq!(good, is_its, "{kind}: {earlier} ms before the machine");
+        }
         unsaid["issued_at"] = json!(u64::MAX);
         keep(unsaid).await;
         assert!(is_good(&old).await, "{kind}: stored before this was");

@@ -228,6 +228,50 @@ async fn a_guest_that_answers_late_is_not_started_again() {
     }
 }
 
+/// What a guest has open is unknown while its VMM runs and does not answer, also when
+/// the socket is gone. One that has ended has nothing open, whatever it left behind.
+#[tokio::test]
+async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for hypervisor in HYPERVISORS {
+        let node = Node::with(hypervisor, "quiet-4", &guest).await;
+        let unit = "velstra-vm-";
+        let is_silent = async || {
+            let host = node.vmm.observe().await.unwrap();
+            host.silent_on_disks.contains(node.instance())
+        };
+        assert!(!is_silent().await, "{hypervisor}: it answers");
+        node.systemctl(&["kill", "--signal=STOP"], unit);
+        assert!(is_silent().await, "{hypervisor}: it stands still");
+        node.systemctl(&["kill", "--signal=CONT"], unit);
+        node.until(InstanceState::Running).await;
+
+        let name = match hypervisor {
+            "cloud-hypervisor" => "api.sock",
+            _ => "qmp.sock",
+        };
+        let socket = node.layout.socket(node.instance(), name);
+        let aside = socket.with_extension("aside");
+        std::fs::rename(&socket, &aside).unwrap();
+        assert!(is_silent().await, "{hypervisor}: it runs without a socket");
+        std::fs::rename(&aside, &socket).unwrap();
+        assert!(!is_silent().await, "{hypervisor}: it answers again");
+
+        node.systemctl(&["kill", "--signal=KILL"], unit);
+        let started = Instant::now();
+        while node.is_up(unit).await {
+            assert!(started.elapsed() < PATIENCE, "{hypervisor}: still up");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!is_silent().await, "{hypervisor}: it has ended");
+        node.vmm.delete(node.instance()).await.unwrap();
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
 /// And then it is ended before the next one begins: never two of them.
 #[tokio::test]
 async fn a_guest_that_stays_silent_is_started_again() {
