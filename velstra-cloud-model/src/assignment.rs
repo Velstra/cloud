@@ -37,11 +37,8 @@
 //! ## What this deliberately does not answer
 //!
 //! Subnets, networks and security groups are not per-node facts and are not
-//! filtered by this. Nodes read those whole — they are small, and they are
-//! shared by construction. A node's *rules* are a different matter: they depend
-//! on every port in the project, so they are resolved centrally and delivered
-//! with the port rather than being something a node could work out from what it
-//! can see.
+//! filtered by this. Which of them an agent is told follows from what it holds,
+//! and is [`crate::share`]'s to say.
 
 // `serde_json` in a crate whose whole point is that it does no I/O. The rule
 // there is about *I/O*, not about serialisation: `Value` is a data structure,
@@ -151,14 +148,44 @@ pub fn reports_on(who: &Assignee, kind: &str) -> bool {
     }
 }
 
-/// A collection nobody is assigned any of, which every agent therefore reads
-/// whole.
+/// Whether an agent has any use for objects of this kind. Which of them it is
+/// told, and how much, is [`crate::share`]'s to say.
+pub fn reads(who: &Assignee, kind: &str) -> bool {
+    match who {
+        Assignee::Node(_) => matches!(
+            kind,
+            "nodes"
+                | "instances"
+                | "ports"
+                | "attachments"
+                | "migrations"
+                | "captures"
+                | "console-sessions"
+                | "networks"
+                | "subnets"
+                | "security-groups"
+                | "load-balancers"
+                | "floatingips"
+                | "images"
+                | "backup-targets"
+                | "bgp-peers"
+                | "ceph-clusters"
+        ),
+        Assignee::Pool(_) => matches!(
+            kind,
+            "pools" | "volumes" | "snapshots" | "backups" | "backup-targets" | "images"
+        ),
+    }
+}
+
+/// A collection nobody is assigned any of. A filter by node or pool lets it
+/// through whole.
 ///
 /// The distinction that matters is **not** "assigned to me or not". Three
 /// answers are possible and conflating two of them is a hole:
 ///
-/// * *shared* — a subnet, a network, a security group. Nobody owns one, and an
-///   agent that could not read them would have no gateway to hand its guests.
+/// * *shared* — a subnet, a network, a security group. Nobody owns one, and which
+///   of them an agent needs is not written on them: see [`crate::share`].
 /// * *somebody else's kind* — a volume, to a node. Not shared and not this
 ///   agent's, so the honest answer is **nothing**, not everything.
 /// * *this agent's kind* — filtered by [`concerns_assignee`].
@@ -211,6 +238,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// An agent reads what it reports on, and what it needs for that. The cell's
+    /// accounts and the rest of a project are neither.
+    #[test]
+    fn an_agent_reads_what_it_works_with_and_nothing_else() {
+        let (node, pool) = (Assignee::Node("a".into()), Assignee::Pool("a".into()));
+        for kind in crate::place::KINDS {
+            for who in [&node, &pool] {
+                let (reads, reports) = (reads(who, kind.name), reports_on(who, kind.name));
+                assert!(reads || !reports, "{who:?}: {}", kind.name);
+            }
+        }
+        for kind in ["users", "roles", "projects", "audit", "device-classes"] {
+            assert!(!reads(&node, kind) && !reads(&pool, kind), "{kind}");
+        }
+        for (kind, of_a_node, of_a_pool) in [
+            ("volumes", false, true),
+            ("pools", false, true),
+            ("networks", true, false),
+            ("nodes", true, false),
+            ("images", true, true),
+        ] {
+            assert_eq!(reads(&node, kind), of_a_node, "{kind}");
+            assert_eq!(reads(&pool, kind), of_a_pool, "{kind}");
+        }
+    }
 
     #[test]
     fn a_node_is_told_about_what_it_holds() {

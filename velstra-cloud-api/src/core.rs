@@ -37,6 +37,7 @@ use velstra_cloud_model::{
         nodes_holding,
     },
     security::{SecurityGroupSpec, SecurityGroupStatus, group_condition, validate},
+    share::{Extent, Share},
     storage::{may_create_volume, may_snapshot},
     unread::Unread,
 };
@@ -57,11 +58,13 @@ mod consoles;
 mod fields;
 mod half_done;
 mod maintenance;
+mod monitors;
 mod offboarding;
 mod places;
 mod ranges;
 mod references;
 mod segments;
+mod shares;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
@@ -634,6 +637,8 @@ struct Inner {
     served: RwLock<BTreeMap<&'static str, Served>>,
     /// Who is in each security group, and at which revision of the ports.
     membership: std::sync::Mutex<Option<(Revision, Arc<Membership>)>>,
+    /// What each agent is told.
+    shares: shares::Shares,
     placement: Placement,
     verifier: Arc<dyn TokenVerifier>,
     /// The two collections the API stores and never serves — a user's password
@@ -1020,6 +1025,7 @@ impl Api {
                 reserved_networks: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
                 membership: std::sync::Mutex::new(None),
+                shares: Default::default(),
                 placement: Placement::new(region, cell),
                 verifier: verifier.clone(),
                 identity: crate::sessions::IdentityStore::new(store.clone(), region, cell),
@@ -1050,7 +1056,8 @@ impl Api {
     /// the address. Nothing else — not the spec, not the state, not who owns
     /// it. It is what a resolver needs and no more, and every guest on a
     /// subnet can already learn all three by scanning it.
-    pub async fn directory(&self) -> ApiResult<Vec<Value>> {
+    pub async fn directory(&self, who: &Identity) -> ApiResult<Vec<Value>> {
+        let share = self.subnets_told(who).await?;
         let instances: Vec<Instance> = self.typed_list("", "instances").await?;
         let ports: Vec<velstra_cloud_model::resources::Port> = self.typed_list("", "ports").await?;
         let by_name: BTreeMap<String, &velstra_cloud_model::resources::Port> =
@@ -1067,6 +1074,12 @@ impl Api {
                 let Some(address) = port.spec.address.as_deref() else {
                     continue;
                 };
+                if share
+                    .as_ref()
+                    .is_some_and(|s| !s.has_subnet(&port.spec.subnet))
+                {
+                    continue;
+                }
                 out.push(serde_json::json!({
                     "hostname": instance.meta.name.id(),
                     "subnet": port.spec.subnet,
@@ -1131,6 +1144,9 @@ impl Api {
     /// One object, by name.
     pub async fn get(&self, name: &ResourceName, who: &Identity) -> ApiResult<Value> {
         places::in_place(name)?;
+        if let Some(me) = crate::sessions::agent(who) {
+            return self.get_told(&me, name, who).await;
+        }
         // A family is derived — grouped out of the images on the way out — so
         // there is no collection to read it from. It still has a name, the
         // listing hands that name out, and a name a listing hands out is one a
@@ -1165,9 +1181,7 @@ impl Api {
                 return Err(self.refuse_a_read(who, name).await);
             }
             let mut document = document;
-            if !crate::sessions::is_agent(who) {
-                self.answer(&mut document, &mut Scratch::default()).await?;
-            }
+            self.answer(&mut document, &mut Scratch::default()).await?;
             self.redact_for(who, name.collection(), &mut document);
             return Ok(document);
         }
@@ -1176,18 +1190,7 @@ impl Api {
             .get(&name.to_string())
             .await?
             .ok_or_else(|| ApiError::not_found(name))?;
-        // Raw for a machine, for the reason `Gate::Machine` gives: an agent
-        // that reads a decorated object writes its own undecorated one back,
-        // every pass, for ever.
-        if !crate::sessions::is_agent(who) {
-            self.answer(&mut document, &mut Scratch::default()).await?;
-        } else if name.collection() == membership::GROUPS {
-            document = self.membership().await?.tell(document).map_err(|name| {
-                ApiError::internal(format!(
-                    "who is in {name} cannot be told: a port of its project cannot be read"
-                ))
-            })?;
-        }
+        self.answer(&mut document, &mut Scratch::default()).await?;
         self.redact_for(who, name.collection(), &mut document);
         Ok(document)
     }
@@ -1852,27 +1855,14 @@ impl Api {
         if self.is_operator(who) {
             return Ok(());
         }
-        // A node agent may **read** the cell, and only read it. A node needs
-        // tenant network config, images and the node list to run its guests, and
-        // it reads all of that the way it always has — the change per-node
-        // identity makes is not to what a node may see but to what it may write.
-        // Its one write is a status report, which does not come through here at
-        // all: it goes through `report_status`, authorised by the ownership rule
-        // in `judge` rather than by a project binding. So a node's `Read` is
-        // granted and its `Write`/`Administer` fall through to the ordinary rules
-        // below, which refuse it — a node holds no binding anywhere.
-        if verb == Verb::Read && crate::sessions::is_agent(who) {
-            if velstra_cloud_model::authz::a_machine_may_read(kind) {
-                return Ok(());
-            }
-            // The cell's accounts are not the machine room. This used to be
-            // granted here and refused one screen away, in the list path — so a
-            // pool agent's token was told no for `/users` and handed
-            // `/users/admin`. Whichever of the two was right, having both was
-            // not.
-            return Err(ApiError::forbidden(format!(
-                "{kind} are the cell's own. A machine agent reads what it runs on —                  nodes, pools, backup targets, Ceph clusters — and not this."
-            )));
+        // An agent is told its share of the cell by a list, a watch and a get, and
+        // reports on what it holds through `report_status`. None of the three comes
+        // through here, and nothing else is for an agent.
+        if crate::sessions::is_agent(who) {
+            return Err(ApiError::forbidden(
+                "an agent lists, watches and gets what it works with, and reports on it; \
+                 this is for people",
+            ));
         }
         // A migration is about machines, whoever's project holds the record.
         // Its spec names two hosts, and hosts are invisible to a tenant by
@@ -2523,6 +2513,9 @@ impl Api {
         paging: &Paging,
         who: &Identity,
     ) -> ApiResult<Listing> {
+        if let Some(me) = crate::sessions::agent(who) {
+            return self.list_told(&me, parent, kind, filter, paging).await;
+        }
         if kind == velstra_cloud_model::resources::FAMILIES {
             return self.list_families(parent, who).await;
         }
@@ -2530,14 +2523,9 @@ impl Api {
             let name = ResourceName::parse(parent).map_err(ApiError::from)?;
             places::can_be_under(parent, kind)?;
             self.authorize_for(who, Verb::Read, &name, kind).await?;
-            // Raw for a machine here too — a project-scoped list is the same
-            // pass an agent builds its view from. See `Gate::Machine`.
-            let gate = if crate::sessions::is_agent(who) {
-                Gate::Machine
-            } else {
-                Gate::Everything
-            };
-            let mut listing = self.list_gated(parent, kind, filter, paging, &gate).await?;
+            let mut listing = self
+                .list_gated(parent, kind, filter, paging, &Gate::Everything)
+                .await?;
             // The third door, after the read and the watch. A project list is
             // authorised at the parent and served whole — and it was serving
             // the machine names the other two doors had already stopped, which
@@ -2555,22 +2543,7 @@ impl Api {
         // machines" by a cell that has one. "You may not look" and "there is
         // nothing there" lead to different next steps, and only one of them is
         // true.
-        // A node agent is not a customer, and the refusal below says something
-        // false to it: "there may be plenty, and they are not yours" — some of
-        // them are. A machine in the machine room reads the machine room, gated
-        // per object like anybody else.
-        //
-        // Found on a live cell, in the node agent's own log, four times a second
-        // for as long as the service ran: the agent looks itself up in `/nodes`,
-        // and this refusal cut it off from its own object. The refusal was
-        // written for the customer's seat and applied to every seat that is not
-        // an operator's, which is one seat too many.
-        let a_machine = crate::sessions::is_agent(who);
-        let its_own_pass = a_machine && velstra_cloud_model::authz::a_node_reads_the_cells(kind);
-        if !self.is_operator(who)
-            && !its_own_pass
-            && velstra_cloud_model::authz::belongs_to_the_cell(kind)
-        {
+        if !self.is_operator(who) && velstra_cloud_model::authz::belongs_to_the_cell(kind) {
             return Err(ApiError::new(
                 Code::PermissionDenied,
                 format!(
@@ -2579,9 +2552,7 @@ impl Api {
                 ),
             ));
         }
-        let gate = if a_machine {
-            Gate::Machine
-        } else if self.is_operator(who) {
+        let gate = if self.is_operator(who) {
             Gate::Everything
         } else {
             Gate::Readable(who.clone())
@@ -2808,7 +2779,7 @@ impl Api {
                             continue;
                         }
                     }
-                    if !matches!(gate, Gate::Machine) {
+                    if !matches!(gate, Gate::Machine(_)) {
                         self.answer(&mut document, &mut scratch).await?;
                     }
                     if let Gate::Readable(who) = gate {
@@ -2889,7 +2860,7 @@ impl Api {
         // difference between a list that costs the cell once and one that costs
         // it once per object.
         let mut scratch = Scratch::default();
-        let membership = if matches!(gate, Gate::Machine) && kind == membership::GROUPS {
+        let membership = if matches!(gate, Gate::Machine(_)) && kind == membership::GROUPS {
             Some(self.membership().await?)
         } else {
             None
@@ -2972,7 +2943,11 @@ impl Api {
                     page.unreadable
                         .into_iter()
                         .filter(|u| parent.is_empty() || u.is_under(parent))
-                        .filter(|u| filter.may_admit(kind, u)),
+                        .filter(|u| filter.may_admit(kind, u))
+                        .filter(|u| match gate {
+                            Gate::Machine(share) => share.may_be_told(kind, u),
+                            _ => true,
+                        }),
                 );
             }
             for mut document in page.documents {
@@ -3001,6 +2976,19 @@ impl Api {
                 if !filter.time_admits(&document) {
                     continue;
                 }
+                if let Gate::Machine(share) = gate {
+                    match share.extent_in_list(kind, &document) {
+                        Extent::Whole => {}
+                        Extent::Nothing => continue,
+                        Extent::Short => match share.shorten(kind, &document) {
+                            Some(short) => document = short,
+                            None => {
+                                unreadable.extend(name_of(&document).map(Unread::named));
+                                continue;
+                            }
+                        },
+                    }
+                }
                 // Before `answer`, for the same reason `admits` is: the derived
                 // fields are the expensive part, and an object the caller may
                 // not see is an object nobody should pay for.
@@ -3021,7 +3009,7 @@ impl Api {
                         continue;
                     }
                 }
-                if !matches!(gate, Gate::Machine) {
+                if !matches!(gate, Gate::Machine(_)) {
                     self.answer(&mut document, &mut scratch).await?;
                 } else if let Some(membership) = &membership {
                     match membership.tell(document) {
@@ -4972,6 +4960,7 @@ impl Api {
             }
             if name.collection() == "ceph-clusters" {
                 self.refuse_a_disk_that_is_not_free(spec).await?;
+                self.refuse_only_new_monitors(name, spec).await?;
             }
             if name.collection() == "images" {
                 // A patch may restate the digest and may not change it, so the
@@ -5736,7 +5725,10 @@ impl Api {
         filter: Filter,
         who: &Identity,
     ) -> ApiResult<impl Stream<Item = WatchEvent> + Send + use<>> {
-        let a_machine = crate::sessions::is_agent(who);
+        if let Some(me) = crate::sessions::agent(who) {
+            let told = self.watch_told(&me, parent, kind, from, filter).await?;
+            return Ok(told.boxed());
+        }
         // The same refusal the equivalent list gives, and for the same reason.
         // `GET /api/v1/nodes` answers "these are the cell's own, and reading
         // them is a cell operator's — this is not an empty list"; the same
@@ -5744,10 +5736,8 @@ impl Api {
         // never carry anything. Two spellings of one read gave opposite
         // answers, and the silent one is the one that leaves somebody
         // debugging their client.
-        let its_own_pass = a_machine && velstra_cloud_model::authz::a_node_reads_the_cells(kind);
         if parent.is_empty()
             && !self.is_operator(who)
-            && !its_own_pass
             && velstra_cloud_model::authz::belongs_to_the_cell(kind)
         {
             return Err(ApiError::new(
@@ -5761,9 +5751,7 @@ impl Api {
         let gate = if parent.is_empty() {
             // A cell-wide stream. An operator is asking about the cell on
             // purpose; anybody else is told about what they may read.
-            if a_machine {
-                Gate::Machine
-            } else if self.is_operator(who) {
+            if self.is_operator(who) {
                 Gate::Everything
             } else {
                 Gate::Readable(who.clone())
@@ -5772,11 +5760,7 @@ impl Api {
             let name = ResourceName::parse(parent).map_err(ApiError::from)?;
             places::can_be_under(parent, kind)?;
             self.authorize_for(who, Verb::Read, &name, kind).await?;
-            if a_machine {
-                Gate::Machine
-            } else {
-                Gate::Everything
-            }
+            Gate::Everything
         };
         let stream = self.watch_gated(parent, kind, from, filter, gate)?;
         // The same trimming a read gets, or the watch is the hole: the list
@@ -5785,13 +5769,14 @@ impl Api {
         let api = self.clone();
         let who = who.clone();
         let kind = kind.to_string();
-        Ok(stream.map(move |event| match event {
+        let redacted = stream.map(move |event| match event {
             WatchEvent::Put(mut document) => {
                 api.redact_for(&who, &kind, &mut document);
                 WatchEvent::Put(document)
             }
             delete => delete,
-        }))
+        });
+        Ok(redacted.boxed())
     }
 
     /// The same, for a caller that must not be sent every event in the cell.
@@ -5923,7 +5908,7 @@ impl Api {
                     // at the rate the rest of the cell was working.
                     self.judge(who, Verb::Read, &name, kind).await.ok()?;
                 }
-                if !matches!(gate, Gate::Machine) {
+                if !matches!(gate, Gate::Machine(_)) {
                     self.answer(&mut document, &mut Scratch::default())
                         .await
                         .ok()?;
@@ -10975,7 +10960,7 @@ fn exceeded(limit: u64, wanted: u64, what: &str, field: &str) -> ApiResult<()> {
 #[derive(Clone)]
 enum Gate {
     Everything,
-    /// A node agent's stream. Everything it may read, and *raw*: the computed
+    /// An agent's. What it is told, and *raw*: the computed
     /// answers below are presentation for people, and an agent that reads a
     /// decorated object writes its own undecorated one straight back — every
     /// pass, for ever. Found live as three writes a second on a settled cell:
@@ -10984,7 +10969,9 @@ enum Gate {
     ///
     /// Except for who is in a security group, which nobody but the API can tell
     /// it and which it never writes back. See [`crate::membership`].
-    Machine,
+    ///
+    /// With what it is told, and how much of it.
+    Machine(Arc<Share>),
     Readable(Identity),
 }
 

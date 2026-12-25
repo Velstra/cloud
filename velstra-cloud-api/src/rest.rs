@@ -253,12 +253,8 @@ async fn directory(
     State(api): State<Api>,
     Extension(who): Extension<Identity>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if !crate::sessions::is_agent(&who) && !api.is_operator(&who) {
-        return Err(ApiError::forbidden(
-            "the directory is what a node's resolver answers from; it is not a tenant's view",
-        ));
-    }
-    Ok(Json(serde_json::json!({ "items": api.directory().await? })))
+    let items = api.directory(&who).await?;
+    Ok(Json(serde_json::json!({ "items": items })))
 }
 
 /// Liveness: the process answers.
