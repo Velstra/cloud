@@ -15,8 +15,8 @@ source "$here/lib.sh"
 load_inventory "${1:-}"
 [[ "$etcd_scheme" == https ]] || { echo "this sets up mutual TLS; etcd.scheme is $etcd_scheme" >&2; exit 1; }
 
-endpoint="https://$leader_address:2379"
-peer="https://$leader_address:2380"
+endpoint="https://$leader_host:2379"
+peer="https://$leader_host:2380"
 plain=http://127.0.0.1:2379
 plainctl="${root}env ETCDCTL_API=3"
 

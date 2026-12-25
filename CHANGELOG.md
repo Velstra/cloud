@@ -69,6 +69,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- The deploy scripts for control planes take IPv6 addresses as well, and refuse a DNS
+  name as a member's `address` right away: etcd listens only on addresses, so such a
+  member never started.
 - **New and grown volumes on LVM without a thin pool are zeroed.** That is done
   before a guest can see the space, and the volume says `Preparing` or `Growing`
   with a percentage meanwhile. A disk that can zero by itself is done quickly;

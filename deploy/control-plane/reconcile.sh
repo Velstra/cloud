@@ -12,8 +12,11 @@ if (( controls < 3 || controls % 2 == 0 )); then
   echo "controlPlanes must contain the complete odd quorum of at least three members" >&2
   exit 1
 fi
-store_endpoints=$(jq -r --arg scheme "$etcd_scheme" '[.controlPlanes[] | $scheme + "://" + .address + ":2379"] | join(",")' "$inventory")
-cluster=$(jq -r --arg scheme "$etcd_scheme" '[.controlPlanes[] | .name + "=" + $scheme + "://" + .address + ":2380"] | join(",")' "$inventory")
+store_endpoints='' cluster=''
+while IFS= read -r name; do
+  store_endpoints+="${store_endpoints:+,}$etcd_scheme://$(url_host "$name"):2379"
+  cluster+="${cluster:+,}$name=$(peer_url "$name")"
+done < <(jq -r '.controlPlanes[].name' "$inventory")
 
 declare -A added_members=()
 rollback_added_members() {
@@ -23,7 +26,7 @@ rollback_added_members() {
   for name in "${!added_members[@]}"; do
     id=${added_members[$name]}
     echo "rolling back etcd member $name ($id)" >&2
-    remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member remove '$id'" >/dev/null 2>&1 || true
+    remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member remove '$id'" >/dev/null 2>&1 || true
     remote "$name" "${root}systemctl stop etcd" >/dev/null 2>&1 || true
   done
 }
@@ -44,10 +47,13 @@ if [[ "$etcd_scheme" == https ]]; then
   done < <(jq -r '.controlPlanes[].name' "$inventory")
 fi
 
-members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list -w json")
+members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list -w json")
 while IFS=$'\t' read -r member_name peer; do
   [[ -n "$peer" ]] || continue
-  expected=$(jq -r --arg peer "$peer" --arg scheme "$etcd_scheme" '.controlPlanes[] | select(($scheme + "://" + .address + ":2380") == $peer) | .name' "$inventory")
+  expected=
+  while IFS= read -r name; do
+    [[ "$(peer_url "$name")" != "$peer" ]] || expected=$name
+  done < <(jq -r '.controlPlanes[].name' "$inventory")
   if [[ -z "$expected" ]]; then
     echo "running etcd member ${member_name:-<unstarted>} at $peer is absent from inventory; refusing an implicit removal" >&2
     exit 1
@@ -60,65 +66,62 @@ done < <(jq -r '.members[] | [.name, .peerURLs[0]] | @tsv' <<<"$members")
 
 # Package installation may have already initialized a standalone etcd database.
 # Never silently reuse or erase that identity when admitting a new member.
-while IFS=$'\t' read -r name address; do
-  peer="$etcd_scheme://$address:2380"
+while IFS= read -r name; do
+  peer=$(peer_url "$name")
   if ! jq -e --arg peer "$peer" 'any(.members[]; .peerURLs | index($peer))' <<<"$members" >/dev/null; then
     if ! remote "$name" "${root}test ! -d /var/lib/etcd/default/member"; then
       echo "$name has an existing etcd data directory but is not a member of this cluster; provision a clean data directory after backing up and verifying the old store" >&2
       exit 1
     fi
   fi
-done < <(jq -r '.controlPlanes[] | [.name,.address] | @tsv' "$inventory")
+done < <(jq -r '.controlPlanes[].name' "$inventory")
 
 echo "== snapshot before membership changes =="
-snapshot_store "$leader" "$etcd_scheme://$leader_address:2379" pre-control-plane-join
+snapshot_store "$leader" "$etcd_scheme://$leader_host:2379" pre-control-plane-join
 
 echo "== reconcile membership and local etcd configuration =="
-while IFS=$'\t' read -r name address; do
-  peer="$etcd_scheme://$address:2380"
-  members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list -w json")
+while IFS= read -r name; do
+  peer=$(peer_url "$name")
+  members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list -w json")
   existing_id=$(jq -r --arg peer "$peer" '.members[]? | select(.peerURLs | index($peer)) | .ID // empty' <<<"$members")
   if [[ -z "$existing_id" ]]; then
     # A just-promoted member may need a short period before etcd's strict
     # reconfiguration health gate admits the next learner. A lost response is
     # also possible: inspect membership before every retry to avoid duplicates.
     for attempt in $(seq 1 15); do
-      if remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member add '$name' --learner --peer-urls='$peer' -w json" >/dev/null; then break; fi
-      members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list -w json")
+      if remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member add '$name' --learner --peer-urls='$peer' -w json" >/dev/null; then break; fi
+      members=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list -w json")
       if jq -e --arg peer "$peer" 'any(.members[]; .peerURLs | index($peer))' <<<"$members" >/dev/null; then break; fi
       (( attempt < 15 )) || { echo "could not admit learner $name" >&2; exit 1; }
       sleep 2
     done
-    # JSON represents the uint64 member ID as a decimal number, while
-    # `member remove` accepts the hexadecimal spelling printed by the normal
-    # member list. Keep that exact spelling so rollback really can remove a
-    # half-admitted voter.
-    added_members[$name]=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list | awk -F, -v peer='$peer' '\$4 ~ peer { gsub(/ /, \"\", \$1); print \$1 }'")
+    added_members[$name]=$(member_id "$peer")
     [[ -n "${added_members[$name]}" ]]
   fi
 
-  members_for_start=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list -w json")
-  initial_cluster=$(jq -r --argjson members "$members_for_start" --arg scheme "$etcd_scheme" '
-    [.controlPlanes[] | . as $node |
-      select(any($members.members[]; .peerURLs | index($scheme + "://" + $node.address + ":2380"))) |
-      .name + "=" + $scheme + "://" + .address + ":2380"] | join(",")
-  ' "$inventory")
+  members_for_start=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list -w json")
+  initial_cluster=
+  while IFS= read -r other; do
+    if jq -e --arg peer "$(peer_url "$other")" 'any(.members[]; .peerURLs | index($peer))' <<<"$members_for_start" >/dev/null; then
+      initial_cluster+="${initial_cluster:+,}$other=$(peer_url "$other")"
+    fi
+  done < <(jq -r '.controlPlanes[].name' "$inventory")
   env_file=$(mktemp)
   etcd_settings "$name" "$initial_cluster" >"$env_file"
   start_etcd "$name" "$env_file"
   rm -f "$env_file"
   # A learner catches up without changing quorum. Promotion can be refused
   # until its Raft log is current; retry only that bounded, idempotent step.
-  member_id=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list | awk -F, -v peer='$peer' '\$4 ~ peer { gsub(/ /, \"\", \$1); print \$1 }'")
-  learner=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member list -w json" | jq -r --arg peer "$peer" '.members[] | select(.peerURLs | index($peer)) | .isLearner // false')
+  id=$(member_id "$peer")
+  learner=$(remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list -w json" | jq -r --arg peer "$peer" '.members[] | select(.peerURLs | index($peer)) | .isLearner // false')
   if [[ "$learner" == true ]]; then
     for attempt in $(seq 1 60); do
-      if remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_address:2379 member promote '$member_id'"; then break; fi
+      if remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member promote '$id'"; then break; fi
       (( attempt < 60 )) || { echo "learner $name did not catch up" >&2; exit 1; }
       sleep 1
     done
   fi
-done < <(jq -r '.controlPlanes[] | [.name,.address] | @tsv' "$inventory")
+done < <(jq -r '.controlPlanes[].name' "$inventory")
 
 # Every member votes and serves. What follows writes them into the seeds, and an
 # API that fails to restart is no reason to take voters away again: the seeds

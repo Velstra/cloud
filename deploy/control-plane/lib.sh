@@ -14,15 +14,17 @@ load_inventory() {
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
   done
   jq -e '
+    def address: type == "string" and
+      (test("^[0-9]{1,3}([.][0-9]{1,3}){3}$") or test("^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*$"));
     (.cell | type == "string" and length > 0) and
     (.region | type == "string" and length > 0) and
     (all(.controlPlanes[];
       (.name | type == "string" and test("^[a-z0-9][a-z0-9-]*$")) and
-      (.address | type == "string" and test("^[A-Za-z0-9._-]+$")) and
-      (.sshAddress | type == "string" and test("^[A-Za-z0-9._-]+$")))) and
+      (.address | address) and
+      (.sshAddress | address or (type == "string" and test("^[A-Za-z0-9._-]+$"))))) and
     ([.controlPlanes[].name] | length == (unique | length)) and
     ([.controlPlanes[].address] | length == (unique | length))
-  ' "$inventory" >/dev/null || { echo "invalid or duplicate control-plane inventory" >&2; exit 1; }
+  ' "$inventory" >/dev/null || { echo "invalid or duplicate control-plane inventory. Each address has to be an IPv4 or IPv6 address, because etcd listens on no name" >&2; exit 1; }
 
   ssh_user=${VELSTRA_DEPLOY_SSH_USER:-$(jq -r '.ssh.user // "root"' "$inventory")}
   local ssh_key=${VELSTRA_DEPLOY_SSH_KEY:-$(jq -r '.ssh.privateKey // empty' "$inventory")}
@@ -38,7 +40,7 @@ load_inventory() {
   [[ "$ssh_user" == root ]] || root='sudo '
 
   leader=$(jq -r '.controlPlanes[0].name' "$inventory")
-  leader_address=$(field "$leader" address)
+  leader_host=$(url_host "$leader")
   api_ca_path=$(jq -r '.api.caPath // "/etc/velstra/api-ca.pem"' "$inventory")
   [[ "$api_ca_path" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "invalid api.caPath" >&2; exit 1; }
   etcd_scheme=$(jq -r '.etcd.scheme // "https"' "$inventory")
@@ -62,6 +64,19 @@ load_inventory() {
 field() {
   jq -er --arg name "$1" --arg field "$2" \
     '.controlPlanes[] | select(.name == $name) | .[$field]' "$inventory"
+}
+# url_host NODE: its address as a URL has it, which is in brackets for IPv6.
+url_host() {
+  local address
+  address=$(field "$1" address)
+  if [[ "$address" == *:* ]]; then echo "[$address]"; else echo "$address"; fi
+}
+peer_url() { echo "$etcd_scheme://$(url_host "$1"):2380"; }
+# member_id PEER_URL: its ID in hexadecimal, as `member remove` and `member
+# promote` take it. JSON has the uint64 as a decimal number.
+member_id() {
+  remote "$leader" "$etcdctl etcdctl --endpoints=$etcd_scheme://$leader_host:2379 member list" |
+    awk -F', ' -v peer="$1" '$4 == peer { print $1 }'
 }
 remote() {
   local host
@@ -104,9 +119,7 @@ install_etcd_identity() {
   openssl verify -purpose sslserver -CAfile "$etcd_ca" "$cert" >/dev/null
   openssl verify -purpose sslclient -CAfile "$etcd_ca" "$cert" >/dev/null
   # Found here, it is one line. Found by etcd, it is a member that never joins.
-  local name_check=-checkhost
-  [[ "$address" =~ ^[0-9.]+$ ]] && name_check=-checkip
-  openssl x509 -in "$cert" -noout "$name_check" "$address" | grep -q 'does match' || {
+  openssl x509 -in "$cert" -noout -checkip "$address" | grep -q 'does match' || {
     echo "the etcd certificate for $node does not name $address" >&2
     return 1
   }
@@ -125,16 +138,16 @@ install_etcd_identity() {
 
 # etcd_settings NODE INITIAL_CLUSTER: its /etc/default/etcd, on stdout.
 etcd_settings() {
-  local name=$1 cluster=$2 address peer
-  address=$(field "$name" address)
-  peer="$etcd_scheme://$address:2380"
+  local name=$1 cluster=$2 host peer
+  host=$(url_host "$name")
+  peer=$(peer_url "$name")
   cat <<EOF_SETTINGS
 ETCD_NAME=$name
 ETCD_DATA_DIR=/var/lib/etcd/default
 ETCD_LISTEN_PEER_URLS=$peer
 ETCD_INITIAL_ADVERTISE_PEER_URLS=$peer
-ETCD_LISTEN_CLIENT_URLS=$etcd_scheme://127.0.0.1:2379,$etcd_scheme://$address:2379
-ETCD_ADVERTISE_CLIENT_URLS=$etcd_scheme://$address:2379
+ETCD_LISTEN_CLIENT_URLS=$etcd_scheme://127.0.0.1:2379,$etcd_scheme://$host:2379
+ETCD_ADVERTISE_CLIENT_URLS=$etcd_scheme://$host:2379
 ETCD_INITIAL_CLUSTER=$cluster
 ETCD_INITIAL_CLUSTER_STATE=existing
 ETCD_INITIAL_CLUSTER_TOKEN=velstra-cloud
@@ -157,10 +170,10 @@ EOF_SETTINGS
 
 # start_etcd NODE SETTINGS_FILE: apply them and wait until it answers.
 start_etcd() {
-  local address
-  address=$(field "$1" address)
+  local host
+  host=$(url_host "$1")
   put "$1" "$2" /etc/default/etcd root 0644 || return
-  remote "$1" "${root}systemctl enable etcd; timeout 45s ${root}systemctl restart etcd; for i in \$(seq 1 30); do $etcdctl etcdctl --command-timeout=1s --endpoints=$etcd_scheme://$address:2379 endpoint status >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
+  remote "$1" "${root}systemctl enable etcd; timeout 45s ${root}systemctl restart etcd; for i in \$(seq 1 30); do $etcdctl etcdctl --command-timeout=1s --endpoints='$etcd_scheme://$host:2379' endpoint status >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
 }
 
 # snapshot_store NODE ENDPOINT NAME [ETCDCTL]: into the node's store-backups.

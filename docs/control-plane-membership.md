@@ -18,16 +18,17 @@ deploy/control-plane/reconcile.sh /secure/velstra-cell.json
 The inventory is the complete desired etcd voting set. It must contain an odd
 number of at least three control planes. The first entry is an existing healthy
 member used to coordinate admission; [the first member](#the-first-member) says
-how to make one. `address` is the private IPv4 address or
-DNS name used by etcd and Cloud; `sshAddress` is the IPv4 address or DNS name
-the deployment runner uses.
+how to make one. `address` is the private IPv4 or IPv6 address used by etcd and
+Cloud, written without brackets. It cannot be a DNS name, because etcd listens
+only on addresses. `sshAddress` is the address or DNS name the deployment runner
+uses.
 Keep the real inventory outside the repository because it names infrastructure
 and references a private key. `VELSTRA_DEPLOY_SSH_KEY` and
 `VELSTRA_DEPLOY_SSH_USER` override the SSH fields for a secret manager or CI.
 
 etcd uses mutual TLS by default. The inventory supplies one CA and a distinct
 certificate/key pair for each member; the certificates need both server and
-client usage and IP/DNS SANs matching `address`. The reconciler verifies each
+client usage and an IP SAN matching `address`. The reconciler verifies each
 chain and key pair before touching membership. The files go to
 `/etc/velstra/etcd`, owned by `etcd`. So that the `etcd` user can reach them, the
 reconciler gives `/etc/velstra` the group `etcd` and mode 0710; package upgrades
