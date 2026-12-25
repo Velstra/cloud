@@ -328,6 +328,7 @@ mod tests {
     use std::sync::Arc;
 
     use velstra_cloud_model::{
+        ha::FENCED_HEARTBEAT_LABEL,
         meta::{Meta, Placement, ResourceName, Revision, Timestamp},
         migration::MigrationMode,
         resources::{Instance, InstanceState, Resource},
@@ -475,6 +476,37 @@ mod tests {
                 .update(&m, &Writer::agent(node))
                 .await
                 .expect("the assignee claiming an object nobody holds");
+        }
+
+        /// A node that was last heard at `heard`, and what an operator has put on
+        /// it since.
+        async fn node(&self, id: &str, heard: u64, confirmed: Option<&str>) {
+            let nodes: TypedStore<NodeSpec, NodeStatus> =
+                TypedStore::new(self.raw.clone(), "cell-1", "nodes");
+            let name = format!("nodes/{id}");
+            let test = Writer::controller("test");
+            let mut node = match nodes.get(&name).await.unwrap() {
+                Some(node) => node,
+                None => {
+                    let meta = Meta::new(
+                        ResourceName::parse(&name).unwrap(),
+                        Placement::new("eu", "cell-1"),
+                    );
+                    let status = NodeStatus {
+                        last_heartbeat: Timestamp(heard),
+                        ..Default::default()
+                    };
+                    let node = Resource::new(meta, NodeSpec::default(), status);
+                    nodes.create(&node, &test).await.unwrap();
+                    nodes.get(&name).await.unwrap().unwrap()
+                }
+            };
+            node.meta.labels.remove(FENCED_HEARTBEAT_LABEL);
+            if let Some(confirmed) = confirmed {
+                let label = FENCED_HEARTBEAT_LABEL.to_string();
+                node.meta.labels.insert(label, confirmed.to_string());
+            }
+            nodes.update(&node, &test).await.unwrap();
         }
 
         async fn revision(&self) -> Revision {
@@ -627,6 +659,39 @@ mod tests {
             Some("node-b"),
             "the handover stopped happening because the destination had claimed the migration"
         );
+    }
+
+    /// A node nobody hears may run the guest. Its answer is only done without once
+    /// an operator has said, for exactly its last heartbeat, that it is off.
+    #[tokio::test]
+    async fn a_silent_node_is_waited_for_until_it_is_confirmed_to_be_off() {
+        const HEARD: u64 = 1_800_000_000_000;
+        let fenced = [
+            ("node-a", handover::SOURCE_FENCED_LABEL),
+            ("node-b", handover::DESTINATION_FENCED_LABEL),
+        ];
+        for (silent, label) in fenced {
+            let (f, controller) = fixture();
+            f.instance("node-a").await;
+            f.migration("node-a", "node-b").await;
+            f.settle(&controller).await;
+            f.destination_claims("node-b").await;
+            let earlier = (HEARD - 1).to_string();
+            for confirmed in [None, Some(earlier.as_str()), Some("yes")] {
+                f.node(silent, HEARD, confirmed).await;
+                f.settle(&controller).await;
+                let labels = f.reload_migration().await.meta.labels;
+                assert!(!labels.contains_key(label), "{silent}: {confirmed:?}");
+                let guest = f.reload_instance().await;
+                assert_eq!(guest.spec.node.as_deref(), Some("node-a"));
+                assert_eq!(ha::fenced_from(&guest.meta.labels).count(), 0);
+            }
+
+            f.node(silent, HEARD, Some(&HEARD.to_string())).await;
+            f.settle(&controller).await;
+            let labels = f.reload_migration().await.meta.labels;
+            assert!(labels.contains_key(label), "{silent} is confirmed");
+        }
     }
 
     #[tokio::test]

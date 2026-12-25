@@ -99,7 +99,7 @@ fn agent(id: &str, line: &Arc<Line>, vmm: &Arc<FakeVmm>, datapath: &Arc<FakeData
     config.shared_state = true;
     // A turn of this cell takes no time at all.
     config.resend_after = std::time::Duration::ZERO;
-    Agent::new(line.clone(), config, vmm.clone(), datapath.clone())
+    Agent::new(line.clone(), config, vmm.clone(), datapath.clone()).pretend_no_networks()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1531,4 +1531,44 @@ async fn a_guest_that_loses_two_nodes_in_a_row_has_its_network_on_the_third() {
     }
     assert!(cell.bystander.vmm.is_running(GUEST));
     assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-c"));
+}
+
+/// While a node is only silent it keeps the port: it may still run the guest. Once
+/// it was confirmed to be off and the port has moved, it does not get it back,
+/// also if it was never off.
+#[tokio::test]
+async fn a_port_leaves_its_node_after_a_confirmed_fencing_and_for_good() {
+    let mut cell = Cell::with_a_guest_on("node-b").await;
+    cell.register_nodes().await;
+    cell.dark = Some(Actor::Destination);
+    for _ in 0..4 {
+        cell.controllers().await;
+        cell.recover_on("node-a").await;
+        cell.source.agent.resync().await;
+        cell.bystander.agent.resync().await;
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
+    }
+    assert!(!cell.source.vmm.is_running(GUEST));
+
+    cell.confirm_fencing(Actor::Destination).await;
+    for _ in 0..4 {
+        cell.controllers().await;
+        cell.recover_on("node-a").await;
+        cell.source.agent.resync().await;
+    }
+    assert!(cell.source.vmm.is_running(GUEST));
+    assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-a"));
+    let rules = cell.fabric.rules_of(PORT);
+
+    assert!(cell.destination.vmm.is_running(GUEST), "it was never off");
+    cell.dark = None;
+    cell.destination.replace_agent();
+    for _ in 0..6 {
+        cell.destination.agent.resync().await;
+        cell.source.agent.resync().await;
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-a"));
+        assert_eq!(cell.fabric.rules_of(PORT), rules);
+    }
+    assert!(!cell.destination.vmm.is_running(GUEST));
+    assert!(cell.source.vmm.is_running(GUEST));
 }

@@ -1344,6 +1344,23 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
             .is_err(),
         "taken from a node the guest did not come from"
     );
+    // The address is this port's. Another one that asks for it is told so, also
+    // when its guest came from the same node.
+    let other = "projects/p1/ports/other";
+    assert!(
+        cell.destination
+            .take_over(other, spec, network, &["node-a"])
+            .await
+            .is_err()
+    );
+    let refused = cell
+        .destination
+        .program(other, spec, network, rules)
+        .await
+        .expect_err("one address for two ports")
+        .to_string();
+    assert!(refused.contains("already allocated"), "{refused}");
+    let _ = cell.destination.unprogram(other).await;
     assert_eq!(cell.ports().await[0].host, "node-a");
     let _ = cell.source.unprogram(PORT).await;
 }
