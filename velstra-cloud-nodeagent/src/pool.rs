@@ -641,6 +641,7 @@ impl PoolAgent {
                         continue;
                     }
                 }
+                () = self.config.fetching.has_ended_one() => {},
             }
             while wake.try_recv().is_ok() {}
             let pass = self.resync_with_workers(Some(&mut workers)).await;
@@ -819,6 +820,7 @@ impl PoolAgent {
 
         let mut next = stored.clone();
         let mut trouble = None;
+        let mut waits = None;
         // Before it is reported as released, or its space is never given back.
         if stored.meta.is_deleting()
             && !here.exists
@@ -841,6 +843,10 @@ impl PoolAgent {
         for action in actions {
             match self.perform(&action, copies).await {
                 Ok(()) => pass.actions += 1,
+                Err(HostError::Waiting(what)) => {
+                    waits = Some(what);
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!(volume = %name, error = %e, "this volume could not be brought into line");
                     pass.failures += 1;
@@ -883,7 +889,16 @@ impl PoolAgent {
                     &why,
                     stored.meta.generation,
                 ),
-                None => volume_condition(stored, after),
+                None => match waits {
+                    Some(what) => Condition::new(
+                        "Ready",
+                        ConditionStatus::Unknown,
+                        "FetchingImage",
+                        &what,
+                        stored.meta.generation,
+                    ),
+                    None => volume_condition(stored, after),
+                },
             },
         );
         // The pool cannot drop its own finalizer — `meta` belongs to a
@@ -2217,6 +2232,8 @@ struct FakeInner {
     volumes: BTreeMap<String, u64>,
     capacity_gib: u64,
     faults: BTreeMap<String, String>,
+    /// Volumes whose image is on its way.
+    waiting: std::collections::BTreeSet<String>,
     /// What each volume was cloned from, so a test can prove a bootable volume
     /// was never briefly blank.
     from_image: BTreeMap<String, String>,
@@ -2270,6 +2287,15 @@ impl FakePool {
             .unwrap()
             .faults
             .remove(&format!("{what}:{target}"));
+    }
+
+    /// Whether the image of this volume is still on its way.
+    pub fn image_is_slow(&self, volume: &str, is_slow: bool) {
+        let waiting = &mut self.inner.lock().unwrap().waiting;
+        match is_slow {
+            true => waiting.insert(volume.to_string()),
+            false => waiting.remove(volume),
+        };
     }
 
     /// Say that this volume's space is being cleared, or that it no longer is.
@@ -2357,6 +2383,9 @@ impl Storage for FakePool {
     ) -> Result<()> {
         self.fault("provision", volume)?;
         let mut inner = self.inner.lock().unwrap();
+        if inner.waiting.contains(volume) {
+            return Err(HostError::Waiting("its image is on its way".into()));
+        }
         // A volume made from a snapshot that this pool does not hold is not an
         // empty volume, it is a mistake — and a fake that quietly made one
         // anyway could not be used to prove the platform refuses it.
@@ -2564,34 +2593,26 @@ mod tests {
             url: &url,
             size_bytes: 3,
             local_roots: std::slice::from_ref(&root),
-            fetching: &Fetching {
-                reserve: 0,
-                ..Fetching::default()
-            },
+            fetching: &Fetching::new(velstra_cloud_fetch::Fetcher::new(Vec::new()), 0),
         };
-        let result = image_on_disk(
-            &cache,
-            "images/test",
-            Some(&stored),
-            Some(digest),
-            Some(from),
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read(&result).unwrap(), b"abc");
-        std::fs::remove_file(source).unwrap();
-        assert_eq!(
+        let ask = || {
             image_on_disk(
                 &cache,
                 "images/test",
                 Some(&stored),
                 Some(digest),
-                Some(from)
+                Some(from),
             )
-            .await
-            .unwrap(),
-            result
-        );
+        };
+        // The pass goes on meanwhile, and is told when it is here.
+        assert!(matches!(ask().await, Err(HostError::Waiting(_))));
+        let ended = from.fetching.has_ended_one();
+        let in_time = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        in_time.expect("it ends");
+        let result = ask().await.unwrap();
+        assert_eq!(std::fs::read(&result).unwrap(), b"abc");
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(ask().await.unwrap(), result);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3232,6 +3253,30 @@ mod tests {
             .expect("it says whether it has let go");
         assert_eq!(still.status, ConditionStatus::False);
         assert_eq!(still.reason, "Destroying");
+    }
+
+    /// Waiting for an image is no failure, and says so once.
+    #[tokio::test]
+    async fn a_volume_waits_for_an_image_that_is_on_its_way() {
+        let (cell, agent) = cell("pool-a");
+        cell.register_pool("pool-a").await;
+        cell.volume("pool-a", 100).await;
+        cell.fake.image_is_slow(VOLUME, true);
+        agent.resync().await;
+        let pass = agent.resync().await;
+        assert_eq!(pass.failures, 0, "{pass:?}");
+        let waits = cell.reload().await;
+        assert!(!waits.status.provisioned);
+        let conditions = &waits.status.conditions;
+        let ready = conditions.iter().find(|c| c.kind == "Ready").unwrap();
+        assert_eq!(ready.status, ConditionStatus::Unknown);
+        assert_eq!(ready.reason, "FetchingImage");
+        agent.resync().await;
+        assert_eq!(cell.reload().await.meta.revision, waits.meta.revision);
+
+        cell.fake.image_is_slow(VOLUME, false);
+        agent.resync().await;
+        assert!(cell.reload().await.status.provisioned);
     }
 
     #[tokio::test]

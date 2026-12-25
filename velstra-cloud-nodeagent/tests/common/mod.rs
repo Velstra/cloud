@@ -33,6 +33,10 @@ use velstra_cloud_store::{Entry, Event, Expect, MemoryStore, Store, StoreError, 
 pub const REGION: &str = "eu-central";
 pub const CELL: &str = "cell-1";
 pub const IMAGE: &str = "projects/p1/images/sha256-abc";
+/// A real-length digest: the bytes are filed on a node under `sha256-<64 hex>`, so a
+/// short one names nothing.
+pub const IMAGE_DIGEST: &str =
+    "sha256:a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913";
 /// What the node files that image's bytes under — its digest, not its name.
 pub const IMAGE_STORED: &str =
     "sha256-a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913";
@@ -263,6 +267,15 @@ pub async fn create_instance(
 /// carried on the wire, shown in the console, and read by nothing until the
 /// agent learned to resolve it.
 pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
+    register_image_with(store, name, |_| ()).await;
+}
+
+/// The same with something else in it.
+pub async fn register_image_with(
+    store: &Arc<dyn Store>,
+    name: &str,
+    change: impl FnOnce(&mut ImageSpec),
+) {
     let images: TypedStore<ImageSpec, ImageStatus> = TypedStore::new(store.clone(), CELL, "images");
     if images.get(name).await.ok().flatten().is_some() {
         return;
@@ -274,10 +287,7 @@ pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
             family: "debian-13".into(),
             version: "20260815".into(),
             source_instance: None,
-            // A real-length digest: the bytes are filed on a node under
-            // `sha256-<64 hex>`, so a short one names nothing.
-            digest: "sha256:a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913"
-                .into(),
+            digest: IMAGE_DIGEST.into(),
             format: ImageFormat::Raw,
             size_bytes: 1024,
             source_url: "file:///var/lib/velstra/images/abc.raw".into(),
@@ -288,7 +298,10 @@ pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
         },
         ImageStatus::default(),
     );
-    image.status.was_verified(&image.spec, 1024);
+    change(&mut image.spec);
+    image
+        .status
+        .was_verified(&image.spec, image.spec.size_bytes);
     let _ = images
         .create(
             &image,

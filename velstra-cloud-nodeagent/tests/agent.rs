@@ -918,6 +918,53 @@ async fn a_node_is_told_where_to_fetch_an_image_from() {
     );
 }
 
+/// An image whose server says nothing holds up the guest that needs it, and no other.
+/// That is no failure, and saying it once is enough.
+#[tokio::test]
+async fn an_image_that_is_on_its_way_holds_up_only_its_own_guest() {
+    const SLOW: &str = "projects/p1/images/slow";
+    const FIRST: &str = "projects/p1/instances/a-first";
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    register_image_with(&store, SLOW, |image| {
+        image.digest = format!("sha256:{}", "5".repeat(64));
+    })
+    .await;
+    create_instance(&store, FIRST, Some("node-a"), Some("node-a"), &[]).await;
+    let mut first = read_instance(&store, FIRST).await;
+    first.spec.image = SLOW.to_string();
+    first.meta.generation += 1;
+    let writer = velstra_cloud_model::access::Writer::controller("test");
+    instances(&store).update(&first, &writer).await.unwrap();
+    vmm.image_is_slow(SLOW, true);
+
+    let pass = agent.resync().await;
+    assert_eq!(pass.failures, 0, "{pass:?}");
+    assert!(vmm.is_running(I1), "the other guest had to wait");
+    assert!(!vmm.is_running(FIRST));
+    let node = read_node(&store, "node-a").await;
+    let ready = condition(&node.status.conditions, "Ready");
+    assert_eq!(ready.status, ConditionStatus::True);
+
+    let waiting = read_instance(&store, FIRST).await;
+    for kind in ["Ready", "HostActions"] {
+        let said = condition(&waiting.status.conditions, kind);
+        assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
+        assert_eq!(said.reason, "FetchingImage");
+        assert!(said.message.contains(SLOW), "{said:?}");
+    }
+    agent.resync().await;
+    let again = read_instance(&store, FIRST).await;
+    assert_eq!(again.meta.revision, waiting.meta.revision);
+
+    vmm.image_is_slow(SLOW, false);
+    agent.resync().await;
+    assert!(vmm.is_running(FIRST));
+    let there = read_instance(&store, FIRST).await;
+    let said = condition(&there.status.conditions, "HostActions");
+    assert_eq!(said.status, ConditionStatus::True);
+}
+
 /// And with it the only directories a file:// source may be in: the cell's
 /// backup targets, which is where captures are written.
 #[tokio::test]

@@ -327,10 +327,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = PoolConfig::new(&args.pool, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
     config.unrecorded_backups = args.unrecorded_backups.map(Into::into);
-    config.fetching = Fetching {
-        fetcher: Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
-        reserve: args.image_reserve_gib.saturating_mul(1 << 30),
-    };
+    config.fetching = Fetching::new(
+        Fetcher::new(velstra_cloud_fetch::internal_servers(&args.image_server)?),
+        args.image_reserve_gib.saturating_mul(1 << 30),
+    );
     let agent = match &args.api {
         Some(url) => {
             let token = api_token(&args)?;

@@ -556,6 +556,28 @@ async fn a_destination_that_cannot_listen_says_so_and_the_source_stays_put() {
     assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
 }
 
+/// While the image is on its way there, the move waits and the guest runs on.
+#[tokio::test]
+async fn a_move_waits_for_an_image_that_is_on_its_way() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.image_is_slow(IMAGE, true);
+    cell.destination.resync().await;
+    let pass = cell.destination.resync().await;
+    assert_eq!(pass.failures, 0, "{pass:?}");
+
+    let migration = read_migration(&cell.store, M1).await;
+    assert!(!migration.status.receiver_ready);
+    let said = condition(&migration.status.conditions, "HostActions");
+    assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
+    assert_eq!(said.reason, "FetchingImage");
+    assert_eq!(cell.source.resync().await, Pass::default());
+    assert!(cell.source_vmm.is_running(I1));
+
+    cell.destination_vmm.image_is_slow(IMAGE, false);
+    cell.destination.resync().await;
+    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+}
+
 /// The destination listens for no guest it has no memory for, whatever whoever asked
 /// for the move believed.
 #[tokio::test]

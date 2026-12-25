@@ -27,6 +27,7 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 use crate::{
     disk_image::{Disk, check_image, convert_image},
     host::{HostError, Result},
+    image_fetch::{Arrived, arriving_as, forget_unfinished},
 };
 
 /// Whose systemd runs the guests.
@@ -493,16 +494,11 @@ pub fn image_age_seconds(layout: &Layout, stored_as: &str) -> Option<u64> {
     at.modified().ok()?.elapsed().ok().map(|d| d.as_secs())
 }
 
+/// Verify and publish the copy of an image under its name in the incoming directory.
 pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result<()> {
-    let expected = digest_of(digest).ok_or_else(|| {
-        HostError::failed(format!(
-            "{image} carries no digest this node can read — `sha256:<64 hex>` or \
-             `sha512:<128 hex>` — so there is nothing to verify what it downloads against"
-        ))
-    })?;
+    let expected = readable(image, digest)?;
     let name = expected.stored();
-    let published = layout.image_dir.join(&name);
-    if published.exists() {
+    if layout.image_dir.join(&name).exists() {
         return Ok(());
     }
     let incoming = layout.incoming_dir.join(&name);
@@ -511,10 +507,40 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
             "no copy of {image} has arrived on this node"
         )));
     }
+    verify_and_publish(layout, &incoming, image, &expected).await
+}
+
+/// The same for one that arrived in a file nobody else knows.
+pub async fn accept_image(
+    layout: &Layout,
+    arrived: &Arrived,
+    image: &str,
+    digest: &str,
+) -> Result<()> {
+    let expected = readable(image, digest)?;
+    verify_and_publish(layout, arrived.path(), image, &expected).await
+}
+
+fn readable(image: &str, digest: &str) -> Result<velstra_cloud_model::images::Digest> {
+    digest_of(digest).ok_or_else(|| {
+        HostError::failed(format!(
+            "{image} carries no digest this node can read — `sha256:<64 hex>` or \
+             `sha512:<128 hex>` — so there is nothing to verify what it downloads against"
+        ))
+    })
+}
+
+async fn verify_and_publish(
+    layout: &Layout,
+    copy: &Path,
+    image: &str,
+    expected: &velstra_cloud_model::images::Digest,
+) -> Result<()> {
+    let name = expected.stored();
     // With the function the image names, never a fixed one: an image
     // committing to a sha512 and hashed as a sha256 never matches, and the
     // rejection reads as a bad mirror rather than as this node's mistake.
-    let actual = hash_file(&incoming, expected.algorithm).await?;
+    let actual = hash_file(copy, expected.algorithm).await?;
     if actual != expected.hex {
         // Kept, but out of the way. Leaving it under the name it was fetched
         // as bricked that image on that node for good: the next pass found an
@@ -524,17 +550,17 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
         //
         // One rejected copy per image, overwritten: a node that kept every bad
         // download of a bad mirror would fill the disk the guests live on.
-        let rejected = incoming.with_extension("rejected");
+        let rejected = layout.incoming_dir.join(format!("{name}.rejected"));
         // And if it cannot be moved aside, it goes. Leaving it warned and
         // carried on while the sentence below still promised "the copy is
         // kept as …" — so the bad bytes stayed under the incoming name, every
         // later pass re-hashed and re-refused them, and the platform said a
         // file was somewhere it was not.
-        let aside = match std::fs::rename(&incoming, &rejected) {
+        let aside = match std::fs::rename(copy, &rejected) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(error = %e, image, "could not set the bad copy aside; removing it");
-                let _ = std::fs::remove_file(&incoming);
+                let _ = std::fs::remove_file(copy);
                 false
             }
         };
@@ -550,9 +576,12 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
         )));
     }
     std::fs::create_dir_all(&layout.image_dir)?;
+    // On the disk before it has a trusted name. A machine that loses its power
+    // would otherwise find that name on a file with holes in it.
+    tokio::fs::File::open(copy).await?.sync_all().await?;
     // The rename is the commit: a reader either sees no image or sees a
     // verified one, never a half-written file under a trusted name.
-    std::fs::rename(&incoming, &published)?;
+    std::fs::rename(copy, layout.image_dir.join(&name))?;
     Ok(())
 }
 
@@ -691,11 +720,11 @@ pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
 /// digests; a name that is not one is not a fetch, whatever it is — which is a
 /// rule rather than a list of suffixes that will be one short again.
 pub fn arriving(incoming_dir: &Path) -> BTreeSet<String> {
-    read_dir_names(incoming_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| !name.ends_with(".rejected"))
-        .map(|name| name.strip_suffix(".partial").unwrap_or(&name).to_string())
+    let entries = std::fs::read_dir(incoming_dir).into_iter().flatten();
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .map(|name| arriving_as(&name).unwrap_or(&name).to_string())
         .filter(|name| stored_is_a_digest(name))
         .collect()
 }
@@ -715,8 +744,7 @@ fn stored_is_a_digest(stored: &str) -> bool {
 ///
 /// * `*.rejected` — evidence of a bad mirror, kept so somebody can look, and
 ///   kept only as long as this node keeps any bytes nobody needs.
-/// * `*.partial` — a download with no writer. Nothing has touched it in
-///   [`STALLED_AFTER`](crate::image_fetch::STALLED_AFTER), so whatever was writing it is gone.
+/// * `*.partial` — a download with no writer, see [`crate::image_fetch`].
 /// * a bare incoming copy of the same age — a fetch that died between
 ///   finishing and verifying.
 ///
@@ -728,20 +756,17 @@ pub fn forget_stale_arrivals(incoming_dir: &Path, older_than_seconds: u64) -> us
         return 0;
     };
     let now = std::time::SystemTime::now();
-    let mut gone = 0;
+    let mut gone = forget_unfinished(incoming_dir);
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+        if arriving_as(&entry.file_name().to_string_lossy()).is_some() {
+            continue;
+        }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         let age = now.duration_since(modified).unwrap_or_default();
-        let stale = if name.ends_with(".partial") {
-            age >= crate::image_fetch::STALLED_AFTER
-        } else {
-            age.as_secs() >= older_than_seconds
-        };
-        if !stale {
+        if age.as_secs() < older_than_seconds {
             continue;
         }
         match std::fs::remove_file(&path) {

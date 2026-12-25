@@ -52,7 +52,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 tempfile = "3"
 # Only the write-through-API test needs a real API to talk to; the agent crate

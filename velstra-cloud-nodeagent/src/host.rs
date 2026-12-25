@@ -31,6 +31,10 @@ pub enum HostError {
     /// the object. It is written for them, not for a log parser.
     #[error("{0}")]
     Failed(String),
+    /// Nothing is wrong, and it is not there yet: something was begun that ends by
+    /// itself. Asking again later is how to go on.
+    #[error("{0}")]
+    Waiting(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
