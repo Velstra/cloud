@@ -135,14 +135,16 @@ impl Machine {
     }
 
     /// Whether the hypervisor says that these volumes are open, each at the place
-    /// that is its own. The disk the agent keeps for the guest is not among them.
+    /// that is its own and by its name. The disk the agent keeps for the guest is not
+    /// among them.
     async fn has_open(&self, instance: &str, volumes: &[&str]) -> Result<(), String> {
         let host = self.vmm.observe().await.map_err(|e| e.to_string())?;
         let open = host.open_disks.get(instance).cloned().unwrap_or_default();
         let mut found: Vec<_> = open.iter().map(|d| places::volume_at(&d.place)).collect();
         found.sort();
         let wanted: Vec<_> = volumes.iter().map(|v| Some(v.to_string())).collect();
-        match found == wanted {
+        let are_named = open.iter().all(|d| d.volume == places::volume_at(&d.place));
+        match found == wanted && are_named {
             true => Ok(()),
             false => Err(format!("{volumes:?} are to be open, and it says {open:?}")),
         }
