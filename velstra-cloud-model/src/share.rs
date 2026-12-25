@@ -11,8 +11,10 @@
 //! An object is told **whole**, **short** or **not at all**. Short is for what an
 //! agent has to tell apart from "gone" although it is another's: a node that
 //! misses a guest in its list asks for it by name, and does nothing to it when it
-//! is another node's by now. Short is a whole document of its kind, with
-//! everything that is not said left at its default.
+//! is another node's by now. Or for what it has to compare its own with: two
+//! networks with one number, of which the older one has it ([`crate::numbers`]).
+//! Short is a whole document of its kind, with everything that is not said left at
+//! its default, and [`is_short`] tells it from a whole one.
 //!
 //! ## When it cannot be told
 //!
@@ -29,7 +31,10 @@ use crate::{
     images::stored_name,
     meta::{Meta, Placement, ResourceName, Revision, Timestamp},
     migration::{Migration, MigrationSpec},
-    resources::{Attachment, Image, Instance, Node, Pool, Port, Resource, Snapshot, Volume},
+    numbers::Contested,
+    resources::{
+        Attachment, Image, Instance, Network, Node, Pool, Port, Resource, Snapshot, Volume,
+    },
     unread::{Told, Unread},
 };
 
@@ -84,6 +89,8 @@ pub struct Share {
     pub on_disk: Option<BTreeSet<String>>,
     /// The networks a gateway announces, or `None` on a node that is none.
     pub announces: Option<BTreeSet<String>>,
+    /// The numbers of the networks it is told whole.
+    numbers: Contested,
     /// Whether it takes part in the cell's Ceph cluster.
     pub is_in_ceph: bool,
 }
@@ -106,6 +113,7 @@ impl Share {
             sources: BTreeSet::new(),
             on_disk: Some(BTreeSet::new()),
             announces: None,
+            numbers: Contested::default(),
             is_in_ceph: false,
         }
     }
@@ -301,6 +309,22 @@ impl Share {
         self.networks.insert(name.to_string());
     }
 
+    /// The networks its guests and their ports are on.
+    pub fn networks(&self) -> &BTreeSet<String> {
+        &self.networks
+    }
+
+    /// A network, for its number if it is one this agent is told whole. A node goes
+    /// by the number, so it has to hear of every other that may have the same.
+    pub fn add_number(&mut self, network: &Value) {
+        let Some(name) = name_of(network) else {
+            return;
+        };
+        if self.needs("networks", &name, network) && !self.numbers.add(network) {
+            self.doubts.insert(name);
+        }
+    }
+
     /// The subnets its ports are on.
     pub fn subnets(&self) -> &BTreeSet<String> {
         &self.subnets
@@ -383,6 +407,12 @@ impl Share {
                 }
             }
             ("images", _) => self.of_image(&name, object),
+            ("networks", _) if !self.needs(kind, &name, object) => {
+                match self.numbers.may_be_of(object) {
+                    true => Extent::Short,
+                    false => Extent::Nothing,
+                }
+            }
             _ => match self.needs(kind, &name, object) {
                 true => Extent::Whole,
                 false => Extent::Nothing,
@@ -499,7 +529,10 @@ impl Share {
             ("backups", Assignee::Pool(_)) => self.may_be_my_backup(unread),
             ("backup-targets" | "images", _) => true,
             ("networks", _) => {
-                self.networks.contains(name) || self.announces.is_some() || self.may_be_needed(name)
+                self.networks.contains(name)
+                    || self.announces.is_some()
+                    || self.may_be_needed(name)
+                    || self.numbers.may_be_of_unread(unread)
             }
             ("subnets", _) => {
                 self.subnets.contains(name) || self.announces.is_some() || self.may_be_needed(name)
@@ -534,8 +567,15 @@ impl Share {
             ],
             "pools" => vec!["spec/backend", "status/backend"],
             "images" => vec!["spec/digest", "spec/format"],
+            "networks" => vec!["spec/vni"],
             _ => return None,
         };
+        // Whose the number is, follows from when they were made. Nothing else of it is
+        // said, and so not that it is being deleted.
+        if kind == "networks" {
+            short["meta"]["created_at"] = object["meta"]["created_at"].clone();
+            short["meta"]["deleted_at"] = Value::Null;
+        }
         if self.is_in_ceph && kind == "nodes" {
             kept.extend(["status/ceph", "status/devices", "status/last_heartbeat"]);
         }
@@ -552,6 +592,11 @@ impl Share {
         }
         Some(short)
     }
+}
+
+/// Whether an object was told in short. A stored one has a generation from the start.
+pub fn is_short(meta: &Meta) -> bool {
+    meta.generation == 0
 }
 
 /// An object of this kind with the name, identity and revision of `object`, and
@@ -588,6 +633,7 @@ fn blank(kind: &str, object: &Value) -> Option<Value> {
         "nodes" => empty(Node::new(meta, Default::default(), Default::default())),
         "pools" => empty(Pool::new(meta, Default::default(), Default::default())),
         "images" => empty(Image::new(meta, Default::default(), Default::default())),
+        "networks" => empty(Network::new(meta, Default::default(), Default::default())),
         _ => None,
     }
 }
@@ -789,6 +835,7 @@ mod tests {
         check::<NodeSpec, NodeStatus>("nodes");
         check::<PoolSpec, PoolStatus>("pools");
         check::<ImageSpec, ImageStatus>("images");
+        check::<NetworkSpec, NetworkStatus>("networks");
     }
 
     #[test]

@@ -7,52 +7,12 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use common::{scene::*, *};
-use serde_json::json;
-use velstra_cloud_api::{
-    Api, Identity, StaticTokenVerifier, TokenVerifier,
-    sessions::{IdentityStore, StoreTokenVerifier},
-};
-use velstra_cloud_nodeagent::{Agent, AgentConfig, api_cell::ApiCell, cell::CellReader};
-use velstra_cloud_store::MemoryStore;
+use velstra_cloud_nodeagent::cell::CellReader;
 
 const ELSEWHERE: &str = "node-b";
-
-/// The API in front of this cell, and the client of this node.
-async fn client(cell: &Cell, has_copies: bool) -> ApiCell {
-    let operator: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single("optok"));
-    let identity = IdentityStore::new(cell.store.clone(), REGION, CELL);
-    let verifier = Arc::new(StoreTokenVerifier::new(identity).with_fallback(operator));
-    let api = Api::new(cell.store.clone(), REGION, CELL, verifier)
-        .with_cell_admins(vec!["ops".to_string()]);
-    if has_copies {
-        api.serve_agents();
-    }
-    let node = format!("nodes/{NODE}").parse().unwrap();
-    let issued = api
-        .issue_credential(&node, &json!({}), &Identity::new("ops"))
-        .await
-        .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, velstra_cloud_api::server(api)).await });
-    ApiCell::for_node(&base, issued["nodeToken"].as_str().unwrap(), NODE).unwrap()
-}
-
-/// An agent that has no other way to the cell than this client.
-fn agent_of(cell: &Cell, client: ApiCell) -> Agent {
-    let client = Arc::new(client);
-    Agent::reading(
-        Arc::new(MemoryStore::new()),
-        AgentConfig::new(NODE, REGION, CELL),
-        Arc::new(cell.vmm.clone()),
-        Arc::new(cell.datapath.clone()),
-        client.clone(),
-    )
-    .with_status_sink(client)
-}
 
 /// The scene, with another node and what it has.
 async fn cell_with_others() -> Cell {
@@ -85,7 +45,10 @@ async fn a_node_that_is_told_its_share_does_what_one_does_that_reads_everything(
         let machine = Machine::new(&format!("share-{name}"));
         let agent = match over_the_api {
             None => cell.agent(),
-            Some(has_copies) => agent_of(&cell, client(&cell, has_copies).await),
+            Some(has_copies) => {
+                let client = api::client(&cell.store, NODE, has_copies).await;
+                api::agent(client, NODE, &cell.vmm, &cell.datapath)
+            }
         };
         let agent = agent.with_first_hop(machine.first_hop());
         agent.resync().await;
@@ -121,7 +84,7 @@ async fn a_node_that_is_told_its_share_does_what_one_does_that_reads_everything(
 #[tokio::test]
 async fn a_guest_that_went_elsewhere_is_told_from_one_that_is_gone() {
     let cell = cell_with_others().await;
-    let client = client(&cell, false).await;
+    let client = api::client(&cell.store, NODE, false).await;
     let theirs = client.instance("projects/p2/instances/else").await.unwrap();
     let theirs = theirs.expect("it is there");
     assert_eq!(theirs.status.node.as_deref(), Some(ELSEWHERE));

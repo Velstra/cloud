@@ -213,6 +213,9 @@ impl Api {
                 let share = Arc::make_mut(&mut share);
                 share.announces = self.announced_by(node).await?;
                 self.add_segments(kind, share).await?;
+                if kind == "networks" {
+                    self.add_numbers(share).await?;
+                }
             }
             ("floatingips", Assignee::Node(node)) => {
                 Arc::make_mut(&mut share).announces = self.announced_by(node).await?;
@@ -374,6 +377,28 @@ impl Api {
                 Ok(None) => {}
                 Err(e) if e.code == Code::Unavailable => return Err(e),
                 Err(_) => share.doubt(&name),
+            }
+        }
+        Ok(())
+    }
+
+    /// The numbers of the networks it is told whole. Where these are not named one by
+    /// one, all networks are gone through.
+    async fn add_numbers(&self, share: &mut Share) -> ApiResult<()> {
+        if share.announces.is_some() || !share.doubts().is_empty() {
+            for network in self.read_stored("networks").await?.objects {
+                share.add_number(&network);
+            }
+            return Ok(());
+        }
+        let networks = self.collection("networks")?;
+        for name in share.networks().clone() {
+            match networks.get(&name).await {
+                Ok(Some(network)) => share.add_number(&network),
+                Ok(None) => {}
+                Err(e) if e.code == Code::Unavailable => return Err(e),
+                // It gets no wire while nobody can read it.
+                Err(_) => {}
             }
         }
         Ok(())

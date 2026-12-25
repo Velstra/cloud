@@ -125,7 +125,8 @@ impl Cell {
             held.clone(),
         )
         .await;
-        self.put::<NetworkSpec, NetworkStatus>(its("networks/n"), json!({ "vni": 7 }), json!({}))
+        let vni = if of == "a" { 7 } else { 8 };
+        self.put::<NetworkSpec, NetworkStatus>(its("networks/n"), json!({ "vni": vni }), json!({}))
             .await;
         self.put::<SubnetSpec, SubnetStatus>(
             its("subnets/s"),
@@ -858,6 +859,181 @@ async fn an_unreadable_object_that_is_not_needed_is_not_told_of() {
         let unread = listed.unwrap().unreadable;
         let names: Vec<&str> = unread.iter().map(|unread| unread.name.as_str()).collect();
         assert_eq!(names, [format!("projects/a/{rest}")], "{kind}");
+    }
+}
+
+impl Cell {
+    /// A network of the project `b`, made at this time.
+    async fn network_of_b(&self, id: &str, vni: u32, since: u64) -> String {
+        self.network(&format!("projects/b/networks/{id}"), vni, since)
+            .await
+    }
+
+    async fn network(&self, name: &str, vni: u32, since: u64) -> String {
+        let id = name.rsplit('/').next().unwrap();
+        let mut meta = Meta::new(name.parse().unwrap(), Placement::new("eu-central", CELL));
+        meta.created_at = Timestamp(since);
+        meta.uid = id.into();
+        meta.labels.insert("team".into(), "secret".into());
+        meta.deleted_at = Some(Timestamp(9));
+        let spec = NetworkSpec {
+            vni,
+            mtu: 9000,
+            host_bridge: "secret".into(),
+            ..Default::default()
+        };
+        let network = Resource::new(meta, spec, NetworkStatus::default());
+        let bytes = serde_json::to_vec(&network).unwrap();
+        self.put_bytes("networks", name, bytes).await;
+        name.to_string()
+    }
+
+    /// `projects/a/networks/n` with the number 7, made at 100.
+    async fn network_of_a(&self) {
+        let name = "projects/a/networks/n";
+        let mut meta = Meta::new(name.parse().unwrap(), Placement::new("eu-central", CELL));
+        meta.created_at = Timestamp(100);
+        let spec = NetworkSpec {
+            vni: 7,
+            ..Default::default()
+        };
+        let network = Resource::new(meta, spec, NetworkStatus::default());
+        let bytes = serde_json::to_vec(&network).unwrap();
+        self.put_bytes("networks", name, bytes).await;
+    }
+}
+
+/// Two networks with one number are one segment, and the older one has it. A node
+/// can say so only when it is told of that one.
+#[tokio::test]
+async fn a_node_is_told_which_older_network_has_the_number_of_one_of_its_own() {
+    let cell = Cell::new().await;
+    cell.network_of_a().await;
+    cell.network_of_b("younger", 7, 101).await;
+    cell.network_of_b("other", 9, 1).await;
+    let only_its_own = ["projects/a/networks/n"];
+    assert_eq!(cell.names(&cell.node, "networks").await, only_its_own);
+
+    let older = cell.network_of_b("older", 7, 99).await;
+    let listed = cell.list(&cell.node, "networks").await;
+    let mut names: Vec<String> = listed.iter().map(name_of).collect();
+    names.sort();
+    assert_eq!(names, ["projects/a/networks/n", older.as_str()]);
+    let short = listed.iter().find(|n| name_of(n) == older).unwrap();
+    for told in [short, &cell.get(&cell.node, &older).await.unwrap()] {
+        let read: Network = serde_json::from_value(told.clone()).unwrap();
+        assert_eq!((read.spec.vni, read.meta.created_at), (7, Timestamp(99)));
+        assert_eq!(read.meta.uid, "older");
+        let nothing_else = NetworkSpec {
+            vni: 7,
+            ..Default::default()
+        };
+        assert_eq!(read.spec, nothing_else);
+        assert_eq!(read.status, NetworkStatus::default());
+        assert!(read.meta.labels.is_empty() && read.meta.deleted_at.is_none());
+        assert!(velstra_cloud_model::share::is_short(&read.meta));
+        assert!(!told.to_string().contains("secret"), "{told}");
+    }
+    // A pool makes no wire.
+    let refused = cell.try_list(&cell.pool, "networks").await;
+    assert_eq!(refused, Err(Code::PermissionDenied));
+}
+
+/// Made at the same moment, the uid decides, and then the name.
+#[tokio::test]
+async fn of_two_made_at_one_moment_a_node_is_told_the_one_that_has_the_number() {
+    let cell = Cell::new().await;
+    let own = "projects/a/networks/n";
+    for (uid, is_told) in [("0", true), ("z", false)] {
+        cell.network_of_a().await;
+        let mut stored = cell.get(&Identity::new("ops"), own).await.unwrap();
+        stored["meta"]["uid"] = json!("m");
+        cell.put_bytes("networks", own, stored.to_string().into_bytes())
+            .await;
+        cell.network_of_b(uid, 7, 100).await;
+        let names = cell.names(&cell.node, "networks").await;
+        let theirs = format!("projects/b/networks/{uid}");
+        assert_eq!(names.contains(&theirs), is_told, "{names:?}");
+    }
+}
+
+/// That is asked of every network it is told whole, for whatever reason.
+#[tokio::test]
+async fn an_older_network_is_told_for_each_that_is_told_whole() {
+    let cell = Cell::new().await;
+    cell.gateway("node-a").await;
+    let public = json!({ "vni": 1, "external": true });
+    cell.put::<NetworkSpec, NetworkStatus>("networks/public", public, json!({}))
+        .await;
+    let before_public = cell.network_of_b("before-public", 1, 1).await;
+    // Neither of these two is told, so nor is the older for the younger.
+    cell.network_of_b("nine", 9, 2).await;
+    cell.network_of_b("also-nine", 9, 1).await;
+    let names = cell.names(&cell.node, "networks").await;
+    assert_eq!(
+        names,
+        ["networks/public", "projects/a/networks/n", &before_public]
+    );
+
+    // A port that does not say its network, so it may be any of its project.
+    let cell = Cell::new().await;
+    cell.network_of_a().await;
+    cell.put_bytes("ports", "projects/a/ports/odd", b"{}".to_vec())
+        .await;
+    let second = cell.network("projects/a/networks/o", 7, 200).await;
+    let between = cell.network_of_b("between", 7, 150).await;
+    let names = cell.names(&cell.node, "networks").await;
+    assert_eq!(names, ["projects/a/networks/n", &second, &between]);
+}
+
+/// Nobody can tell how old it is, so it counts whenever it says the number.
+#[tokio::test]
+async fn a_node_is_told_of_an_unreadable_network_with_the_number_of_its_own() {
+    let cell = Cell::new().await;
+    cell.network_of_a().await;
+    for (vni, is_told) in [(json!(7), true), (json!(9), false), (json!("7"), false)] {
+        let odd = json!({ "spec": { "vni": vni, "host_bridge": "secret" } });
+        let name = "projects/b/networks/odd";
+        cell.put_bytes("networks", name, odd.to_string().into_bytes())
+            .await;
+        let listed = cell
+            .api
+            .list_for("", "networks", &Filter::none(), &cell.node)
+            .await
+            .unwrap();
+        let told: Vec<Value> = listed.unreadable.iter().map(|u| u.told()).collect();
+        let all = [json!({ "name": name, "spec": { "vni": 7 } })];
+        assert_eq!(told, all[..usize::from(is_told)], "{vni}");
+    }
+}
+
+/// The agent looks again when one appears, and when it is gone.
+#[tokio::test]
+async fn a_watch_says_when_an_older_network_with_the_number_comes_and_goes() {
+    let cell = Cell::new().await;
+    cell.network_of_a().await;
+    let watched = cell
+        .api
+        .watch_for("", "networks", None, Filter::none(), &cell.node);
+    let mut stream = Box::pin(watched.await.unwrap());
+    cell.network_of_b("other", 9, 1).await;
+    let older = cell.network_of_b("older", 7, 99).await;
+    let key = key_for(CELL, "networks", &older);
+    let mut next = async || {
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        next.expect("nothing came").unwrap()
+    };
+    match next().await {
+        WatchEvent::Put(told) => {
+            assert_eq!(name_of(&told), older);
+            assert!(!told.to_string().contains("secret"), "{told}");
+        }
+        other => panic!("{other:?}"),
+    }
+    cell.store.delete(&key, Expect::Any).await.unwrap();
+    match next().await {
+        WatchEvent::Delete { name, .. } => assert_eq!(name, older),
+        other => panic!("{other:?}"),
     }
 }
 

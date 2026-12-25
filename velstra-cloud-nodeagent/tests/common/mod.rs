@@ -9,6 +9,7 @@
 //! one of them does not use looks unused to that one. Hence the allow.
 #![allow(dead_code)]
 
+pub mod api;
 pub mod scene;
 
 use std::sync::{
