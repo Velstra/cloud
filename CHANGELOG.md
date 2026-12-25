@@ -161,6 +161,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A volume is released when the hypervisor says that the guest has let it go.** While
+  it does not answer, the volume stays with its node, the attachment says so in
+  `HostActions`, and the node asks again. A guest that has ended has nothing open.
 - **A backup schedule counts and expires its own copies only.** They are those of its
   volume that carry its uid in the new `spec.scheduleUid`, and not those with its name.
   *Upgrading:* copies made before carry no uid. The youngest still says when the next one
@@ -223,7 +226,24 @@ is. A tag makes that revision a real one instead of `dirty`.
   another machine that has the same name, or gets it later, and a node's agent does not
   report on volumes, nor a pool's on guests. *Upgrading:* nothing to do. A pool agent
   that was given the token of a node needs one of its own
-  (`POST /api/v1/pools/{id}:issueCredential`).
+  (`POST /api/v1/pools/{id}:issueCredential`). A token from before this version counts if
+  it is no more than ten seconds older than its node or pool, so the clocks of several
+  API servers may differ by that much. An agent that is refused after the upgrade needs a
+  new token the same way.
+- **An agent that uses the API is told what its node or pool needs.** That is itself,
+  what is assigned to it, and the networks, security groups, balancers, addresses and
+  images of that. Of an older network that has the number of one of these it is told the
+  number and when it was made. Of the other nodes it is told their roles and at which
+  addresses they are reached; where a Ceph cluster names the node, also what they report
+  of Ceph and their disks. All else is refused. An object that cannot be read and does
+  not say what it needs is logged by the API, and what it may need is told. The tables
+  are in `docs/rest-contract.md`. *Upgrading:* upgrade the API and the agents. A script that
+  reads the cell with the token of an agent needs an account of its own. An agent that
+  reads the store directly is not affected.
+- **A Ceph cluster keeps one of its running monitors when the list changes.** Only a
+  node with a monitor can add another, so `spec.monitors` with new names only is
+  refused while a monitor runs. *Upgrading:* add the new monitors first, and take the
+  old ones out when the new ones run.
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is

@@ -184,6 +184,9 @@ pub struct View<V> {
     pub unreadable: Vec<Unread>,
     /// What it is current as of.
     pub revision: Revision,
+    /// Whether the view has lost its watch and not listed again yet: there may be
+    /// more than it holds, and for longer than an event takes.
+    pub is_behind: bool,
 }
 
 struct State<V> {
@@ -343,6 +346,7 @@ impl<V: Send + Sync + 'static> Engine<V> {
             objects: state.objects.values().cloned().collect(),
             unreadable: state.unreadable.values().cloned().collect(),
             revision: state.revision,
+            is_behind: state.stale_since.is_some(),
         })
     }
 

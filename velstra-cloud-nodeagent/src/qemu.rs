@@ -167,6 +167,12 @@ impl QemuVmm {
         Ok(())
     }
 
+    /// Whether no VMM of this guest is left in either of its units.
+    async fn has_ended(&self, instance: &str) -> bool {
+        let units = [self.unit(instance), self.incoming_unit(instance)];
+        guest_units::are_over(self.layout.scope, &units).await
+    }
+
     /// Which of the two VMMs is this guest's, right now. The ordinary pair wins
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
@@ -610,8 +616,10 @@ impl Vmm for QemuVmm {
                 } else {
                     hostfs::unit_failure(self.layout.scope, &self.unit(&instance)).await
                 };
-                if let Some(why) = failure {
+                if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance.clone());
+                }
+                if let Some(why) = failure {
                     host.vms.insert(
                         instance,
                         VmObservation {
@@ -644,9 +652,11 @@ impl Vmm for QemuVmm {
             );
             let Some(state) = self.run_state(&instance).await else {
                 // The socket is there and nobody is behind it: the VMM died and
-                // left it. A failure, not a stop — the two want different
-                // things done about them.
-                host.silent_on_disks.insert(instance.clone());
+                // left it, or it runs and does not answer. A failure, not a stop —
+                // the two want different things done about them.
+                if !self.has_ended(&instance).await {
+                    host.silent_on_disks.insert(instance.clone());
+                }
                 host.vms.insert(
                     instance,
                     VmObservation {

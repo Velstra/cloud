@@ -2426,6 +2426,11 @@ impl Agent {
                 // Observe on the next pass; never hand over an open handle.
                 return;
             }
+            if let Err(why) = open_disks::is_answered(host, &stored.spec.instance) {
+                tracing::warn!(%why, %volume, "a moved attachment is not released yet");
+                pass.failures += 1;
+                return;
+            }
             let mut next = stored.clone();
             next.status.node = None;
             next.status.attached = false;
@@ -2508,18 +2513,30 @@ impl Agent {
             outcome = Err(e.to_string());
         }
 
+        // That the volume is not in the list says nothing where nobody answered.
+        let answered = open_disks::is_answered(&host, &stored.spec.instance);
+        let is_answered = answered.is_ok();
+        let attached = match is_answered {
+            true => host.volumes.contains_key(&volume),
+            false => stored.status.attached,
+        };
+        if stored.meta.is_deleting() {
+            outcome = outcome.and(answered);
+        }
+
         // The same observation as for an instance: the node has let go when
         // the volume is not open here. Two nodes with one volume open is the
         // failure the whole finalizer dance exists to prevent, so the signal a
         // controller acts on is a fact rather than an inference.
-        let released =
-            stored.meta.is_deleting() && !host.volumes.contains_key(&volume) && outcome.is_ok();
+        let released = stored.meta.is_deleting() && !attached && outcome.is_ok();
 
         let mut next = stored.clone();
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
-        next.status.attached = host.volumes.contains_key(&volume);
-        next.status.device = host.volumes.get(&volume).cloned();
+        next.status.attached = attached;
+        if is_answered {
+            next.status.device = host.volumes.get(&volume).cloned();
+        }
         let ready = match &misplaced {
             Some(why) => {
                 let (no, reason) = (ConditionStatus::False, open_disks::WRONG_PLACE);

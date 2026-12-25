@@ -221,7 +221,9 @@ store by hand. The alert `object-unreadable` names each one, with its kind and
 project, and the gauge `objects_unreadable` counts them by `type`.
 
 Such an object counts as present. What it holds is not taken away and not given
-to anybody else, and only what depends on it waits:
+to anybody else, and only what depends on it waits. A floating IP or a load balancer
+that still says it is on something of another project gets nothing on a node, like one
+that can be read:
 
 | Unreadable | What waits |
 |---|---|
@@ -252,6 +254,12 @@ served: the API does not list it, no controller and no node acts on it, and what
 belongs to another object with the same id stays. The log of whatever reads it has a
 warning `left out a stored object` with its `kind` and `name`. Whoever runs the cell
 removes it in the store, under the key `/<cell>/<kind>/<name>`.
+
+## When a migration names a guest of another project
+
+It moves nothing, and says so in `References`. Before you delete it, check that the
+guest runs on one node only. If it had arrived already and runs on `toNode`, stop it on
+one of the two first: with the migration gone, `fromNode` may start it again.
 
 ## Choose the right copy
 
