@@ -20,7 +20,7 @@ rustls-pki-types = { workspace = true }
 # TLS on the console's own port. Not a proxy's job on a single box: the machine
 # that is the whole cell has nothing in front of it, and "put a reverse proxy
 # here" is advice nobody follows on a laptop.
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 # Named only to choose the crypto provider. Two are in this tree — `ring`
 # through one path and `aws-lc-rs` through another — and rustls refuses to guess
 # between them: it panics at the first handshake with "call
