@@ -29,6 +29,9 @@ name: CI
 #   store-outage — one of three etcd members cut off for longer than TCP takes to
 #              give up, while two APIs write. Nightly and on demand: most of its
 #              ten minutes are waiting for that.
+#   control-planes — the deploy scripts grow a cell of three Debian machines to
+#              five and back, over IPv4 and over IPv6, and at every step the
+#              question is who reaches etcd. Nightly and on demand.
 #
 # The nightly schedule re-runs the first three unchanged. Nothing here is nightly-only:
 # it exists to catch what moves underneath us — a new nightly rustfmt, a mirror
@@ -872,3 +875,30 @@ jobs:
 
       - name: Cut a member off, twice
         run: ci/store-outage/run.sh outage-bin drop:leader unreachable:leader
+
+  control-planes:
+    name: control planes join and leave (IPv${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [4, 6]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Build the services
+        run: |
+          set -euo pipefail
+          cargo build --locked --bins -p velstra-cloud-api -p velstra-cloud-controller -p velstra-cloud-nodeagent
+          mkdir control-plane-bin
+          cp target/debug/velstra-cloud-{api,controller,nodeagent} control-plane-bin/
+
+      - name: Grow and shrink a cell
+        run: bash ci/control-plane/run.sh control-plane-bin ${{ matrix.family }}

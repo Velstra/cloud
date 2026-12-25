@@ -5,6 +5,8 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$here/lib.sh"
+# shellcheck source=etcd-ports.sh
+source "$here/etcd-ports.sh"
 load_inventory "${1:-}"
 
 controls=$(jq -er '.controlPlanes | length' "$inventory")
@@ -30,7 +32,7 @@ rollback_added_members() {
     remote "$name" "${root}systemctl stop etcd" >/dev/null 2>&1 || true
   done
 }
-trap 'rc=$?; if (( rc != 0 )); then rollback_added_members; fi' EXIT
+trap 'rc=$?; if (( rc != 0 )); then rollback_added_members; put_ports_back; fi' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -75,6 +77,10 @@ while IFS= read -r name; do
     fi
   fi
 done < <(jq -r '.controlPlanes[].name' "$inventory")
+
+# Before a member is added, so that all of them let it in when it starts.
+echo "== limit the etcd ports to the control planes =="
+limit_all_etcd_ports || exit 1
 
 echo "== snapshot before membership changes =="
 snapshot_store "$leader" "$etcd_scheme://$leader_host:2379" pre-control-plane-join

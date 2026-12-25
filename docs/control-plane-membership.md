@@ -54,7 +54,8 @@ It works on the first entry only and keeps the data of the cell:
 
 1. checks the machine and its etcd certificate as the reconciler does;
 2. saves a snapshot to `/var/lib/velstra/store-backups`;
-3. records the peer address `https://<address>:2380` in the store, writes
+3. limits the etcd ports to the control planes of the inventory, records the peer
+   address `https://<address>:2380` in the store, writes
    `/etc/default/etcd` with mutual TLS, and restarts etcd;
 4. sets `VELSTRA_STORE` and the store's certificate paths in the seed, and
    restarts the API, then the controller, then pool agents that run there;
@@ -70,6 +71,45 @@ steps 4 and 5. The previous `/etc/default/etcd` stays beside it as
 
 `velstra-cloud-node setup` and `quickstart` keep these settings when they run
 again.
+
+## Who may reach etcd
+
+Both scripts limit ports 2379 and 2380 on every control plane to the control
+planes of the inventory and the machine itself. The rules are an nftables table of
+their own, `inet velstra-etcd-ports`, for IPv4 and IPv6. No other rule of the
+machine is changed, and what drops a packet elsewhere still drops it. etcd loads the
+table before it opens its ports, at boot and at every start. It is loaded again when
+`nftables.service` is started or reloaded. After `nft flush ruleset` by hand, restart
+etcd or run the reconciler.
+
+To let another machine in, for example one that monitors etcd, name its address or
+range in the inventory and run the reconciler:
+
+```json
+"etcd": {"scheme": "https", "ca": "/secure/etcd-ca.pem", "allowFrom": ["10.20.0.5"]}
+```
+
+A control plane with several addresses may reach the others from one that is not its
+`address`. The reconciler finds that before it changes anything, and names the
+address. Give the machine a route that uses its `address`, or add the other one to
+`etcd.allowFrom` and to the machine's etcd certificate: etcd takes a member only from
+an address in its certificate.
+
+A new control plane is let in on all the others before it becomes a member. If one of
+them cannot be reached, or does not take the rules, or a member stops answering, the
+run puts back the rules it replaced and adds nobody. Run it again when the machine is
+back. A run that is killed leaves rules that let in every control plane of its
+inventory, and the next run finishes the work. A control plane that you retired is
+kept out from the next run without it in the inventory.
+
+If the rules keep out somebody who has to get in, this removes them on one machine,
+until the next run of a script. SSH is not affected by them:
+
+```sh
+sudo sh -c 'nft delete table inet velstra-etcd-ports; rm -f /etc/velstra/etcd-ports.nft'
+```
+
+On NixOS, the bundled etcd listens on loopback only.
 
 ## When a member is down
 
@@ -97,17 +137,18 @@ Every run:
 
 1. verifies every target already has a control-plane seed, Cloud binaries and service units, and required tools before changing membership;
 2. refuses an inventory that silently omits a running etcd member;
-3. saves an etcd snapshot before changing membership;
-4. admits missing members as non-voting learners, waits for catch-up, promotes them idempotently and writes the same complete cluster
+3. limits the etcd ports to the control planes of the inventory, on all of them;
+4. saves an etcd snapshot before changing membership;
+5. admits missing members as non-voting learners, waits for catch-up, promotes them idempotently and writes the same complete cluster
    manifest to every control plane;
-5. removes any member admitted by this run if its etcd or API startup fails;
-6. publishes all client endpoints into every control-plane seed and rolls API
+6. removes any member admitted by this run if its etcd or API startup fails;
+7. publishes all client endpoints into every control-plane seed and rolls API
    and controller replicas one at a time;
-7. requires every etcd endpoint and every API/controller replica to be ready.
-8. registers each control plane as an unschedulable Cloud node, installs only
+8. requires every etcd endpoint and every API/controller replica to be ready;
+9. registers each control plane as an unschedulable Cloud node, installs only
    that node's agent credential, and waits for a fresh heartbeat.
 
-Set `api.nodeRegistration` in the inventory to perform step 8. Its `url`
+Set `api.nodeRegistration` in the inventory to perform step 9. Its `url`
 addresses one reachable control-plane API during deployment, and `agentUrl`
 is the HA API address that node agents use afterwards. Both must be HTTPS and
 covered by the CA named in `ca`. `adminTokenFile` is an owner-only local file

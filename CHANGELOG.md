@@ -88,6 +88,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **The scripts for control planes limit who reaches etcd.** `first-member.sh` and
+  `reconcile.sh` let only the control planes of the inventory reach ports 2379 and
+  2380, with an nftables table of their own that etcd loads before it starts.
+  *Upgrading:* the next run of `reconcile.sh` sets it on a cell that exists. If another
+  machine uses etcd, for example to monitor it, name its address in `etcd.allowFrom`
+  first (`docs/control-plane-membership.md`).
 - **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
   for every node agent. A subnet that overlaps one is refused, and no node sets up a new
   network or gives a new guest an address there. Empty by default.

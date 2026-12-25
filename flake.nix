@@ -880,6 +880,20 @@
                     timeout=120,
                 )
 
+            with subtest("nobody else reaches the store"):
+                cell.succeed("curl -fsS http://127.0.0.1:2379/version")
+                address = "$(ip -4 -o addr show dev eth1 | awk '{ sub(\"/.*\", \"\", $4); print $4; exit }')"
+                for port in [2379, 2380]:
+                    # etcd is on loopback. Something on the other address, so
+                    # that it is the firewall that answers here.
+                    cell.succeed(
+                        f"systemd-run --unit=on-{port} ${pkgs.python3}/bin/python3"
+                        f" -m http.server {port} --bind {address}"
+                    )
+                    cell.wait_until_succeeds(f"curl -fsS http://{address}:{port}/")
+                    node.fail(f"curl -sS --max-time 5 http://cell:{port}/")
+                    cell.succeed(f"systemctl stop on-{port}")
+
             with subtest("guest metadata crosses the host firewall only from a guest interface"):
                 node.succeed("nft list table inet nixos-fw")
                 # A host firewall reload must preserve agent-owned tables.

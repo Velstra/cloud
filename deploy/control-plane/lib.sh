@@ -10,18 +10,20 @@ load_inventory() {
   [[ -n "$inventory" ]] || { echo "usage: $0 INVENTORY.json" >&2; exit 2; }
   [[ -s "$inventory" ]] || { echo "inventory does not exist: $inventory" >&2; exit 2; }
   local tool
-  for tool in jq ssh openssl; do
+  for tool in jq ssh openssl python3; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
   done
   jq -e '
     def address: type == "string" and
       (test("^[0-9]{1,3}([.][0-9]{1,3}){3}$") or test("^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*$"));
+    def range: type == "string" and (sub("/[0-9]{1,3}$"; "") | address);
     (.cell | type == "string" and length > 0) and
     (.region | type == "string" and length > 0) and
     (all(.controlPlanes[];
       (.name | type == "string" and test("^[a-z0-9][a-z0-9-]*$")) and
       (.address | address) and
       (.sshAddress | address or (type == "string" and test("^[A-Za-z0-9._-]+$"))))) and
+    (.etcd.allowFrom // [] | type == "array" and all(.[]; range)) and
     ([.controlPlanes[].name] | length == (unique | length)) and
     ([.controlPlanes[].address] | length == (unique | length))
   ' "$inventory" >/dev/null || { echo "invalid or duplicate control-plane inventory. Each address has to be an IPv4 or IPv6 address, because etcd listens on no name" >&2; exit 1; }
@@ -102,7 +104,7 @@ put() {
 # and only fail when replicas were rolled, leaving a quorum whose new nodes
 # could not serve requests or register.
 preflight() {
-  remote "$1" "id etcd >/dev/null && command -v etcdctl >/dev/null && command -v curl >/dev/null && ${root}test -s $api_ca_path && ${root}test -s /etc/velstra/node.env && ${root}grep -Eq '^VELSTRA_ROLES=.*control-plane' /etc/velstra/node.env && command -v velstra-cloud-api >/dev/null && command -v velstra-cloud-controller >/dev/null && command -v velstra-cloud-nodeagent >/dev/null && systemctl cat velstra-cloud-api.service velstra-cloud-controller.service velstra-cloud-nodeagent.service >/dev/null" || {
+  remote "$1" "id etcd >/dev/null && command -v etcdctl >/dev/null && test -x /usr/sbin/nft && command -v ip >/dev/null && command -v curl >/dev/null && ${root}test -s $api_ca_path && ${root}test -s /etc/velstra/node.env && ${root}grep -Eq '^VELSTRA_ROLES=.*control-plane' /etc/velstra/node.env && command -v velstra-cloud-api >/dev/null && command -v velstra-cloud-controller >/dev/null && command -v velstra-cloud-nodeagent >/dev/null && systemctl cat velstra-cloud-api.service velstra-cloud-controller.service velstra-cloud-nodeagent.service >/dev/null" || {
     echo "$1 is not ready: it needs the packages, a control-plane seed and $api_ca_path" >&2
     return 1
   }
