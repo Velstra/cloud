@@ -183,7 +183,11 @@ impl Fetcher {
     /// nothing from a public address, and the log says which one.
     pub async fn keeping_off_endpoints(self, endpoints: Vec<String>) -> Self {
         let endpoints = Arc::new(kept::Endpoints::new(endpoints, self.resolve.clone()));
-        endpoints.look().await;
+        for (endpoint, are_at) in endpoints.look().await {
+            if let Err(why) = are_at {
+                tracing::warn!(%endpoint, %why, "does not resolve; until it does, nothing is read from a public address");
+            }
+        }
         self.keeping_off(move |ip| {
             let endpoints = endpoints.clone();
             async move { endpoints.at(ip).await }

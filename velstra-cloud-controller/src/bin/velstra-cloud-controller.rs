@@ -105,6 +105,11 @@ struct Args {
     #[arg(long, env = "VELSTRA_FABRIC")]
     fabric: Option<String>,
 
+    /// Where a Fabric agent on this machine has its configuration from. No image comes
+    /// from there.
+    #[arg(long, env = "VELSTRA_FABRIC_CONTROL")]
+    fabric_control: Option<String>,
+
     /// Run without leader election, acting unconditionally.
     ///
     /// For a single-process deployment and for a developer cell, where the
@@ -390,9 +395,10 @@ async fn serve_metrics(addr: String, metrics: Metrics, mut shutdown: watch::Rece
 
 /// What this process connects to, as `host:port`.
 fn talks_to(args: &Args) -> Vec<String> {
-    let fabric = args.fabric.as_deref().unwrap_or_default();
-    [args.store.as_str(), fabric]
-        .into_iter()
+    let fabric = [&args.fabric, &args.fabric_control].into_iter().flatten();
+    std::iter::once(&args.store)
+        .chain(fabric)
+        .map(String::as_str)
         .flat_map(velstra_cloud_fetch::endpoints_of)
         .collect()
 }
@@ -405,13 +411,16 @@ mod tests {
     fn it_talks_to_each_store_and_each_fabric_controller() {
         let args = |fabric: &str| {
             let store = "https://10.0.0.1:2379, https://10.0.0.2:2379";
-            Args::parse_from(["controller", "--store", store, "--fabric", fabric])
+            let control = ["--fabric-control", "https://10.0.1.3:50051"];
+            let named = ["controller", "--store", store, "--fabric", fabric];
+            Args::parse_from(named.into_iter().chain(control))
         };
         let stores = ["10.0.0.1:2379", "10.0.0.2:2379"];
         let three = args("https://a.example:50052,https://b.example:50052, https://10.0.0.3:50052");
         let fabric = ["a.example:50052", "b.example:50052", "10.0.0.3:50052"];
-        assert_eq!(talks_to(&three), [&stores[..], &fabric].concat());
-        assert_eq!(talks_to(&args("")), stores);
+        let control = ["10.0.1.3:50051"];
+        assert_eq!(talks_to(&three), [&stores[..], &fabric, &control].concat());
+        assert_eq!(talks_to(&args("")), [&stores[..], &control].concat());
     }
 
     /// Public addresses, so nothing but this keeps an image from coming from there. The
