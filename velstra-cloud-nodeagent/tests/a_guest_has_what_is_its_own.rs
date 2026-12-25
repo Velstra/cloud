@@ -59,6 +59,8 @@ both_ways!(
     a_disk_that_is_open_at_another_place_is_left_and_said,
     a_disk_nobody_can_ask_about_is_not_called_right,
     a_disk_at_another_place_goes_when_the_volume_is_detached,
+    a_volume_is_not_released_while_the_hypervisor_does_not_answer,
+    a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer,
     a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong,
     a_port_on_a_network_with_anothers_number_gets_no_wire,
     a_wire_on_a_network_with_anothers_number_is_taken_out,
@@ -293,9 +295,8 @@ async fn a_disk_at_another_place_goes_when_the_volume_is_detached(way: Way) {
 
 /// A volume is let go of when the hypervisor says that the guest has it no longer. No
 /// answer means not yet, and nobody else gets the volume meanwhile.
-#[tokio::test]
-async fn a_volume_is_not_released_while_the_hypervisor_does_not_answer() {
-    let cell = Cell::with_a_guest().await;
+async fn a_volume_is_not_released_while_the_hypervisor_does_not_answer(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     cell.place_is(&place(VOLUME)).await;
     cell.settle().await;
     assert!(
@@ -324,9 +325,8 @@ async fn a_volume_is_not_released_while_the_hypervisor_does_not_answer() {
 }
 
 /// The same when the attachment has become another node's.
-#[tokio::test]
-async fn a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer() {
-    let cell = Cell::with_a_guest().await;
+async fn a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     cell.place_is(&place(VOLUME)).await;
     cell.settle().await;
     let mut stored = read_attachment(&cell.store, ATTACHMENT).await;
