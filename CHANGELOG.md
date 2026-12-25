@@ -202,6 +202,15 @@ is. A tag makes that revision a real one instead of `dirty`.
   it is no more than ten seconds older than its node or pool, so the clocks of several
   API servers may differ by that much. An agent that is refused after the upgrade needs a
   new token the same way.
+- **An agent that uses the API is told what its node or pool needs.** That is itself,
+  what is assigned to it, and the networks, security groups, balancers, addresses and
+  images of that. Of the other nodes it is told their roles and at which addresses they
+  are reached; where a Ceph cluster has the node in it, also what they report of Ceph and
+  their disks. All else is refused. An object that cannot be read and does not say what
+  it needs is logged by the API, and what it may need is told. The tables are in
+  `docs/rest-contract.md`. *Upgrading:* upgrade the API and the agents. A script that
+  reads the cell with the token of an agent needs an account of its own. An agent that
+  reads the store directly is not affected.
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is

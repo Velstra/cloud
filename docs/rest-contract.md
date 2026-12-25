@@ -3220,20 +3220,11 @@ that proves it: it is filtered rather than refused, because a caller has no
 permission on a collection as a whole and answering `403` would leave nobody able
 to find the projects they do have.
 
-**An agent must be a cell operator, and the consequence of getting that wrong is
-silence.** A node agent reads two cell-wide collections — `nodes` and
-`ceph-clusters` — and, by the rule above, a cell-wide list is *filtered* rather
-than refused. So an agent authenticating as an ordinary subject is not told it
-may not read them: it is handed `{"items": []}` and reads that as "there is
-nothing to do". No error, no refusal, every node quiet, and a Ceph cluster stuck
-at `Bootstrapping` for ever.
-
-That is a configuration mistake this document cannot prevent, so the agent looks
-for it instead: a node always exists for *itself*, so a node list that comes back
-without the agent's own node in it has been filtered, and the agent says so once
-at that point. The contract line is here because it is the thing to check first;
-the run-time detector is what helps somebody who has already got it wrong.
-
+**An agent has the token of its node or pool**, and is told what that one needs
+(below). One that authenticates as an ordinary subject is not refused: a cell-wide
+list is *filtered* for it, and it reads `{"items": []}` as "there is nothing to
+do". The agent looks for that: a node always exists for *itself*, so a node list
+without the agent's own node in it has been filtered, and the agent says so once.
 
 `Authorization: Bearer <token>`. A token is verified one of two ways, tried in
 order: it may be a **session token** minted by a password sign-in (below), or a
@@ -3316,14 +3307,10 @@ registered, and the agent reads and writes **through the API** with that token
 instead of touching the store. The token authenticates the caller as *that one
 node*, and the API enforces what it may do:
 
-- It may **read** the machine room — a node needs tenant network config, images
-  and the node list to run its guests, and reads them as it always has. Of the
-  cell's *own* collections it reads four: `nodes`, `pools`, `backup-targets` and
-  `ceph-clusters` — what it computes over, what it is, and what it reports on.
-  The cell's accounts are not among them: `users` is refused `403
-  PERMISSION_DENIED`, by name as well as by list. Those two used to disagree —
-  `GET /users` was refused to a pool agent's token and `GET /users/admin` was
-  served to it — which was a curtain over an open door, and read as a rule.
+- It may **read** itself, what is assigned to it, and what that needs, by a list, a
+  watch and a get alike. The table below says what that is. Every other request
+  is refused `403 PERMISSION_DENIED`, a `?node=` or `?pool=` that names another
+  one included.
 - It may **write status** only of objects it owns or was assigned — its own node
   object, and the instances, ports and attachments placed on it. A write for
   another node's object is refused `403 PERMISSION_DENIED`; it may not change any
@@ -3336,6 +3323,51 @@ node*, and the API enforces what it may do:
   two-node cell, each write waking the watch that started the next pass, and
   the traffic filled the store's quota. Reads, lists, watches and the answer
   to a status report all serve an agent raw.
+
+| The agent of a node lists | and is told |
+| --- | --- |
+| `instances`, `ports`, `attachments`, `migrations` | those that name it in `spec.node` or `status.node`, and moves from and to it |
+| `captures`, `console-sessions`, `bgp-peers` | those that name it |
+| `networks`, `subnets` | those of its guests and their ports, and of the balancers and floating IPs it is told of |
+| `security-groups` | those its ports are in, and those that a rule of these admits |
+| `load-balancers`, `floatingips` | those in front of its ports, and the balancers on their subnets |
+| `images` | those of its guests |
+| `backup-targets` | those its captures go to, and those an image of its guests lies on |
+| `nodes` | itself, and of the others the roles, `spec.gateway`, `status.consoleEndpoint` and `status.reachedAt` |
+| `ceph-clusters` | all |
+
+| The agent of a pool lists | and is told |
+| --- | --- |
+| `pools` | itself |
+| `volumes`, `snapshots` | those that name it in `spec.pool` or `status.pool` |
+| `backups` | those that name it, and those its volumes are restored from |
+| `backup-targets` | those it writes to, reads from or reports on |
+| `images` | those its volumes are made from |
+
+A guest on its way to a node or from it counts as one of its guests until a minute
+after the move is over. In addition:
+
+- A node with a BGP session of its own is a gateway: it is told the external
+  networks, their subnets, and every floating IP that has a port.
+- A node that a Ceph cluster names, or that still has a monitor, is also told of
+  the other nodes `status.ceph` without the client files, `status.devices` and
+  `status.lastHeartbeat`. Each node works out from these which step is its own.
+- Of an image that is only in its cache a node is told `spec.digest` and
+  `spec.format`, and a pool is told these two of every other image. They clear away
+  the files of images that are gone.
+
+**By name**, an instance, a port, an attachment, a migration, a volume or a snapshot
+that is another's is answered in short: `meta` with the name, the uid, the revision
+and `deletedAt`, and the node or pool in `spec` and `status`. All else has its
+default. So an agent can tell what is another's by now from what is gone. Another
+pool is answered with its `backend`.
+
+**When it cannot be told** what an object needs, because it cannot be read, all of
+its project that it may need is told, and the API logs which object that is. When
+the API's own copy of the cell is behind, a list is answered `503 UNAVAILABLE`,
+and the agent leaves everything as it is.
+
+`GET /api/v1/directory` answers a node with the names on the subnets of its guests.
 
 So a compromised node holds a credential that can write only its own objects'
 status, which the operator token never was.
