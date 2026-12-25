@@ -5,11 +5,11 @@
 //! believes it makes a second one.
 
 use serde_json::Value;
-use velstra_cloud_model::{idempotency::Replay, meta::ResourceName};
+use velstra_cloud_model::{idempotency::Replay, meta::ResourceName, place::CellName};
 use velstra_cloud_store::Expect;
 
 use super::{Api, Begun, Created, Identity};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, Code};
 
 /// The answer to a create whose object is stored, and the operation or the
 /// credential of it not.
@@ -42,15 +42,28 @@ pub(super) fn changed_unread(error: ApiError, name: &ResourceName) -> ApiError {
     )
 }
 
-/// To the delete of a user whose password or sessions may still be stored.
-pub(super) fn still_signed_in(error: ApiError, name: &ResourceName) -> ApiError {
+/// To the delete of a user of whom something may still be stored.
+pub(super) fn account_left(error: ApiError, name: &CellName) -> ApiError {
     ApiError::new(
         error.code,
         format!(
-            "The delete of {name} is carried out, but the password and the sessions under that \
-             name may still be stored, because {}. Send the delete again before the name is \
-             given to anybody else.",
+            "The delete of {name} is carried out, but a password, sessions, tokens or roles \
+             under that name may still be stored, because {}. Send the delete again before the \
+             name is given to anybody else.",
             error.of_the_store()
+        ),
+    )
+}
+
+/// And of one that something nobody can read may still name.
+pub(super) fn account_named(unread: &[String], name: &CellName) -> ApiError {
+    ApiError::new(
+        Code::FailedPrecondition,
+        format!(
+            "The delete of {name} is carried out, but {} cannot be read and may still give that \
+             name a role. Repair or delete it, and send this delete again before the name is \
+             given to anybody else.",
+            unread.join(", ")
         ),
     )
 }

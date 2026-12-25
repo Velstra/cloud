@@ -61,6 +61,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+/// Where a guest asks the node it runs on about itself.
+pub const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+
 /// The next hop a guest routes through for a public address it holds.
 ///
 /// Link-local and in no subnet anybody declared, on purpose: it belongs to no

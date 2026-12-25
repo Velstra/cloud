@@ -80,6 +80,8 @@ Inspect the write rate and available disk space first. Take a verified snapshot,
 
 ## Connect Ceph clients
 
+Put the `public_network` and `cluster_network` of the cluster into `VELSTRA_RESERVED_NETWORKS` on every machine of the cell, unless the nodes are on them. Nodes keep the monitors of their `ceph.conf` free of guests by themselves, but not the OSDs and managers. [Keep ranges from guests](operating.md#keep-ranges-from-guests)
+
 Ensure host-native `librbd` and the QEMU RBD driver support the network cluster's authentication format. A working CLI in a `cephadm` container does not verify that host QEMU can open the volume. Specify compatible Ceph and client versions before admitting workloads. Never reinitialize a disk containing useful data to satisfy OSD selection.
 
 The agent obtains the managed Ceph configuration and client keyring for its configured pools. Restrict access to keyrings. A pool can restrict project access; removing a project stops new placement there while existing volumes remain. When retiring a pool, verify ownership, move dependencies and confirm it is empty before requesting removal.

@@ -81,6 +81,11 @@ fn every_resource_survives_its_own_wire() {
         NodeStatus {
             shared_state: false,
             local_migration_targets: vec!["node-b".into()],
+            reached_at: vec!["10.9.0.2".into()],
+            host_networks: vec![velstra_cloud_model::resources::HostNetwork {
+                interface: "eth0".into(),
+                range: "10.0.0.0/24".into(),
+            }],
             vmm: "qemu".into(),
             datapath: "local-network".into(),
             console_tls: true,
@@ -325,6 +330,7 @@ fn every_resource_survives_its_own_wire() {
         CredentialSpec {
             password_hash: "$argon2id$…".into(),
             updated_at: velstra_cloud_model::meta::Timestamp(1),
+            user_uid: "7ff7dacb".into(),
         },
     );
     survives(
@@ -398,6 +404,7 @@ fn every_resource_survives_its_own_wire() {
             subject: "ada".into(),
             expires_at: velstra_cloud_model::meta::Timestamp(2),
             issued_at: velstra_cloud_model::meta::Timestamp(1),
+            user_uid: "7ff7dacb".into(),
         },
     );
     survives("SessionStatus", SessionStatus::default());

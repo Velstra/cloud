@@ -170,6 +170,8 @@ impl Agent {
             }
             other => other.to_string(),
         };
+        next.status.host_networks = self.networks_seen();
+        next.status.reached_at = self.config.reached_at.clone();
         next.status.fetching = host.fetching.iter().cloned().collect();
         // The disks this machine has, and what each is doing. Reported for the
         // same reason the images are: nobody else can see them, and the console

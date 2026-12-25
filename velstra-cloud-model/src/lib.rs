@@ -48,6 +48,7 @@ pub mod rollout;
 pub mod room;
 pub mod routing;
 pub mod security;
+pub mod segments;
 pub mod storage;
 pub mod throttle;
 pub mod unread;

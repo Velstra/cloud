@@ -129,6 +129,28 @@ pub fn is_pooled_collection(kind: &str) -> bool {
     matches!(kind, "volumes" | "snapshots")
 }
 
+/// Whether objects of this kind are ones `who` reports on. Which of them is
+/// [`crate::access`]'s to say.
+pub fn reports_on(who: &Assignee, kind: &str) -> bool {
+    match who {
+        Assignee::Node(_) => matches!(
+            kind,
+            "nodes"
+                | "instances"
+                | "ports"
+                | "attachments"
+                | "migrations"
+                | "captures"
+                | "console-sessions"
+                | "bgp-peers"
+        ),
+        Assignee::Pool(_) => matches!(
+            kind,
+            "pools" | "volumes" | "snapshots" | "backups" | "backup-targets"
+        ),
+    }
+}
+
 /// A collection nobody is assigned any of, which every agent therefore reads
 /// whole.
 ///

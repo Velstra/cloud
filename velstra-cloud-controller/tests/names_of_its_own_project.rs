@@ -109,7 +109,7 @@ async fn port(cell: &Cell, name: &str) -> Port {
     cell.read("ports", name).await
 }
 
-/// Which schedule made a copy is a name written on the copy.
+/// Which schedule made a copy is written on the copy.
 #[tokio::test]
 async fn a_schedule_expires_the_copies_of_its_own_project_only() {
     let cell = Cell::new();
@@ -134,14 +134,16 @@ async fn a_schedule_expires_the_copies_of_its_own_project_only() {
         BackupScheduleStatus::default(),
     )
     .await;
+    let stored: BackupSchedule = cell.read("backup-schedules", schedule).await;
     let now = Timestamp::now();
     for project in ["projects/p1", "projects/p2"] {
         for age in 0..3 {
             let spec = BackupSpec {
-                volume: format!("{project}/volumes/data"),
+                volume: DISK.into(),
                 target: "backup-targets/t".into(),
                 pool: "a".into(),
                 schedule: Some(schedule.into()),
+                schedule_uid: Some(stored.meta.uid.clone()),
             };
             let at = Timestamp(now.0 - age * 60_000);
             let status = BackupStatus {
@@ -162,7 +164,6 @@ async fn a_schedule_expires_the_copies_of_its_own_project_only() {
         cell.of("volumes"),
         StatusWriter::new(cell.0.clone(), CELL, "backup-schedules", "backup-schedule"),
     );
-    let stored: BackupSchedule = cell.read("backup-schedules", schedule).await;
     controller.reconcile(schedule, Some(&stored)).await.unwrap();
 
     let left = cell.of::<BackupSpec, BackupStatus>("backups").list().await;

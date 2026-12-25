@@ -12,17 +12,26 @@
 //!     cargo build --manifest-path ../fabric/Cargo.toml
 //!     unshare -Urn cargo test -p velstra-cloud-nodeagent --test fabric_datapath
 
-use std::{path::PathBuf, process::Child, time::Duration};
+mod common;
+mod wires;
+
+use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::Arc, time::Duration};
 
 use velstra_cloud_model::{
-    resources::{NetworkSpec, PortSpec},
+    access::Writer,
+    loadbalancer::{Listener, LoadBalancerSpec, LoadBalancerStatus, Protocol as Service},
+    network::Cidr,
+    resources::{NetworkSpec, PortSpec, Resource},
     security::{Direction, PortRange, Protocol, ResolvedRule},
 };
 use velstra_cloud_nodeagent::{
-    Datapath,
+    Agent, AgentConfig, Datapath,
     datapath::TapDatapath,
-    fabric::{FabricDatapath, Underlay, pb},
+    fabric::{FabricDatapath, METADATA_ROUTE_METRIC, METADATA_ROUTE_PROTOCOL, Underlay, pb},
+    keeping::{Keeping, Told},
 };
+use velstra_cloud_store::TypedStore;
+use wires::{Host, NODE, in_a_namespace, run, site::*, tap_of};
 
 const VNI: u32 = 5001;
 const PORT: &str = "projects/p1/ports/web";
@@ -697,6 +706,189 @@ async fn a_rule_the_fabric_cannot_key_leaves_no_port_behind() {
             .unwrap_or(true),
         "a refused port left a tap behind"
     );
+}
+
+/// On a fabric a guest's address is a route of the node, so it takes the node off
+/// whatever it reaches there by its default route.
+#[tokio::test]
+async fn an_address_the_node_keeps_free_is_given_to_no_guest() {
+    if !may_make_a_tap() {
+        eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+        return;
+    }
+    let keeping = Arc::new(Keeping::new(Told {
+        endpoints: vec!["10.66.0.7:2379".into()],
+        reserved: vec![Cidr::parse("10.67.0.0/16").unwrap()],
+        ..Default::default()
+    }));
+    keeping.look(&BTreeMap::new()).await;
+    let datapath = FabricDatapath::new(
+        TapDatapath::new("vk", None),
+        // Unreachable, and asked only for a port that is not refused before.
+        "http://127.0.0.1:1",
+        "node-a",
+        Underlay {
+            vtep: "127.0.0.1".into(),
+            iface: "lo".into(),
+            mac: "02:00:00:00:00:01".into(),
+            mtu: 1450,
+            srv6_locator: None,
+        },
+    )
+    .keeping_free(keeping);
+    let network = NetworkSpec {
+        vni: VNI,
+        mtu: 1450,
+        ..Default::default()
+    };
+    let refusal = async |address: &str| {
+        let spec = PortSpec {
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        let port = "projects/p1/ports/kept";
+        let error = datapath.program(port, &spec, &network, &[]).await;
+        error.unwrap_err().to_string()
+    };
+    let tap = || {
+        let links = std::process::Command::new("ip")
+            .args(["-o", "link"])
+            .output();
+        let links = String::from_utf8(links.unwrap().stdout).unwrap();
+        let name = |line: &str| line.split(": ").nth(1).map(str::to_string);
+        links.lines().filter_map(name).find(|n| n.starts_with("vk"))
+    };
+    for address in ["10.66.0.7", "10.67.3.4"] {
+        let why = refusal(address).await;
+        assert!(why.contains("Give the subnet another range"), "{why}");
+        // A tenant reads this.
+        assert!(!why.contains("2379") && !why.contains("/16"), "{why}");
+        assert_eq!(tap(), None);
+    }
+    let why = refusal("10.66.0.8").await;
+    assert!(why.contains("reaching the fabric"), "{why}");
+
+    // A guest that has the address already keeps it.
+    let ip = |args: &str| {
+        let done = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .status();
+        assert!(done.unwrap().success(), "ip {args}");
+    };
+    let tap = tap().expect("the port that was not refused has its tap");
+    ip(&format!("link set {tap} up"));
+    let (protocol, metric) = (METADATA_ROUTE_PROTOCOL, METADATA_ROUTE_METRIC);
+    ip(&format!(
+        "route add 10.66.0.7/32 dev {tap} proto {protocol} metric {metric}"
+    ));
+    let why = refusal("10.66.0.7").await;
+    ip(&format!("link del {tap}"));
+    assert!(why.contains("reaching the fabric"), "{why}");
+}
+
+/// A member of a balancer is asked on the wire of its guest, by the route the agent
+/// makes for it, and the answer comes back.
+#[tokio::test]
+async fn a_member_on_a_fabric_is_asked_on_its_own_wire() {
+    let Some(binary) = controller_binary() else {
+        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        return;
+    };
+    if !in_a_namespace("a_member_on_a_fabric_is_asked_on_its_own_wire") {
+        return;
+    }
+    const ADDRESS: &str = "10.0.0.5";
+    let site = Site::new().await;
+    let fabric = Fabric::start_on(&binary, 20931).await.expect("a fabric");
+    let network: Resource<NetworkSpec, velstra_cloud_model::resources::NetworkStatus> =
+        TypedStore::new(site.store.clone(), common::CELL, "networks")
+            .get(V4.network)
+            .await
+            .unwrap()
+            .unwrap();
+    let declared = pb::NetworkSpec {
+        vni: network.spec.vni,
+        name: "blue".into(),
+        subnet: "10.0.0.0/24".into(),
+        default_action: pb::Action::Drop as i32,
+        drop_icmp: false,
+    };
+    let mut client = fabric.client().await.unwrap();
+    client.add_network(declared).await.unwrap();
+
+    let web = site.plug(V4, WEB_GUEST, WEB, ADDRESS, &[]).await;
+    web.run(&format!(
+        "ip addr add {ADDRESS}/24 dev eth0; ip route add default dev eth0"
+    ));
+    let spec = LoadBalancerSpec {
+        network: V4.network.into(),
+        subnet: V4.name.into(),
+        vip: Some("10.0.0.9".into()),
+        listeners: vec![Listener {
+            protocol: Service::Tcp,
+            port: 8443,
+            member_port: 80,
+        }],
+        members: vec![WEB.into()],
+        ..Default::default()
+    };
+    let name = common::meta("projects/p1/load-balancers/lb");
+    TypedStore::new(site.store.clone(), common::CELL, "load-balancers")
+        .create(
+            &Resource::new(name, spec, LoadBalancerStatus::default()),
+            &Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+
+    let datapath = FabricDatapath::new(
+        TapDatapath::new("vt", None),
+        &fabric.admin,
+        NODE,
+        Underlay {
+            vtep: "127.0.0.1".into(),
+            iface: "lo".into(),
+            mac: "02:00:00:00:00:01".into(),
+            mtu: 1450,
+            srv6_locator: None,
+        },
+    );
+    let agent = Agent::reading(
+        site.store.clone(),
+        AgentConfig::new(NODE, common::REGION, common::CELL),
+        Arc::new(site.vmm.clone()),
+        Arc::new(datapath),
+        Arc::new(common::ApiShaped::new(site.store.clone(), NODE)),
+    );
+    let answering = async || {
+        let port = common::read_port(&site.store, WEB).await;
+        println!("{:?}", port.status);
+        port.status.answering
+    };
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    assert_eq!(answering().await, [0u32; 0], "nothing listens in the guest");
+    let route = wires::says(&format!("ip route get {ADDRESS}"));
+    assert!(route.contains(&tap_of(WEB)), "{route}");
+
+    // The same address on a machine beside the node, by a better route.
+    let machine = Host::behind("mgmt0", "02:00:00:00:02:09");
+    run(&format!(
+        "ip link set mgmt0 up; ip route add {ADDRESS}/32 dev mgmt0 metric 1"
+    ));
+    machine.run(&format!(
+        "ip addr add {ADDRESS}/24 dev eth0; ip route add default dev eth0"
+    ));
+    machine.serve(80);
+    agent.resync().await;
+    assert_eq!(answering().await, [0u32; 0], "the machine was asked");
+    drop(machine);
+    run("ip link del mgmt0 2>/dev/null || true");
+
+    web.serve(80);
+    agent.resync().await;
+    assert_eq!(answering().await, [80]);
 }
 
 #[tokio::test]

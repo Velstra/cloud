@@ -263,6 +263,14 @@ pub enum Refusal {
         subnet: String,
         range: String,
     },
+    #[error(
+        "{node} is its guests' first hop and uses a network overlapping {range} itself ({subnet})"
+    )]
+    SubnetOverlapsNodeNetwork {
+        node: String,
+        subnet: String,
+        range: String,
+    },
 }
 
 /// Whether this guest may be moved there, and if not, the sentence that says
@@ -330,7 +338,14 @@ pub fn may_migrate(
         return Err(Refusal::SubnetOverlapsOnNode {
             node: to_id.to_string(),
             subnet: range.subnet.clone(),
-            range: format!("{}/{}", range.cidr.network(), range.cidr.prefix_len),
+            range: range.cidr.range(),
+        });
+    }
+    if let Some(range) = footprint.on_a_network_of(to) {
+        return Err(Refusal::SubnetOverlapsNodeNetwork {
+            node: to_id.to_string(),
+            subnet: range.subnet.clone(),
+            range: range.cidr.range(),
         });
     }
 
@@ -524,8 +539,8 @@ pub fn out_of_service(
 /// them all on the same machine — which is how emptying one node fills
 /// another.
 ///
-/// What one guest is given is gone for the next, and the largest is given its place
-/// first: the small ones fit around it. The room the nodes start with is the
+/// What one guest is given is gone for the next, room and range, and the largest is
+/// given its place first: the small ones fit around it. The room the nodes start with is the
 /// caller's to say, with [`crate::room::with_promises`].
 ///
 /// A guest that cannot move is *not* an error. Some never can — one holding a
@@ -547,6 +562,7 @@ pub fn evacuate(
     let mut going = Vec::new();
     let mut stuck = Vec::new();
     let mut others: Vec<Node> = others.iter().map(|node| (*node).clone()).collect();
+    let mut given: Vec<(String, crate::reconcile::Range)> = Vec::new();
     let mut guests = guests.to_vec();
     guests.sort_by_key(|guest| std::cmp::Reverse(guest.spec.memory_mib));
 
@@ -559,7 +575,8 @@ pub fn evacuate(
             continue;
         }
         let cached = image_cached_on(&guest.spec.image);
-        let footprint = footprint_of(guest);
+        let mut footprint = footprint_of(guest);
+        footprint.held.extend(given.iter().cloned());
 
         let mut refusals = Vec::new();
         let mut best: Option<(usize, u64)> = None;
@@ -581,9 +598,12 @@ pub fn evacuate(
         match best {
             Some((at, _)) => {
                 crate::room::promise(&mut others[at], guest);
+                let to_node = others[at].meta.name.id().to_string();
+                let brought = footprint.wants.into_iter();
+                given.extend(brought.map(|range| (to_node.clone(), range)));
                 going.push(Handover {
                     instance: name,
-                    to_node: others[at].meta.name.id().to_string(),
+                    to_node,
                 });
             }
             None => stuck.push(Stranded {
@@ -1660,6 +1680,66 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    /// Nor onto a network the machine there is on itself.
+    #[test]
+    fn a_guest_is_not_moved_onto_a_network_of_the_node() {
+        let i = instance(InstanceState::Running, Some("node-a"));
+        let (a, mut b) = (first_hop("node-a", 16384), first_hop("node-b", 65536));
+        b.status.host_networks = vec![crate::resources::HostNetwork {
+            interface: "eth0".into(),
+            range: "10.0.0.0/16".into(),
+        }];
+        let cached = ["node-a".to_string(), "node-b".to_string()];
+        let footprint = overlapping_on("node-z");
+        let asked = |to: &Node| may_migrate(&i, &a, to, &cached, MigrationMode::Live, &footprint);
+        assert_eq!(
+            asked(&b),
+            Err(Refusal::SubnetOverlapsNodeNetwork {
+                node: "node-b".into(),
+                subnet: "projects/p1/subnets/s".into(),
+                range: "10.0.0.0/24".into(),
+            })
+        );
+        b.status.datapath = "fabric".into();
+        assert_eq!(asked(&b), Ok(()));
+    }
+
+    /// Two guests of one evacuation that brought the same range to one node would
+    /// both be sent there, and the second would have no network. Two on the same
+    /// subnet share it.
+    #[test]
+    fn an_evacuation_sends_a_range_to_a_node_once() {
+        let from = first_hop("node-a", 65536);
+        let others = [first_hop("node-b", 65536), first_hop("node-c", 16384)];
+        let guests = ["i1", "i2", "i3"].map(|id| {
+            let mut guest = instance(InstanceState::Running, Some("node-a"));
+            guest.meta.name = ResourceName::parse(&format!("projects/p1/instances/{id}")).unwrap();
+            guest
+        });
+        let sent = |subnets: [&str; 3]| {
+            let footprint = |guest: &Instance| {
+                let at = guests.iter().position(|g| g.meta.name == guest.meta.name);
+                let mut footprint = overlapping_on("node-z");
+                footprint.wants[0].subnet = subnets[at.unwrap()].into();
+                footprint
+            };
+            let (going, stuck) = evacuate(
+                &from,
+                &guests.iter().collect::<Vec<_>>(),
+                &others.iter().collect::<Vec<_>>(),
+                &|_| vec!["node-b".into(), "node-c".into()],
+                &[],
+                &footprint,
+                &|_| None,
+            );
+            let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
+            (to, stuck.len())
+        };
+        assert_eq!(sent(["s", "s", "s"]).1, 0);
+        let (to, stuck) = sent(["s", "t", "u"]);
+        assert_eq!((to, stuck), (vec!["node-b".into(), "node-c".into()], 1));
     }
 
     /// A guest is not moved to a node that would not start it, and an evacuation

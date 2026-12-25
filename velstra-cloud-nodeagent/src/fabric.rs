@@ -45,7 +45,7 @@
 //! is expanded when it is small enough to expand and refused when it is not,
 //! because sixty-five thousand rules is not an encoding either.
 
-use std::{collections::BTreeMap, net::Ipv4Addr, process::Stdio};
+use std::{collections::BTreeMap, net::Ipv4Addr, process::Stdio, sync::Arc};
 
 use async_trait::async_trait;
 use tokio::process::Command;
@@ -56,6 +56,7 @@ use tokio::process::Command;
 /// up as a field quietly meaning something different on one side.
 pub use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
+    network::Cidr,
     resources::{NetworkSpec, PortSpec},
     security::{Direction, Protocol, ResolvedRule},
 };
@@ -63,6 +64,7 @@ use velstra_cloud_model::{
 use crate::{
     datapath::TapDatapath,
     host::{Datapath, HostError, ProgrammedPort, Result},
+    keeping::Keeping,
 };
 
 /// The widest port range this will expand into individual rules.
@@ -78,8 +80,8 @@ const MAX_EXPANDED_PORTS: u32 = 64;
 /// have created one on the same device. The metric plus a private protocol
 /// number let reconciliation adopt its own routes after a restart and leave
 /// foreign routes untouched during teardown.
-const METADATA_ROUTE_PROTOCOL: u32 = 222;
-const METADATA_ROUTE_METRIC: u32 = 51986;
+pub const METADATA_ROUTE_PROTOCOL: u32 = 222;
+pub const METADATA_ROUTE_METRIC: u32 = 51986;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HostRoute {
@@ -194,6 +196,8 @@ pub struct FabricDatapath {
     /// lives here only because [`Datapath::agrees`] is asked the question
     /// outside the call that can go and ask.
     fabric_rules: std::sync::Mutex<BTreeMap<String, pb::SecurityGroupInfo>>,
+    /// What this node keeps free of guests. The agent looks at it anew with every pass.
+    keeping: Arc<Keeping>,
 }
 
 impl FabricDatapath {
@@ -470,7 +474,37 @@ impl FabricDatapath {
             underlay,
             declared: std::sync::atomic::AtomicBool::new(false),
             fabric_rules: std::sync::Mutex::new(BTreeMap::new()),
+            keeping: Arc::default(),
         }
+    }
+
+    /// Give no guest one of these addresses.
+    pub fn keeping_free(mut self, keeping: Arc<Keeping>) -> Self {
+        self.keeping = keeping;
+        self
+    }
+
+    /// Whether a guest here may have this address: the route to it would be closer than
+    /// whatever leads there now. One this port has already stays with it.
+    async fn check_address(&self, ip: Ipv4Addr, tap: &str) -> Result<()> {
+        match Self::metadata_route(ip).await? {
+            Some(existing) if existing.owned && existing.device == tap => return Ok(()),
+            Some(existing) => {
+                return Err(HostError::failed(format!(
+                    "guest address {ip} has a route not owned by this port (device {}); overlapping guest addresses on one host require network isolation",
+                    existing.device
+                )));
+            }
+            None => {}
+        }
+        if let Some(with) = self.keeping.now().in_the_way_of(&Cidr::host(ip.into())) {
+            // A tenant reads the error.
+            tracing::warn!(%ip, ?with, "no guest gets this address here");
+            return Err(HostError::failed(format!(
+                "guest address {ip} is one this node needs itself, or in a range this cell gives to no guest. Give the subnet another range"
+            )));
+        }
+        Self::check_host_route(ip, tap).await
     }
 
     /// Tell the fabric this machine exists, once per process.
@@ -881,16 +915,7 @@ impl Datapath for FabricDatapath {
         let fabric_rules = translate_all(rules)?;
         if let Some(ip) = spec.address.as_deref().and_then(Self::guest_v4) {
             let tap = self.taps.tap_for(port);
-            match Self::metadata_route(ip).await? {
-                Some(existing) if existing.owned && existing.device == tap => {}
-                Some(existing) => {
-                    return Err(HostError::failed(format!(
-                        "guest address {ip} has a route not owned by this port (device {}); overlapping guest addresses on one host require network isolation",
-                        existing.device
-                    )));
-                }
-                None => Self::check_host_route(ip, &tap).await?,
-            }
+            self.check_address(ip, &tap).await?;
         }
 
         // The tap, with no rules — this datapath, not the tap one, is what

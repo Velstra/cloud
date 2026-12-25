@@ -15,8 +15,13 @@ use velstra_cloud_store::{MemoryStore, Store};
 
 const OPS: &str = "ops";
 
+fn node(id: &str) -> CellName {
+    let name = ResourceName::parse(&format!("nodes/{id}")).unwrap();
+    CellName::of("nodes", &name).unwrap()
+}
+
 fn hv_1() -> CellName {
-    CellName::of("nodes", &ResourceName::parse("nodes/hv-1").unwrap()).unwrap()
+    node("hv-1")
 }
 
 fn who() -> Identity {
@@ -43,7 +48,11 @@ async fn a_registered_machine_has_a_credential_that_can_be_listed() {
     let me = api.identity().identify_node(&token).await.unwrap();
     assert_eq!(me.subject, "node:hv-1");
 
-    let held = api.identity().agent_credentials_for("hv-1").await.unwrap();
+    let held = api
+        .identity()
+        .agent_credentials_for(&node("hv-1"))
+        .await
+        .unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].spec.kind, AgentKind::Node);
     // The row is named by the token's digest, which is not the token.
@@ -64,11 +73,15 @@ async fn a_credential_can_be_taken_away_without_touching_the_other() {
         .unwrap();
     let second = api
         .identity()
-        .mint_agent_credential_for(&hv_1(), AgentKind::Node, None, "rotation")
+        .mint_agent_credential_for(&hv_1(), None, "rotation")
         .await
         .unwrap();
 
-    let held = api.identity().agent_credentials_for("hv-1").await.unwrap();
+    let held = api
+        .identity()
+        .agent_credentials_for(&node("hv-1"))
+        .await
+        .unwrap();
     assert_eq!(held.len(), 2, "issuing did not add a second credential");
     let old = held
         .iter()
@@ -80,7 +93,7 @@ async fn a_credential_can_be_taken_away_without_touching_the_other() {
         .to_string();
 
     api.identity()
-        .revoke_agent_credential("hv-1", &old)
+        .revoke_agent_credential(&hv_1(), &old)
         .await
         .unwrap();
 
@@ -104,21 +117,25 @@ async fn one_machines_credential_is_not_anothers_to_revoke() {
             .await
             .unwrap();
     }
-    let theirs = api.identity().agent_credentials_for("hv-2").await.unwrap()[0]
+    let theirs = api
+        .identity()
+        .agent_credentials_for(&node("hv-2"))
+        .await
+        .unwrap()[0]
         .meta
         .name
         .id()
         .to_string();
     assert!(
         api.identity()
-            .revoke_agent_credential("hv-1", &theirs)
+            .revoke_agent_credential(&hv_1(), &theirs)
             .await
             .is_err(),
         "one machine's credential was revoked by naming another"
     );
     assert_eq!(
         api.identity()
-            .agent_credentials_for("hv-2")
+            .agent_credentials_for(&node("hv-2"))
             .await
             .unwrap()
             .len(),
@@ -139,7 +156,6 @@ async fn a_credential_with_an_end_date_stops_working_at_it() {
         .identity()
         .mint_agent_credential_for(
             &hv_1(),
-            AgentKind::Node,
             Some(velstra_cloud_model::meta::Timestamp(1)),
             "for the contractor",
         )
@@ -151,7 +167,11 @@ async fn a_credential_with_an_end_date_stops_working_at_it() {
     );
     // And it is not left lying in the store: a credential nobody can use is a
     // row nothing would ever come back for.
-    let held = api.identity().agent_credentials_for("hv-1").await.unwrap();
+    let held = api
+        .identity()
+        .agent_credentials_for(&node("hv-1"))
+        .await
+        .unwrap();
     assert_eq!(held.len(), 1, "the expired row was kept");
     assert!(held[0].spec.expires_at.is_none());
 }

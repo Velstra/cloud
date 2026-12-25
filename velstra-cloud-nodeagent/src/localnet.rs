@@ -50,16 +50,22 @@ use std::{
 use velstra_cloud_model::network::Cidr;
 
 use crate::{
+    datapath::interface_for,
     host::{HostError, Result},
+    hostguard::On,
+    keeping::Kept,
     nftfilter::{Choosing, Guarded},
 };
 
+mod around;
 mod held;
 
+pub(crate) use around::overlapped;
+pub use around::{
+    InUse, Itself, NODE_NETWORKS_UNKNOWN, RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED, With,
+    as_reported,
+};
 use held::{Before, Wiring, as_it_works};
-
-/// The kernel's limit on an interface name, minus the terminator.
-const IFNAMSIZ: usize = 15;
 
 /// The nftables table this module owns, whole. Named so a person reading `nft
 /// list ruleset` on a node knows who wrote it and what deleting it would undo.
@@ -556,16 +562,7 @@ impl LocalNet {
     /// whose names agree for the first several characters off one another's
     /// segment.
     pub fn bridge_for(&self, subnet: &str) -> String {
-        let leaf = subnet.rsplit('/').next().unwrap_or(subnet);
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(subnet.as_bytes());
-        let tail = format!("{:02x}{:02x}", digest[0], digest[1]);
-        let room = IFNAMSIZ.saturating_sub(self.prefix.len() + tail.len());
-        let head: String = leaf
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(room)
-            .collect();
-        format!("{}{head}{tail}", self.prefix)
+        interface_for(&self.prefix, subnet)
     }
 
     /// What this node would have to become for `segments` to be reachable.
@@ -922,6 +919,20 @@ impl LocalNet {
             .collect()
     }
 
+    /// [`Self::standing`] as the machine is now. While it does not say, every segment
+    /// this node last put in force counts as up: one that is taken for a newcomer could
+    /// lose its range to something that came later.
+    pub async fn standing_now<'a>(
+        &self,
+        subnets: impl IntoIterator<Item = &'a String>,
+    ) -> BTreeSet<String> {
+        if let Ok(observed) = self.look().await {
+            return self.standing(subnets, &observed);
+        }
+        let recorded = self.recorded().unwrap_or_default().segments;
+        recorded.into_iter().map(|segment| segment.subnet).collect()
+    }
+
     /// The subnets whose bridge is up here with a guest on it: the segments a
     /// newcomer with an overlapping range must not take over. See [`layout`].
     pub fn standing<'a>(
@@ -1152,6 +1163,7 @@ impl LocalNet {
                 tracing::warn!(error = %e, "could not clear a stale piece of the datapath");
             }
         }
+        self.leave_routes(segments).await;
         let mut wiring = Wiring::default();
         let mut set_up = Vec::new();
         let mut undecided = None;
@@ -1799,22 +1811,6 @@ pub fn segments(
     .segments
 }
 
-/// The reason a port carries when its range is already somebody else's here.
-pub const RANGE_IN_USE: &str = "AddressRangeInUse";
-
-/// A port whose range overlaps another segment on this node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InUse {
-    /// The port's own subnet.
-    pub subnet: String,
-    /// Its range, as the network address and prefix — the port's own range,
-    /// never the other subnet's name: that belongs to another tenant.
-    pub range: String,
-    /// Its segment was already up when the overlap was found, and stays up.
-    /// `false` is the ordinary case: the port gets no segment at all.
-    pub standing: bool,
-}
-
 /// What this node builds, and which ports it turned away.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
@@ -1870,24 +1866,36 @@ pub fn layout(
     // Subnets whose bridge is up on this node with a guest on it.
     standing: &BTreeSet<String>,
 ) -> Layout {
-    layout_beside(
-        ports,
-        subnets,
-        networks,
-        taps,
-        balancers,
-        floating,
+    let here = Here {
         standing,
-        &[],
-    )
+        held: &[],
+        networks: Some(&[]),
+        kept: &Kept::default(),
+    };
+    layout_beside(ports, subnets, networks, taps, balancers, floating, &here)
 }
 
-/// [`layout`], beside segments that are there and stay: those of ports nobody
-/// can judge now, as [`Recorded::segments_of`] has them.
+/// What is on this node before a segment is laid out.
+#[derive(Clone, Copy)]
+pub struct Here<'a> {
+    /// Subnets whose bridge is up with a guest on it.
+    pub standing: &'a BTreeSet<String>,
+    /// Segments of ports nobody can judge now, as [`Recorded::segments_of`] has them.
+    pub held: &'a [Segment],
+    /// The networks the node is on itself. `None` while nobody can say, and then no
+    /// new segment is set up.
+    pub networks: Option<&'a [On]>,
+    /// What it keeps free of guests beside them.
+    pub kept: &'a Kept,
+}
+
+/// [`layout`], beside everything that is there already.
 ///
-/// They count as standing. A newcomer whose range overlaps one of them is the
-/// one that is refused, whether or not anybody can read who holds it.
-#[allow(clippy::too_many_arguments)]
+/// A segment that is held counts as standing. A newcomer whose range overlaps one of
+/// them is the one that is refused, whether or not anybody can read who holds it.
+///
+/// A newcomer on a network of the node, or on something it keeps free, is refused as
+/// well, and takes no range away from another newcomer. See [`InUse`].
 pub fn layout_beside(
     ports: &BTreeMap<String, velstra_cloud_model::resources::Port>,
     subnets: &BTreeMap<String, velstra_cloud_model::resources::Subnet>,
@@ -1895,8 +1903,7 @@ pub fn layout_beside(
     taps: &BTreeMap<String, String>,
     balancers: &[velstra_cloud_model::loadbalancer::LoadBalancer],
     floating: &[velstra_cloud_model::resources::FloatingIp],
-    standing: &BTreeSet<String>,
-    held: &[Segment],
+    here: &Here<'_>,
 ) -> Layout {
     let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
     for (name, port) in ports {
@@ -1922,10 +1929,10 @@ pub fn layout_beside(
         let Ok(gateway) = subnet.spec.gateway.parse::<IpAddr>() else {
             continue;
         };
-        // A gateway of one family on a range of the other is a subnet nobody
+        // A gateway outside the range, or of the other family, is a subnet nobody
         // could use, and putting it on a bridge would be this node claiming an
         // address that belongs to neither.
-        if gateway.is_ipv4() != cidr.address.is_ipv4() {
+        if !cidr.contains(gateway) {
             continue;
         }
         let candidate = candidates
@@ -1942,7 +1949,7 @@ pub fn layout_beside(
                 },
                 cidr,
                 ports: Vec::new(),
-                standing: standing.contains(&port.spec.subnet),
+                standing: here.standing.contains(&port.spec.subnet),
                 refused_before: false,
                 oldest: (port.meta.created_at, name.clone()),
             });
@@ -1956,10 +1963,12 @@ pub fn layout_beside(
             candidate.oldest = age;
         }
     }
-    for segment in held {
+    for segment in here.held {
         stay(&mut candidates, segment);
     }
-    let (mut by_subnet, refused) = first_come(candidates);
+    let (candidates, on_the_node) = beside_the_node(candidates, here);
+    let (mut by_subnet, mut refused) = first_come(candidates);
+    refused.extend(on_the_node);
     // The balancer addresses that belong to each segment this node holds. A
     // balancer on a subnet no guest of this node is on is not this node's to
     // answer for — its VIP belongs wherever its members are.
@@ -2075,6 +2084,16 @@ impl Candidate {
         )
     }
 
+    /// What a port of this segment is told when its range is in the way.
+    fn in_use(&self, with: With) -> InUse {
+        InUse {
+            subnet: self.segment.subnet.clone(),
+            range: self.segment.network.clone(),
+            standing: self.standing,
+            with,
+        }
+    }
+
     fn earlier(a: &Self, b: &Self) -> std::cmp::Ordering {
         a.rank().cmp(&b.rank())
     }
@@ -2084,6 +2103,34 @@ fn was_refused(port: &velstra_cloud_model::resources::Port) -> bool {
     velstra_cloud_model::meta::condition(&port.status.conditions, "Ready").is_some_and(|c| {
         c.status == velstra_cloud_model::meta::ConditionStatus::False && c.reason == RANGE_IN_USE
     })
+}
+
+/// The candidates that may be set up beside the networks this node is on and what it
+/// keeps free, and what is said of the ports of those that may not, or that are up and may not have been.
+fn beside_the_node(
+    candidates: BTreeMap<String, Candidate>,
+    here: &Here<'_>,
+) -> (BTreeMap<String, Candidate>, BTreeMap<String, InUse>) {
+    let mut said = BTreeMap::new();
+    let mut stay = BTreeMap::new();
+    for (subnet, candidate) in candidates {
+        let on_it = match here.networks {
+            Some(networks) => overlapped(&candidate.cidr, networks)
+                .cloned()
+                .map(With::Node),
+            // What is up is not in doubt.
+            None => (!candidate.standing).then_some(With::Unknown),
+        };
+        let with = on_it.or_else(|| here.kept.in_the_way_of(&candidate.cidr));
+        if let Some(with) = &with {
+            let ports = candidate.ports.iter().cloned();
+            said.extend(ports.map(|port| (port, candidate.in_use(with.clone()))));
+        }
+        if with.is_none() || candidate.standing {
+            stay.insert(subnet, candidate);
+        }
+    }
+    (stay, said)
 }
 
 /// Keep the earliest of every set of overlapping ranges, and say who lost.
@@ -2119,14 +2166,7 @@ fn first_come(
             );
         }
         for port in &candidate.ports {
-            refused.insert(
-                port.clone(),
-                InUse {
-                    subnet: candidate.segment.subnet.clone(),
-                    range: candidate.segment.network.clone(),
-                    standing: candidate.standing,
-                },
-            );
+            refused.insert(port.clone(), candidate.in_use(With::Segment));
         }
         if candidate.standing {
             kept.push((candidate.cidr, candidate.segment));
@@ -2374,7 +2414,7 @@ mod tests {
         let net = net();
         let long = "projects/a-very-long-project-name/subnets/a-very-long-subnet-name";
         assert!(
-            net.bridge_for(long).len() <= IFNAMSIZ,
+            net.bridge_for(long).len() <= crate::datapath::IFNAMSIZ,
             "{}",
             net.bridge_for(long)
         );
@@ -3434,9 +3474,15 @@ mod overlapping_ranges {
     }
 
     fn both_subnets(theirs: &str) -> BTreeMap<String, Subnet> {
+        let range = velstra_cloud_model::network::Cidr::parse(theirs).unwrap();
+        let first = "10.0.0.1".parse().unwrap();
+        let gateway = match range.contains(first) {
+            true => first,
+            false => range.network(),
+        };
         BTreeMap::from([
             subnet(OURS, "10.0.0.0/24", "10.0.0.1"),
-            subnet(THEIRS, theirs, "10.0.0.1"),
+            subnet(THEIRS, theirs, &gateway.to_string()),
         ])
     }
 
@@ -3485,6 +3531,7 @@ mod overlapping_ranges {
                     subnet: THEIRS.to_string(),
                     range: "10.0.0.0/24".to_string(),
                     standing: false,
+                    with: With::Segment,
                 }
             )])
         );
@@ -3524,8 +3571,12 @@ mod overlapping_ranges {
             &both_taps(),
             &[],
             &[],
-            &BTreeSet::new(),
-            &ours.segments,
+            &Here {
+                standing: &BTreeSet::new(),
+                held: &ours.segments,
+                networks: Some(&[]),
+                kept: &Kept::default(),
+            },
         );
         assert_eq!(out.segments, ours.segments);
         assert!(out.refused.contains_key(THEIR_PORT), "{:?}", out.refused);
@@ -3549,6 +3600,108 @@ mod overlapping_ranges {
         );
         assert_eq!(beside.segments.len(), 2);
         assert!(beside.refused.is_empty());
+    }
+
+    fn beside(networks: Option<&[&str]>, standing: &[&str]) -> Layout {
+        beside_what_is_kept(networks, &Kept::default(), standing)
+    }
+
+    fn beside_what_is_kept(networks: Option<&[&str]>, kept: &Kept, standing: &[&str]) -> Layout {
+        let networks: Option<Vec<On>> = networks.map(|networks| {
+            let on = |range: &&str| On {
+                interface: "eth0".into(),
+                range: Cidr::parse(range).unwrap(),
+            };
+            networks.iter().map(on).collect()
+        });
+        let standing: BTreeSet<String> = standing.iter().map(|s| s.to_string()).collect();
+        layout_beside(
+            &both_tenants(1_000, 2_000),
+            &both_subnets("10.0.0.128/25"),
+            &logical(),
+            &both_taps(),
+            &[],
+            &[],
+            &Here {
+                standing: &standing,
+                held: &[],
+                networks: networks.as_deref(),
+                kept,
+            },
+        )
+    }
+
+    fn built(out: &Layout) -> Vec<&str> {
+        out.segments.iter().map(|s| s.subnet.as_str()).collect()
+    }
+
+    /// Ours has `10.0.0.0/24` and is older, theirs `10.0.0.128/25`. What is refused for
+    /// the node's sake keeps no range from the other.
+    #[test]
+    fn a_newcomer_on_a_network_of_the_node_gets_no_segment() {
+        let out = beside(Some(&["10.0.0.7/32"]), &[]);
+        assert_eq!(built(&out), [THEIRS]);
+        let ours = &out.refused[OUR_PORT];
+        assert!(!ours.standing);
+        assert_eq!(ours.reason(), RANGE_ON_NODE);
+        let said = ours.message();
+        for part in ["10.0.0.0/24", "10.0.0.7/32", "eth0", "no network here"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert!(!out.refused.contains_key(THEIR_PORT));
+
+        assert!(beside(Some(&["10.0.0.1/8"]), &[]).segments.is_empty());
+        assert_eq!(
+            built(&beside(Some(&["10.0.1.2/24", "fd00::1/64"]), &[])),
+            [OURS]
+        );
+    }
+
+    /// The store behind a router, and a range the cell gives to nobody.
+    #[test]
+    fn a_newcomer_on_what_the_node_keeps_free_gets_no_segment() {
+        let store = ("10.0.0.7".parse().unwrap(), "etcd-1:2379".to_string());
+        let needed = Kept {
+            needed: vec![store],
+            ..Default::default()
+        };
+        let out = beside_what_is_kept(Some(&[]), &needed, &[]);
+        assert_eq!(built(&out), [THEIRS]);
+        let ours = &out.refused[OUR_PORT];
+        assert_eq!(ours.reason(), RANGE_ON_NODE);
+        for part in ["10.0.0.0/24", "10.0.0.7", "etcd-1:2379", "no network here"] {
+            assert!(ours.message().contains(part), "{}", ours.message());
+        }
+        let out = beside_what_is_kept(Some(&[]), &needed, &[OURS]);
+        assert_eq!(built(&out), [OURS], "what has guests stays");
+        assert!(out.refused[OUR_PORT].standing);
+
+        let reserved = Kept {
+            reserved: vec![Cidr::parse("10.0.0.0/8").unwrap()],
+            ..Default::default()
+        };
+        let out = beside_what_is_kept(Some(&[]), &reserved, &[]);
+        assert!(built(&out).is_empty());
+        assert_eq!(out.refused[THEIR_PORT].reason(), RANGE_RESERVED);
+    }
+
+    /// One that has guests goes on as it is, and says so.
+    #[test]
+    fn a_segment_that_is_up_stays_on_a_network_the_node_gets_later() {
+        let out = beside(Some(&["10.0.0.7/24"]), &[OURS]);
+        assert_eq!(built(&out), [OURS]);
+        assert!(out.refused[OUR_PORT].standing);
+        assert_eq!(out.refused[OUR_PORT].reason(), RANGE_ON_NODE);
+        assert!(!out.refused[THEIR_PORT].standing);
+    }
+
+    #[test]
+    fn nothing_new_is_set_up_while_the_networks_of_the_node_are_not_known() {
+        let out = beside(None, &[THEIRS]);
+        assert_eq!(built(&out), [THEIRS]);
+        assert_eq!(out.refused.len(), 1, "what is up is not in doubt");
+        assert_eq!(out.refused[OUR_PORT].reason(), NODE_NETWORKS_UNKNOWN);
+        assert!(!out.refused[OUR_PORT].standing);
     }
 
     /// The tenant already on the node keeps its segment, whatever arrives.
@@ -3643,6 +3796,7 @@ mod overlapping_ranges {
                     subnet: THEIRS.to_string(),
                     range: "10.0.0.0/24".to_string(),
                     standing: true,
+                    with: With::Segment,
                 }
             )])
         );

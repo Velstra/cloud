@@ -352,9 +352,9 @@ pub async fn create_network(store: &Arc<dyn Store>, cidr: &str, gateway: &str) {
 /// the agent used to not notice — which is what the trait taking only the
 /// network's *name* had been hiding.
 ///
-/// One per project, named with its subnet. Idempotent, because several ports
+/// One per project of `port`, named with its subnet. Idempotent, because several ports
 /// share one segment and each of them asks.
-async fn ensure_segment(store: &Arc<dyn Store>, port: &str) -> (String, String) {
+pub async fn ensure_segment(store: &Arc<dyn Store>, port: &str) -> (String, String) {
     let name = velstra_cloud_model::meta::ResourceName::parse(port).unwrap();
     let project = name.parent().unwrap().to_string();
     let (network, subnet) = (
@@ -902,6 +902,11 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
             .into_iter()
             .find(|i| i.meta.name.to_string() == name))
     }
+    /// One port by its name, whoever's it is.
+    async fn port(&self, name: &str) -> velstra_cloud_nodeagent::HostResult<Option<Port>> {
+        let mut all = self.all_ports().await.into_iter();
+        Ok(all.find(|p| p.meta.name.to_string() == name))
+    }
     async fn ports(
         &self,
     ) -> velstra_cloud_nodeagent::HostResult<velstra_cloud_nodeagent::Listed<Port>> {
@@ -967,6 +972,13 @@ impl velstra_cloud_nodeagent::CellReader for ApiShaped {
         velstra_cloud_nodeagent::Listed<velstra_cloud_model::loadbalancer::LoadBalancer>,
     > {
         self.inner.load_balancers().await
+    }
+    async fn floating_ips(
+        &self,
+    ) -> velstra_cloud_nodeagent::HostResult<
+        velstra_cloud_nodeagent::Listed<velstra_cloud_model::resources::FloatingIp>,
+    > {
+        self.inner.floating_ips().await
     }
     async fn subnets(
         &self,

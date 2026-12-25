@@ -8,6 +8,7 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, ValueEnum};
+use velstra_cloud_model::network::networks;
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, Boot, Datapath, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
     api_cell::ApiCell,
@@ -17,6 +18,7 @@ use velstra_cloud_nodeagent::{
     dhcp,
     fabric::{FabricDatapath, Underlay},
     hostguard,
+    keeping::{self, Keeping},
     localnet::LocalNet,
     metadata,
     qemu::QemuVmm,
@@ -383,6 +385,14 @@ struct Args {
     #[arg(long, env = "VELSTRA_GUEST_DENY_NETWORKS", value_delimiter = ',')]
     guest_deny_network: Vec<String>,
 
+    /// Ranges no guest of this cell may have, separated by commas: a management
+    /// network, or a company's networks behind the router.
+    ///
+    /// A subnet that overlaps one gets no network on this node. Set the same on every
+    /// machine of the cell: the API refuses to make such a subnet.
+    #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
+    reserved_network: Vec<String>,
+
     /// Networks guests may be forwarded to although this machine is on them,
     /// separated by commas.
     ///
@@ -544,6 +554,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         VmmKind::Fake => DatapathKind::Fake,
         VmmKind::CloudHypervisor | VmmKind::Qemu => DatapathKind::Tap,
     });
+    let keeping = Arc::new(Keeping::new(kept_free(&args)?));
     let datapath: Arc<dyn Datapath> = match kind {
         DatapathKind::Fake => Arc::new(FakeDatapath::new()),
         DatapathKind::Tap => {
@@ -585,12 +596,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 srv6_locator = underlay.srv6_locator.as_deref().unwrap_or("-"),
                 "declaring this host to the fabric"
             );
-            Arc::new(FabricDatapath::new(
-                TapDatapath::new(&args.tap_prefix, args.tap_owner),
-                endpoint,
-                &args.node,
-                underlay,
-            ))
+            let taps = TapDatapath::new(&args.tap_prefix, args.tap_owner);
+            let fabric = FabricDatapath::new(taps, endpoint, &args.node, underlay);
+            Arc::new(fabric.keeping_free(keeping.clone()))
         }
     };
     let vmm: Arc<dyn Vmm> = match args.vmm {
@@ -626,6 +634,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = AgentConfig::new(&args.node, &args.region, &args.cell);
     config.resync = Duration::from_secs(args.resync_secs);
     config.shared_state = args.shared_state;
+    let reached_at = [&args.migration_address, &args.fabric_vtep];
+    config.reached_at = reached_at.into_iter().flatten().cloned().collect();
     config.disk_transfer = args
         .disk_transfer_config
         .as_deref()
@@ -703,7 +713,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = match kind {
         DatapathKind::Fake => agent,
         DatapathKind::Tap | DatapathKind::Fabric => {
-            agent.guarding_its_host(host_guard(&args, kind)?)
+            let agent = agent.guarding_its_host(host_guard(&args, kind)?);
+            agent.keeping_free(keeping)
         }
     };
 
@@ -902,20 +913,36 @@ fn host_guard(args: &Args, kind: DatapathKind) -> Result<hostguard::HostGuard, S
     Ok(guard)
 }
 
-/// The networks a setting names. One that cannot be read stops the start: a
-/// network somebody meant to close must not be open because of a typo.
-fn networks(
-    setting: &str,
-    named: &[String],
-) -> Result<Vec<velstra_cloud_model::network::Cidr>, String> {
-    let named = named.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
-    named
-        .map(|network| {
-            velstra_cloud_model::network::Cidr::parse(network).map_err(|e| {
-                format!("{setting} {network}: {e}; write it as 10.0.0.0/24, or fd00::/64")
-            })
-        })
-        .collect()
+/// What this node keeps free of its guests beside the networks it is on.
+fn kept_free(args: &Args) -> Result<keeping::Told, String> {
+    let transfers = args.disk_transfer_config.as_deref();
+    let transfers = transfers.map(velstra_cloud_nodeagent::disk_transfer::Config::read);
+    let transfers = transfers.transpose().map_err(|e| e.to_string())?;
+    let machines = transfers.into_iter().flat_map(|t| t.peers.into_values());
+    let resolvers = args.dns_forward_to.iter();
+    let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
+    Ok(keeping::Told {
+        endpoints: (args
+            .fabric
+            .as_deref()
+            .map(hostguard::endpoint_of)
+            .into_iter())
+        .chain(machines.map(|m| keeping::with_port(&m.host, 22)))
+        .chain(resolvers.map(|at| SocketAddr::new(*at, 53).to_string()))
+        .collect(),
+        // The second names the resolvers behind the one that listens on loopback.
+        resolv_confs: ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
+            .map(PathBuf::from)
+            .to_vec(),
+        ceph_confs: ceph
+            .into_iter()
+            .chain([
+                args.state_dir.join("ceph/ceph.conf"),
+                PathBuf::from("/etc/ceph/ceph.conf"),
+            ])
+            .collect(),
+        reserved: networks("--reserved-network", &args.reserved_network)?,
+    })
 }
 
 /// A yes or a no, spelled the way a shell-sourced seed spells them.

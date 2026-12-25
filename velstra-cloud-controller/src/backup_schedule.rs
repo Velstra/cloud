@@ -126,10 +126,12 @@ impl BackupScheduleController {
     }
 
     /// One backup, seen the way the schedule logic sees it.
+    ///
+    /// Only the uid says that a schedule made it. A name can be used again.
     fn view(b: &Backup) -> BackupView {
         BackupView {
             name: b.meta.name.to_string(),
-            schedule: b.spec.schedule.clone(),
+            schedule: b.spec.schedule_uid.clone(),
             taken: b.status.taken,
             created_at: b.meta.created_at,
             taken_at: b.status.taken_at,
@@ -239,19 +241,45 @@ impl Reconciler for BackupScheduleController {
                 .await;
         }
 
+        let owner = &schedule.meta.uid;
+        if owner.is_empty() {
+            return self
+                .report(
+                    schedule,
+                    false,
+                    "OwnerMissing",
+                    "Schedule identity is missing.",
+                )
+                .await;
+        }
         let now = (self.now)();
         // Listed once and kept: the views drive the decision, and the objects
         // carry the revisions a delete needs. Two lists would be two pictures
         // of a world that moved in between.
         //
-        // Of this project only: which schedule made a copy is a name written on
-        // the copy, and one of another project is never this schedule's to expire.
+        // Of this project and of this volume only: another one's copy is not this
+        // schedule's to count, and never its to expire.
         let mut objects = self.backups.list().await?;
-        objects.retain(|backup| backup.meta.name.is_beside(&schedule.meta.name));
+        objects.retain(|backup| {
+            backup.meta.name.is_beside(&schedule.meta.name)
+                && backup.spec.volume == schedule.spec.volume
+        });
         let all: Vec<BackupView> = objects.iter().map(Self::view).collect();
+        let older = without_a_uid(&objects, name);
         let writer = Writer::controller(WHO);
 
-        if backup::due(schedule.spec.every_hours, name, &all, now) {
+        // An older copy counts here and nowhere else, or every schedule there is
+        // would make one with the first pass of a new version.
+        let as_its_own = |b: &&Backup| BackupView {
+            schedule: Some(owner.clone()),
+            ..Self::view(b)
+        };
+        let counted: Vec<BackupView> = all
+            .iter()
+            .cloned()
+            .chain(older.iter().map(as_its_own))
+            .collect();
+        if backup::due(schedule.spec.every_hours, owner, &counted, now) {
             let pool = volume.spec.pool.clone();
             let id = backup_name(&schedule.meta.name, now);
             // A sibling of the schedule: same project, different collection.
@@ -274,6 +302,7 @@ impl Reconciler for BackupScheduleController {
                     target: schedule.spec.target.clone(),
                     pool,
                     schedule: Some(name.to_string()),
+                    schedule_uid: Some(owner.clone()),
                 },
                 BackupStatus::default(),
             );
@@ -287,7 +316,7 @@ impl Reconciler for BackupScheduleController {
             }
         }
 
-        for expired in backup::prune(schedule.spec.keep, name, &all) {
+        for expired in backup::prune(schedule.spec.keep, owner, &all) {
             let Some(object) = objects.iter().find(|b| b.meta.name.to_string() == expired) else {
                 continue;
             };
@@ -310,9 +339,27 @@ impl Reconciler for BackupScheduleController {
                 }
             }
         }
-        self.report(schedule, true, "Ready", "Schedule active.")
-            .await
+        let said = match older.len() {
+            0 => "Schedule active.".to_string(),
+            n => format!(
+                "Schedule active. {n} older copies of this volume do not say which schedule \
+                 made them. The youngest counts for when the next copy is due, and all of them \
+                 stay until somebody deletes them."
+            ),
+        };
+        self.report(schedule, true, "Ready", &said).await
     }
+}
+
+/// The copies that have the name of this schedule and not its uid, because they were
+/// made before the uid was written down.
+fn without_a_uid<'a>(copies: &'a [Backup], schedule: &str) -> Vec<&'a Backup> {
+    let is_one = |b: &&Backup| {
+        !b.meta.is_deleting()
+            && b.spec.schedule_uid.is_none()
+            && b.spec.schedule.as_deref() == Some(schedule)
+    };
+    copies.iter().filter(is_one).collect()
 }
 
 /// Whether a create failed because the name is already taken.
@@ -537,6 +584,121 @@ mod tests {
             serde_json::to_value(before).unwrap(),
             "a legacy schedule copied or pruned data across projects"
         );
+    }
+
+    impl Fixture {
+        /// A finished copy that says it is of the schedule, as it may be stored.
+        async fn stored(&self, name: &str, volume: &str, uid: Option<&str>, hours: u64) {
+            let copy: Backup = Resource::new(
+                Meta::new(
+                    ResourceName::parse(name).unwrap(),
+                    Placement::new("eu", "cell-1"),
+                ),
+                BackupSpec {
+                    volume: volume.into(),
+                    target: "backup-targets/nightly".into(),
+                    pool: "pools/fast".into(),
+                    schedule: Some(SCHEDULE.into()),
+                    schedule_uid: uid.map(str::to_string),
+                },
+                BackupStatus {
+                    taken: true,
+                    taken_at: Some(Timestamp(self.base + hours * HOUR)),
+                    ..Default::default()
+                },
+            );
+            self.backups
+                .create(&copy, &Writer::controller("test"))
+                .await
+                .unwrap();
+        }
+
+        async fn uid(&self) -> String {
+            self.schedules
+                .get(SCHEDULE)
+                .await
+                .unwrap()
+                .unwrap()
+                .meta
+                .uid
+        }
+
+        async fn message(&self) -> String {
+            let s = self.schedules.get(SCHEDULE).await.unwrap().unwrap();
+            let ready = velstra_cloud_model::meta::condition(&s.status.conditions, "Ready");
+            ready.unwrap().message.clone()
+        }
+    }
+
+    const VOLUME: &str = "projects/p1/volumes/data-1";
+
+    /// A copy of another volume, or of a schedule that had the name before, neither
+    /// stands in for the next copy nor takes the place of one that is kept.
+    #[tokio::test]
+    async fn only_its_own_copies_count_and_expire() {
+        let f = fixture(1).await;
+        f.pass().await;
+        let first = format!("nightly-{}", f.stamp(0));
+        f.finish(&first, f.base).await;
+        let made = format!("projects/p1/backups/{first}");
+        let made = f.backups.get(&made).await.unwrap().unwrap();
+        assert_eq!(made.spec.schedule_uid, Some(f.uid().await));
+
+        let (uid, other) = (f.uid().await, "projects/p1/volumes/other");
+        f.stored("projects/p1/backups/a", other, Some(&uid), 24)
+            .await;
+        f.stored("projects/p1/backups/b", VOLUME, Some("another"), 24)
+            .await;
+        f.stored("projects/p1/backups/c", other, None, 24).await;
+        f.after(24);
+        f.pass().await;
+        let second = format!("nightly-{}", f.stamp(24));
+        let all = ["a", "b", "c", first.as_str(), second.as_str()];
+        assert_eq!(f.names().await, all, "the next copy, and the old one kept");
+        assert_eq!(f.message().await, "Schedule active.");
+
+        // With its own second one finished, its own first one goes and nothing else.
+        f.finish(&second, f.base + 24 * HOUR).await;
+        f.pass().await;
+        assert_eq!(f.names().await, ["a", "b", "c", second.as_str()]);
+    }
+
+    /// Copies from before the uid was written down say when the next one is due, so
+    /// that not every schedule makes one with the first pass of a new version. They
+    /// are never expired, and the schedule says how many there are.
+    #[tokio::test]
+    async fn a_copy_without_a_uid_counts_for_the_next_one_and_is_never_expired() {
+        let f = fixture(1).await;
+        f.stored("projects/p1/backups/a", VOLUME, None, 0).await;
+        f.stored("projects/p1/backups/b", VOLUME, None, 1).await;
+        // Somebody's own, and younger.
+        f.stored("projects/p1/backups/c", VOLUME, None, 20).await;
+        let mut by_hand = f
+            .backups
+            .get("projects/p1/backups/c")
+            .await
+            .unwrap()
+            .unwrap();
+        by_hand.spec.schedule = None;
+        by_hand.meta.generation += 1;
+        let writer = Writer::controller("test");
+        f.backups.update(&by_hand, &writer).await.unwrap();
+        f.after(24);
+        f.pass().await;
+        assert_eq!(f.names().await, ["a", "b", "c"], "due at 25");
+        assert!(f.message().await.contains("2 older copies"));
+
+        let mut own = Vec::new();
+        for hours in [25, 49] {
+            f.after(hours);
+            f.pass().await;
+            let id = format!("nightly-{}", f.stamp(hours));
+            f.finish(&id, f.base + hours * HOUR).await;
+            own.push(id);
+        }
+        f.pass().await;
+        assert_eq!(f.names().await, ["a", "b", "c", own[1].as_str()]);
+        assert!(f.message().await.contains("2 older copies"));
     }
 
     /// Nothing yet: one copy is asked for, and asking again changes nothing.

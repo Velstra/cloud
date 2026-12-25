@@ -205,8 +205,8 @@ pub const REFERENCES: &[Reference] = {
 /// The other fields: numbers, settings and text that is looked up nowhere.
 ///
 /// Some join objects all the same, and are only ever compared inside a project:
-/// `backups.schedule` and `snapshots.schedule_uid` say which schedule made a
-/// copy, and the groups of `instances.placement_policy` say which guests stand
+/// `backups.schedule` and the `schedule_uid` of both kinds of copy say which
+/// schedule made one, and the groups of `instances.placement_policy` say which guests stand
 /// apart. Projects are named by `images.shared_with` and `pools.projects`, and
 /// people by `bindings`, which grants something to them and takes nothing.
 pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
@@ -220,7 +220,7 @@ pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
         "backup-targets",
         &["kind", "path", "accepting", "verify_every_hours"],
     ),
-    ("backups", &["schedule"]),
+    ("backups", &["schedule", "schedule_uid"]),
     (
         "bgp-peers",
         &[

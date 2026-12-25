@@ -86,6 +86,7 @@ pub mod hostcpu;
 pub mod hostfs;
 pub mod hostguard;
 pub mod installed;
+pub mod keeping;
 mod listed;
 pub mod localnet;
 pub mod lvm_pool;

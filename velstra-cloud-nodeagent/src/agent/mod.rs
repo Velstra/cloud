@@ -61,15 +61,18 @@ use crate::{
     host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
 };
 
+mod asked;
 mod ceph;
 mod firewall;
 mod guarding;
 mod known;
+mod members;
 mod migrate;
 mod open_disks;
 mod reading;
 mod room;
 mod status;
+mod wiring;
 mod writing;
 
 use migrate::Moving;
@@ -161,6 +164,8 @@ pub struct AgentConfig {
     /// three writes a second of traffic counters, waking every watcher in the
     /// cell. The reading is worth having and it is not worth that.
     pub usage_every_ms: u64,
+    /// See [`velstra_cloud_model::resources::NodeStatus::reached_at`].
+    pub reached_at: Vec<String>,
 }
 
 impl AgentConfig {
@@ -181,6 +186,7 @@ impl AgentConfig {
             // carry a year of one-off images.
             image_keep_seconds: 30 * 24 * 60 * 60,
             usage_every_ms: 5 * 60 * 1000,
+            reached_at: Vec::new(),
             ceph_client_dir: None,
             updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
         }
@@ -239,7 +245,7 @@ impl Agent {
     async fn balance(&self, cell: &CellView) {
         // Nor when it cannot be said what there is to answer for, or whom a
         // member lets in: the listeners that are up stay up.
-        if self.localnet.is_none() || !cell.balancers.is_known() || !cell.rules.is_known() {
+        if self.localnet.is_none() || !cell.knows_balancers() || !cell.rules.is_known() {
             return;
         }
         let ports = &cell.judged_ports();
@@ -247,8 +253,10 @@ impl Agent {
             .iter()
             .map(|(name, port)| (name.clone(), port.status.answering.to_vec()))
             .collect();
-        let node = self.config.node.clone();
-        let mine = |port: &Port| port.status.node.as_deref() == Some(node.as_str());
+        // Only a segment leads to a guest here, so no wire is asked for.
+        let no_wires = BTreeMap::new();
+        let ways = self.ways_to_guests(cell, &no_wires);
+        let way = |name: &str, port: &Port| ways.to(name, port);
         // The same resolution the firewall gets, so what a member admits
         // through the VIP and what it admits on the wire are one answer.
         let allowed = |port: &Port| {
@@ -259,7 +267,7 @@ impl Agent {
             };
             cell.rules.allowed_for(&port.spec).unwrap_or_else(closed)
         };
-        let want = crate::balancer::plan(&cell.balancers(), ports, &mine, &answering, &allowed);
+        let want = crate::balancer::plan(&cell.balancers(), ports, &way, &answering, &allowed);
 
         let wanted: BTreeMap<std::net::SocketAddr, crate::balancer::Service> =
             want.into_iter().map(|s| (s.at, s)).collect();
@@ -338,26 +346,49 @@ impl Agent {
         };
         // Which segments are up with a guest on them, so an arrival whose range
         // overlaps one of them is the one refused, never the tenant already here.
-        let observed = localnet.observed().await;
-        let standing = localnet.standing(cell.subnets.keys(), &observed);
-        let held = localnet
+        let standing = localnet.standing_now(cell.subnets.keys()).await;
+        let itself = cell.place.itself.as_ref();
+        let mut held = localnet
             .recorded()
             .map(|recorded| recorded.segments_of(&judged.held))
             .unwrap_or_default();
+        for segment in &mut held {
+            let may_stay = |at: &std::net::IpAddr| cell.place.is_needed(*at).is_none();
+            segment.vips.retain(may_stay);
+            segment.public.retain(may_stay);
+        }
         let (balancers, unsure) = cell.balancers_for_addresses();
-        let layout = crate::localnet::layout_beside(
-            &cell.ports,
-            &cell.subnets,
+        // A guest on its way here needs its segment before it arrives, and its ports
+        // are the other node's until then.
+        let arriving = cell.arriving_ports.iter();
+        let ports: BTreeMap<_, _> = arriving
+            .chain(&cell.ports)
+            .map(|(name, port)| (name.clone(), port.clone()))
+            .collect();
+        let (subnets, kept) = self.as_set_up_here(cell, localnet);
+        let mut layout = crate::localnet::layout_beside(
+            &ports,
+            &subnets,
             &cell.networks,
             taps,
             &balancers,
             // The routed public addresses this node's guests hold: the segment
             // holding such a guest answers for its next hop and routes back in.
             &cell.floating_for_ports(),
-            &standing,
-            &held,
+            &crate::localnet::Here {
+                standing: &standing,
+                held: &held,
+                networks: itself.map(|itself| itself.networks.as_slice()),
+                kept: &cell.place.kept,
+            },
         );
-        *self.range_in_use.lock().expect("the map is never poisoned") = layout.refused;
+        for (name, port) in ports.iter().filter(|(name, _)| taps.contains_key(*name)) {
+            if let Some(in_use) = kept.get(&port.spec.subnet) {
+                let refused = layout.refused.entry(name.clone());
+                refused.or_insert_with(|| in_use.clone());
+            }
+        }
+        self.note_ranges_in_use(layout.refused);
         let segments = layout.segments;
         self.known.reads.held(judged.why);
         match localnet.apply(&segments, &judged.guarded, &unsure).await {
@@ -451,12 +482,20 @@ pub struct Agent {
     said_no_tracking: AtomicBool,
     /// What this node keeps its guests from. See [`guarding`].
     guarding: Option<guarding::Guarding>,
+    /// What it keeps free of them beside the networks it is on. See [`wiring`].
+    keeping: Arc<crate::keeping::Keeping>,
     /// The ports the local datapath last refused a segment, by name, because
-    /// their range overlaps one already on this node. Written by the pass that
+    /// their range overlaps one already on this node or a network of the node
+    /// itself. Written by the pass that
     /// lays the segments out and read by the two that must agree with it: the
     /// port's own report, and the guests the metadata service and DHCP answer.
     /// See [`crate::localnet::layout`].
     range_in_use: std::sync::Mutex<BTreeMap<String, crate::localnet::InUse>>,
+    /// The networks this node is on itself, as it last could tell. See [`wiring`].
+    host_networks: std::sync::Mutex<Vec<velstra_cloud_model::resources::HostNetwork>>,
+    /// The objects whose address this node does not carry, and why. For the log, which
+    /// says it once.
+    turned_away: std::sync::Mutex<BTreeMap<String, String>>,
     guests: GuestRegistry,
     /// How this node runs Ceph's own tools. A field so a test can point it at
     /// something that is not `cephadm`, and so the pass does not construct one
@@ -568,7 +607,10 @@ impl Agent {
             localnet: None,
             said_no_tracking: AtomicBool::new(false),
             guarding: None,
+            keeping: Arc::default(),
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
+            host_networks: std::sync::Mutex::new(Vec::new()),
+            turned_away: std::sync::Mutex::new(BTreeMap::new()),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
             warned_about_ceph_reads: AtomicBool::new(false),
@@ -1194,6 +1236,7 @@ impl Agent {
         if !self.guard_host().await {
             pass.failures += 1;
         }
+        self.look_at_what_it_needs().await;
 
         let mut host = match self.vmm.observe().await {
             Ok(host) => host,
@@ -1482,7 +1525,7 @@ impl Agent {
         //
         // Nothing is probed for balancers nobody could read, and the ports keep
         // the last reading: the balancer fails open.
-        let answering = self.probe_members(&cell.balancers(), ports).await;
+        let answering = self.probe_members(&cell, &taps).await;
 
         // What each port's firewall turned away, read once for the pass. Empty
         // on a datapath that does not filter here, which is what makes the
@@ -2083,7 +2126,7 @@ impl Agent {
         cell: &CellView,
     ) -> Result<Option<CloudInitSeed>, String> {
         let delivers = self.delivers_public();
-        if delivers && !instance.spec.ports.is_empty() && !cell.floating.is_known() {
+        if delivers && !instance.spec.ports.is_empty() && !cell.knows_floating() {
             return Err(
                 "this cell's public addresses cannot be read, and the guest is told of its own \
                  only once"
@@ -2783,88 +2826,6 @@ impl Agent {
         }
     }
 
-    /// Which member ports of this node's guests actually answer.
-    ///
-    /// The control plane cannot reach a guest on a tenant overlay — that is
-    /// why this platform had no health checking at all — but the node holding
-    /// the tap can. One TCP connection per (member, listener port), with a
-    /// short deadline: an open connection is the only evidence that costs
-    /// nothing to interpret. Nothing is written to the guest and nothing is
-    /// sent; the connection is closed as soon as it is made.
-    ///
-    /// Only the ports a balancer names are probed. A node that scanned its
-    /// guests would be doing something nobody asked for, and slowly.
-    async fn probe_members(
-        &self,
-        balancers: &[velstra_cloud_model::loadbalancer::LoadBalancer],
-        ports: &BTreeMap<String, Port>,
-    ) -> BTreeMap<String, Vec<u32>> {
-        use std::collections::BTreeSet;
-        // (port name) -> the listener ports something sends to it on.
-        let mut wanted: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
-        for balancer in balancers {
-            for member in &balancer.spec.members {
-                for listener in &balancer.spec.listeners {
-                    // The port the *member* answers on, which is the listener's
-                    // own port when it says nothing else.
-                    let at = if listener.member_port == 0 {
-                        listener.port
-                    } else {
-                        listener.member_port
-                    };
-                    wanted.entry(member.clone()).or_default().insert(at);
-                }
-            }
-        }
-
-        let mut answering: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for (name, listener_ports) in wanted {
-            let Some(port) = ports.get(&name) else {
-                continue;
-            };
-            // Only this node's own guests: another node probes its own, and a
-            // probe across the overlay from here would be answering about a
-            // machine this node cannot see.
-            if port.status.node.as_deref() != Some(self.config.node.as_str()) {
-                continue;
-            }
-            let Some(address) = port.spec.address.as_deref() else {
-                continue;
-            };
-            let Some(address) = address
-                .split('/')
-                .next()
-                .and_then(|a| a.parse::<std::net::IpAddr>().ok())
-            else {
-                continue;
-            };
-            let mut up = Vec::new();
-            for at in listener_ports {
-                if Self::answers(address, at).await {
-                    up.push(u32::from(at));
-                }
-            }
-            answering.insert(name, up);
-        }
-        answering
-    }
-
-    /// Whether something accepts a connection there, within a moment.
-    ///
-    /// Two seconds: long enough for a loaded guest to accept, short enough
-    /// that a pass is not held up by a pool of dead ones. A refused connection
-    /// and a timed-out one are the same answer — nothing is serving.
-    async fn answers(address: std::net::IpAddr, port: u16) -> bool {
-        matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                tokio::net::TcpStream::connect((address, port)),
-            )
-            .await,
-            Ok(Ok(_))
-        )
-    }
-
     async fn port_pass(
         &self,
         stored: &Port,
@@ -2936,27 +2897,11 @@ impl Agent {
             // Before `programmed`: the tap is there and leads nowhere, which
             // is the refusal working, and "Ready" would be the one false
             // thing this report could say.
-            let message = if in_use.standing {
-                format!(
-                    "{} overlaps another network on this node. Both were already up and \
-                     both are left as they are, but an address in the overlap may reach \
-                     the other network's guest. Move this guest to another node, or give \
-                     its subnet a range of its own.",
-                    in_use.range
-                )
-            } else {
-                format!(
-                    "{} is already in use on this node by another network, so this node \
-                     gives this port no segment and the guest has no network here. Move the \
-                     guest to another node, or give its subnet a range of its own.",
-                    in_use.range
-                )
-            };
             Condition::new(
                 "Ready",
                 ConditionStatus::False,
-                crate::localnet::RANGE_IN_USE,
-                &message,
+                in_use.reason(),
+                &in_use.message(),
                 stored.meta.generation,
             )
         } else if let Some(NoWire { reason, why }) = &facts.no_wire {
@@ -3063,8 +3008,8 @@ struct PortFacts<'a> {
     /// `Some` on the local datapath: whether frames between two guests on one
     /// bridge are judged here. `None` where a fabric judges instead.
     same_segment: Option<bool>,
-    /// `Some` when the local datapath refused this port a segment because its
-    /// range overlaps one already on this node.
+    /// `Some` when the local datapath refused this port a segment, or would
+    /// have, because of its range.
     range_in_use: Option<&'a crate::localnet::InUse>,
     /// `Some` when this port gets none, whatever its guest is.
     no_wire: Option<NoWire>,

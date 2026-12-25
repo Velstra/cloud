@@ -15,7 +15,7 @@ use velstra_cloud_api::{
     Api, Code, Identity, StaticTokenVerifier, TokenVerifier,
     sessions::{IdentityStore, StoreTokenVerifier},
 };
-use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_model::{assignment::Assignee, meta::ResourceName};
 use velstra_cloud_store::{MemoryStore, Store};
 
 const OPERATOR: &str = "ops";
@@ -87,8 +87,8 @@ async fn a_node_token_is_minted_once_and_verifies_as_its_node() {
     // project subject.
     assert!(!api.is_operator(&id), "a node token is not a cell operator");
     assert_eq!(
-        velstra_cloud_api::sessions::agent_node(&id),
-        Some("node-a"),
+        velstra_cloud_api::sessions::agent(&id),
+        Some(Assignee::Node("node-a".into())),
         "the identity carries the node it is the agent for"
     );
 
@@ -409,19 +409,16 @@ async fn a_pool_gets_a_token_of_its_own() {
         identity.subject, "pool:local-2",
         "a pool is not a node, and a refusal in a log should say which was refused"
     );
-    // The same machinery either way: an agent writes what it owns, and ownership
-    // is by name.
     assert_eq!(
-        velstra_cloud_api::sessions::agent_node(&identity),
-        Some("local-2")
+        velstra_cloud_api::sessions::agent(&identity),
+        Some(Assignee::Pool("local-2".into()))
     );
 }
 
 #[tokio::test]
 async fn a_pools_token_is_not_a_nodes() {
-    // Both are minted the same way and both carry an `agent:` scope, so the one
-    // thing worth checking is that they are not interchangeable *as names*: a
-    // pool called `node-a` must not be able to write node-a's status.
+    // Both are minted the same way. What the one may do and the other not is in
+    // tests/agents_of_one_name.rs.
     let (api, _store) = cell();
     let node = register_node(&api, "node-a").await;
     let created = api
@@ -497,7 +494,8 @@ async fn a_new_credential_does_not_close_the_door_on_the_old_one() {
             .verify(token)
             .await
             .expect("both open the door");
-        assert_eq!(velstra_cloud_api::sessions::agent_node(&id), Some("node-a"));
+        let speaks_for = velstra_cloud_api::sessions::agent(&id);
+        assert_eq!(speaks_for, Some(Assignee::Node("node-a".into())));
     }
 }
 

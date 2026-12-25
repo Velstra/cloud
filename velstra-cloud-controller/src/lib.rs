@@ -53,6 +53,7 @@ pub mod rollout;
 pub mod router;
 pub mod runner;
 pub mod scheduler;
+mod segments;
 pub mod signals;
 pub mod snapshot;
 pub mod snapshot_schedule;
