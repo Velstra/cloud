@@ -373,7 +373,7 @@ async fn seed(h: &Harness) {
         let at = velstra_cloud_model::meta::Timestamp::now();
         let id = velstra_cloud_model::audit::record_id(
             velstra_cloud_model::audit::AuditKind::Refused,
-            "bob",
+            ("bob", ""),
             "write",
             "projects/p1/instances/web-1",
             at,
@@ -386,6 +386,7 @@ async fn seed(h: &Harness) {
             velstra_cloud_model::audit::AuditSpec {
                 kind: velstra_cloud_model::audit::AuditKind::Refused,
                 subject: "bob".into(),
+                subject_uid: String::new(),
                 target: "projects/p1/instances/web-1".into(),
                 verb: "write".into(),
                 detail: "bob is a viewer on projects/p1".into(),

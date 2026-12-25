@@ -982,12 +982,14 @@ GET /api/v1/audit
 
 `detail` is the *same* sentence the caller was given, not a paraphrase — an
 audit line an operator has to correlate by hand against what somebody actually
-saw is one they stop trusting.
+saw is one they stop trusting. `subjectUid` is the `meta.uid` of their account, if
+they have one: a name can be given again, and this says which of the two it was.
 
 Cell-scoped, and **readable by a cell operator, by the person a record is
 about, and by anybody who may read what it names** — nobody else. The first is
 the fleet's view. The second is a person answering "did I do that?", which they
-can settle without asking an operator. The third is what makes a refusal
+can settle without asking an operator; the person is the account, and not whoever has
+its name later. The third is what makes a refusal
 actionable: a tenant whose own guest was touched may read the line about it.
 
 What none of that gives is the shape this collection could otherwise become: a
@@ -1606,7 +1608,7 @@ same create, and:
   first one made, if it made something. That attempt needs the same rights as
   the create, at the time it is made.
 
-Keys are remembered for a day and are scoped to the caller **and to what was
+Keys are remembered for a day and are scoped to the caller's account **and to what was
 being made** — the project and the collection the create was aimed at. Two
 tenants who pick the same string never collide, and neither do one tenant's two
 scripts: a volume and an instance asked for under `nightly-1` are two creates,
@@ -3231,6 +3233,10 @@ protects has no answer for the first request. The second is the ordinary,
 storable grant, checked from the record the same way the config list is — so a
 cell administers its own operators once it has a first one, without editing the
 API's flags. `whoami` (below) reports the combined answer as `cellAdmin`.
+A name in `--cell-admin` stands for whoever has it, so take it out before an account of
+that name is given to somebody else. The same holds for `projects` of a pool.
+A role that a name is given before there is an account waits for the first one of that
+name. A `DELETE` of the user takes it away, also when there is no such user yet.
 
 A refused request is `403 PERMISSION_DENIED` with the same sentence whether the
 resource is yours and forbidden or somebody else's and invisible — an error that
@@ -3539,7 +3545,8 @@ Seven things about these two are deliberate.
   `velstra-enrollment-claim:v1:<id>`. Without the id in the message one
   machine's signature would open every row.
 - **Nobody registers themselves.** The API records *who approved* on the
-  enrolment's status — a field the platform writes and no caller can send —
+  enrolment's status, as `approvedBy` with the `meta.uid` of their account in
+  `approvedByUid` — fields the platform writes and no caller can send —
   and mints the node's credential as that person. A machine cannot create a
   node, and the API does not act on its own behalf; it acts on the recorded
   authority of somebody who may already create nodes, once, for the one node

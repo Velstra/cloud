@@ -50,7 +50,7 @@ use velstra_cloud_model::{
 use velstra_cloud_store::{Store, StoreError, TypedStore, typed::TypedError};
 
 use crate::{
-    auth::{Identity, TokenVerifier},
+    auth::{Account, Identity, TokenVerifier},
     error::{ApiError, ApiResult, Code},
 };
 
@@ -158,6 +158,9 @@ pub struct SignedIn {
     pub display_name: String,
     pub cell_admin: bool,
     pub expires_at: u64,
+    /// For the audit line. Whoever signed in is not told.
+    #[serde(skip)]
+    pub account: Option<Account>,
 }
 
 /// The store handles for the two collections the API does not serve.
@@ -428,6 +431,7 @@ impl IdentityStore {
             display_name: user.spec.display_name.clone(),
             cell_admin: user.spec.cell_admin,
             expires_at: session.spec.expires_at.0,
+            account: Identity::of(&user).account,
         })
     }
 
@@ -704,7 +708,7 @@ impl IdentityStore {
         {
             return Err(refused());
         }
-        let mut identity = Identity::new(user);
+        let mut identity = Identity::of(&account);
         if account.spec.cell_admin {
             identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
         }
@@ -1041,7 +1045,7 @@ impl IdentityStore {
             return Err(refused());
         }
         let user = user.expect("session_is_live refuses a session with no user");
-        let mut identity = Identity::new(session.spec.subject);
+        let mut identity = Identity::of(&user);
         if user.spec.cell_admin {
             identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
         }
@@ -1053,14 +1057,16 @@ impl IdentityStore {
     ///
     /// A subject without an account is one another verifier answers for, and
     /// what it may do is written in the bindings.
-    pub async fn as_they_are(&self, subject: &str) -> ApiResult<Option<Identity>> {
-        let mut identity = Identity::new(subject);
+    /// `uid` is that of the account the subject was, or empty. Another account that
+    /// has the name by now is another person, and so is one that is gone.
+    pub async fn as_they_are(&self, subject: &str, uid: &str) -> ApiResult<Option<Identity>> {
         let Some(user) = self.user(subject).await? else {
-            return Ok(Some(identity));
+            return Ok(uid.is_empty().then(|| Identity::new(subject)));
         };
-        if user.spec.disabled {
+        if user.spec.disabled || !(uid.is_empty() || uid == user.meta.uid) {
             return Ok(None);
         }
+        let mut identity = Identity::of(&user);
         if user.spec.cell_admin {
             identity.scopes.push(CELL_ADMIN_SCOPE.to_string());
         }

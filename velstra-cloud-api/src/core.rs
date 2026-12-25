@@ -43,6 +43,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Event, Expect, Refused, Store};
 
+pub(crate) use self::offboarding::KEPT_NAMES;
 use crate::{
     auth::{Identity, TokenVerifier},
     collection::{Collection, Deleted, DocumentPage, Patch, TypedCollection, merge},
@@ -1536,7 +1537,7 @@ impl Api {
         };
         self.record(
             velstra_cloud_model::audit::AuditKind::Refused,
-            &who.subject,
+            who,
             spelled,
             &name.to_string(),
             detail,
@@ -1562,7 +1563,7 @@ impl Api {
         };
         self.record(
             velstra_cloud_model::audit::AuditKind::Changed,
-            &who.subject,
+            who,
             verb,
             &name.to_string(),
             said,
@@ -1572,23 +1573,23 @@ impl Api {
 
     /// Note that a session began or ended.
     ///
-    /// `subject` rather than an `Identity`, because a failed sign-in has no
-    /// identity — and the failures are the half of this an operator needs when
-    /// they are asked whether an account was under attack.
+    /// For a failed sign-in `who` is only the name somebody has typed — and the
+    /// failures are the half of this an operator needs when they are asked whether
+    /// an account was under attack.
     pub async fn record_session(
         &self,
         kind: velstra_cloud_model::audit::AuditKind,
-        subject: &str,
+        who: &Identity,
         detail: &str,
     ) {
-        self.record(kind, subject, "", "", detail).await;
+        self.record(kind, who, "", "", detail).await;
     }
 
     /// One line in the audit, whatever kind it is.
     async fn record(
         &self,
         kind: velstra_cloud_model::audit::AuditKind,
-        subject: &str,
+        who: &Identity,
         verb: &str,
         target: &str,
         detail: &str,
@@ -1597,9 +1598,8 @@ impl Api {
 
         let at = velstra_cloud_model::meta::Timestamp::now();
         let spelled = verb;
-        let who = Identity::new(subject);
         let name_string = target.to_string();
-        let id = record_id(kind, &who.subject, spelled, &name_string, at);
+        let id = record_id(kind, (&who.subject, who.uid()), spelled, &name_string, at);
         let Ok(record_name) = ResourceName::parse(&format!("audit/{id}")) else {
             return;
         };
@@ -1609,6 +1609,7 @@ impl Api {
         let spec = AuditSpec {
             kind,
             subject: who.subject.clone(),
+            subject_uid: who.uid().to_string(),
             target: name_string.clone(),
             verb: spelled.to_string(),
             // The same sentence the caller was given. A paraphrase is one an
@@ -1714,9 +1715,9 @@ impl Api {
             return Ok(false);
         }
         let spec = &document["spec"];
-        if spec.get("subject").and_then(Value::as_str) == Some(who.subject.as_str())
-            && !who.subject.is_empty()
-        {
+        let said = |field: &str| spec.get(field).and_then(Value::as_str).unwrap_or_default();
+        let at = Timestamp(spec.get("at").and_then(Value::as_u64).unwrap_or_default());
+        if who.is_who(said("subject"), said("subject_uid"), at) {
             return Ok(true);
         }
         let Some(target) = spec.get("target").and_then(Value::as_str) else {
@@ -3125,7 +3126,7 @@ impl Api {
         let store_key = velstra_cloud_store::key_for(
             &self.inner.placement.cell,
             IDEMPOTENCY_KIND,
-            &record_id(&who.subject, parent, kind, key),
+            &record_id((&who.subject, who.uid()), parent, kind, key),
         );
         let asked = fingerprint(body);
         let now = Timestamp::now();
@@ -3654,6 +3655,10 @@ impl Api {
             })?;
         }
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
+        let turn = self.finish_with_the_name(&name).await;
+        if let Some(turn) = turn.map_err(|e| taken(e, kind, &name))? {
+            admission = admission.and(turn);
+        }
         let created = collection
             .create_admitted(meta, spec, admission)
             .await
@@ -4376,7 +4381,7 @@ impl Api {
         // collections as the platform, the way the announce did, and names the
         // person in the audit — the same shape as every controller acting on a
         // spec somebody was allowed to write.
-        let approver = Identity::new(status.approved_by.trim().to_string());
+        let approver = Identity::recorded(status.approved_by.trim(), &status.approved_by_uid);
 
         let node_id = spec.node.trim().to_string();
         let node = ResourceName::parse(&format!("nodes/{node_id}"))
@@ -5314,6 +5319,7 @@ impl Api {
         }
         Ok(Some(json!({
             "approved_by": who.subject,
+            "approved_by_uid": who.uid(),
             "phase": velstra_cloud_model::enrollment::EnrollmentPhase::Approved,
         })))
     }
@@ -5460,12 +5466,23 @@ impl Api {
             ));
         }
         let collection = self.collection(name.collection())?;
+        let kept = self.keep_the_name(name).await?;
         let deleted = match collection.delete(&name.to_string(), expect).await {
             // Gone already, and perhaps by a delete that could not take the
             // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
                 self.offboard(&user).await?;
+                if let Some(kept) = &kept {
+                    self.release_the_name(name, kept).await;
+                }
+                return Err(e);
+            }
+            // There was no project, and no delete of one that has left something.
+            Err(e) if e.code == Code::NotFound => {
+                if let Some(kept) = kept.as_ref().filter(|kept| !kept.was_there) {
+                    self.release_the_name(name, kept).await;
+                }
                 return Err(e);
             }
             deleted => deleted?,
@@ -5484,6 +5501,20 @@ impl Api {
                     "deleted the user but could not remove everything of theirs: {e}"
                 );
                 left = Some(e);
+            } else if let Some(kept) = &kept {
+                self.release_the_name(name, kept).await;
+            }
+        }
+        // The images that others shared with a deleted project are shared with it no
+        // more. Not an error here: the project is gone, and nobody gets its name
+        // before this is done.
+        if name.collection() == "projects"
+            && deleted.gone
+            && let Some(kept) = &kept
+        {
+            match self.unshare_everywhere(name).await {
+                Ok(()) => self.release_the_name(name, kept).await,
+                Err(e) => tracing::error!(%name, "an image is still shared with it: {e}"),
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
@@ -5564,7 +5595,7 @@ impl Api {
         }
         self.record(
             velstra_cloud_model::audit::AuditKind::Changed,
-            &who.subject,
+            who,
             "force-delete",
             &name.to_string(),
             &said,
@@ -7534,6 +7565,7 @@ impl Api {
             instance: name.to_string(),
             node,
             subject: who.subject.clone(),
+            subject_uid: who.uid().to_string(),
             ticket_sha256: velstra_cloud_model::console::sha256_hex(&ticket),
             expires_at: Timestamp(now.0 + velstra_cloud_model::console::TICKET_LIFETIME_MS),
             read_only,
@@ -7751,15 +7783,25 @@ impl Api {
                 velstra_cloud_model::console::Refused::WrongTicket.to_string(),
             ));
         }
-        let mut identity = Identity::new(&session.spec.subject);
+        let person = self
+            .inner
+            .identity
+            .as_they_are(&session.spec.subject, &session.spec.subject_uid);
+        let gone = || {
+            ApiError::new(
+                Code::Unauthenticated,
+                "that account is disabled, or it is gone",
+            )
+        };
+        let mut identity = person.await?.ok_or_else(gone)?;
         // Scoped to the one guest it was minted against, and nothing else. A
         // ticket that carried the asker's own powers would be a session key with
         // a short life, sitting in a URL.
-        identity.scopes.push(format!(
+        identity.scopes = vec![format!(
             "{}{}",
             crate::sessions::CONSOLE_SCOPE_PREFIX,
             session.spec.instance
-        ));
+        )];
         Ok(identity)
     }
 

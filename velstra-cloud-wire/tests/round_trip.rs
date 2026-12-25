@@ -635,6 +635,7 @@ fn an_enrolment_survives_its_wire() {
                 serial: "PT-0042".into(),
             },
             approved_by: "admin".into(),
+            approved_by_uid: "5a3c".into(),
             ..Default::default()
         },
     );

@@ -207,6 +207,15 @@ struct Args {
     #[arg(long, env = "VELSTRA_API_URL")]
     api: Option<String>,
 
+    /// The Fabric controllers this machine is told of. This agent does not ask them, but
+    /// no image comes from there.
+    #[arg(long, env = "VELSTRA_FABRIC")]
+    fabric: Option<String>,
+
+    /// The same for where a Fabric agent on this machine has its configuration from.
+    #[arg(long, env = "VELSTRA_FABRIC_CONTROL")]
+    fabric_control: Option<String>,
+
     /// The bearer token for `--api`. A file rather than a flag, so it is not in
     /// anybody's process list.
     ///
@@ -471,13 +480,13 @@ impl From<Format> for velstra_cloud_model::resources::ImageFormat {
 /// copies would be two chances to point them at different pools.
 /// Where no image comes from: what this agent and its machine talk to themselves.
 fn kept_off(args: &Args) -> Result<keeping::Told, String> {
-    let api = args.api.as_deref().unwrap_or_default();
-    let endpoints = [api, args.store.as_str()].into_iter();
+    let others = [&args.api, &args.fabric, &args.fabric_control];
+    let endpoints = std::iter::once(&args.store).chain(others.into_iter().flatten());
     let ceph = args.ceph_conf.as_ref().map(PathBuf::from);
     let ceph = ceph.unwrap_or_else(|| PathBuf::from("/etc/ceph/ceph.conf"));
     Ok(keeping::Told {
         endpoints: endpoints
-            .flat_map(velstra_cloud_fetch::endpoints_of)
+            .flat_map(|urls| velstra_cloud_fetch::endpoints_of(urls))
             .collect(),
         resolv_confs: vec![PathBuf::from("/etc/resolv.conf")],
         ceph_confs: vec![ceph],
@@ -497,4 +506,36 @@ fn ceph_config(args: &Args) -> CephConfig {
     // an operator having imported the image by hand first.
     config.images = Some(args.images.clone());
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_image_comes_from_what_its_machine_is_told_of() {
+        let named = [
+            ("--pool", "a"),
+            ("--store", "https://10.0.0.1:2379,https://10.0.0.2:2379"),
+            ("--api", "https://api.example"),
+            (
+                "--fabric",
+                "https://a.example:50052, https://b.example:50052",
+            ),
+            ("--fabric-control", "https://c.example:50051"),
+        ];
+        let named = named.into_iter().flat_map(|(name, value)| [name, value]);
+        let args = Args::parse_from(["agent"].into_iter().chain(named));
+        assert_eq!(
+            kept_off(&args).unwrap().endpoints,
+            [
+                "10.0.0.1:2379",
+                "10.0.0.2:2379",
+                "api.example:443",
+                "a.example:50052",
+                "b.example:50052",
+                "c.example:50051",
+            ]
+        );
+    }
 }

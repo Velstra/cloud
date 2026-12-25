@@ -19,3 +19,4 @@ velstra-cloud-model = { workspace = true }
 [dev-dependencies]
 http = "1"
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }

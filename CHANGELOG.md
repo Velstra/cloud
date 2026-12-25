@@ -15,6 +15,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **A name that is given again starts with nothing.** Answers to an idempotency key,
+  lines in the audit and console sessions belong to one account, and `subjectUid`
+  says which. When an account or a project is deleted, nobody gets its name before
+  its roles, its ways in and the images shared with it are taken away; if something
+  is left, the create says what. *Upgrading:* a create that was sent before the
+  upgrade and is repeated after it with the same key is made a second time, unless it
+  names its object. Look once through `sharedWith` of your images for projects that no
+  longer exist, and take them out; by itself that happens for projects deleted from now
+  on. A name in `--cell-admin` and in `projects` of a pool still stands for whoever has
+  it.
 - **Images are fetched from public addresses, or from servers you allow.** That
   holds for the controller, the nodes and the pools, and for redirects.
   `VELSTRA_IMAGE_SERVERS` names the servers inside your network. The cell takes
@@ -171,7 +181,7 @@ is. A tag makes that revision a real one instead of `dirty`.
   machine connects to. One whose name does not resolve any more counts for where it was.
   While one never has since the controller started, no image is read from a public
   address, and the controller's log says which name it is. *Upgrading:* take servers out
-  of `VELSTRA_STORE` and `VELSTRA_FABRIC` that no longer exist.
+  of `VELSTRA_STORE`, `VELSTRA_FABRIC` and `VELSTRA_FABRIC_CONTROL` that no longer exist.
 - **A volume is released when the hypervisor says that the guest has let it go.** While
   it does not answer, or answers with an error, the volume stays with its node, the
   attachment says so in `HostActions`, and the node asks again. A guest that has ended

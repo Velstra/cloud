@@ -30,7 +30,8 @@ impl Api {
                 "that ticket was minted for another guest",
             ));
         }
-        if stored.spec.subject != who.subject {
+        let made_at = stored.meta.created_at;
+        if !who.is_who(&stored.spec.subject, &stored.spec.subject_uid, made_at) {
             return Err(ApiError::forbidden(
                 "that ticket was minted for somebody else",
             ));
@@ -38,9 +39,14 @@ impl Api {
         let person = self
             .inner
             .identity
-            .as_they_are(&stored.spec.subject)
+            .as_they_are(&stored.spec.subject, &stored.spec.subject_uid)
             .await?
-            .ok_or_else(|| ApiError::new(Code::Unauthenticated, "that account is disabled"))?;
+            .ok_or_else(|| {
+                ApiError::new(
+                    Code::Unauthenticated,
+                    "that account is disabled, or it is gone",
+                )
+            })?;
         let verb = if stored.spec.read_only {
             Verb::Read
         } else {
