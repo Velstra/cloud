@@ -63,6 +63,10 @@ pub struct AuditSpec {
     pub kind: AuditKind,
     /// Who. The subject from the token, as the API knows it.
     pub subject: String,
+    /// The `meta.uid` of their account, if they have one. A name can be given again,
+    /// and this says which of the two it was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject_uid: String,
     /// What they were reaching for. Empty for a sign-in, which is about no
     /// particular object.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -127,7 +131,7 @@ pub fn seek_from(kind: &str, at: Timestamp) -> String {
 
 pub fn record_id(
     kind: AuditKind,
-    subject: &str,
+    (subject, uid): (&str, &str),
     verb: &str,
     target: &str,
     at: Timestamp,
@@ -137,6 +141,7 @@ pub fn record_id(
     let minute = at.0 / 60_000;
     let mut h = DefaultHasher::new();
     subject.hash(&mut h);
+    uid.hash(&mut h);
     verb.hash(&mut h);
     target.hash(&mut h);
     minute.hash(&mut h);
@@ -163,10 +168,10 @@ mod tests {
         let minute = 29_814_793u64;
         let at = Timestamp(minute * MIN + 30_000);
         let seek = seek_from("refused", at);
-        let inside = record_id(AuditKind::Refused, "a", "read", "t", at);
+        let inside = record_id(AuditKind::Refused, ("a", ""), "read", "t", at);
         let before = record_id(
             AuditKind::Refused,
-            "a",
+            ("a", ""),
             "read",
             "t",
             Timestamp((minute - 2) * MIN),
@@ -185,7 +190,7 @@ mod tests {
             AuditKind::SignedOut,
             AuditKind::Changed,
         ] {
-            let id = record_id(kind, "a", "read", "t", Timestamp(0));
+            let id = record_id(kind, ("a", ""), "read", "t", Timestamp(0));
             assert!(
                 KINDS.iter().any(|k| id.starts_with(&format!("{k}-"))),
                 "{id} starts with no known kind"
@@ -215,14 +220,14 @@ mod tests {
     fn repeats_within_a_minute_collapse_and_the_next_minute_does_not() {
         let a = record_id(
             AuditKind::Refused,
-            "alice@example.com",
+            ("alice@example.com", ""),
             "read",
             "projects/p2/instances/i1",
             Timestamp(10 * MIN + 1),
         );
         let same_minute = record_id(
             AuditKind::Refused,
-            "alice@example.com",
+            ("alice@example.com", ""),
             "read",
             "projects/p2/instances/i1",
             Timestamp(10 * MIN + 59_000),
@@ -231,7 +236,7 @@ mod tests {
 
         let next = record_id(
             AuditKind::Refused,
-            "alice@example.com",
+            ("alice@example.com", ""),
             "read",
             "projects/p2/instances/i1",
             Timestamp(11 * MIN),
@@ -249,7 +254,7 @@ mod tests {
         let base = |subject, verb, target| {
             record_id(
                 AuditKind::Refused,
-                subject,
+                (subject, "u1"),
                 verb,
                 target,
                 Timestamp(10 * MIN),
@@ -259,6 +264,14 @@ mod tests {
         assert_ne!(one, base("bob", "read", "projects/p2/instances/i1"));
         assert_ne!(one, base("alice", "write", "projects/p2/instances/i1"));
         assert_ne!(one, base("alice", "read", "projects/p2/instances/i2"));
+        let again = ("alice", "u2");
+        let target = "projects/p2/instances/i1";
+        let at = Timestamp(10 * MIN);
+        assert_ne!(
+            one,
+            record_id(AuditKind::Refused, again, "read", target, at),
+            "somebody else who has the name by now"
+        );
     }
 
     /// A sign-in and a refusal by the same person in the same minute are two
@@ -267,8 +280,8 @@ mod tests {
     fn a_sign_in_is_not_confused_with_a_refusal() {
         let at = Timestamp(10 * MIN);
         assert_ne!(
-            record_id(AuditKind::Refused, "alice", "read", "", at),
-            record_id(AuditKind::SignedIn, "alice", "read", "", at)
+            record_id(AuditKind::Refused, ("alice", ""), "read", "", at),
+            record_id(AuditKind::SignedIn, ("alice", ""), "read", "", at)
         );
     }
 
@@ -281,7 +294,7 @@ mod tests {
     fn an_id_survives_being_a_resource_name() {
         let id = record_id(
             AuditKind::Refused,
-            "alice@example.com",
+            ("alice@example.com", ""),
             "read",
             "projects/p2/instances/i1",
             Timestamp(10 * MIN),

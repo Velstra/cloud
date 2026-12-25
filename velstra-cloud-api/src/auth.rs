@@ -9,6 +9,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
+use velstra_cloud_model::{identity::User, meta::Timestamp};
 
 use crate::error::{ApiError, ApiResult, Code};
 
@@ -20,6 +21,18 @@ pub struct Identity {
     /// Free-form claims a future authorisation layer will read. Empty here:
     /// this file answers "who", never "may they".
     pub scopes: Vec<String>,
+    /// The account behind the subject. `None` for one that another verifier answers
+    /// for, for an agent, and for somebody who has only said a name.
+    pub account: Option<Account>,
+}
+
+/// Which account it is. A name can be given again, and this tells the two apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// The `meta.uid` of the user.
+    pub uid: String,
+    /// When it was made. What was stored before that is of somebody else.
+    pub since: Timestamp,
 }
 
 impl Identity {
@@ -27,7 +40,36 @@ impl Identity {
         Self {
             subject: subject.into(),
             scopes: Vec::new(),
+            account: None,
         }
+    }
+
+    /// Somebody signed in to this account.
+    pub fn of(user: &User) -> Self {
+        Self {
+            account: Some(Account {
+                uid: user.meta.uid.clone(),
+                since: user.meta.created_at,
+            }),
+            ..Self::new(user.meta.name.id())
+        }
+    }
+
+    /// Empty without an account.
+    pub fn uid(&self) -> &str {
+        self.account.as_ref().map_or("", |account| &account.uid)
+    }
+
+    /// Whether something that was stored under `subject` at that time is of this very
+    /// person. `uid` is empty on what was stored before it was written down, and on
+    /// what somebody did who had no account.
+    pub fn is_who(&self, subject: &str, uid: &str, at: Timestamp) -> bool {
+        let is_the_name = !subject.is_empty() && self.subject == subject;
+        is_the_name
+            && match &self.account {
+                Some(account) if uid.is_empty() => at >= account.since,
+                _ => self.uid() == uid,
+            }
     }
 }
 

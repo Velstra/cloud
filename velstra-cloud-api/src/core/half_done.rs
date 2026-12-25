@@ -48,8 +48,8 @@ pub(super) fn account_left(error: ApiError, name: &CellName) -> ApiError {
         error.code,
         format!(
             "The delete of {name} is carried out, but a password, sessions, tokens or roles \
-             under that name may still be stored, because {}. Send the delete again before the \
-             name is given to anybody else.",
+             under that name may still be stored, because {}. Send the delete again. Nobody \
+             gets the name before that is done.",
             error.of_the_store()
         ),
     )
@@ -61,8 +61,31 @@ pub(super) fn account_named(unread: &[String], name: &CellName) -> ApiError {
         Code::FailedPrecondition,
         format!(
             "The delete of {name} is carried out, but {} cannot be read and may still give that \
-             name a role. Repair or delete it, and send this delete again before the name is \
-             given to anybody else.",
+             name a role. Repair or delete it, and send this delete again. Nobody gets the \
+             name before that is done.",
+            unread.join(", ")
+        ),
+    )
+}
+
+/// To the create of an account or a project under a name of which something is left.
+pub(super) fn name_is_kept(error: ApiError, name: &ResourceName) -> ApiError {
+    ApiError::new(
+        error.code,
+        format!(
+            "{name} cannot be made yet: another one had that name, and what it was given is not \
+             taken away. {}",
+            error.message
+        ),
+    )
+}
+
+/// To whoever asks for a project whose name an image may still be shared with.
+pub(super) fn still_shared(unread: &[String], name: &ResourceName) -> ApiError {
+    ApiError::new(
+        Code::FailedPrecondition,
+        format!(
+            "{} cannot be read and may still be shared with {name}. Repair or delete it.",
             unread.join(", ")
         ),
     )

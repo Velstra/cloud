@@ -501,6 +501,7 @@ async fn an_approval_by_a_session_admin_is_executed_not_reauthorised() {
         velstra_cloud_api::Identity {
             subject: "admin".into(),
             scopes: vec![CELL_ADMIN_SCOPE.into()],
+            account: None,
         },
     )]));
     let router = velstra_cloud_api::server(

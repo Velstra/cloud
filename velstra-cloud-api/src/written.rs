@@ -19,6 +19,8 @@ use tokio::sync::mpsc;
 use velstra_cloud_model::{idempotency::IDEMPOTENCY_KIND, meta::Revision};
 use velstra_cloud_store::{Admission, Entry, Event, Expect, Page, Result, Store, parse_key};
 
+use crate::core::KEPT_NAMES;
+
 /// How many objects a sentence names before it says that there are more.
 const NAMED: usize = 5;
 
@@ -59,7 +61,7 @@ pub(crate) fn so_far() -> SoFar {
 fn told_as(key: &str) -> Option<String> {
     let (_, kind, name) = parse_key(key)?;
     match kind {
-        IDEMPOTENCY_KIND | "audit" => None,
+        IDEMPOTENCY_KIND | KEPT_NAMES | "audit" => None,
         // Kept under the digest of a secret, which is not for a sentence.
         "credentials" | "sessions" | "node-credentials" | "service-credentials" => {
             Some("a credential".into())
