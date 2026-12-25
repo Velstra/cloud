@@ -3655,7 +3655,10 @@ impl Api {
             })?;
         }
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
-        self.finish_with_the_name(&name).await?;
+        let turn = self.finish_with_the_name(&name).await;
+        if let Some(turn) = turn.map_err(|e| taken(e, kind, &name))? {
+            admission = admission.and(turn);
+        }
         let created = collection
             .create_admitted(meta, spec, admission)
             .await
@@ -5462,14 +5465,23 @@ impl Api {
             ));
         }
         let collection = self.collection(name.collection())?;
-        self.keep_the_name(name).await?;
+        let kept = self.keep_the_name(name).await?;
         let deleted = match collection.delete(&name.to_string(), expect).await {
             // Gone already, and perhaps by a delete that could not take the
             // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
                 self.offboard(&user).await?;
-                self.release_the_name(name).await;
+                if let Some(kept) = &kept {
+                    self.release_the_name(name, kept).await;
+                }
+                return Err(e);
+            }
+            // There was no project, and no delete of one that has left something.
+            Err(e) if e.code == Code::NotFound => {
+                if let Some(kept) = kept.as_ref().filter(|kept| !kept.was_there) {
+                    self.release_the_name(name, kept).await;
+                }
                 return Err(e);
             }
             deleted => deleted?,
@@ -5488,16 +5500,19 @@ impl Api {
                     "deleted the user but could not remove everything of theirs: {e}"
                 );
                 left = Some(e);
-            } else {
-                self.release_the_name(name).await;
+            } else if let Some(kept) = &kept {
+                self.release_the_name(name, kept).await;
             }
         }
         // The images that others shared with a deleted project are shared with it no
         // more. Not an error here: the project is gone, and nobody gets its name
         // before this is done.
-        if name.collection() == "projects" && deleted.gone {
+        if name.collection() == "projects"
+            && deleted.gone
+            && let Some(kept) = &kept
+        {
             match self.unshare_everywhere(name).await {
-                Ok(()) => self.release_the_name(name).await,
+                Ok(()) => self.release_the_name(name, kept).await,
                 Err(e) => tracing::error!(%name, "an image is still shared with it: {e}"),
             }
         }

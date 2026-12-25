@@ -3235,6 +3235,8 @@ cell administers its own operators once it has a first one, without editing the
 API's flags. `whoami` (below) reports the combined answer as `cellAdmin`.
 A name in `--cell-admin` stands for whoever has it, so take it out before an account of
 that name is given to somebody else. The same holds for `projects` of a pool.
+A role that a name is given before there is an account waits for the first one of that
+name. A `DELETE` of the user takes it away, also when there is no such user yet.
 
 A refused request is `403 PERMISSION_DENIED` with the same sentence whether the
 resource is yours and forbidden or somebody else's and invisible — an error that

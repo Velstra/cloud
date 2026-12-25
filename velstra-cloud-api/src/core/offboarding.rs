@@ -3,16 +3,17 @@
 //! An account takes its ways in and its roles along, and a project the images that
 //! were shared with it. The delete does that, and may be cut off in the middle. So the
 //! name is written down first, and a create that finds it there finishes the work or
-//! is refused. A name that is granted something before anybody has it is not touched.
+//! is refused. What a name is granted before anybody has it stays, unless somebody
+//! deletes the user of that name: that takes the roles away also when there is none.
 
 use serde_json::{Value, json};
 use velstra_cloud_model::{
     authz::Binding,
-    meta::ResourceName,
+    meta::{ResourceName, Revision},
     place::CellName,
     unread::{Told, Unread},
 };
-use velstra_cloud_store::{Expect, key_for};
+use velstra_cloud_store::{Admission, Expect, key_for};
 
 use super::{Api, half_done};
 use crate::{
@@ -26,6 +27,17 @@ pub(crate) const KEPT_NAMES: &str = "kept-names";
 
 /// How often one object is read again because somebody changed it in between.
 const OVERTAKEN: usize = 5;
+
+/// That a name is kept, as whoever holds this has read or written it.
+pub(super) struct Kept {
+    revision: Revision,
+    /// Before that: something of an earlier delete may be left.
+    pub was_there: bool,
+}
+
+fn has_a_kept_name(name: &ResourceName) -> bool {
+    matches!(name.collection(), "users" | "projects") && name.parent().is_none()
+}
 
 /// These bindings without `subject`, or `None` when none of them names it.
 ///
@@ -200,43 +212,73 @@ impl Api {
         key_for(&self.inner.placement.cell, KEPT_NAMES, &name.to_string())
     }
 
-    /// Before the delete, so that it holds however the delete ends. While the object is
-    /// there it says nothing.
-    pub(super) async fn keep_the_name(&self, name: &ResourceName) -> ApiResult<()> {
-        if !matches!(name.collection(), "users" | "projects") || name.parent().is_some() {
-            return Ok(());
-        }
-        let kept = self.kept_at(name);
-        let put = self.inner.store.put(&kept, b"{}".to_vec(), Expect::Any);
-        put.await.map(|_| ()).map_err(ApiError::from)
+    /// Whose turn it is with the names. A create of an account or a project commits
+    /// against it, and a delete moves it before anything goes. So a create that has
+    /// looked before the delete looks again.
+    async fn turn_of_the_names(&self) -> ApiResult<Admission> {
+        let key = key_for(&self.inner.placement.cell, "admission", "names");
+        Ok(Admission::read_key(self.inner.store.as_ref(), key).await?)
     }
 
-    /// Everything is taken away. If this fails, the next create does it once more.
-    pub(super) async fn release_the_name(&self, name: &ResourceName) {
-        let kept = self.kept_at(name);
-        if let Err(error) = self.inner.store.delete(&kept, Expect::Any).await {
+    /// Before the delete, so that it holds however the delete ends. While the object is
+    /// there it says nothing. `None` for what is no account and no project.
+    pub(super) async fn keep_the_name(&self, name: &ResourceName) -> ApiResult<Option<Kept>> {
+        if !has_a_kept_name(name) {
+            return Ok(None);
+        }
+        let keep = || async {
+            let turn = self.turn_of_the_names().await?;
+            let (store, at) = (&self.inner.store, self.kept_at(name));
+            let was_there = store.get(&at).await?.is_some();
+            let put = store.put_admitted(&at, b"{}".to_vec(), Expect::Any, &turn);
+            let revision = put.await?;
+            Ok(Kept {
+                revision,
+                was_there,
+            })
+        };
+        self.inner.turns.judged(keep).await.map(Some)
+    }
+
+    /// Everything is taken away. If this fails, the next create does it once more, and
+    /// it fails when another delete of that name has kept it since.
+    pub(super) async fn release_the_name(&self, name: &ResourceName, kept: &Kept) {
+        let expect = Expect::Revision(kept.revision);
+        if let Err(error) = self.inner.store.delete(&self.kept_at(name), expect).await {
             tracing::warn!(%name, %error, "the name stays kept");
         }
     }
 
-    /// Before a create: do what a delete under this name has left, if there is any.
-    pub(super) async fn finish_with_the_name(&self, name: &ResourceName) -> ApiResult<()> {
-        if !matches!(name.collection(), "users" | "projects") || name.parent().is_some() {
-            return Ok(());
+    /// Before a create: do what a delete under this name has left, if there is any. The
+    /// answer is what the create has to commit against.
+    pub(super) async fn finish_with_the_name(
+        &self,
+        name: &ResourceName,
+    ) -> ApiResult<Option<Admission>> {
+        if !has_a_kept_name(name) {
+            return Ok(None);
         }
-        let kept = self.inner.store.get(&self.kept_at(name)).await?;
-        // One that is there has what it has, and the create is refused anyway.
+        let turn = self.turn_of_the_names().await?;
+        let Some(kept) = self.inner.store.get(&self.kept_at(name)).await? else {
+            return Ok(Some(turn));
+        };
+        // Refused here and not by the store: it may be on its way out, and be gone when
+        // the create is there.
         let collection = self.collection(name.collection())?;
-        if kept.is_none() || collection.get(&name.to_string()).await?.is_some() {
-            return Ok(());
+        if collection.get(&name.to_string()).await?.is_some() {
+            return Err(ApiError::new(Code::AlreadyExists, "it exists"));
         }
         let done = match CellName::of("users", name) {
             Some(user) => self.offboard(&user).await,
             None => self.unshare_everywhere(name).await,
         };
         done.map_err(|error| half_done::name_is_kept(error, name))?;
-        self.release_the_name(name).await;
-        Ok(())
+        let kept = Kept {
+            revision: kept.revision,
+            was_there: true,
+        };
+        self.release_the_name(name, &kept).await;
+        Ok(Some(turn))
     }
 }
 

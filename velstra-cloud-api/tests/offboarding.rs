@@ -427,10 +427,35 @@ async fn an_image_is_not_shared_with_the_next_project_of_a_name() {
     let bytes = spoilt.to_string().into_bytes();
     store.put(key, bytes, Expect::Any).await.unwrap();
     api.delete(&p2, None, &ops()).await.unwrap();
+    let again = api.delete(&p2, None, &ops()).await.err().unwrap();
+    assert_eq!(again.code, Code::NotFound);
     let body = json!({ "id": "p2", "spec": {} });
     let refused = api.create("", "projects", &body, &ops()).await;
     let refused = refused.err().unwrap();
     assert!(refused.message.contains("images/spoilt"), "{refused}");
     store.delete(key, Expect::Any).await.unwrap();
     make(&api, "projects", "p2", json!({})).await;
+}
+
+/// A project that never was leaves nothing to finish: what is shared with the name in
+/// advance is there for whoever gets it first.
+#[tokio::test]
+async fn an_image_may_be_shared_before_the_project_is_there() {
+    let (_, api) = cell().await;
+    let p2 = name("projects/p2");
+    let missing = api.delete(&p2, None, &ops()).await.err().unwrap();
+    assert_eq!(missing.code, Code::NotFound);
+    make(&api, "projects", "p1", json!({})).await;
+    let spec = json!({
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "source_url": "https://example.invalid/i",
+        "shared_with": ["projects/p2"],
+    });
+    let body = json!({ "id": "i", "spec": spec });
+    let made = api.create("projects/p1", "images", &body, &ops()).await;
+    made.unwrap();
+    make(&api, "projects", "p2", json!({})).await;
+    let image = api.get(&name("projects/p1/images/i"), &ops()).await;
+    let shared = image.unwrap()["spec"]["shared_with"].clone();
+    assert_eq!(shared, json!(["projects/p2"]));
 }
