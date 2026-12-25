@@ -60,6 +60,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   one that every node has, in `spec.machineType`. It stays over restarts and
   upgrades, and an operator can raise it. `status.hypervisor` says on a node which
   release and machine types it has, and on a guest what it runs with.
+- **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
+  for every node agent. A subnet that overlaps one is refused, and no node sets up a new
+  network or gives a new guest an address there. Empty by default.
 - **A script for the first etcd member with mutual TLS.**
   `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
   the Debian package installs into the member `reconcile.sh` grows a cluster
@@ -149,6 +152,69 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- **A backup schedule counts and expires its own copies only.** They are those of its
+  volume that carry its uid in the new `spec.scheduleUid`, and not those with its name.
+  *Upgrading:* copies made before carry no uid. The youngest still says when the next one
+  is due, but no schedule deletes them any more, so the target needs room for them beside
+  the new ones. The `Ready` condition of a schedule says how many there are. Delete them
+  when you no longer need them.
+- **A subnet no longer takes the range of a network its node uses.** On a node that is
+  its guests' first hop, a new segment is not set up when its range overlaps an address
+  or a directly connected route of the node, or holds an address the node has to reach
+  itself: the API, the store, other nodes, a fabric controller, a resolver, a Ceph
+  monitor. The port says so with `AddressRangeOnNode`. Nodes report all of these in
+  `status.hostNetworks`; placement, migrations and evacuations pass over such a node with
+  `SubnetOverlapsNodeNetwork`, and a subnet that overlaps one carries
+  `RangeIsFree=False`. On a fabric no guest gets an address its node has to reach.
+  Networks with a `hostBridge` are unaffected. *Upgrading:* segments and guests that run
+  stay as they are, and the ports of such a segment report the overlap. Move those guests
+  to another subnet before the machine is restarted: after a restart the network is not
+  set up again. An upgrade that restarts the machine is one. How to find the subnets
+  before is in `docs/operating.md`.
+- **Every address a project asks for is judged the same way**: that of a port, a balancer's
+  `spec.vip` and a public one, on a first hop and on a fabric. A node carries none that is
+  its own, one of its routers or one it has to reach, and none outside the subnet that is
+  named; it announces addresses of `external` networks only. The API takes a chosen
+  address when its subnet can be read and has it, and when it is
+  free. A subnet's `cidr` changes only when it still holds every
+  address given out in it, and not to a range that a first-hop node is on itself. A
+  balancer in a public range needs `policy.floatingIps`.
+  *Upgrading:* an address that is not in its subnet stops being carried with the new
+  agent, and the balancer or public address says so with reason `AddressNotAllowed`.
+  What only the node can tell is in its log. Create a subnet before anything that
+  chooses an address in it.
+- **A balancer leads to guests only.** The address of each member is judged like that of
+  any guest: when it is named, when it is programmed, and on the node with every pass.
+  The node asks and serves a member through the bridge or the wire of its guest, so
+  `status.answering` of a port is about that guest. A member that may not have its
+  address is left out and named in the condition of the balancer, and the others go on;
+  with none left the reason is `MembersNotAllowed`. *Upgrading:* a port on a network with a `hostBridge` is no
+  longer a member anywhere, and a new one is refused.
+- A node reports in `status.reachedAt` where the others reach it for migrations and
+  through a fabric's tunnels, and every node keeps those addresses free of guests.
+- `RangeIsFree` counts the nodes that are on a network in that range, and no longer those
+  that only need a single address there.
+- A port without a network on its node has `Ready=False` with the node's reason, such as
+  `AddressRangeInUse`, wherever it is read. The API reported it as programmed.
+- A subnet is read when a node or its network cannot be.
+- **A range counts on the node a guest is being moved to.** Placement, a migration and an
+  evacuation no longer send two overlapping subnets to one first-hop node while the
+  first guest is on its way, and the receiving node looks once more. A guest that is
+  moved to a first-hop node has its segment there before it arrives.
+- Guests on a network with a `hostBridge` no longer keep a node from taking a guest whose
+  subnet has the same range. No segment is set up for such a network.
+- **Deleting a user takes everything of theirs along.** That is the password, the
+  sessions, the tokens of a service account and the roles in projects and folders. What
+  may be left makes the delete an error, and sending it again finishes it.
+- **A password, a session and a token belong to one user, not to a name.** A user made
+  later under the same name starts without them. *Upgrading:* tokens of service accounts
+  and sessions made before this version are refused. Mint new tokens
+  (`POST /api/v1/users/{id}/tokens`), and sign in again. Passwords stay good.
+- **The token of an agent is good for one node or one pool.** It does not speak for
+  another machine that has the same name, or gets it later, and a node's agent does not
+  report on volumes, nor a pool's on guests. *Upgrading:* nothing to do. A pool agent
+  that was given the token of a node needs one of its own
+  (`POST /api/v1/pools/{id}:issueCredential`).
 - **Every kind of object has one place.** `nodes`, `pools`, `users`, `roles` and
   the other kinds of the cell are named without a project, and instances,
   volumes and the other kinds of a project always with one. Any other name is
@@ -186,12 +252,15 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   one that is shared, and the network of a floating IP or a balancer the cell's if
   it is external. It is asked on every create and change, for an operator too, and
   again before a controller or a pool acts. An object that is stored with another
-  name is left alone by them and says so in the condition `References`. The table
+  name is left alone by them and says so in the condition `References`. What the
+  fabric has for it is taken off: a floating IP, a load balancer, and of a router
+  the networks of others. The table
   is in `docs/rest-contract.md`, *What a field may name*. *Upgrading:* a copy is
   restored into the project it was taken in, also by an operator.
 - The affinity and anti-affinity groups of guests, and the members of a security
   group, are counted within one project.
-- A pool with volumes, snapshots or backups in it cannot be deleted.
+- A pool with volumes, snapshots or backups in it cannot be deleted. *Upgrading:*
+  delete them before the pool, also in scripts.
 - **A node checks what it opens and wires.** It opens a volume only at the place its
   pool named after it, for an attachment, for the disk a guest boots from and for a
   guest that arrives. A disk that is open elsewhere stays open, is said in
@@ -199,8 +268,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   keeps the guest from being moved. A port on a network whose number is an older
   network's gets no wire on the fabric and says `NumberTaken`. A capture of another
   project's guest is refused. What names something of another project is given
-  nothing by a node: no wire, no start, no place for a guest that arrives.
-  `docs/operating.md` says what to do.
+  nothing by a node: no wire, no start, no place for a guest that arrives. A balancer
+  leads to no port without a wire, and to nobody while it names something of another
+  project. A migration moves a guest of its own project only.
+  `docs/operating.md` says what to do. *Upgrading:* a running guest loses the wire of a
+  port whose network is not of its own project, a network of the cell included, or
+  whose number belongs to an older network.
 - An old subnet under a network's number is taken off the fabric also when the
   network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also

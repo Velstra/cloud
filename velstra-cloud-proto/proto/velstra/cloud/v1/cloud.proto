@@ -427,8 +427,17 @@ message NodeStatus {
   // slot written onto a disk that has none.
   Installed installed = 19;
   repeated string local_migration_targets = 20;
+  // The networks this node is on itself, on one that is its guests' first hop,
+  // without its guests' own. There a subnet is a route in the same routing table,
+  // so no guest is sent to a node on whose networks its range is. With them is what
+  // the node keeps free of guests: the addresses it has to reach itself, and the
+  // reserved ranges of the cell.
+  repeated HostNetwork host_networks = 21;
+  // Where the other machines of the cell reach this one, for a move and through the
+  // tunnels of a fabric. Nothing of a project may have one of these addresses.
+  repeated string reached_at = 23;
   // The release of the hypervisor named in `vmm`, and the machine types it has.
-  NodeHypervisor hypervisor = 21;
+  NodeHypervisor hypervisor = 24;
 }
 
 message NodeHypervisor {
@@ -436,6 +445,14 @@ message NodeHypervisor {
   repeated string machine_types = 2;
   // Those a later release drops. A guest that has one keeps it.
   repeated string deprecated_machine_types = 3;
+}
+
+// A network a node is on, and the interface that leads there. A range it only keeps
+// free has none.
+message HostNetwork {
+  string interface = 1;
+  // As `10.0.0.0/24`.
+  string range = 2;
 }
 
 // One PCI device, as the node holding it sees it.

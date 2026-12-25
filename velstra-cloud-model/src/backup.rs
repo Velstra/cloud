@@ -154,6 +154,11 @@ pub struct BackupSpec {
     /// and expiring it would be the platform overruling them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    /// Which schedule that was. A name can be used again; the uid is what the schedule
+    /// counts and expires its copies by. Absent on copies made before it was written
+    /// down, and those stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_uid: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -107,7 +107,8 @@ async fn a_guest_does_not_reach_the_guests_of_another_segment() {
     ] {
         let site = Site::new().await;
         let web = site.guest_on(ours, WEB_GUEST, WEB, here, &[]).await;
-        let db = site.guest_on(theirs, DB_GUEST, DB, there, &[]).await;
+        let (guest, port) = ("projects/p2/instances/db", "projects/p2/ports/db");
+        let db = site.guest_on(theirs, guest, port, there, &[]).await;
         site.pass().await;
         assert!(site.lets_in(friend, here) && site.lets_in(friend, there));
         assert!(!web.reaches(there, 80), "{there}");
@@ -620,7 +621,8 @@ async fn what_the_operator_accepts_opens_none_of_it() {
         }
     }
     let web = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
-    let _db = site.guest_on(THEIRS4, DB_GUEST, DB, "10.1.0.6", &[]).await;
+    let (guest, port) = ("projects/p2/instances/db", "projects/p2/ports/db");
+    let _db = site.guest_on(THEIRS4, guest, port, "10.1.0.6", &[]).await;
     site.pass().await;
     assert!(web.reaches(FRIEND, 80));
     assert!(!web.reaches("10.0.0.1", SSH) && !web.reaches("10.1.0.6", 80));

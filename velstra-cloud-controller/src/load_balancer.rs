@@ -40,9 +40,10 @@ use velstra_cloud_model::{
     },
     meta::{Condition, ConditionStatus, condition, set_condition},
     reconcile::{FinalizerStep, finalizer_step},
+    references::{NOT_OF_THIS_PROJECT, Stranger},
     resources::{
-        FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, PortSpec, PortStatus, SubnetSpec,
-        SubnetStatus,
+        FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Node, Port, PortSpec, PortStatus,
+        SubnetSpec, SubnetStatus,
     },
     unread::Told,
 };
@@ -50,13 +51,39 @@ use velstra_cloud_store::{Accounted, TypedStore};
 
 use crate::{
     Result,
-    address::beside_unread,
+    address::{NOT_ALLOWED, beside_unread, not_for_a_project},
     numbers::{self, NOT_ITS_OWN},
     runner::Reconciler,
     status::StatusWriter,
 };
 
 const WHO: &str = "load-balancer";
+
+/// The reason a balancer carries when none of its members has an address of a guest.
+const NO_MEMBER_ALLOWED: &str = "MembersNotAllowed";
+
+/// The members of a balancer, as far as the fabric gets them.
+#[derive(Debug, Default)]
+struct Pool {
+    /// Each one's fabric port id, and what the node holding it saw answer.
+    ids: Vec<(String, Vec<u32>)>,
+    /// The ports whose address is not one a guest may have.
+    left_out: Vec<String>,
+}
+
+impl Pool {
+    /// Which they are, for the balancer. Why is for the log: it may be an address of a
+    /// machine.
+    fn said(&self) -> Option<String> {
+        (!self.left_out.is_empty()).then(|| {
+            format!(
+                "left out of the pool, because its address is not one a guest may have: {}. \
+                 Give it another address",
+                self.left_out.join(", ")
+            )
+        })
+    }
+}
 
 /// The condition this controller owns: whether the fabric answers on the VIP
 /// as asked.
@@ -186,18 +213,21 @@ impl LoadBalancerController {
     async fn resolve_members(
         &self,
         fabric_ports: &[pb::PortInfo],
+        nodes: &[Node],
         members: &[String],
-    ) -> Result<std::result::Result<Vec<(String, Vec<u32>)>, String>> {
-        if members.is_empty() {
-            return Ok(Ok(Vec::new()));
-        }
-        let mut ids = Vec::new();
+    ) -> Result<std::result::Result<Pool, String>> {
+        let mut pool = Pool::default();
         let mut waiting = Vec::new();
         for name in members {
             let Some(port) = self.ports.get(name).await? else {
                 waiting.push(format!("{name} does not exist"));
                 continue;
             };
+            // It is not waited for: the others go on without it.
+            if !self.is_a_guests(name, &port, nodes).await? {
+                pool.left_out.push(name.clone());
+                continue;
+            }
             // Matched on `(tap, host)`, like every other lookup into the
             // fabric's ports: a tap name is deliberately identical on every
             // node, so the name alone would find a different guest's port.
@@ -210,7 +240,7 @@ impl LoadBalancerController {
             };
             let host = node.strip_prefix("nodes/").unwrap_or(node);
             match fabric_ports.iter().find(|p| p.tap == tap && p.host == host) {
-                Some(p) => ids.push((p.id.clone(), port.status.answering.clone())),
+                Some(p) => pool.ids.push((p.id.clone(), port.status.answering.clone())),
                 None => waiting.push(format!(
                     "{name} is placed on {host} but the fabric has no port for it yet"
                 )),
@@ -223,7 +253,35 @@ impl LoadBalancerController {
                 waiting.join("; ")
             )));
         }
-        Ok(Ok(ids))
+        Ok(Ok(pool))
+    }
+
+    /// Whether a member has an address a guest may have. Judged again, because its subnet
+    /// and the machines of the cell change after it was named.
+    async fn is_a_guests(&self, name: &str, port: &Port, nodes: &[Node]) -> Result<bool> {
+        let Some(address) = port.spec.address.as_deref() else {
+            return Ok(true);
+        };
+        let subnet = self.subnets.get(&port.spec.subnet).await?;
+        let subnet = (port.spec.subnet.as_str(), subnet.as_ref());
+        let why = not_for_a_project(address, subnet, nodes);
+        if let Some(why) = &why {
+            warn!(member = %name, %why, "left out of the pool");
+        }
+        Ok(why.is_none())
+    }
+
+    /// The members no node leads to, on a cell where the nodes balance themselves.
+    async fn left_out(&self, members: &[String], nodes: &[Node]) -> Result<Pool> {
+        let mut pool = Pool::default();
+        for name in members {
+            if let Some(port) = self.ports.get(name).await?
+                && !self.is_a_guests(name, &port, nodes).await?
+            {
+                pool.left_out.push(name.clone());
+            }
+        }
+        Ok(pool)
     }
 
     /// The services the fabric holds, read back as the model speaks them.
@@ -360,6 +418,17 @@ impl Reconciler for LoadBalancerController {
     type Spec = LoadBalancerSpec;
     type Status = LoadBalancerStatus;
 
+    async fn take_off(&self, lb: &LoadBalancer, stranger: &Stranger) -> Result<()> {
+        if let Err(error) = self.release(&lb.meta.name.to_string()).await {
+            warn!(load_balancer = %lb.meta.name, %error, "cannot take back the services yet");
+            return Ok(());
+        }
+        let nothing = Some((String::new(), Vec::new()));
+        let (no, why) = (ConditionStatus::False, stranger.to_string());
+        self.settle(lb, no, NOT_OF_THIS_PROJECT, &why, nothing)
+            .await
+    }
+
     fn name(&self) -> &'static str {
         "load-balancer"
     }
@@ -441,6 +510,21 @@ impl Reconciler for LoadBalancerController {
             return Ok(());
         };
 
+        // An address nobody may have is answered for nowhere, and one that was
+        // programmed before is taken back.
+        let subnet = self.subnets.get(&lb.spec.subnet).await?;
+        let nodes = self.nodes.list_accounted().await?.objects;
+        if let Some(why) = not_for_a_project(&vip, (&lb.spec.subnet, subnet.as_ref()), &nodes) {
+            if let Err(why) = self.release(name).await {
+                warn!(load_balancer = %name, error = %why, "cannot take back the services yet");
+                return Ok(());
+            }
+            let nothing = Some((String::new(), Vec::new()));
+            return self
+                .settle(lb, ConditionStatus::False, NOT_ALLOWED, &why, nothing)
+                .await;
+        }
+
         // Refused at the API too; checked again here for an object written by
         // an older version of this software. Belt to that brace.
         if let Err(why) = validate_listeners(&lb.spec.listeners) {
@@ -488,6 +572,15 @@ impl Reconciler for LoadBalancerController {
                 );
                 return Ok(());
             }
+            let left_out = self.left_out(&lb.spec.members, &nodes).await?;
+            let why_not_all = left_out.said();
+            if left_out.left_out.len() == lb.spec.members.len()
+                && let Some(why) = &why_not_all
+            {
+                return self
+                    .settle(lb, ConditionStatus::False, NO_MEMBER_ALLOWED, why, None)
+                    .await;
+            }
             if serving.is_empty() {
                 return self
                     .settle(
@@ -506,7 +599,14 @@ impl Reconciler for LoadBalancerController {
                     lb,
                     ConditionStatus::True,
                     "Served",
-                    &format!("answered on {}", serving.join(", ")),
+                    &[
+                        Some(format!("answered on {}", serving.join(", "))),
+                        why_not_all,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(". "),
                     None,
                 )
                 .await;
@@ -547,11 +647,11 @@ impl Reconciler for LoadBalancerController {
                 return Ok(());
             }
         };
-        let member_ids = match self
-            .resolve_members(&fabric_ports, &lb.spec.members)
+        let pool = match self
+            .resolve_members(&fabric_ports, &nodes, &lb.spec.members)
             .await?
         {
-            Ok(ids) => ids,
+            Ok(pool) => pool,
             Err(why) => {
                 return self
                     .settle(lb, ConditionStatus::False, "MembersNotReady", &why, None)
@@ -563,10 +663,10 @@ impl Reconciler for LoadBalancerController {
         // it resolves through the same ports and the same fabric lookup, and a
         // member not ready yet has already stopped the pass above.
         let draining_ids = match self
-            .resolve_members(&fabric_ports, &lb.spec.draining)
+            .resolve_members(&fabric_ports, &nodes, &lb.spec.draining)
             .await?
         {
-            Ok(ids) => ids.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            Ok(pool) => pool.ids.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
             Err(why) => {
                 return self
                     .settle(lb, ConditionStatus::False, "MembersNotReady", &why, None)
@@ -579,7 +679,7 @@ impl Reconciler for LoadBalancerController {
             &lb.spec,
             network.spec.vni,
             &vip,
-            &member_ids,
+            &pool.ids,
             &draining_ids,
         );
         let (held, alien) = match self.held(&mut client, name).await {
@@ -647,7 +747,24 @@ impl Reconciler for LoadBalancerController {
         let fabric_is_silent = held
             .iter()
             .any(|s| s.client_affinity.is_none() || s.members.iter().any(|m| m.draining.is_none()));
-        let message = if member_ids.is_empty() {
+        let vip_and_listeners = Some((vip, observed_listeners(&desired)));
+        let left_out = pool.said();
+        if pool.ids.is_empty()
+            && let Some(why) = &left_out
+        {
+            return self
+                .settle(
+                    lb,
+                    ConditionStatus::False,
+                    NO_MEMBER_ALLOWED,
+                    why,
+                    vip_and_listeners,
+                )
+                .await;
+        }
+        let message = if let Some(left_out) = &left_out {
+            left_out
+        } else if pool.ids.is_empty() {
             "the pool is empty; the address answers and forwards to nothing"
         } else if asked_for_more && fabric_is_silent {
             "the fabric on this cell is older than sessionAffinity and draining and does not \
@@ -661,7 +778,7 @@ impl Reconciler for LoadBalancerController {
             ConditionStatus::True,
             "Programmed",
             message,
-            Some((vip, observed_listeners(&desired))),
+            vip_and_listeners,
         )
         .await
     }
@@ -1026,6 +1143,79 @@ mod tests {
         let after = f.current().await;
         let said = condition(&after.status.conditions, READY).unwrap();
         assert_eq!(said.reason, "NumberTaken", "{}", said.message);
+    }
+
+    /// A member has a guest's address when the pool is made, whatever it had when it was
+    /// named. The others do not wait for it, and why it is left out is not said.
+    #[tokio::test]
+    async fn a_member_without_an_address_of_a_guest_is_left_out() {
+        let f = Fixture::new();
+        f.subnet("10.20.0.0/24").await;
+        let names: Vec<String> = ["fine", "outside", "machine"]
+            .map(|id| format!("projects/p1/ports/{id}"))
+            .into();
+        let spec = |address: &str| PortSpec {
+            network: "projects/p1/networks/n1".into(),
+            subnet: SUBNET.into(),
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        // The others are on no node, as one that no node takes stays.
+        let on_a = PortStatus {
+            node: Some("a".into()),
+            tap_device: Some("vt-fine".into()),
+            ..Default::default()
+        };
+        for (name, address, status) in [
+            (&names[0], "10.20.0.5", on_a),
+            (&names[1], "10.20.1.5", PortStatus::default()),
+            (&names[2], "10.20.0.7", PortStatus::default()),
+        ] {
+            let port = Resource::new(meta(name), spec(address), status);
+            let writer = Writer::controller(WHO);
+            f.ports.create(&port, &writer).await.unwrap();
+        }
+        let held = [pb::PortInfo {
+            id: "fabric-fine".into(),
+            tap: "vt-fine".into(),
+            host: "a".into(),
+            ..Default::default()
+        }];
+        let mut node = Node::new(
+            meta("nodes/a"),
+            Default::default(),
+            velstra_cloud_model::resources::NodeStatus::default(),
+        );
+        node.status.reached_at = vec!["10.20.0.7".into()];
+        let c = f.controller();
+        let pool = c.resolve_members(&held, &[node], &names).await.unwrap();
+        let pool = pool.unwrap();
+        assert_eq!(pool.ids, [("fabric-fine".to_string(), Vec::new())]);
+        assert_eq!(pool.left_out, names[1..]);
+        let said = pool.said().unwrap();
+        assert!(
+            said.contains(&names[1]) && said.contains(&names[2]),
+            "{said}"
+        );
+        assert!(!said.contains("10.20."), "{said}");
+
+        // The same where the nodes balance, as far as a controller can tell.
+        let mut lb = f.balancer(Some("10.20.0.50")).await;
+        for (members, reason) in [
+            (&names[..], "NoDataPlane"),
+            (&names[1..2], NO_MEMBER_ALLOWED),
+        ] {
+            lb.spec.members = members.to_vec();
+            lb.meta.generation += 1;
+            let writer = Writer::controller(WHO);
+            f.balancers.update(&lb, &writer).await.unwrap();
+            for _ in 0..2 {
+                c.reconcile(LB, Some(&f.current().await)).await.unwrap();
+            }
+            lb = f.current().await;
+            let said = condition(&lb.status.conditions, READY).unwrap();
+            assert_eq!(said.reason, reason, "{}", said.message);
+        }
     }
 
     /// Deleting with no fabric releases the guard rather than pinning the

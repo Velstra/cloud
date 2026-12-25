@@ -125,6 +125,60 @@ over the node, and its capacity is not counted as free where it takes nobody. Th
 explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
 is on the node already waits there: move it by hand, or repair the node.
 
+## When a subnet overlaps a network of the node
+
+On a node that is its guests' first hop, every subnet is a route in the node's own
+routing table. A subnet with the range of a network the node is on itself is therefore
+not set up there: its port has `Ready=False` with reason `AddressRangeOnNode`, and
+placement passes over the node with `SubnetOverlapsNodeNetwork`. The same holds for a
+subnet with an address in it that the node has to reach itself, such as the API, the
+store, a resolver or a Ceph monitor, however many routers away. What a node keeps free:
+
+```bash
+velstra get nodes hv1 --json | jq '.status.hostNetworks'
+```
+
+Give the subnet a range that no node is on, or run its guests on the other nodes. A subnet
+that is there already does not get such a range: the API refuses the change. A segment that had guests before the node got the network keeps working and reports the
+same reason. Move its guests away before you restart that machine: after a restart it
+would not be set up again. The same goes for one whose bridge you delete. Which subnets
+overlap:
+
+```bash
+for p in $(velstra get projects --json | jq -r '.[].meta.name | split("/")[1]'); do
+  velstra --project "$p" get subnets --json | jq -r '.[] | . as $s
+    | .status.conditions[]? | select(.kind == "RangeIsFree")
+    | "\($s.meta.name) \($s.spec.cidr) \(.reason)"'
+done
+```
+
+A node reports its networks from the first pass of an agent that knows about them. Before
+an upgrade that restarts the machine, compare the ranges of the subnets with `ip route`
+and with the addresses in `/etc/velstra/node.env` on each first-hop node.
+
+### Keep ranges from guests
+
+A management network, storage that is not on the list above, or a company's networks
+behind the router are not known to a node. Name them in `/etc/velstra/node.env`, the
+same on every machine of the cell, and restart the API and the node agents:
+
+```bash
+VELSTRA_RESERVED_NETWORKS=10.20.0.0/16,fd00:20::/32
+```
+
+The API refuses a subnet that overlaps one, and a node sets up no new segment there. On a
+fabric no guest gets an address in it. What runs already goes on until its machine is
+restarted.
+
+A node cannot know these by itself. Name each of them that is not on a network the nodes
+are on themselves:
+
+- the OSDs and managers of a Ceph cluster: its `public_network` and `cluster_network`.
+  A `ceph.conf` names the monitors only;
+- time servers and the targets of logs;
+- a DHCP server behind a relay;
+- the machines from which operators and monitoring reach the nodes.
+
 ## When a disk is open at the wrong place
 
 A pool names the place of a volume after the volume, and a node opens a volume at
@@ -152,6 +206,10 @@ opens the volume's own place or nothing. Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are
 open nowhere else.
 
+A hypervisor that does not answer says nothing about the disks of its guest. The
+condition and the alert stay as they were until it answers or the guest is started
+again.
+
 ## When two networks have one number
 
 The number of a network is its segment on the fabric, so it belongs to one network:
@@ -166,7 +224,8 @@ fabric does not let go of an old subnet, because an address of it is still in us
 `Mirrored` on the network that keeps the number is `False` with the reason
 `CleanupFailed`, and the controller's log names the subnet.
 
-A network that cannot be read keeps the number it says. A node that filters by
+A network that cannot be read keeps the number it says: no new wire is made on another
+network with that number, and the wires that are there stay. A node that filters by
 itself, without the fabric, does not go by the number and wires both.
 
 ## When an object cannot be read

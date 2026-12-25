@@ -78,6 +78,7 @@ const FIELDS: &[(&str, Fields)] = &[
         ("target", Maker(ANOTHER_COPY)),
         ("pool", Cell(ITS_POOL)),
         ("schedule", Cell("which schedule made a copy is written down by the schedule")),
+        ("schedule_uid", Cell("which schedule made a copy is written down by the schedule")),
     ]),
     ("captures", &[
         ("instance", Maker(ANOTHER_COPY)),

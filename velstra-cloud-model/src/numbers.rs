@@ -59,22 +59,26 @@ impl Numbers {
     }
 
     /// The network this one's number belongs to, if it is not its own. One that
-    /// cannot be read keeps the number it says.
+    /// cannot be read keeps the number it says: nothing new is made while it may
+    /// be the older one.
     pub fn belongs_to(&self, network: &Network) -> Option<&str> {
-        let number = network.spec.vni;
-        let name = network.meta.name.to_string();
-        let first = self
-            .first
-            .get(&number)
-            .filter(|first| **first < since(network))
-            .map(|(_, _, first)| first.as_str());
-        let unread = || {
-            self.unreadable
-                .iter()
-                .find(|(its, of)| *its == u64::from(number) && *of != name)
-                .map(|(_, of)| of.as_str())
-        };
-        first.or_else(unread)
+        self.is_an_older_ones(network)
+            .or_else(|| self.may_be_of(network))
+    }
+
+    /// The same of those that can be read. This is what takes away something that
+    /// is there.
+    pub fn is_an_older_ones(&self, network: &Network) -> Option<&str> {
+        let first = self.first.get(&network.spec.vni);
+        let first = first.filter(|first| **first < since(network));
+        first.map(|(_, _, first)| first.as_str())
+    }
+
+    fn may_be_of(&self, network: &Network) -> Option<&str> {
+        let (number, name) = (u64::from(network.spec.vni), network.meta.name.to_string());
+        let mut unreadable = self.unreadable.iter();
+        let it = unreadable.find(|(its, of)| *its == number && *of != name);
+        it.map(|(_, of)| of.as_str())
     }
 }
 
@@ -109,6 +113,10 @@ mod tests {
         assert_eq!(numbers.belongs_to(&first), None);
         assert_eq!(numbers.belongs_to(&other), None);
         assert_eq!(numbers.belongs_to(&second), Some("projects/p1/networks/z"));
+        assert_eq!(
+            numbers.is_an_older_ones(&second),
+            Some("projects/p1/networks/z")
+        );
     }
 
     /// Whoever asks, and in whatever order they were read, one of them has it.
@@ -137,6 +145,7 @@ mod tests {
         let ours = network("a", 5001, 1);
         let whose = |unread: Unread| {
             let numbers = Numbers::of([&ours], [&unread]);
+            assert_eq!(numbers.is_an_older_ones(&ours), None);
             numbers.belongs_to(&ours).map(str::to_string)
         };
         assert_eq!(whose(unread(5002)), None);

@@ -2794,6 +2794,7 @@ mod tests {
                     target: format!("backup-targets/{target}"),
                     pool: pool.to_string(),
                     schedule: None,
+                    schedule_uid: None,
                 },
                 Default::default(),
             );
@@ -4771,6 +4772,7 @@ mod tests {
             target: "backup-targets/archive".into(),
             pool: "nvme".into(),
             schedule: None,
+            schedule_uid: None,
         };
         let meta = Meta::new(
             ResourceName::parse(name).unwrap(),

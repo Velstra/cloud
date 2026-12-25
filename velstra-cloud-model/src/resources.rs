@@ -1056,6 +1056,43 @@ impl NodeStatus {
     }
 }
 
+/// A network a machine is on, and the interface that leads there. A range it only keeps
+/// free of guests has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HostNetwork {
+    pub interface: String,
+    /// As `10.0.0.0/24`.
+    pub range: String,
+}
+
+impl NodeStatus {
+    /// The addresses at which the cell reaches this node, as far as they are written
+    /// as addresses.
+    pub fn addresses(&self) -> impl Iterator<Item = std::net::IpAddr> + '_ {
+        let console = self.console_endpoint.parse::<std::net::SocketAddr>();
+        let told = self.reached_at.iter().filter_map(|at| at.parse().ok());
+        told.chain(console.ok().map(|at| at.ip()))
+    }
+
+    /// Whether this node is on such a network with an interface. What it only keeps
+    /// free is not counted.
+    pub fn has_an_interface_on(&self, range: &crate::network::Cidr) -> bool {
+        self.host_networks
+            .iter()
+            .filter(|network| !network.interface.is_empty())
+            .filter_map(|network| crate::network::Cidr::parse(&network.range).ok())
+            .any(|network| network.overlaps(range))
+    }
+
+    /// Whether this node is on a network that overlaps this range.
+    pub fn is_on(&self, range: &crate::network::Cidr) -> bool {
+        self.host_networks
+            .iter()
+            .filter_map(|network| crate::network::Cidr::parse(&network.range).ok())
+            .any(|network| network.overlaps(range))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub observed_generation: u64,
@@ -1163,6 +1200,21 @@ pub struct NodeStatus {
     /// maintains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balancers: Vec<String>,
+    /// The networks this node is on itself, on one that is its guests' first
+    /// hop. Its guests' own are not among them.
+    ///
+    /// There a subnet is a bridge and a route in the routing table the node's own
+    /// networks are in, so no guest is sent to a node on whose networks its range
+    /// is. Empty where that is nobody's problem, and while it is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_networks: Vec<HostNetwork>,
+    /// Where the other machines of the cell reach this one: for a guest that moves
+    /// here, and through the tunnels of a fabric.
+    ///
+    /// What the node was told, for the reason `shared_state` is. No guest, balancer or
+    /// public address may be one of these: the machines would lose each other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reached_at: Vec<String>,
     /// Images this node is fetching right now, by the name the bytes are filed
     /// under. See [`nodes_fetching`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2902,6 +2954,19 @@ impl Observed for SubnetStatus {
     }
     fn owner(&self) -> Option<&str> {
         None
+    }
+}
+
+impl SubnetSpec {
+    /// Whether an address is in this subnet, or a sentence that says it is not.
+    pub fn holds(&self, address: std::net::IpAddr) -> Result<(), String> {
+        match crate::network::Cidr::parse(&self.cidr) {
+            Ok(range) if range.contains(address) => Ok(()),
+            _ => Err(format!(
+                "it is not in {}, the range of its subnet",
+                self.cidr
+            )),
+        }
     }
 }
 

@@ -211,7 +211,7 @@ jobs:
       - name: a guest's rules, with real nftables
         run: |
           sudo apt-get install -y nftables
-          for suite in local_filter guest_isolation; do
+          for suite in local_filter guest_isolation node_networks balancer_members; do
             # cargo also names the package's own programs, which the test needs.
             bin=$(cargo test -p velstra-cloud-nodeagent --test "$suite" --locked \
               --no-run --message-format=json | jq -r --arg suite "$suite" \

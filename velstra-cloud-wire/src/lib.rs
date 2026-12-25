@@ -241,6 +241,11 @@ mod tests {
             NodeStatus {
                 shared_state: false,
                 local_migration_targets: vec!["node-b".into()],
+                reached_at: vec!["10.9.0.2".into()],
+                host_networks: vec![velstra_cloud_model::resources::HostNetwork {
+                    interface: "eth0".into(),
+                    range: "10.0.0.0/24".into(),
+                }],
                 vmm: "qemu".into(),
                 hypervisor: None,
                 datapath: "local-network".into(),

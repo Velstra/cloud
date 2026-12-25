@@ -227,6 +227,10 @@ impl CellName {
         is_one.then(|| Self(name.clone()))
     }
 
+    pub fn name(&self) -> &ResourceName {
+        &self.0
+    }
+
     pub fn id(&self) -> &str {
         self.0.id()
     }

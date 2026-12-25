@@ -440,14 +440,15 @@ impl QemuVmm {
     /// Device IDs preserve the resource name; block node names must fit in
     /// QEMU's 31-byte limit. Older guests identify their volumes by node name.
     async fn open_volumes(&self, instance: &str) -> Vec<(String, String)> {
-        volumes_in(&self.block_devices(instance).await)
+        let devices = self.block_devices(instance).await;
+        volumes_in(&devices.unwrap_or_default())
     }
 
-    /// `query-block`, or nothing where the guest does not answer.
-    async fn block_devices(&self, instance: &str) -> Vec<Value> {
+    /// `query-block`, or `None` where the guest does not answer.
+    async fn block_devices(&self, instance: &str) -> Option<Vec<Value>> {
         match self.qmp(instance, "query-block", json!({})).await {
-            Ok(Value::Array(devices)) => devices,
-            _ => Vec::new(),
+            Ok(Value::Array(devices)) => Some(devices),
+            _ => None,
         }
     }
 
@@ -658,6 +659,7 @@ impl Vmm for QemuVmm {
                         .await
                 };
                 if let Some(why) = failure {
+                    host.silent_on_disks.insert(instance.clone());
                     host.vms.insert(
                         instance,
                         VmObservation {
@@ -694,6 +696,7 @@ impl Vmm for QemuVmm {
                 // different things done about them.
                 let (unit, _) = self.live(&instance).await;
                 let why = self.failures.seen(self.layout.scope, &unit).await;
+                host.silent_on_disks.insert(instance.clone());
                 host.vms.insert(
                     instance,
                     VmObservation {
@@ -748,6 +751,10 @@ impl Vmm for QemuVmm {
             // there with the disk perfectly well attached. The fake filled it in,
             // which is why the tests were happy.
             let devices = self.block_devices(&instance).await;
+            if devices.is_none() {
+                host.silent_on_disks.insert(instance.clone());
+            }
+            let devices = devices.unwrap_or_default();
             host.volumes.extend(volumes_in(&devices));
             let own = self.layout.dir(&instance);
             let open: Vec<OpenDisk> = devices.iter().filter_map(|d| open_disk(d, &own)).collect();
@@ -799,6 +806,7 @@ impl Vmm for QemuVmm {
                 if host.vms.contains_key(&instance) || host.receivers.contains_key(&instance) {
                     continue;
                 }
+                host.silent_on_disks.insert(instance.clone());
                 host.vms.insert(
                     instance.clone(),
                     VmObservation {
@@ -2016,6 +2024,55 @@ mod tests {
             downtime_ms: 300,
             timeout_s: 3600,
             connections: 1,
+        }
+    }
+
+    /// A monitor that says what is asked of `says`, and refuses everything else.
+    async fn a_monitor(listener: tokio::net::UnixListener, says: Vec<(&'static str, Value)>) {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let _ = ask(&mut write, &json!({ "QMP": {} })).await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                let its = says.iter().find(|(what, _)| asked["execute"] == *what);
+                let answer = match its {
+                    Some((_, answer)) => json!({ "return": answer }),
+                    None => json!({ "error": { "class": "GenericError", "desc": "no" } }),
+                };
+                let _ = ask(&mut write, &answer).await;
+            }
+        }
+    }
+
+    /// Having no disk of another place and not saying so are two answers.
+    #[tokio::test]
+    async fn a_guest_that_does_not_name_its_disks_is_noted() {
+        const GUEST: &str = "projects/p1/instances/i1";
+        for (index, answers) in [true, false].into_iter().enumerate() {
+            let run_dir = std::env::temp_dir().join(format!("qd-{}-{index}", std::process::id()));
+            let mut its = layout();
+            its.run_dir = run_dir.clone();
+            its.sockets_dir = Some(run_dir.join("s"));
+            let vmm = QemuVmm::new(its);
+            let socket = vmm.monitor(GUEST).await;
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(vmm.layout.dir(GUEST)).unwrap();
+            let mut says = vec![
+                ("qmp_capabilities", json!({})),
+                ("query-status", json!({ "status": "running" })),
+            ];
+            if answers {
+                says.push(("query-block", json!([])));
+            }
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(a_monitor(listener, says));
+
+            let host = vmm.observe().await.unwrap();
+            assert!(host.vms.contains_key(GUEST), "{:?}", host.vms);
+            assert_eq!(host.silent_on_disks.contains(GUEST), !answers);
+            server.abort();
+            std::fs::remove_dir_all(run_dir).unwrap();
         }
     }
 

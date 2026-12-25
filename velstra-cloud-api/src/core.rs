@@ -52,11 +52,14 @@ use crate::{
     served::{self, Served},
 };
 
+mod addresses;
 mod consoles;
 mod fields;
 mod half_done;
 mod maintenance;
+mod offboarding;
 mod places;
+mod ranges;
 mod references;
 mod segments;
 
@@ -508,6 +511,7 @@ fn may_still_open(document: &Value, who: &Assignee, now: Timestamp) -> bool {
 struct Scratch {
     ports: Option<Arc<Vec<velstra_cloud_model::resources::Port>>>,
     nodes: Option<Arc<Vec<Node>>>,
+    first_hops: Option<Arc<Vec<Node>>>,
     floating: Option<Arc<Vec<velstra_cloud_model::resources::FloatingIp>>>,
     balancers: Option<Arc<Vec<velstra_cloud_model::loadbalancer::LoadBalancer>>>,
 }
@@ -615,6 +619,8 @@ struct Inner {
     /// signature is refused, which is what the cell did before verification
     /// existed and what a cell that has named no key should keep doing.
     image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
+    /// Ranges no guest of this cell may have. See [`ranges`].
+    reserved_networks: Vec<velstra_cloud_model::network::Cidr>,
     /// One watch on the store per assigned collection, however many node agents.
     ///
     /// Only the four that grow with the cell, and only reached through a
@@ -1011,6 +1017,7 @@ impl Api {
                 collections,
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
+                reserved_networks: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
                 membership: std::sync::Mutex::new(None),
                 placement: Placement::new(region, cell),
@@ -1158,7 +1165,7 @@ impl Api {
                 return Err(self.refuse_a_read(who, name).await);
             }
             let mut document = document;
-            if crate::sessions::agent_node(who).is_none() {
+            if !crate::sessions::is_agent(who) {
                 self.answer(&mut document, &mut Scratch::default()).await?;
             }
             self.redact_for(who, name.collection(), &mut document);
@@ -1172,7 +1179,7 @@ impl Api {
         // Raw for a machine, for the reason `Gate::Machine` gives: an agent
         // that reads a decorated object writes its own undecorated one back,
         // every pass, for ever.
-        if crate::sessions::agent_node(who).is_none() {
+        if !crate::sessions::is_agent(who) {
             self.answer(&mut document, &mut Scratch::default()).await?;
         } else if name.collection() == membership::GROUPS {
             document = self.membership().await?.tell(document).map_err(|name| {
@@ -1196,7 +1203,7 @@ impl Api {
     /// learned precisely what the redaction exists to withhold, so the two
     /// halves now ask the same question in the same place.
     fn may_see_machines(&self, who: &Identity) -> bool {
-        self.is_operator(who) || crate::sessions::agent_node(who).is_some()
+        self.is_operator(who) || crate::sessions::is_agent(who)
     }
 
     /// Take the cell's machine names off an answer that is leaving for a tenant.
@@ -1265,6 +1272,11 @@ impl Api {
                     let message = match c.get("reason").and_then(Value::as_str) {
                         Some("Programmed") => "programmed and carried",
                         Some("NotProgrammed") => "the guest that uses it is not up yet",
+                        // The node's own networks, and what it reaches where.
+                        Some("AddressRangeOnNode") => ranges::ON_NODE,
+                        Some("AddressRangeReserved") => ranges::RESERVED,
+                        Some("AddressRangeInUse") => ranges::IN_USE,
+                        Some("NodeNetworksUnknown") => ranges::UNKNOWN,
                         _ => continue,
                     };
                     c["message"] = json!(message);
@@ -1434,7 +1446,7 @@ impl Api {
         let Some(rate) = self.inner.write_rate else {
             return Ok(());
         };
-        if crate::sessions::agent_node(who).is_some() {
+        if crate::sessions::is_agent(who) {
             return Ok(());
         }
         let now = velstra_cloud_model::meta::Timestamp::now();
@@ -1857,7 +1869,7 @@ impl Api {
         // in `judge` rather than by a project binding. So a node's `Read` is
         // granted and its `Write`/`Administer` fall through to the ordinary rules
         // below, which refuse it — a node holds no binding anywhere.
-        if verb == Verb::Read && crate::sessions::agent_node(who).is_some() {
+        if verb == Verb::Read && crate::sessions::is_agent(who) {
             if velstra_cloud_model::authz::a_machine_may_read(kind) {
                 return Ok(());
             }
@@ -2244,162 +2256,6 @@ impl Api {
     /// Refused here instead, where the second instance is still a request
     /// somebody is making, and the sentence can name the guest that already has
     /// it. A port with no guest is the ordinary case and costs one list.
-    /// Refuse an address the subnet named cannot give.
-    ///
-    /// **Pinning is real, and unjudged it was a way to take somebody's
-    /// address.** `ipam::assign` returns the moment it sees a pinned address —
-    /// by design, because an address once given is never moved — and nothing
-    /// upstream asked whether the pin was one the subnet could honour. So a
-    /// tenant could write another port's address, a floating IP's, a VIP, the
-    /// gateway itself, or an address from a different range entirely; two
-    /// guests came up on one address with no object anywhere saying so.
-    ///
-    /// Asked of `ipam::taken`, not re-derived: that is the one count of what a
-    /// subnet has already promised, and two counts would eventually disagree.
-    ///
-    /// A pin whose subnet does not exist yet is **not** refused here. Creating
-    /// a port before its subnet is a legal ordering and the controller already
-    /// says so on the object; turning it into an error at the door would break
-    /// a shape somebody is using.
-    async fn refuse_an_address_this_subnet_cannot_give(
-        &self,
-        name: &ResourceName,
-        spec: &Value,
-    ) -> ApiResult<Option<velstra_cloud_store::Admission>> {
-        use velstra_cloud_model::network::Cidr;
-
-        // Which field carries the pin here — a port's address, a floating IP's,
-        // a balancer's VIP. All three are pinnable and all three are counted by
-        // `taken`, so all three go through this door.
-        let (field, wire) = match name.collection() {
-            "ports" => ("address", "spec.address"),
-            "floatingips" => ("address", "spec.address"),
-            "load-balancers" => ("vip", "spec.vip"),
-            _ => return Ok(None),
-        };
-        let Some(pinned) = spec
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|a| !a.is_empty())
-        else {
-            return Ok(None);
-        };
-        let Ok(wanted) = pinned.parse::<std::net::IpAddr>() else {
-            // Not an address at all. `check_port` refuses that for a port with
-            // a better sentence; nothing to add here.
-            return Ok(None);
-        };
-        let Some(subnet_name) = spec
-            .get("subnet")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
-        };
-        let project = name.parent().map(|p| p.to_string()).unwrap_or_default();
-        let Ok(subnet) = self
-            .typed::<velstra_cloud_model::resources::SubnetSpec,
-                     velstra_cloud_model::resources::SubnetStatus>(
-                &ResourceName::parse(subnet_name).map_err(ApiError::from)?,
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-
-        if let Ok(range) = Cidr::parse(&subnet.spec.cidr)
-            && !range.contains(wanted)
-        {
-            return Err(ApiError::invalid(format!(
-                "{pinned} is not inside {}, which is what {subnet_name} holds. An address from \
-                 another range is one nothing on this segment can reach and nothing here can \
-                 route to.",
-                subnet.spec.cidr
-            ))
-            .at(wire));
-        }
-
-        // The range's watermark, read before anything is counted against it,
-        // and handed back for the write to commit against. The address
-        // allocators commit against the same one, so a pin and an allocation
-        // that both find this address free cannot both be written.
-        let range = velstra_cloud_store::Admission::ipam(
-            self.inner.store.as_ref(),
-            &self.inner.placement.cell,
-            subnet_name,
-        )
-        .await?;
-        let ports: Vec<velstra_cloud_model::resources::Port> =
-            self.typed_list(&project, "ports").await?;
-        let floating: Vec<velstra_cloud_model::resources::FloatingIp> =
-            self.typed_list(&project, "floatingips").await?;
-        let balancers: Vec<velstra_cloud_model::loadbalancer::LoadBalancer> =
-            self.typed_list(&project, "load-balancers").await?;
-        // Its own address is not a clash: a client reading an object and
-        // writing part of it back carries the address it already holds.
-        let mine = name.to_string();
-        let holder = ports
-            .iter()
-            .find(|p| {
-                p.meta.name.to_string() != mine
-                    && p.spec.subnet == subnet_name
-                    && p.spec.address.as_deref().and_then(|a| a.parse().ok()) == Some(wanted)
-            })
-            .map(|p| p.meta.name.to_string())
-            .or_else(|| {
-                floating
-                    .iter()
-                    .find(|f| {
-                        f.meta.name.to_string() != mine
-                            && f.spec.subnet == subnet_name
-                            && f.spec.address.as_deref().and_then(|a| a.parse().ok())
-                                == Some(wanted)
-                    })
-                    .map(|f| f.meta.name.to_string())
-            })
-            .or_else(|| {
-                balancers
-                    .iter()
-                    .find(|l| {
-                        l.meta.name.to_string() != mine
-                            && l.spec.subnet == subnet_name
-                            && l.spec.vip.as_deref().and_then(|a| a.parse().ok()) == Some(wanted)
-                    })
-                    .map(|l| l.meta.name.to_string())
-            });
-        if let Some(holder) = holder {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!(
-                    "{pinned} is already {holder}'s. One address belongs to one thing on a \
-                     segment — two would answer for each other's traffic, and neither reliably."
-                ),
-            )
-            .at(wire));
-        }
-        // The gateway and whatever the subnet reserved. Counted by `taken`
-        // alongside the three lists above, so the same question answers both.
-        let held = velstra_cloud_model::ipam::taken(&subnet, &ports, &floating, &balancers);
-        if held.contains(&wanted) && subnet.spec.gateway.parse::<std::net::IpAddr>() == Ok(wanted) {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!(
-                    "{pinned} is {subnet_name}'s own gateway. A guest holding it is a guest \
-                     answering for the way off the segment, which takes the segment down."
-                ),
-            )
-            .at(wire));
-        }
-        if held.contains(&wanted) && subnet.spec.reserved.iter().any(|r| r == pinned) {
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!("{pinned} is one of {subnet_name}'s reserved addresses."),
-            )
-            .at(wire));
-        }
-        Ok(Some(range))
-    }
-
     async fn refuse_a_port_two_guests_would_share(
         &self,
         name: &ResourceName,
@@ -2704,7 +2560,7 @@ impl Api {
             self.authorize_for(who, Verb::Read, &name, kind).await?;
             // Raw for a machine here too — a project-scoped list is the same
             // pass an agent builds its view from. See `Gate::Machine`.
-            let gate = if crate::sessions::agent_node(who).is_some() {
+            let gate = if crate::sessions::is_agent(who) {
                 Gate::Machine
             } else {
                 Gate::Everything
@@ -2737,7 +2593,7 @@ impl Api {
         // and this refusal cut it off from its own object. The refusal was
         // written for the customer's seat and applied to every seat that is not
         // an operator's, which is one seat too many.
-        let a_machine = crate::sessions::agent_node(who).is_some();
+        let a_machine = crate::sessions::is_agent(who);
         let its_own_pass = a_machine && velstra_cloud_model::authz::a_node_reads_the_cells(kind);
         if !self.is_operator(who)
             && !its_own_pass
@@ -3599,6 +3455,12 @@ impl Api {
             self.require_subnet_network(&name, &spec).await?;
             self.refuse_a_subnet_that_would_unmirror_a_network(&spec)
                 .await?;
+            self.refuse_a_reserved_range(&spec).await?;
+        }
+        if kind == "load-balancers" {
+            self.refuse_a_public_vip_this_project_was_not_given(&spec, allowed_in, who)
+                .await?;
+            self.refuse_members_out_of_place(&name, &spec, None).await?;
         }
         if kind == "instances" {
             self.refuse_a_boot_volume_that_is_not_free(parent, &name, &spec)
@@ -3667,6 +3529,7 @@ impl Api {
         if kind == "migrations" {
             self.settle_migration(&mut spec).await?;
         }
+        refuse_a_schedule_uid(&spec, &Value::Null)?;
         if kind == "snapshots" {
             self.settle_snapshot(&name, &mut spec).await?;
         }
@@ -4129,91 +3992,6 @@ impl Api {
         {
             Ok(_) => Ok(()),
             Err(_) => refuse(format!("{named} is not an image this cell has")),
-        }
-    }
-
-    /// Take a deleted account out of every project's and folder's bindings.
-    ///
-    /// A binding names a subject as a plain string, so nothing in the
-    /// reference machinery noticed that a user was still named by one — the
-    /// delete guard looks at reference *fields*, and `members` is not one for
-    /// a project. So offboarding by deletion left every grant in place, and
-    /// the next account created with that id, on a system where ids are often
-    /// a person's name, inherited the whole of it.
-    ///
-    /// Best effort and loud: the account is going either way, and refusing the
-    /// delete because one project could not be written would leave the
-    /// operator with half an offboarding and no way to finish it.
-    async fn unbind_everywhere(&self, user: &CellName) {
-        let subject = user.id();
-        for kind in ["projects", "folders"] {
-            let Ok(objects) = self
-                .typed_list::<serde_json::Value, serde_json::Value>("", kind)
-                .await
-            else {
-                tracing::error!(
-                    kind,
-                    subject,
-                    "could not read {kind} to unbind a deleted account"
-                );
-                continue;
-            };
-            for object in objects {
-                let name = object.meta.name.to_string();
-                let Some(bindings) = object.spec.get("bindings").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut left: Vec<Value> = Vec::new();
-                let mut changed = false;
-                for binding in bindings {
-                    let members: Vec<Value> = binding
-                        .get("members")
-                        .and_then(Value::as_array)
-                        .map(|m| {
-                            m.iter()
-                                .filter(|x| x.as_str() != Some(subject))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if members.len()
-                        != binding
-                            .get("members")
-                            .and_then(Value::as_array)
-                            .map_or(0, |m| m.len())
-                    {
-                        changed = true;
-                    }
-                    // A binding nobody is left in is a binding with no meaning;
-                    // keeping it would leave an empty grant for somebody to
-                    // wonder about later.
-                    if members.is_empty() {
-                        continue;
-                    }
-                    let mut next = binding.clone();
-                    if let Some(map) = next.as_object_mut() {
-                        map.insert("members".into(), Value::Array(members));
-                    }
-                    left.push(next);
-                }
-                if !changed {
-                    continue;
-                }
-                let patch = crate::collection::Patch {
-                    spec: Some(serde_json::json!({ "bindings": left })),
-                    labels: None,
-                    status: None,
-                };
-                let Ok(collection) = self.collection(kind) else {
-                    continue;
-                };
-                match collection.patch(&name, &patch, None).await {
-                    Ok(_) => tracing::info!(%name, subject, "unbound a deleted account"),
-                    Err(e) => {
-                        tracing::error!(%name, subject, "could not unbind a deleted account: {}", e.message)
-                    }
-                }
-            }
         }
     }
 
@@ -4696,12 +4474,7 @@ impl Api {
         let token = self
             .inner
             .identity
-            .mint_agent_credential_for(
-                &places::of_the_cell("nodes", &node)?,
-                velstra_cloud_model::identity::AgentKind::Node,
-                None,
-                "enrolment",
-            )
+            .mint_agent_credential_for(&places::of_the_cell("nodes", &node)?, None, "enrolment")
             .await?;
         let join = self
             .join_token(&node_id, Some(&token), None)
@@ -4775,7 +4548,6 @@ impl Api {
             .identity
             .mint_agent_credential_for(
                 &node,
-                velstra_cloud_model::identity::AgentKind::Node,
                 None,
                 // Said in the credential list, so an operator looking at three
                 // of them can tell which one went out on a stick.
@@ -4950,11 +4722,7 @@ impl Api {
     ) -> ApiResult<std::path::PathBuf> {
         use velstra_cloud_model::release::{ReleaseSpec, ReleaseStatus, safe_file_name};
 
-        let agent = who
-            .scopes
-            .iter()
-            .any(|s| s.starts_with(crate::sessions::AGENT_SCOPE_PREFIX));
-        if !agent && !self.is_operator(who) {
+        if !crate::sessions::is_agent(who) && !self.is_operator(who) {
             return Err(ApiError::forbidden(
                 "a release's files are for the cell's machines and its operators",
             ));
@@ -5048,15 +4816,10 @@ impl Api {
         }
         let mut body = Map::new();
         body.insert("target".into(), Value::String(name.to_string()));
-        let agent_kind = if kind == "nodes" {
-            velstra_cloud_model::identity::AgentKind::Node
-        } else {
-            velstra_cloud_model::identity::AgentKind::Pool
-        };
         let token = self
             .inner
             .identity
-            .mint_agent_credential_for(&agent, agent_kind, expires_at, &purpose)
+            .mint_agent_credential_for(&agent, expires_at, &purpose)
             .await?;
         let field = if kind == "nodes" {
             "nodeToken"
@@ -5190,6 +4953,15 @@ impl Api {
             if name.collection() == "subnets" && spec.get("network").is_some() {
                 self.require_subnet_network(name, spec).await?;
             }
+            if name.collection() == "subnets" && spec.get("cidr").is_some() {
+                self.refuse_a_range_of_the_cell(name, spec).await?;
+                let turn = self
+                    .refuse_a_range_without_what_is_given_out(name, spec)
+                    .await?;
+                if let Some(turn) = turn {
+                    admission = admission.and(turn);
+                }
+            }
             // Only when this change carries it. A patch carries what it changes,
             // so a project stored before folders existed — with the
             // `organizations/o1` the field's own documentation used to promise —
@@ -5213,22 +4985,22 @@ impl Api {
             if name.collection() == "load-balancers" {
                 self.refuse_draining_that_is_not_a_member(name, spec)
                     .await?;
+                if spec.get("members").is_some() {
+                    let stored = self.typed(name).await?;
+                    self.refuse_members_out_of_place(name, spec, Some(&stored))
+                        .await?;
+                }
             }
             if name.collection() == "volumes" {
                 self.refuse_a_new_source(name, spec).await?;
                 self.refuse_a_moved_pool(name, spec).await?;
                 self.refuse_a_smaller_volume(name, spec).await?;
             }
-            if name.collection() == "snapshots"
-                && let Some(asked) = spec.get("schedule_uid")
-            {
-                let stored: velstra_cloud_model::resources::Snapshot = self.typed(name).await?;
-                if *asked != json!(stored.spec.schedule_uid) {
-                    return Err(ApiError::invalid(
-                        "Snapshot schedule ownership is immutable and assigned by the schedule controller.",
-                    )
-                    .at("spec.scheduleUid"));
-                }
+            if spec.get("schedule_uid").is_some() {
+                let stored = self.collection(name.collection())?;
+                let stored = stored.get(&name.to_string()).await?;
+                let stored = stored.map(|copy| copy["spec"]["schedule_uid"].clone());
+                refuse_a_schedule_uid(spec, &stored.unwrap_or_default())?;
             }
             if name.collection() == "ceph-clusters" {
                 self.refuse_a_disk_that_is_not_free(spec).await?;
@@ -5345,24 +5117,28 @@ impl Api {
                 let stored: Value = self.get(name, who).await?;
                 let mut merged = stored["spec"].clone();
                 merge(&mut merged, spec);
-                let range = self
-                    .refuse_an_address_this_subnet_cannot_give(name, &merged)
-                    .await?;
-                // A pin that moves — to another address, or into another
-                // subnet — takes its turn on the range; one that stays where it
-                // was gives nothing out, and waiting in line behind every
-                // allocation in the subnet would only turn an unrelated edit
-                // into a conflict.
-                let field = if name.collection() == "load-balancers" {
-                    "vip"
-                } else {
-                    "address"
-                };
-                let moved = ["subnet", field]
-                    .iter()
-                    .any(|f| merged.get(f) != stored["spec"].get(f));
-                if moved && let Some(range) = range {
-                    admission = admission.and(range);
+                // A pin that moves — to another address, or into another subnet — is
+                // judged, and takes its turn on the range. One that stays where it was
+                // gives nothing out: waiting in line behind every allocation in the
+                // subnet would only turn an unrelated edit into a conflict.
+                if addresses::moves(name.collection(), &stored["spec"], &merged) {
+                    if name.collection() == "load-balancers"
+                        && merged.get("subnet") != stored["spec"].get("subnet")
+                    {
+                        let project = governing_project(name);
+                        self.refuse_a_public_vip_this_project_was_not_given(
+                            &merged,
+                            project.as_deref(),
+                            who,
+                        )
+                        .await?;
+                    }
+                    let range = self
+                        .refuse_an_address_this_subnet_cannot_give(name, &merged)
+                        .await?;
+                    if let Some(range) = range {
+                        admission = admission.and(range);
+                    }
                 }
             }
             // `cpu_baseline`, not `cpuBaseline`: the body was converted out of
@@ -5602,7 +5378,7 @@ impl Api {
         expect: Option<Revision>,
         who: &Identity,
     ) -> ApiResult<Value> {
-        let Some(node) = crate::sessions::agent_node(who) else {
+        let Some(agent) = crate::sessions::agent(who) else {
             return Err(ApiError::forbidden(
                 "status is written by the node agent that owns the object; this token is not a \
                  node agent",
@@ -5613,8 +5389,17 @@ impl Api {
         };
         crate::shape::an_object(Some(status), "status")?;
         places::in_place(name)?;
+        // A node and a pool may have one name, and what is the one's is not the
+        // other's.
+        if !velstra_cloud_model::assignment::reports_on(&agent, name.collection()) {
+            return Err(ApiError::forbidden(format!(
+                "{} reports on no {}",
+                who.subject,
+                name.collection()
+            )));
+        }
         let collection = self.collection(name.collection())?;
-        let writer = velstra_cloud_model::Writer::agent(node);
+        let writer = velstra_cloud_model::Writer::agent(agent.id());
         let document = collection
             .report_status(&name.to_string(), status, expect, &writer)
             .await?;
@@ -5714,31 +5499,28 @@ impl Api {
         let collection = self.collection(name.collection())?;
         let deleted = match collection.delete(&name.to_string(), expect).await {
             // Gone already, and perhaps by a delete that could not take the
-            // password and the sessions with it. This one does.
+            // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
-                self.inner.identity.forget(&user).await?;
+                self.offboard(&user).await?;
                 return Err(e);
             }
             deleted => deleted?,
         };
         let mut left = None;
-        // A deleted user's password and live sessions go with them. Leaving
-        // either behind would mean the account is gone from every listing and
-        // still opens the door: the credential outlives its user, and a token
-        // issued before the deletion keeps authenticating until it expires.
+        // A deleted user's password, sessions, tokens and roles go with them. The
+        // name can be given again, and whoever gets it has none of these.
         //
         // After the delete, not before: an object that could not be deleted —
         // because something still names it, or because the revision moved — must
         // not have had its credential destroyed on the way to finding out.
         if let Some(user) = CellName::of("users", name) {
-            self.unbind_everywhere(&user).await;
-            if let Err(e) = self.inner.identity.forget(&user).await {
+            if let Err(e) = self.offboard(&user).await {
                 tracing::error!(
                     user = user.id(),
-                    "deleted the user but could not remove their credential or sessions: {e}"
+                    "deleted the user but could not remove everything of theirs: {e}"
                 );
-                left = Some(half_done::still_signed_in(e, name));
+                left = Some(e);
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
@@ -5986,7 +5768,7 @@ impl Api {
         filter: Filter,
         who: &Identity,
     ) -> ApiResult<impl Stream<Item = WatchEvent> + Send + use<>> {
-        let a_machine = crate::sessions::agent_node(who).is_some();
+        let a_machine = crate::sessions::is_agent(who);
         // The same refusal the equivalent list gives, and for the same reason.
         // `GET /api/v1/nodes` answers "these are the cell's own, and reading
         // them is a cell operator's — this is not an empty list"; the same
@@ -6202,32 +5984,6 @@ impl Api {
 
     // ---- placement --------------------------------------------------------
 
-    /// Which ranges this guest brings and which each node already holds — the
-    /// same reading the scheduler and the evacuation controller make, so the
-    /// explain verbs and a migration's refusal cannot disagree with them.
-    ///
-    /// Read only when some node is its guests' first hop; on a cell with a
-    /// fabric the answer cannot refuse anything.
-    async fn footprint(
-        &self,
-        instance: &Instance,
-        instances: &[Instance],
-        nodes: &[Node],
-    ) -> ApiResult<velstra_cloud_model::reconcile::Footprint> {
-        if !nodes
-            .iter()
-            .any(|n| n.status.datapath == velstra_cloud_model::reconcile::LOCAL_NETWORK_DATAPATH)
-        {
-            return Ok(Default::default());
-        }
-        let ports: Vec<velstra_cloud_model::resources::Port> = self.typed_list("", "ports").await?;
-        let subnets: Vec<velstra_cloud_model::resources::Subnet> =
-            self.typed_list("", "subnets").await?;
-        Ok(velstra_cloud_model::reconcile::Footprint::of(
-            instance, instances, &ports, &subnets,
-        ))
-    }
-
     /// Why an instance is where it is, or why it is nowhere.
     ///
     /// The answer is computed from the same function the scheduler runs, on the
@@ -6291,7 +6047,7 @@ impl Api {
                 ))
             })
             .collect();
-        let footprint = self.footprint(&instance, &instances, &nodes).await?;
+        let footprint = self.footprint(&instance, &nodes).await?;
         let (candidate, rejected) = match place(
             &instance,
             &nodes,
@@ -6403,7 +6159,7 @@ impl Api {
             velstra_cloud_model::ipam::counts(&subnet, &ports, &floating, &balancers);
         document["status"]["allocated"] = json!(allocated);
         document["status"]["available"] = json!(available);
-        Ok(())
+        self.answer_nodes_on(document, &subnet, scratch).await
     }
 
     /// Say whether a port is waiting on anybody, which for most of them is no.
@@ -6429,11 +6185,20 @@ impl Api {
         let generation = document["meta"]["generation"].as_u64().unwrap_or(0);
         let node = document["status"]["node"].as_str().map(str::to_string);
         let programmed = document["status"]["programmed"].as_bool().unwrap_or(false);
-        let condition =
-            velstra_cloud_model::resources::port_condition(generation, node.as_deref(), programmed);
         let mut conditions: Vec<velstra_cloud_model::Condition> =
             serde_json::from_value(document["status"]["conditions"].clone()).unwrap_or_default();
-        set_condition(&mut conditions, condition);
+        // A wire that leads nowhere is programmed too. Only the node knows that, and
+        // what it says of it stands.
+        let refused = velstra_cloud_model::meta::condition(&conditions, "Ready")
+            .is_some_and(|c| c.status == ConditionStatus::False && c.reason != "NotProgrammed");
+        if node.is_none() || !refused {
+            let computed = velstra_cloud_model::resources::port_condition(
+                generation,
+                node.as_deref(),
+                programmed,
+            );
+            set_condition(&mut conditions, computed);
+        }
         document["status"]["conditions"] = json!(conditions);
         // A port nobody carries has been seen by everybody who is ever going to
         // see it, which is what `observedGeneration` is for.
@@ -7262,15 +7027,6 @@ impl Api {
     /// not something any backend does. Stated and wrong is refused rather than
     /// corrected.
     async fn settle_snapshot(&self, name: &ResourceName, spec: &mut Value) -> ApiResult<()> {
-        if spec
-            .get("schedule_uid")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(ApiError::invalid(
-                "Snapshot schedule ownership is assigned by the schedule controller, not by clients.",
-            )
-            .at("spec.scheduleUid"));
-        }
         let source = name
             .parent()
             .filter(|parent| parent.collection() == "volumes")
@@ -7552,13 +7308,20 @@ impl Api {
                 ApiError::invalid(format!("that is not a floating address: {e}")).at("spec")
             })?;
 
-        // The subnet, and the network it is on. A subnet that is not there is
-        // somebody else's refusal — `refs::check` and the address controller
-        // both say so — and inventing a second sentence for it here would be
-        // two answers to one mistake.
-        let (external, network_announce) = match self.external_of(&asked.subnet).await {
-            Some(pair) => pair,
-            None => return Ok(()),
+        // The subnet, and the network it is on. Without them nobody can say whether
+        // the address is a public one.
+        let Some((external, network_announce)) = self.external_of(&asked.subnet).await? else {
+            // It gets an address when the subnet arrives, and none that is routed to it.
+            if asked.address.is_none()
+                && asked.delivery != velstra_cloud_model::public::Delivery::Routed
+            {
+                return Ok(());
+            }
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!("there is no {} on a network of this cell", asked.subnet),
+            )
+            .at("spec.subnet"));
         };
 
         let nodes: Vec<Node> = self.typed_list("", "nodes").await.unwrap_or_default();
@@ -7578,16 +7341,28 @@ impl Api {
     }
 
     /// Whether this subnet is on an external network, and what that network
-    /// says about announcements.
+    /// says about announcements. `None` when one of the two is not there.
     async fn external_of(
         &self,
         subnet: &str,
-    ) -> Option<(bool, velstra_cloud_model::public::Announce)> {
-        let name = ResourceName::parse(subnet).ok()?;
-        let subnet: velstra_cloud_model::resources::Subnet = self.typed(&name).await.ok()?;
-        let network = ResourceName::parse(&subnet.spec.network).ok()?;
-        let network: velstra_cloud_model::resources::Network = self.typed(&network).await.ok()?;
-        Some((network.spec.external, network.spec.announce))
+    ) -> ApiResult<Option<(bool, velstra_cloud_model::public::Announce)>> {
+        fn there<T>(found: ApiResult<T>) -> ApiResult<Option<T>> {
+            match found {
+                Err(error) if error.code == Code::NotFound => Ok(None),
+                found => found.map(Some),
+            }
+        }
+        let Ok(name) = ResourceName::parse(subnet) else {
+            return Ok(None);
+        };
+        let subnet: Option<velstra_cloud_model::resources::Subnet> =
+            there(self.typed(&name).await)?;
+        let Some(Ok(name)) = subnet.map(|s| ResourceName::parse(&s.spec.network)) else {
+            return Ok(None);
+        };
+        let network: Option<velstra_cloud_model::resources::Network> =
+            there(self.typed(&name).await)?;
+        Ok(network.map(|n| (n.spec.external, n.spec.announce)))
     }
 
     /// A maintenance window that could never take effect is refused now.
@@ -8035,7 +7810,7 @@ impl Api {
         let fip: velstra_cloud_model::resources::FloatingIp = self.typed(name).await?;
         let (external, network_announce) = self
             .external_of(&fip.spec.subnet)
-            .await
+            .await?
             .unwrap_or((false, Default::default()));
 
         // Where the guest holding the port actually is — not where it was
@@ -8443,12 +8218,16 @@ impl Api {
                 .filter(|m| velstra_cloud_model::migration::is_open(m))
                 .map(|m| m.spec.instance.clone())
                 .collect();
-            let ports: Vec<velstra_cloud_model::resources::Port> =
-                self.typed_list("", "ports").await?;
-            let subnets: Vec<velstra_cloud_model::resources::Subnet> =
-                self.typed_list("", "subnets").await?;
+            let ranges = self.ranges(&nodes).await?;
+            let segments = ranges.segments(&nodes);
+            let mut brought = BTreeMap::new();
+            for guest in &mine {
+                let footprint = ranges::footprint_of(&segments, guest)?;
+                brought.insert(guest.meta.name.to_string(), footprint);
+            }
             let footprint_of = |guest: &Instance| {
-                velstra_cloud_model::reconcile::Footprint::of(guest, &all, &ports, &subnets)
+                let name = guest.meta.name.to_string();
+                brought.get(&name).cloned().unwrap_or_default()
             };
             let closed = velstra_cloud_model::maintenance::closed_now(&views, now);
             velstra_cloud_model::migration::evacuate(
@@ -9162,7 +8941,7 @@ impl Api {
             // A range that is this project's and nobody else's. Derived from the
             // VNI rather than counted, so two cells restoring from a backup do
             // not hand out the same /24 to different tenants.
-            let cidr = format!("10.{}.{}.0/24", (vni / 256) % 256, vni % 256);
+            let cidr = self.a_range_for(vni).await?;
             let gateway = cidr.replace(".0/24", ".1");
             self.make(
                 &subnet,
@@ -10266,9 +10045,8 @@ impl Api {
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
-        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
         let footprint = self
-            .footprint(&instance, &instances, std::slice::from_ref(&destination))
+            .footprint(&instance, std::slice::from_ref(&destination))
             .await?;
         if let Err(refusal) =
             may_migrate(&instance, &source, &destination, &cached, mode, &footprint)
@@ -10604,8 +10382,7 @@ impl Api {
         let cached = self
             .image_cached_on(&instance.spec.image, &mut Scratch::default())
             .await?;
-        let instances: Vec<Instance> = self.typed_list("", "instances").await?;
-        let footprint = self.footprint(&instance, &instances, &nodes).await?;
+        let footprint = self.footprint(&instance, &nodes).await?;
 
         let now = Timestamp::now();
         let destinations: Vec<Value> = nodes
@@ -11659,7 +11436,7 @@ fn check_image(spec: &Value, document: Document) -> ApiResult<()> {
 /// somebody reads, and the same mistake found on the node is a warning in a
 /// journal on a machine they do not have.
 fn check_subnet(spec: &Value, document: Document) -> ApiResult<()> {
-    use velstra_cloud_model::network::Cidr;
+    use velstra_cloud_model::{network::Cidr, public::NEXT_HOP_V4};
 
     let text = |key: &str| spec.get(key).and_then(Value::as_str).unwrap_or_default();
     let (cidr, gateway) = (text("cidr"), text("gateway"));
@@ -11685,6 +11462,13 @@ fn check_subnet(spec: &Value, document: Document) -> ApiResult<()> {
              range on a bridge and translates out of it, so a range that covers the machine's \
              own addresses takes the machine off its network",
             range.prefix_len
+        ))
+        .at("spec.cidr"));
+    }
+    let mut towards_guests = [velstra_cloud_model::public::METADATA, NEXT_HOP_V4].into_iter();
+    if let Some(at) = towards_guests.find(|at| range.contains((*at).into())) {
+        return Err(ApiError::invalid(format!(
+            "{cidr} holds {at}, where every guest reaches the node it runs on. Choose another range"
         ))
         .at("spec.cidr"));
     }
@@ -11808,6 +11592,17 @@ fn check_vip(spec: &Value) -> ApiResult<()> {
         ))
         .at("spec.vip")),
     }
+}
+
+/// Which schedule made a copy, of a disk or a backup, is written down by the schedule
+/// that did, and it expires copies by it. Nobody else says it, an operator neither.
+/// `is` is what is stored, and saying the same again is no change.
+fn refuse_a_schedule_uid(spec: &Value, is: &Value) -> ApiResult<()> {
+    if spec.get("schedule_uid").is_none_or(|asked| asked == is) {
+        return Ok(());
+    }
+    let why = "which schedule made a copy is written down by the schedule and by nobody else";
+    Err(ApiError::invalid(why).at("spec.scheduleUid"))
 }
 
 fn check_rules(kind: &str, spec: &Value, document: Document) -> ApiResult<()> {

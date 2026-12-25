@@ -308,6 +308,11 @@ impl Agent {
                 moving.stalled.insert(name.clone());
             }
 
+            if let Some(stranger) = stranger_in(migration) {
+                tracing::warn!(migration = %migration.meta.name, %stranger, "this guest is not moved");
+                continue;
+            }
+
             // A guest takes its open disks along, by their places.
             let misplaced = cell.misplaced.of(&name);
             for action in reconcile_source(migration, here) {
@@ -716,6 +721,7 @@ impl Agent {
             .migrations
             .iter()
             .filter(|m| m.spec.to_node == self.config.node && m.status.completed_at.is_none())
+            .filter(|m| stranger_in(m).is_none())
             .collect();
 
         // A receiver with no migration behind it belongs to nobody. It happens
@@ -997,7 +1003,14 @@ impl Agent {
                 .map_err(|e| e.to_string())?;
             taps.insert(port.clone(), tap);
         }
+        // With the wires of whoever else was prepared for in this pass: a segment
+        // whose tap is not named here is one nobody needs.
+        let now = self.datapath.observe().await.map_err(|e| e.to_string())?;
+        taps.extend(super::taps_of(&now));
         self.ensure_first_hop(cell, &taps).await;
+        // Whoever asked for the move has looked, and knew nothing of another guest
+        // that was asked for in the same moment. This node sees both.
+        self.has_segments(&instance.spec.ports)?;
         self.all_filtered(cell, &instance.spec.ports, &taps)?;
 
         // The receiver must describe the same machine as the sender, and the

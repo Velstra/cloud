@@ -657,9 +657,14 @@ impl Vmm for CloudHypervisorVmm {
                     for (volume, device) in open_volumes(&body) {
                         host.volumes.insert(volume, device);
                     }
-                    let open = open_disks(&body, &dir);
-                    if !open.is_empty() {
-                        host.open_disks.insert(instance.clone(), open);
+                    match open_disks(&body, &dir) {
+                        Some(open) if open.is_empty() => {}
+                        Some(open) => {
+                            host.open_disks.insert(instance.clone(), open);
+                        }
+                        None => {
+                            host.silent_on_disks.insert(instance.clone());
+                        }
                     }
                     VmObservation {
                         // Out of the VMM's own view of itself, which `vm.info`
@@ -718,6 +723,9 @@ impl Vmm for CloudHypervisorVmm {
                     started_at,
                 },
             };
+            if observation.state == InstanceState::Failed {
+                host.silent_on_disks.insert(instance.clone());
+            }
             host.vms.insert(instance, observation);
         }
 
@@ -1464,17 +1472,19 @@ fn rate_limiter(limits: velstra_cloud_model::throttle::Limits) -> Option<serde_j
 /// The disks of a guest that are not in its own directory, out of `vm.info`.
 ///
 /// Where each one is, and not what it was opened as: that is not in the answer.
-fn open_disks(body: &str, own: &Path) -> Vec<OpenDisk> {
-    let info: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let disks = info["config"]["disks"].as_array().into_iter().flatten();
-    disks
+/// `None` where the answer does not say what the guest is made of.
+fn open_disks(body: &str, own: &Path) -> Option<Vec<OpenDisk>> {
+    let info: serde_json::Value = serde_json::from_str(body).ok()?;
+    let disks = info["config"].as_object()?.get("disks");
+    let disks = disks.and_then(|d| d.as_array()).into_iter().flatten();
+    let elsewhere = disks
         .filter_map(|disk| disk["path"].as_str())
         .filter(|path| !Path::new(path).starts_with(own))
         .map(|path| OpenDisk {
             volume: None,
             place: path.to_string(),
-        })
-        .collect()
+        });
+    Some(elsewhere.collect())
 }
 
 /// The volumes of a guest by the names of their files, out of the same answer.
@@ -1591,12 +1601,16 @@ mod tests {
             { "path": "/dev/vg/velstra+projects+p1+volumes+a" },
             { "path": null, "vhost_user": true },
         ] } });
-        let open = open_disks(&body.to_string(), own);
+        let open = open_disks(&body.to_string(), own).unwrap();
         assert!(open.iter().all(|disk| disk.volume.is_none()));
         let places: Vec<&str> = open.iter().map(|disk| disk.place.as_str()).collect();
         let others = "/run/guests/projects~p1~instances~i11/root.raw";
         assert_eq!(places, [others, "/dev/vg/velstra+projects+p1+volumes+a"]);
-        assert!(open_disks("", own).is_empty());
+        // One without a disk of another place, and answers that say nothing of any.
+        assert_eq!(open_disks(r#"{"config":{}}"#, own), Some(Vec::new()));
+        for silent in ["", "{}", r#"{"config":null}"#] {
+            assert_eq!(open_disks(silent, own), None, "{silent}");
+        }
     }
 
     /// A directory of our own, cleaned up by the test that made it.

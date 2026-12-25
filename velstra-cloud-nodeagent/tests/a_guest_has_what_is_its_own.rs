@@ -214,6 +214,31 @@ async fn a_disk_that_is_open_at_another_place_is_left_and_said() {
     }
 }
 
+/// A hypervisor that does not answer says nothing about the disks of its guest, and
+/// that is not the same as having none.
+#[tokio::test]
+async fn a_disk_nobody_can_ask_about_is_not_called_right() {
+    let cell = Cell::with_a_guest().await;
+    cell.vmm.has_open(GUEST, open(Some(VOLUME), place(THEIRS)));
+    cell.settle().await;
+    let on_the_node = async || {
+        let node = read_node(&cell.store, NODE).await;
+        condition(&node.status.conditions, "DisksInPlace").status
+    };
+    assert_eq!(on_the_node().await, ConditionStatus::False);
+
+    cell.vmm.does_not_say_its_disks(GUEST, true);
+    cell.settle().await;
+    assert_eq!(on_the_node().await, ConditionStatus::False);
+    let on_the_guest = cell.said_of_disks().await.map(|(status, _)| status);
+    assert_eq!(on_the_guest, Some(ConditionStatus::False));
+
+    cell.vmm.does_not_say_its_disks(GUEST, false);
+    cell.vmm.vanish(GUEST);
+    cell.settle().await;
+    assert_eq!(on_the_node().await, ConditionStatus::True);
+}
+
 #[tokio::test]
 async fn a_disk_at_another_place_goes_when_the_volume_is_detached() {
     let cell = Cell::with_a_guest().await;
@@ -314,6 +339,38 @@ async fn a_wire_on_a_network_with_anothers_number_is_taken_out() {
     assert!(cell.vmm.is_running(&ours), "the guest itself goes on");
     let port = read_port(&cell.store, &our_port).await;
     assert!(!port.status.programmed);
+    let ready = condition(&port.status.conditions, "Ready");
+    assert_eq!(ready.reason, "NumberTaken", "{ready:?}");
+}
+
+/// It may be the older one or not. No wire is made on its word, and none is taken
+/// out; what may talk to the guest is still kept up to date.
+#[tokio::test]
+async fn a_network_nobody_can_read_takes_no_wire_that_is_there() {
+    let cell = Cell::new();
+    a_network(&cell.store, SECOND, 2, "2").await;
+    let (ours, our_port) = a_guest_on(&cell, "p1", SECOND).await;
+    cell.settle().await;
+    assert!(cell.datapath.is_programmed(&our_port));
+
+    let odd = serde_json::json!({ "spec": { "vni": 5001 } });
+    let key = velstra_cloud_store::key_for(CELL, "networks", FIRST);
+    let bytes = serde_json::to_vec(&odd).unwrap();
+    let absent = velstra_cloud_store::Expect::Absent;
+    cell.store.put(&key, bytes, absent).await.unwrap();
+    const LATE: &str = "projects/p1/ports/late";
+    create_port(&cell.store, LATE, "10.0.0.10", NODE).await;
+    change_port(&cell, LATE, |spec| spec.network = SECOND.into()).await;
+    let late = "projects/p1/instances/late";
+    create_instance(&cell.store, late, Some(NODE), Some(NODE), &[LATE]).await;
+    cell.settle().await;
+
+    assert!(cell.vmm.is_running(&ours) && cell.datapath.is_programmed(&our_port));
+    let port = read_port(&cell.store, &our_port).await;
+    let ready = condition(&port.status.conditions, "Ready");
+    assert_eq!(ready.status, ConditionStatus::True, "{ready:?}");
+    assert!(!cell.vmm.is_running(late) && !cell.datapath.is_programmed(LATE));
+    let port = read_port(&cell.store, LATE).await;
     let ready = condition(&port.status.conditions, "Ready");
     assert_eq!(ready.reason, "NumberTaken", "{ready:?}");
 }

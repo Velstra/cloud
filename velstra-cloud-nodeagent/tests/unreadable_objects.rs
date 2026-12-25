@@ -577,6 +577,29 @@ async fn a_guest_given_away_while_the_lists_failed_is_let_go_of_and_not_restarte
     );
 }
 
+/// Whatever the datapath: a wire is made for an address of the port's own subnet. The
+/// guest beside it is none the worse, and one that runs is not cut off.
+#[tokio::test]
+async fn a_port_outside_its_subnet_gets_no_wire() {
+    let cell = Cell::new().await;
+    create_port_in_groups(&cell.store, OTHER_PORT, "10.0.9.6/24", NODE, &[GROUP]).await;
+    create_instance(&cell.store, OTHER, Some(NODE), Some(NODE), &[OTHER_PORT]).await;
+    let agent = cell.agent();
+    settle(&agent).await;
+    assert!(cell.vmm.is_running(GUEST) && cell.datapath.is_programmed(PORT));
+    assert!(!cell.vmm.is_running(OTHER) && !cell.datapath.is_programmed(OTHER_PORT));
+    let stored = read_instance(&cell.store, OTHER).await;
+    let said = condition(&stored.status.conditions, "HostActions");
+    assert!(said.message.contains("10.0.0.0/24"), "{said:?}");
+
+    let machine = Machine::new("out-of-place");
+    let first_hop = first_hop_agent(&cell, &machine);
+    settle(&first_hop).await;
+    let now = filter(&machine.done());
+    assert!(now.contains(&judged("10.0.0.5")), "{now}");
+    assert!(!now.contains(&judged("10.0.9.6")), "{now}");
+}
+
 /// A guest out of its place is nobody's, whatever node it names, and does not get
 /// in the way of the one that has the same id in its own.
 #[tokio::test]

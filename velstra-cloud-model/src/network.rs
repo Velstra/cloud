@@ -42,6 +42,19 @@ pub struct Cidr {
     pub prefix_len: u8,
 }
 
+/// The networks a setting names. One that cannot be read is an error to stop at: a
+/// network somebody meant to name must not be left out because of a typo.
+pub fn networks(setting: &str, named: &[String]) -> Result<Vec<Cidr>, String> {
+    let named = named.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
+    named
+        .map(|network| {
+            Cidr::parse(network).map_err(|e| {
+                format!("{setting} {network}: {e}; write it as 10.0.0.0/24, or fd00::/64")
+            })
+        })
+        .collect()
+}
+
 impl Cidr {
     pub fn parse(s: &str) -> Result<Self, CidrError> {
         let (address, prefix) = s.split_once('/').ok_or(CidrError::NotCidr)?;

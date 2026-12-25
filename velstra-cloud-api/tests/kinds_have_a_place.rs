@@ -21,7 +21,7 @@ use velstra_cloud_api::{
     grpc::Service,
     sessions::{IdentityStore, StoreTokenVerifier},
 };
-use velstra_cloud_model::{identity::AgentKind, meta::Placement, place::CellName};
+use velstra_cloud_model::{meta::Placement, place::CellName};
 use velstra_cloud_proto::v1::{self, admin_server::Admin};
 use velstra_cloud_store::{Expect, MemoryStore, Store, key_for};
 
@@ -173,8 +173,14 @@ impl Cell {
     }
 
     async fn credentials_of(&self, machine: &str) -> usize {
-        let held = self.api.identity().agent_credentials_for(machine).await;
-        held.unwrap().len()
+        let mut held = 0;
+        for kind in ["nodes", "pools"] {
+            let name = format!("{kind}/{machine}").parse().unwrap();
+            let agent = CellName::of(kind, &name).unwrap();
+            let found = self.api.identity().agent_credentials_for(&agent).await;
+            held += found.unwrap().len();
+        }
+        held
     }
 
     /// Give a guest to a node, as its agent would say it.
@@ -411,7 +417,7 @@ async fn an_operator_clears_away_an_audit_record() {
     let node = CellName::of("nodes", &"nodes/hv-1".parse().unwrap()).unwrap();
     let identity = cell.api.identity();
     let token = identity
-        .mint_agent_credential_for(&node, AgentKind::Node, None, "test")
+        .mint_agent_credential_for(&node, None, "test")
         .await
         .unwrap();
     // It is one, so what is refused below is what it asks for.

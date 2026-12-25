@@ -3123,6 +3123,63 @@ async fn snapshot_schedule_ownership_is_output_only_and_cannot_be_reassigned() {
     );
 }
 
+/// A schedule expires the copies that carry its uid, so nobody hands it one: not on a
+/// new copy, not on one that is there, and an operator no more than anybody else.
+#[tokio::test]
+async fn the_schedule_uid_of_a_backup_is_output_only_and_cannot_be_reassigned() {
+    use velstra_cloud_model::backup::{BackupSpec, BackupStatus};
+    let h = Harness::new();
+    h.pool("pool-a").await;
+    let volume = h.volume("data-1", 100).await;
+    let collection = "projects/p1/backups";
+    let spec = json!({
+        "volume": volume, "target": "backup-targets/nightly", "scheduleUid": "some-schedule"
+    });
+    let refused = h.post(collection, json!({"id": "forged", "spec": spec}));
+    let refused = refused.await;
+    assert_eq!(refused.error_code(), "INVALID_ARGUMENT", "{}", refused.body);
+    assert_eq!(refused.field(), "spec.scheduleUid");
+
+    let backups: TypedStore<BackupSpec, BackupStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "backups");
+    for (id, uid) in [("scheduled", Some("actual-owner")), ("older", None)] {
+        let name = format!("projects/p1/backups/{id}");
+        let meta = Meta::new(
+            ResourceName::parse(&name).unwrap(),
+            Placement::new("eu-central", "cell-1"),
+        );
+        let spec = BackupSpec {
+            volume: volume.clone(),
+            target: "backup-targets/nightly".into(),
+            pool: "pool-a".into(),
+            schedule: Some("projects/p1/backup-schedules/nightly".into()),
+            schedule_uid: uid.map(str::to_string),
+        };
+        let copy = Resource::new(meta, spec, BackupStatus::default());
+        let writer = Writer::controller("backup-schedule");
+        backups.create(&copy, &writer).await.unwrap();
+        for changed in [json!("other-owner"), json!("")] {
+            let refused = h
+                .patch(&name, json!({"spec": {"scheduleUid": changed}}))
+                .await;
+            assert_eq!(refused.error_code(), "INVALID_ARGUMENT", "{}", refused.body);
+            assert_eq!(refused.field(), "spec.scheduleUid");
+        }
+        let cleared = h.patch(&name, json!({"spec": {"scheduleUid": null}})).await;
+        assert_eq!(
+            cleared.status.is_success(),
+            uid.is_none(),
+            "{}",
+            cleared.body
+        );
+        // Sent back as it was read.
+        let echo = h.patch(&name, json!({"spec": {"scheduleUid": uid}})).await;
+        assert_eq!(echo.status, StatusCode::OK, "{}", echo.body);
+        let stored = backups.get(&name).await.unwrap().unwrap();
+        assert_eq!(stored.spec.schedule_uid.as_deref(), uid);
+    }
+}
+
 #[tokio::test]
 async fn a_copy_is_refused_of_a_volume_that_has_nothing_in_it_yet() {
     // Knowable before anything is written. Otherwise the object exists, the

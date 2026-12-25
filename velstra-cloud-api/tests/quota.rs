@@ -46,7 +46,7 @@ async fn cell(quota: serde_json::Value) -> Api {
 async fn provisioned(api: &Api, id: &str, gib: u64) {
     volume(api, id, gib).await.unwrap();
     let mut agent = Identity::new("node:pool-a");
-    agent.scopes.push("agent:pool-a".into());
+    agent.scopes.push("pool-agent:pool-a".into());
     api.report_status(
         &velstra_cloud_model::meta::ResourceName::parse(&format!("projects/p1/volumes/{id}"))
             .unwrap(),

@@ -122,6 +122,8 @@ struct Machine {
     pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
     open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// Guests whose hypervisor does not answer what it has open.
+    silent_on_disks: BTreeSet<String>,
     /// What each open volume was throttled to, as the VMM was told.
     throttled: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
     receivers: BTreeMap<String, Receiver>,
@@ -395,6 +397,16 @@ impl FakeVmm {
             .push(disk);
     }
 
+    /// Whether the hypervisor of this guest leaves the question for its disks
+    /// unanswered.
+    pub fn does_not_say_its_disks(&self, instance: &str, is_silent: bool) {
+        let mut m = self.machine.lock().unwrap();
+        match is_silent {
+            true => m.silent_on_disks.insert(instance.to_string()),
+            false => m.silent_on_disks.remove(instance),
+        };
+    }
+
     /// The places a guest has disks open at.
     pub fn open_places(&self, instance: &str) -> Vec<String> {
         let m = self.machine.lock().unwrap();
@@ -634,7 +646,14 @@ impl Vmm for FakeVmm {
             images: m.images.clone(),
             fetching: m.fetching.clone(),
             volumes: m.volumes.clone(),
-            open_disks: m.open_disks.clone(),
+            silent_on_disks: m.silent_on_disks.clone(),
+            open_disks: {
+                let says =
+                    |(guest, _): &(&String, &Vec<OpenDisk>)| !m.silent_on_disks.contains(*guest);
+                let open = m.open_disks.iter().filter(says);
+                open.map(|(guest, disks)| (guest.clone(), disks.clone()))
+                    .collect()
+            },
             receivers: m.receivers.clone(),
             sending: m.sending.keys().cloned().collect(),
             migration_failures: BTreeMap::new(),

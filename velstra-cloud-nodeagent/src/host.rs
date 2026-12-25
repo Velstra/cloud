@@ -177,6 +177,9 @@ pub struct HostState {
     /// The disks each guest has open beside the one this agent keeps for it, and
     /// where they are. As the hypervisor says it, whatever they were opened for.
     pub open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// Guests here whose hypervisor did not answer that question. That they are
+    /// not in `open_disks` says nothing.
+    pub silent_on_disks: BTreeSet<String>,
     /// Receivers listening on this machine right now, keyed by the instance
     /// each one is waiting for. A guest that has arrived is in `vms` and no
     /// longer here: the receiver was the thing that took delivery, and once it

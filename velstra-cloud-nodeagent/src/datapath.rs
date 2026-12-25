@@ -87,7 +87,38 @@ use velstra_cloud_model::{
 use crate::host::{Datapath, HostError, ProgrammedPort, Result};
 
 /// The longest an interface name may be: `IFNAMSIZ` is 16, less the terminator.
-const IFNAMSIZ: usize = 15;
+pub(crate) const IFNAMSIZ: usize = 15;
+
+/// How much of an interface name is the digest of what it is for.
+const DIGEST: usize = 4;
+
+/// The interface of an object, from its name: what a person recognises, and enough of a
+/// digest that two objects do not share one.
+pub(crate) fn interface_for(prefix: &str, object: &str) -> String {
+    let leaf = object.rsplit('/').next().unwrap_or(object);
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(object.as_bytes());
+    let tail = format!("{:02x}{:02x}", digest[0], digest[1]);
+    let room = IFNAMSIZ.saturating_sub(prefix.len() + DIGEST);
+    let head: String = leaf
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(room)
+        .collect();
+    format!("{prefix}{head}{tail}")
+}
+
+/// Whether [`interface_for`] could have made this name.
+pub(crate) fn is_an_interface_of(prefix: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let is_plain = rest.bytes().all(|b| b.is_ascii_alphanumeric());
+    let Some(head) = rest.len().checked_sub(DIGEST).filter(|_| is_plain) else {
+        return false;
+    };
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    rest.as_bytes()[head..].iter().copied().all(is_hex)
+}
 
 pub struct TapDatapath {
     /// Prefix for the tap names this node makes, and the marker by which it
@@ -145,16 +176,7 @@ impl TapDatapath {
     /// stops two ports whose names differ only past the fifteenth character from
     /// sharing a wire — which, between two tenants, is the whole ballgame.
     pub fn tap_for(&self, port: &str) -> String {
-        let leaf = port.rsplit('/').next().unwrap_or(port);
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(port.as_bytes());
-        let tail = format!("{:02x}{:02x}", digest[0], digest[1]);
-        let room = IFNAMSIZ.saturating_sub(self.prefix.len() + tail.len());
-        let head: String = leaf
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(room)
-            .collect();
-        format!("{}{head}{tail}", self.prefix)
+        interface_for(&self.prefix, port)
     }
 
     async fn run(&self, args: &[&str]) -> std::io::Result<std::process::Output> {

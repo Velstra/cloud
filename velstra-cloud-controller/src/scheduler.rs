@@ -21,20 +21,19 @@ use velstra_cloud_model::{
     hypervisor::{self, GuestHypervisor, board_version},
     meta::{condition, set_condition},
     migration::{MigrationSpec, MigrationStatus},
-    reconcile::{
-        Footprint, LOCAL_NETWORK_DATAPATH, needs_placement, place, scheduled_condition,
-        unschedulable_condition,
-    },
-    resources::{
-        Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, PortSpec, PortStatus,
-        Resource, SubnetSpec, SubnetStatus,
-    },
+    reconcile::{needs_placement, place, scheduled_condition, unschedulable_condition},
+    resources::{Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, Resource},
     room::with_promises,
     unread::{Told, Unread},
 };
 use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
 
-use crate::{Error, Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Error, Related, Result,
+    runner::Reconciler,
+    segments::{Wires, footprint_of},
+    status::StatusWriter,
+};
 
 /// One stored window as the model's decisions see it.
 pub(crate) fn window_view(
@@ -75,11 +74,9 @@ pub(crate) fn closed_by(
 pub struct Scheduler {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
-    /// Ports and subnets, from the store the instances are in, for the one
-    /// question that needs them: which ranges are already on a node that is
-    /// its guests' first hop. See [`Footprint`].
-    ports: TypedStore<PortSpec, PortStatus>,
-    subnets: TypedStore<SubnetSpec, SubnetStatus>,
+    /// For the one question that needs them: which ranges are already on a node
+    /// that is its guests' first hop.
+    wires: Wires,
     /// The moves that are under way, from the same store: the room a guest is
     /// being moved into is not there for another one.
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
@@ -120,8 +117,7 @@ impl Scheduler {
         Self {
             classes: None,
             windows: None,
-            ports: instances.sibling("ports"),
-            subnets: instances.sibling("subnets"),
+            wires: Wires::beside(&instances),
             migrations: instances.sibling("migrations"),
             instances,
             nodes,
@@ -212,29 +208,6 @@ impl Scheduler {
                 Vec::new()
             }
         }
-    }
-
-    /// Which ranges this guest brings, and which each node already holds.
-    ///
-    /// Read only when some node is its guests' first hop: everywhere else the
-    /// answer cannot refuse anything, and a cell with a fabric pays nothing
-    /// for it. A read that fails fails the pass, which is retried — placing
-    /// blind would send a guest where its network will be refused.
-    async fn footprint(
-        &self,
-        instance: &Instance,
-        all: &Accounted<InstanceSpec, InstanceStatus>,
-        nodes: &[Node],
-    ) -> Result<Footprint> {
-        if !nodes
-            .iter()
-            .any(|n| n.status.datapath == LOCAL_NETWORK_DATAPATH)
-        {
-            return Ok(Footprint::default());
-        }
-        let ports = self.ports.list_accounted().await?;
-        let subnets = self.subnets.list_accounted().await?;
-        footprint_of(instance, all, &ports, &subnets, nodes)
     }
 
     /// Which anti-affinity group already occupies which node.
@@ -339,24 +312,6 @@ pub(crate) fn read<S, T>(found: &Accounted<S, T>) -> Read<'_, Resource<S, T>> {
     }
 }
 
-/// [`Footprint::beside_unread`] over what the store answered. An error only when
-/// it is this guest's own port or subnet that cannot be read.
-pub(crate) fn footprint_of(
-    instance: &Instance,
-    guests: &Accounted<InstanceSpec, InstanceStatus>,
-    ports: &Accounted<PortSpec, PortStatus>,
-    subnets: &Accounted<SubnetSpec, SubnetStatus>,
-    nodes: &[Node],
-) -> Result<Footprint> {
-    Footprint::beside_unread(instance, read(guests), read(ports), read(subnets), nodes).map_err(
-        |unread| {
-            Error::Refused(format!(
-                "{unread} cannot be read, so it is not known which range this guest brings"
-            ))
-        },
-    )
-}
-
 impl Reconciler for Scheduler {
     type Spec = InstanceSpec;
     type Status = InstanceStatus;
@@ -395,7 +350,8 @@ impl Reconciler for Scheduler {
 
         let classes = self.device_classes(instance).await?;
         let closed = self.closed_nodes().await;
-        let footprint = self.footprint(instance, &all, &nodes).await?;
+        let wires = self.wires.read_for(&nodes).await?;
+        let footprint = footprint_of(&wires.segments(&migrations, &all, &nodes), instance)?;
         match place(
             instance,
             &nodes,
@@ -465,7 +421,10 @@ mod tests {
     use velstra_cloud_model::{
         Condition, ConditionStatus,
         meta::{Meta, Placement, ResourceName},
-        resources::{Capacity, Resource},
+        reconcile::LOCAL_NETWORK_DATAPATH,
+        resources::{
+            Capacity, HostNetwork, PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
+        },
     };
     use velstra_cloud_store::{MemoryStore, Store};
 
@@ -776,12 +735,9 @@ mod tests {
         assert_eq!(f.reload("i3").await.spec.node.as_deref(), Some("b"));
     }
 
-    /// Two projects that both chose `10.0.0.0/24`, on nodes that are their
-    /// guests' first hop: the second never lands beside the first, however
-    /// much emptier that node is.
-    #[tokio::test]
-    async fn a_guest_is_not_placed_beside_another_projects_overlapping_range() {
-        let f = fixture();
+    /// Two projects that both chose `10.0.0.0/24`, on two nodes that are their
+    /// guests' first hop. The guest of the first is on `a`; this is the other's.
+    async fn two_on_one_range(f: &Fixture) -> Instance {
         f.node("a", 65536, true).await;
         f.node("b", 8192, true).await;
         for id in ["a", "b"] {
@@ -864,25 +820,63 @@ mod tests {
             )
             .await
             .unwrap();
-        let i = f
-            .instances
-            .get("projects/p2/instances/new")
-            .await
-            .unwrap()
-            .unwrap();
+        let new = f.instances.get("projects/p2/instances/new").await;
+        new.unwrap().unwrap()
+    }
 
-        f.scheduler()
-            .reconcile(&i.meta.name.to_string(), Some(&i))
-            .await
-            .unwrap();
+    /// Where it is after the scheduler had a look.
+    async fn scheduled(f: &Fixture, guest: &Instance) -> Option<String> {
+        let name = guest.meta.name.to_string();
+        let scheduler = f.scheduler();
+        scheduler.reconcile(&name, Some(guest)).await.unwrap();
+        let after = f.instances.get(&name).await.unwrap().unwrap();
+        after.spec.node
+    }
 
-        let placed = f
-            .instances
-            .get("projects/p2/instances/new")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(placed.spec.node.as_deref(), Some("b"));
+    /// The second never lands beside the first, however much emptier that node is.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_beside_another_projects_overlapping_range() {
+        let f = fixture();
+        let new = two_on_one_range(&f).await;
+        assert_eq!(scheduled(&f, &new).await.as_deref(), Some("b"));
+    }
+
+    /// Nor where the first is going.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_where_an_overlapping_range_is_on_its_way() {
+        let f = fixture();
+        let new = two_on_one_range(&f).await;
+        let migrations: TypedStore<MigrationSpec, MigrationStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "migrations");
+        let name = ResourceName::parse("projects/p1/migrations/m").unwrap();
+        let moving = MigrationSpec {
+            instance: "projects/p1/instances/old".into(),
+            from_node: "a".into(),
+            to_node: "b".into(),
+            ..Default::default()
+        };
+        let moving = Resource::new(
+            Meta::new(name, Placement::new("eu", "cell-1")),
+            moving,
+            MigrationStatus::default(),
+        );
+        let who = Writer::controller("scheduler");
+        migrations.create(&moving, &who).await.unwrap();
+        assert_eq!(scheduled(&f, &new).await, None);
+    }
+
+    /// Nor on a node that is on that range itself.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_on_a_node_whose_own_network_it_overlaps() {
+        let f = fixture();
+        let new = two_on_one_range(&f).await;
+        let mut b = f.nodes.get("nodes/b").await.unwrap().unwrap();
+        b.status.host_networks = vec![HostNetwork {
+            interface: "eth0".into(),
+            range: "10.0.0.0/16".into(),
+        }];
+        f.nodes.update(&b, &Writer::agent("b")).await.unwrap();
+        assert_eq!(scheduled(&f, &new).await, None);
     }
 
     #[tokio::test]

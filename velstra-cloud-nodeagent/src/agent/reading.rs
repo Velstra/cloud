@@ -27,6 +27,7 @@ use velstra_cloud_model::{
     meta::{Meta, Placement, ResourceName},
     migration::Migration,
     numbers::Numbers,
+    public::Delivery,
     references::{NOT_OF_THIS_PROJECT, stranger_in},
     resources::{
         FloatingIp, Image, ImageSpec, Instance, Network, NetworkSpec, Port, Resource, Subnet,
@@ -37,6 +38,7 @@ use velstra_cloud_model::{
 
 use super::{
     Agent, Pass,
+    asked::{Asked, Place},
     firewall::{Rulebook, doubted_address, made_out},
     known::{Answer, Kept, Named, Reading, Reads},
     open_disks::Misplaced,
@@ -93,6 +95,10 @@ pub(super) struct CellView {
     /// The ones whose number belongs to another network, where this node goes by
     /// numbers. See [`velstra_cloud_model::numbers`].
     pub without_a_number: BTreeSet<String>,
+    /// The ones whose number may be another's that cannot be read.
+    in_doubt: BTreeSet<String>,
+    /// The ports that had a wire here when this was read.
+    wired: BTreeSet<String>,
     /// What guests here have open that is not their volume's own.
     pub misplaced: Misplaced,
     /// The segments those networks are cut into — where a port's address, mask
@@ -128,10 +134,16 @@ pub(super) struct CellView {
     unread_migrations: BTreeMap<String, Unread>,
     /// The first hop needs their addresses on the bridge, the balancing needs
     /// the objects themselves, and the probes need their members.
-    pub balancers: Reading<LoadBalancer>,
+    balancers: Reading<LoadBalancer>,
     /// The firewall guards the ones this node's guests hold, the first hop
     /// routes them, and a guest is told about its own.
-    pub floating: Reading<FloatingIp>,
+    floating: Reading<FloatingIp>,
+    /// See [`super::asked`].
+    pub place: Place,
+    /// The objects whose address this node does not carry, and why.
+    pub turned_away: BTreeMap<String, String>,
+    /// Whether that could not be told of one of them.
+    pub doubts_addresses: bool,
 }
 
 /// Why a port gets no wire here.
@@ -170,7 +182,10 @@ impl CellView {
             });
         }
         let network = &port.spec.network;
-        self.without_a_number.contains(network).then(|| NoWire {
+        let is_in_doubt =
+            self.in_doubt.contains(network) && !self.wired.contains(&port.meta.name.to_string());
+        let has_none = is_in_doubt || self.without_a_number.contains(network);
+        has_none.then(|| NoWire {
             reason: "NumberTaken",
             why: number_taken(network),
         })
@@ -205,6 +220,7 @@ impl CellView {
     pub fn announces_whole(&self) -> bool {
         self.floating.is_known()
             && self.floating.unseen.is_empty()
+            && !self.doubts_addresses
             && self.unread_segments.is_empty()
             && self.unread_ports.is_empty()
     }
@@ -225,8 +241,85 @@ impl CellView {
         )
     }
 
+    /// Every address a project asks for in this view that would be carried by this
+    /// machine.
+    ///
+    /// No `..`: a new collection does not compile until somebody says here whether
+    /// it brings any. The two that do are private to this file, and are given out
+    /// without what was turned away.
+    pub fn asked_for(&self) -> Vec<Asked> {
+        let Self {
+            balancers,
+            floating,
+            // On the bridge of its subnet, or on a fabric judged by the datapath that
+            // makes the route: see [`Self::is_out_of_place`].
+            ports: _,
+            arriving_ports: _,
+            unread_ports: _,
+            // Judged as a range, where a segment is laid out.
+            subnets: _,
+            networks: _,
+            network_objects: _,
+            unread_segments: _,
+            rules: _,
+            images: _,
+            instances: _,
+            stale_instances: _,
+            unread_instances: _,
+            migrations: _,
+            stale_migrations: _,
+            unread_migrations: _,
+            place: _,
+            turned_away: _,
+            doubts_addresses: _,
+            without_a_number: _,
+            in_doubt: _,
+            wired: _,
+            misplaced: _,
+        } = self;
+        let mut asked = Vec::new();
+        for lb in balancers.values() {
+            let subnet = Told::Is(lb.spec.subnet.as_str());
+            asked.extend(Asked::of(&lb.name(), lb.spec.vip.as_deref(), subnet));
+        }
+        for fip in floating.values() {
+            let subnet = Told::Is(fip.spec.subnet.as_str());
+            let address = Asked::of(&fip.name(), fip.spec.address.as_deref(), subnet);
+            let is_routed = fip.spec.delivery == Delivery::Routed;
+            asked.extend(match is_routed {
+                true => address.map(Asked::announced),
+                false => address,
+            });
+        }
+        let made_out = |unread: &Unread, field| match unread.text(field) {
+            Told::Is(address) => Asked::of(&unread.name, Some(address), unread.text("spec/subnet")),
+            _ => None,
+        };
+        let unread = balancers.unseen.values();
+        asked.extend(unread.filter_map(|unread| made_out(unread, "spec/vip")));
+        // Only routed ones are used while they cannot be read.
+        let unread = floating.unseen.values();
+        let unread = unread.filter_map(|unread| made_out(unread, "spec/address"));
+        asked.extend(unread.map(Asked::announced));
+        asked
+    }
+
+    fn is_carried(&self, name: &str) -> bool {
+        !self.turned_away.contains_key(name)
+    }
+
+    pub fn knows_balancers(&self) -> bool {
+        self.balancers.is_known()
+    }
+
+    pub fn knows_floating(&self) -> bool {
+        self.floating.is_known()
+    }
+
     pub fn balancers(&self) -> Vec<LoadBalancer> {
-        self.balancers.values().cloned().collect()
+        let carried = self.balancers.values();
+        let carried = carried.filter(|lb| self.is_carried(&lb.name()));
+        carried.cloned().collect()
     }
 
     /// The balancers, with those nobody could read as far as they say which
@@ -241,6 +334,7 @@ impl CellView {
         for unread in self.balancers.unseen.values() {
             match (unread.text("spec/subnet"), unread.text("spec/vip")) {
                 (_, Told::Nothing) => {}
+                _ if !self.is_carried(&unread.name) => {}
                 (Told::Is(subnet), Told::Is(vip)) => {
                     found.extend(balancer_at(&unread.name, subnet, vip));
                 }
@@ -259,21 +353,28 @@ impl CellView {
     }
 
     pub fn floating(&self) -> Vec<FloatingIp> {
-        self.floating.values().cloned().collect()
+        let carried = self.floating.values();
+        let carried = carried.filter(|fip| self.is_carried(&fip.name()));
+        carried.cloned().collect()
     }
 
     /// The public addresses as far as they say which port holds them: enough
     /// to guard and to route them, and for a guest to be told of them.
     pub fn floating_for_ports(&self) -> Vec<FloatingIp> {
-        let unread = self.floating.unseen.values().filter_map(made_out);
-        self.floating.values().cloned().chain(unread).collect()
+        let unread = self.floating.unseen.values();
+        let unread = unread.filter(|unread| self.is_carried(&unread.name));
+        let mut found = self.floating();
+        found.extend(unread.filter_map(made_out));
+        found
     }
 
     /// A public address one of these ports may hold and nobody can tell.
     pub fn doubted_address(&self, ports: &[String]) -> Option<&str> {
-        ports
-            .iter()
-            .find_map(|port| doubted_address(self.floating.unseen.values(), port))
+        ports.iter().find_map(|port| self.doubted_address_of(port))
+    }
+
+    pub fn doubted_address_of(&self, port: &str) -> Option<&str> {
+        doubted_address(self.floating.unseen.values(), port)
     }
 
     /// Why this node may do nothing to this guest: not start it, not stop it,
@@ -407,19 +508,29 @@ pub(super) fn number_taken(network: &str) -> String {
 }
 
 impl Agent {
-    /// The networks this node gives no port a wire on.
-    fn without_a_number(&self, networks: &Reading<Network>) -> BTreeSet<String> {
+    /// The networks this node gives no port a wire on, and those on which it only
+    /// keeps the wires it has.
+    fn without_a_number(
+        &self,
+        networks: &Reading<Network>,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut without, mut in_doubt) = (BTreeSet::new(), BTreeSet::new());
         if !self.datapath.goes_by_number() {
-            return BTreeSet::new();
+            return (without, in_doubt);
         }
         let numbers = Numbers::of(networks.objects.values(), networks.unseen.values());
-        let without = networks.objects.iter().filter_map(|(name, network)| {
-            let whose = numbers.belongs_to(network)?;
+        for (name, network) in &networks.objects {
+            let Some(whose) = numbers.belongs_to(network) else {
+                continue;
+            };
             tracing::warn!(network = %name, vni = network.spec.vni, %whose,
                 "the number is another network's, so no port on this one gets a wire");
-            Some(name.clone())
-        });
-        without.collect()
+            match numbers.is_an_older_ones(network) {
+                Some(_) => without.insert(name.clone()),
+                None => in_doubt.insert(name.clone()),
+            };
+        }
+        (without, in_doubt)
     }
 
     /// Read the cell, or `None` when there is no plan to be made from what
@@ -456,7 +567,7 @@ impl Agent {
                 pass,
             )
             .await;
-        let migrations = self
+        let mut migrations = self
             .assigned(
                 &known.migrations,
                 self.cell.migrations().await,
@@ -465,6 +576,11 @@ impl Agent {
                 pass,
             )
             .await;
+        // The move of a guest of another project is none. One that was begun is still
+        // known: nothing starts the guest a second time beside it.
+        migrations
+            .objects
+            .retain(|_, m| stranger_in(m).is_none() || m.status.node.is_some());
         let balancers =
             of_one_project(self.shared(&known.balancers, self.cell.load_balancers().await, pass));
         let floating =
@@ -499,8 +615,12 @@ impl Agent {
         self.add_arrivals(migrations.fresh(), &ports.objects, &mut found, pass)
             .await;
 
+        let (without_a_number, in_doubt) = self.without_a_number(&networks);
         let rules = Rulebook::new(&groups, &ports.objects, &found.unread_ports);
-        Some(CellView {
+        let view = CellView {
+            place: self.look_at_itself().await,
+            turned_away: BTreeMap::new(),
+            doubts_addresses: false,
             arriving_ports: found.ports,
             unread_ports: found.unread_ports,
             rules,
@@ -510,7 +630,9 @@ impl Agent {
                 .iter()
                 .map(|(name, network)| (name.clone(), network.spec.clone()))
                 .collect(),
-            without_a_number: self.without_a_number(&networks),
+            without_a_number,
+            in_doubt,
+            wired: carried.clone(),
             network_objects: networks.objects,
             misplaced: Misplaced::default(),
             unread_segments: networks
@@ -529,7 +651,10 @@ impl Agent {
             unread_migrations: migrations.unseen,
             balancers,
             floating,
-        })
+        };
+        let view = view.judged();
+        self.note_turned_away(&view.turned_away);
+        Some(view)
     }
 
     /// The guests on their way here, which are still somebody else's and so not
