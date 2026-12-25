@@ -10,7 +10,8 @@ mod common;
 use std::time::Duration;
 
 use common::{scene::*, *};
-use velstra_cloud_nodeagent::cell::CellReader;
+use velstra_cloud_model::{access::Writer, ha, resources::InstanceState};
+use velstra_cloud_nodeagent::{FakeDatapath, FakeVmm, Fault, cell::CellReader};
 
 const ELSEWHERE: &str = "node-b";
 
@@ -93,4 +94,109 @@ async fn a_guest_that_went_elsewhere_is_told_from_one_that_is_gone() {
     assert_eq!(port.expect("it is there").spec.address, None);
     let gone = client.instance("projects/p2/instances/gone").await.unwrap();
     assert!(gone.is_none());
+}
+
+const VOLUME: &str = "projects/p1/volumes/data";
+const ATTACHMENT: &str = "projects/p1/attachments/running-data";
+
+/// What the controllers write when `NODE` is lost and its guest recovered.
+async fn recovered_elsewhere(cell: &Cell) {
+    let test = Writer::controller("test");
+    let mut guest = read_instance(&cell.store, GUEST).await;
+    guest.spec.node = Some(ELSEWHERE.into());
+    guest.meta.generation += 1;
+    ha::mark_fenced_from(&mut guest.meta.labels, NODE);
+    instances(&cell.store).update(&guest, &test).await.unwrap();
+}
+
+/// The same for its port and its disk, once the guest is the other node's.
+async fn port_and_disk_follow(cell: &Cell) {
+    let test = Writer::controller("test");
+    let mut port = read_port(&cell.store, PORT).await;
+    assert_eq!(port.status.node.as_deref(), Some(NODE));
+    port.spec.node = Some(ELSEWHERE.into());
+    port.meta.generation += 1;
+    ports(&cell.store).update(&port, &test).await.unwrap();
+    let mut disk = read_attachment(&cell.store, ATTACHMENT).await;
+    disk.spec.node = ELSEWHERE.into();
+    disk.meta.generation += 1;
+    ha::mark_fenced_from(&mut disk.meta.labels, NODE);
+    attachments(&cell.store).update(&disk, &test).await.unwrap();
+}
+
+/// A node that was fenced and still runs the guest is told enough to end it: also
+/// when the guest is another one's by now, and only little is said of it.
+#[tokio::test]
+async fn a_node_that_was_fenced_is_told_that_its_guest_was_given_away() {
+    for has_copies in [false, true] {
+        for claimed in [false, true] {
+            let what = format!("copies: {has_copies}, claimed: {claimed}");
+            let cell = cell_with_others().await;
+            cell.add_second_guest().await;
+            let earlier = cell.agent();
+            for _ in 0..3 {
+                earlier.resync().await;
+            }
+            assert!(cell.vmm.is_running(GUEST) && cell.vmm.is_running(OTHER));
+            recovered_elsewhere(&cell).await;
+            if claimed {
+                let mut held = read_instance(&cell.store, GUEST).await;
+                held.status.node = Some(ELSEWHERE.into());
+                let there = Writer::agent(ELSEWHERE);
+                instances(&cell.store).update(&held, &there).await.unwrap();
+            }
+
+            let starts = cell.vmm.count(Fault::Start, GUEST);
+            let client = api::client(&cell.store, NODE, has_copies).await;
+            let agent = api::agent(client, NODE, &cell.vmm, &cell.datapath);
+            for _ in 0..3 {
+                agent.resync().await;
+            }
+            assert!(!cell.vmm.is_running(GUEST), "two copies; {what}");
+            assert_eq!(cell.vmm.count(Fault::Start, GUEST), starts, "{what}");
+            assert!(cell.vmm.is_running(OTHER), "{what}");
+        }
+    }
+}
+
+/// And the node it was given to is told enough to start it, with its port and its
+/// disk, although both still name the lost node as the one that has them.
+#[tokio::test]
+async fn a_node_is_told_what_it_needs_to_recover_a_guest() {
+    for has_copies in [false, true] {
+        let cell = cell_with_others().await;
+        create_attachment(&cell.store, ATTACHMENT, VOLUME, GUEST, NODE).await;
+        let earlier = cell.agent();
+        for _ in 0..4 {
+            earlier.resync().await;
+        }
+        let disk = read_attachment(&cell.store, ATTACHMENT).await;
+        assert_eq!(disk.status.node.as_deref(), Some(NODE));
+        assert!(disk.status.attached);
+
+        recovered_elsewhere(&cell).await;
+        let (vmm, datapath) = (FakeVmm::new(), FakeDatapath::new());
+        let client = api::client(&cell.store, ELSEWHERE, has_copies).await;
+        let agent = api::agent(client, ELSEWHERE, &vmm, &datapath);
+        for _ in 0..3 {
+            agent.resync().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let guest = read_instance(&cell.store, GUEST).await;
+        assert_eq!(guest.status.node.as_deref(), Some(ELSEWHERE));
+        port_and_disk_follow(&cell).await;
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            agent.resync().await;
+        }
+
+        let guest = read_instance(&cell.store, GUEST).await;
+        let said = &guest.status;
+        assert_eq!(said.state, InstanceState::Running, "{has_copies}: {said:?}");
+        assert!(vmm.is_running(GUEST) && datapath.is_programmed(PORT));
+        let disk = read_attachment(&cell.store, ATTACHMENT).await;
+        assert_eq!(disk.status.node.as_deref(), Some(ELSEWHERE));
+        assert!(disk.status.attached, "{:?}", disk.status);
+        assert_eq!(vmm.open_places(GUEST).len(), 1);
+    }
 }
