@@ -118,9 +118,9 @@ fn of_the_unread(cell: &CellView, node: &str, host: &HostState) -> Capacity {
 /// Mark the devices this node's guests are holding.
 ///
 /// The VMM reports sysfs, which cannot tell a device passed to a guest from a
-/// free one — both are bound to `vfio-pci`. Only the instance objects know, and
-/// only this node's own instances matter, because a device is a piece of this
-/// machine.
+/// free one — both are bound to `vfio-pci`. The instance objects know, and what a
+/// running guest was given. Only this node's own instances matter, because a device
+/// is a piece of this machine.
 ///
 /// Before the first guest is started, so that none is given a device another
 /// one holds, and again before the machine is reported on.
@@ -143,6 +143,10 @@ pub(super) fn mark_held_devices(host: &mut HostState, cell: &CellView, node: &st
                     .map(|address| (address.to_string(), guest.name.clone())),
             );
         }
+    }
+    for (name, guest) in &host.vms {
+        let addresses = guest.devices.iter();
+        held.extend(addresses.map(|address| (address.clone(), name.clone())));
     }
     for device in &mut host.pci_devices {
         if let Some(instance) = held.get(&device.address) {

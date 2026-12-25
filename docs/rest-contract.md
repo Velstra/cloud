@@ -3400,6 +3400,7 @@ node*, and the API enforces what it may do:
 | `security-groups` | those its ports are in, and those that a rule of these admits |
 | `load-balancers`, `floatingips` | those in front of its ports, and the balancers on their subnets |
 | `images` | those of its guests |
+| `device-classes` | those that the guests assigned to it ask for in `spec.devices` |
 | `backup-targets` | those its captures go to, and those an image of its guests lies on |
 | `nodes` | itself, and of the others the roles, `spec.gateway`, `status.consoleEndpoint` and `status.reachedAt` |
 | `ceph-clusters` | all |

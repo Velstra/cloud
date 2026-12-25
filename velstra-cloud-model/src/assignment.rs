@@ -167,6 +167,7 @@ pub fn reads(who: &Assignee, kind: &str) -> bool {
                 | "load-balancers"
                 | "floatingips"
                 | "images"
+                | "device-classes"
                 | "backup-targets"
                 | "bgp-peers"
                 | "ceph-clusters"

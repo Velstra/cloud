@@ -14,9 +14,11 @@ use velstra_cloud_model::{
     access::Writer,
     ha,
     migration::{MigrationMode, MigrationStatus},
-    resources::InstanceState,
+    pci::{DeviceClassSpec, PciDevice},
+    resources::{DeviceClass, DeviceClassStatus, InstanceState},
 };
-use velstra_cloud_nodeagent::{FakeDatapath, FakeVmm, Fault, cell::CellReader};
+use velstra_cloud_nodeagent::{Agent, FakeDatapath, FakeVmm, Fault, cell::CellReader};
+use velstra_cloud_store::TypedStore;
 
 const ELSEWHERE: &str = "node-b";
 
@@ -233,4 +235,117 @@ async fn a_receiver_is_told_what_is_attached_to_the_guest_that_arrives() {
     assert_eq!(names, ["projects/p2/attachments/by-hand-i1"]);
     assert!(client.attachments_of(&i2).await.unwrap().is_empty());
     assert_eq!(client.attachments().await.unwrap().items, own);
+}
+
+const CLASS: &str = "device-classes/gpu";
+const ADDRESS: &str = "0000:41:00.0";
+
+/// The guest wants a device of a class, and this machine has these.
+async fn cell_with_devices(addresses: &[&str]) -> Cell {
+    let mut cell = cell_with_others().await;
+    let device = |(group, address): (usize, &&str)| PciDevice {
+        address: address.to_string(),
+        vendor_device: "10de:20b0".into(),
+        iommu_group: Some(group as u32),
+        ..Default::default()
+    };
+    let devices = addresses.iter().enumerate().map(device).collect();
+    cell.vmm = FakeVmm::new().with_pci_devices(devices);
+    edit_instance(&cell.store, GUEST, |spec| {
+        spec.devices = vec!["gpu".into()];
+    })
+    .await;
+    cell
+}
+
+async fn create_class(cell: &Cell) {
+    let classes: TypedStore<DeviceClassSpec, DeviceClassStatus> =
+        TypedStore::new(cell.store.clone(), CELL, "device-classes");
+    let spec = DeviceClassSpec {
+        matches: vec!["10de:20b0".into()],
+        ..Default::default()
+    };
+    let class = DeviceClass::new(meta(CLASS), spec, DeviceClassStatus::default());
+    classes
+        .create(&class, &Writer::controller("test"))
+        .await
+        .unwrap();
+}
+
+/// An agent on this node that reads the store, and one that asks the API.
+async fn both_agents(cell: &Cell) -> [(&'static str, Agent); 2] {
+    let client = api::client(&cell.store, NODE, false).await;
+    let told = api::agent(client, NODE, &cell.vmm, &cell.datapath);
+    [("direct", cell.agent()), ("told", told)]
+}
+
+async fn why_it_does_not_run(cell: &Cell) -> String {
+    let guest = read_instance(&cell.store, GUEST).await;
+    condition(&guest.status.conditions, "HostActions")
+        .message
+        .clone()
+}
+
+#[tokio::test]
+async fn a_guest_gets_the_device_of_the_class_it_asks_for() {
+    for which in 0..2 {
+        let cell = cell_with_devices(&[ADDRESS]).await;
+        create_class(&cell).await;
+        let (name, agent) = &both_agents(&cell).await[which];
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        assert!(cell.vmm.is_running(GUEST), "{name}");
+        let guest = read_instance(&cell.store, GUEST).await;
+        assert_eq!(guest.status.devices, [ADDRESS], "{name}");
+    }
+}
+
+/// Both start in the same pass, before either has said what it holds.
+#[tokio::test]
+async fn two_guests_that_start_at_once_get_a_device_each() {
+    let cell = cell_with_devices(&[ADDRESS, "0000:81:00.0"]).await;
+    create_class(&cell).await;
+    cell.add_second_guest().await;
+    edit_instance(&cell.store, OTHER, |spec| {
+        spec.devices = vec!["gpu".into()];
+    })
+    .await;
+    let agent = cell.agent();
+    let first = agent.resync().await;
+    assert_eq!(first.failures, 0, "{first:?}");
+    agent.resync().await;
+    let mut held = Vec::new();
+    for guest in [GUEST, OTHER] {
+        assert!(cell.vmm.is_running(guest), "{guest}");
+        held.extend(read_instance(&cell.store, guest).await.status.devices);
+    }
+    held.sort();
+    assert_eq!(held, [ADDRESS, "0000:81:00.0"]);
+}
+
+/// That there is no such class is said when it was looked for, and only then.
+#[tokio::test]
+async fn a_class_that_cannot_be_read_is_not_a_class_that_is_missing() {
+    for which in 0..2 {
+        let cell = cell_with_devices(&[ADDRESS]).await;
+        let (name, agent) = &both_agents(&cell).await[which];
+        agent.resync().await;
+        let said = why_it_does_not_run(&cell).await;
+        assert!(
+            said.contains("there is no device class gpu"),
+            "{name}: {said}"
+        );
+
+        create_class(&cell).await;
+        let whole = cell.garble("device-classes", CLASS).await;
+        agent.resync().await;
+        let said = why_it_does_not_run(&cell).await;
+        assert!(said.contains("could not read"), "{name}: {said}");
+        assert!(!cell.vmm.is_running(GUEST), "{name}");
+
+        cell.overwrite("device-classes", CLASS, whole).await;
+        agent.resync().await;
+        assert!(cell.vmm.is_running(GUEST), "{name}");
+    }
 }

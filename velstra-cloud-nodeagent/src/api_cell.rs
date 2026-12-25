@@ -663,6 +663,13 @@ impl CellReader for ApiCell {
         self.list("images").await
     }
 
+    async fn device_class(
+        &self,
+        id: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::DeviceClass>> {
+        self.get_one(&format!("device-classes/{id}")).await
+    }
+
     async fn captures(&self) -> Result<Listed<velstra_cloud_model::resources::Capture>> {
         // `list`, like the instances: the API narrows every agent's read to
         // what concerns it, so a capture assigned elsewhere never arrives here.

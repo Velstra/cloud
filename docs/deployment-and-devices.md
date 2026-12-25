@@ -14,7 +14,7 @@ For an installable artifact and first boot, see [Installation](install.md).
 ## Assess a PCI request
 
 1. In **Nodes**, open the host's hardware inventory. Identify the requested function and every other device in its IOMMU group. Group assignment can affect devices used by the host.
-2. Use the device class and an available assignable unit that meets the VM's requirements. The host needs IOMMU and the selected devices available for passthrough.
+2. Use the device class and an available assignable unit that meets the VM's requirements. The host needs IOMMU and the selected devices available for passthrough, and it has to run QEMU: a machine that runs Cloud Hypervisor gives guests no devices.
 3. Request the device on a test instance. Check the placement report and the assigned hardware before scheduling a real workload.
 4. Before draining the host, inspect the migration report. Treat a VM with a host-bound device as requiring explicit migration planning.
 

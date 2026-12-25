@@ -19,6 +19,7 @@ use velstra_cloud_model::{
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{Meta, Placement, ResourceName, Revision, Timestamp},
     migration::{MigrationSpec, MigrationStatus},
+    pci::DeviceClassSpec,
     resources::*,
     security::{Direction, Protocol, Remote, SecurityGroupSpec, SecurityGroupStatus, SecurityRule},
 };
@@ -114,8 +115,14 @@ impl Cell {
         self.put::<InstanceSpec, InstanceStatus>(
             its("instances/web"),
             json!({ "node": node, "image": its("images/os"), "ports": [its("ports/web")],
-                    "user_data": "secret" }),
+                    "user_data": "secret", "devices": [format!("gpu-{of}")] }),
             held.clone(),
+        )
+        .await;
+        self.put::<DeviceClassSpec, DeviceClassStatus>(
+            format!("device-classes/gpu-{of}"),
+            json!({ "matches": ["10de:20b0"] }),
+            json!({}),
         )
         .await;
         self.put::<PortSpec, PortStatus>(
@@ -269,7 +276,7 @@ fn name_of(object: &Value) -> String {
     wire["meta"]["name"].as_str().unwrap().to_string()
 }
 
-const OF_A_NODE: [(&str, &[&str]); 12] = [
+const OF_A_NODE: [(&str, &[&str]); 13] = [
     ("instances", &["projects/a/instances/web"]),
     ("ports", &["projects/a/ports/web"]),
     ("attachments", &["projects/a/attachments/disk"]),
@@ -285,6 +292,7 @@ const OF_A_NODE: [(&str, &[&str]); 12] = [
     ("load-balancers", &["projects/a/load-balancers/lb"]),
     ("floatingips", &["projects/a/floatingips/f"]),
     ("images", &["projects/a/images/os"]),
+    ("device-classes", &["device-classes/gpu-a"]),
     ("captures", &["projects/a/captures/c"]),
     ("backup-targets", &["backup-targets/a"]),
     ("migrations", &[]),
@@ -371,7 +379,10 @@ async fn what_an_agent_has_no_use_for_is_refused_it() {
     let cell = Cell::new().await;
     for (who, kinds) in [
         (&cell.node, &["volumes", "backups", "pools"][..]),
-        (&cell.pool, &["instances", "nodes", "ports", "bgp-peers"]),
+        (
+            &cell.pool,
+            &["instances", "nodes", "ports", "bgp-peers", "device-classes"],
+        ),
     ] {
         for kind in
             kinds
@@ -395,6 +406,7 @@ async fn what_an_agent_has_no_use_for_is_refused_it() {
         "projects/b/images/os",
         "projects/b/captures/c",
         "backup-targets/b",
+        "device-classes/gpu-b",
     ] {
         let refused = cell.get(&cell.node, name).await;
         assert_eq!(refused, Err(Code::PermissionDenied), "{name}");
@@ -418,6 +430,48 @@ async fn a_token_does_not_ask_for_the_share_of_another() {
             .watch_for("", "instances", None, filter, &cell.node);
         assert_eq!(watched.await.err().map(|e| e.code), answer);
     }
+}
+
+/// A class is asked for when a guest starts, so a guest that only comes here needs
+/// none yet, and one that nobody can read does not start.
+#[tokio::test]
+async fn a_node_is_told_the_device_classes_of_the_guests_assigned_to_it() {
+    let cell = Cell::new().await;
+    let (mine, theirs) = ("device-classes/gpu-a", "device-classes/gpu-b");
+    let told = cell.get(&cell.node, mine).await.unwrap();
+    assert_eq!(told["spec"]["matches"], json!(["10de:20b0"]));
+
+    cell.move_here(Value::Null).await;
+    let guests = cell.get(&cell.node, "projects/b/instances/web").await;
+    assert_eq!(guests.unwrap()["spec"]["user_data"], "secret");
+    assert_eq!(cell.names(&cell.node, "device-classes").await, [mine]);
+    let refused = cell.get(&cell.node, theirs).await;
+    assert_eq!(refused, Err(Code::PermissionDenied));
+
+    let name = "projects/a/instances/web";
+    let guest = json!({ "spec": { "node": "node-a" }, "status": 7 });
+    cell.put_bytes("instances", name, guest.to_string().into_bytes())
+        .await;
+    assert!(cell.names(&cell.node, "device-classes").await.is_empty());
+}
+
+/// Nothing of a class is a node's to write, one of its own guests' included.
+#[tokio::test]
+async fn a_node_writes_nothing_of_a_device_class() {
+    let cell = Cell::new().await;
+    let name = ResourceName::parse("device-classes/gpu-a").unwrap();
+    let document = cell.get(&cell.node, "device-classes/gpu-a").await.unwrap();
+    let written = cell
+        .api
+        .report_status(&name, &document, None, &cell.node)
+        .await
+        .map_err(|e| e.code);
+    assert_eq!(written.err(), Some(Code::PermissionDenied));
+    let spec = json!({ "spec": { "matches": [] } });
+    let patched = cell.api.patch(&name, &spec, None, &cell.node).await;
+    assert_eq!(patched.err().map(|e| e.code), Some(Code::PermissionDenied));
+    let deleted = cell.api.delete(&name, None, &cell.node).await;
+    assert_eq!(deleted.err().map(|e| e.code), Some(Code::PermissionDenied));
 }
 
 /// By name, a node has to tell apart what is gone from what is another's.

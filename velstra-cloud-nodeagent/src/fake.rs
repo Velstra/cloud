@@ -1139,6 +1139,10 @@ impl Vmm for FakeVmm {
                 HostError::failed("already running")
             });
         }
+        let holds = |vm: &VmObservation| vm.devices.iter().any(|d| request.devices.contains(d));
+        if m.vms.values().any(holds) {
+            return Err(HostError::failed("the device is held by another guest"));
+        }
         m.arrived.remove(&request.instance);
         *m.boots.entry(request.instance.clone()).or_default() += 1;
         m.next_pid += 1;
@@ -1149,7 +1153,7 @@ impl Vmm for FakeVmm {
                 size: None,
                 console_tail: String::new(),
                 console_bytes: 0,
-                devices: Vec::new(),
+                devices: request.devices.clone(),
                 state: InstanceState::Running,
                 pid: Some(pid),
                 started_at: Some(Timestamp::now()),

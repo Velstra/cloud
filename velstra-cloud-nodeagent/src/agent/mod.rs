@@ -990,10 +990,13 @@ impl Agent {
     /// free right now, and a shortfall is returned as a sentence rather than
     /// as an empty list — a guest silently started without the accelerator it
     /// asked for is worse than one that does not start.
+    ///
+    /// The machine is asked again for it: a guest started a moment ago in the same
+    /// pass has not said yet what it holds.
     async fn devices_for(
         &self,
         instance: &Instance,
-        host: &crate::host::HostState,
+        cell: &CellView,
     ) -> Result<Vec<String>, String> {
         if instance.spec.devices.is_empty() {
             return Ok(Vec::new());
@@ -1001,11 +1004,15 @@ impl Agent {
         if !instance.status.devices.is_empty() {
             return Ok(instance.status.devices.clone());
         }
-        let classes = self
-            .cell
-            .device_classes()
-            .await
-            .map_err(|e| format!("could not read this cell's device classes: {e}"))?;
+        let mut classes = std::collections::BTreeMap::new();
+        for id in &instance.spec.devices {
+            let class = self.cell.device_class(id).await;
+            let class = class.map_err(|e| format!("could not read the device class {id}: {e}"))?;
+            classes.extend(class.map(|class| (id.clone(), class.spec)));
+        }
+        let host = self.vmm.observe().await;
+        let mut host = host.map_err(|e| format!("could not see which devices are free: {e}"))?;
+        room::mark_held_devices(&mut host, cell, &self.config.node);
         velstra_cloud_model::pci::assign(&instance.spec.devices, &classes, &host.pci_devices)
             .map_err(|why| why.to_string())
     }
@@ -2266,10 +2273,7 @@ impl Agent {
 
             let mut undone = None;
             for action in &work {
-                match self
-                    .perform_instance(action, stored, &taps, cell, &host)
-                    .await
-                {
+                match self.perform_instance(action, stored, &taps, cell).await {
                     Ok(()) => {
                         pass.actions += 1;
                         // The button was pressed; note when, so the next pass
@@ -2450,9 +2454,6 @@ impl Agent {
         instance: &Instance,
         taps: &BTreeMap<String, String>,
         cell: &CellView,
-        // This machine as it was observed at the top of the pass. Needed to
-        // choose PCI devices, which is a question about the hardware here.
-        host: &crate::host::HostState,
     ) -> Result<(), Undone> {
         let ports = &cell.ports;
         may_be_given(action, instance)?;
@@ -2554,7 +2555,7 @@ impl Agent {
                     return Err(why.to_string().into());
                 }
                 self.all_filtered(cell, &instance.spec.ports, taps)?;
-                let devices = match self.devices_for(instance, host).await {
+                let devices = match self.devices_for(instance, cell).await {
                     Ok(devices) => devices,
                     // Said on the instance rather than logged: an operator
                     // asking why their guest will not start should not have to
