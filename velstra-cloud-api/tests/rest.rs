@@ -5931,6 +5931,24 @@ async fn an_image_is_called_what_a_person_would_call_it() {
     assert_eq!(minted.body["target"], json!("images/debian-13-d2af37c5"));
 }
 
+/// A guest is where a capture came from, and no place to fetch bytes from.
+#[tokio::test]
+async fn an_image_names_the_place_its_bytes_are_fetched_from() {
+    let h = Harness::new();
+    let spec = json!({
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "sourceInstance": "projects/p1/instances/golden",
+    });
+    let refused = h.post("images", json!({ "id": "a", "spec": spec })).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
+    assert_eq!(refused.field(), "spec.sourceUrl");
+}
+
 #[tokio::test]
 async fn a_port_no_guest_uses_is_not_waiting_for_anybody() {
     // Found by signing in to a real cell: the first two entries on the attention

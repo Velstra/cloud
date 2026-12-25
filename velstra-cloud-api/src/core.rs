@@ -11361,15 +11361,11 @@ fn check_image(spec: &Value, document: Document) -> ApiResult<()> {
         )
         .at("spec.digest"));
     }
-    // A URL *or* a guest. An image captured from a running machine has no URL
-    // and never did: it says which instance it came from, which is the same
-    // question answered the other way. Demanding the URL refused every capture
-    // this platform makes.
-    if !said("source_url") && !said("source_instance") {
+    // One made of a guest has it too: the file its capture wrote.
+    if !said("source_url") {
         return Err(ApiError::invalid(
-            "an image says where it came from: `sourceUrl` for bytes to fetch, or \
-             `sourceInstance` for a guest it was captured from. Name an existing image in \
-             `from` to publish it instead.",
+            "an image says in `sourceUrl` where its bytes are fetched from. Name an existing \
+             image in `from` to publish it instead, and capture a guest to make one of it.",
         )
         .at("spec.source_url"));
     }

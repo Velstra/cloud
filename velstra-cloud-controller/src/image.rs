@@ -110,13 +110,6 @@ impl<V: Verify> Reconciler for ImageController<V> {
                     image.status.verified_size_bytes, image.spec.digest
                 ),
             )
-        } else if image.spec.source_instance.is_some() && image.spec.source_url.is_empty() {
-            next.status.was_verified(&image.spec, image.spec.size_bytes);
-            (
-                ConditionStatus::True,
-                "Captured",
-                "the capture path produced and addressed these bytes".to_string(),
-            )
         } else if image.spec.source_url.is_empty() {
             (
                 ConditionStatus::False,
@@ -716,7 +709,8 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_no_capture_wrote_is_not_ready() {
         type Change = fn(&mut Resource<ImageSpec, ImageStatus>);
-        let changes: [Change; 7] = [
+        let changes: [Change; 8] = [
+            |i| i.spec.source_url = String::new(),
             |i| i.spec.digest = format!("sha256:{}", "d".repeat(64)),
             |i| i.spec.source_url = "file:///srv/images/something-else".into(),
             |i| i.spec.source_url = format!("file:///srv/other/sha256-{}", "c".repeat(64)),

@@ -1706,10 +1706,12 @@ impl ImageSpec {
 impl ImageStatus {
     /// Whether the bytes that were verified are the ones `spec` describes now.
     ///
-    /// Everything it says about them counts, the place they come from too. An
-    /// image verified before the format was written down is not asked for it.
+    /// Everything it says about them counts, the place they come from too, and one
+    /// that names no place has none. An image verified before the format was written
+    /// down is not asked for it.
     pub fn covers(&self, spec: &ImageSpec) -> bool {
-        self.verified_digest == spec.digest
+        !spec.source_url.is_empty()
+            && self.verified_digest == spec.digest
             && self.verified_source_url == spec.source_url
             && (spec.size_bytes == 0 || self.verified_size_bytes == spec.size_bytes)
             && self
@@ -3200,6 +3202,18 @@ mod tests {
             },
             ImageStatus::default(),
         )
+    }
+
+    /// Whatever its status says: there is nowhere to fetch it from.
+    #[test]
+    fn an_image_that_names_no_place_is_not_verified() {
+        let mut image = image("a", "", 100, ImageState::Active);
+        image.spec.digest = format!("sha256:{}", "a".repeat(64));
+        for (url, is_verified) in [("https://example.org/a", true), ("", false)] {
+            image.spec.source_url = url.into();
+            image.status.was_verified(&image.spec, 7);
+            assert_eq!(image.status.is_verified_for(&image.spec), is_verified);
+        }
     }
 
     /// The newest of a family is the newest one still in service. Publishing a

@@ -263,6 +263,12 @@ async fn a_server_that_fails_is_asked_again_after_a_pause() {
         let why = bring(&url).await.unwrap_err().to_string();
         assert!(why.contains("could not be fetched"), "{why}");
     }
+    // Whoever asks reads its own name and no other.
+    let theirs = "projects/p2/images/i";
+    let why = brought(&layout, theirs, ABC, source(&url, 3, &fetching)).await;
+    let why = why.unwrap_err().to_string();
+    assert!(why.starts_with(theirs), "{why}");
+    assert_eq!(why.matches("images/i").count(), 1, "{why}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 
     tokio::time::pause();

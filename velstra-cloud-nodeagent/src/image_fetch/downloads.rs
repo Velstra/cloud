@@ -53,7 +53,11 @@ struct Job {
 #[derive(Debug)]
 enum State {
     Running(JoinHandle<()>),
-    Failed { why: String, until: Instant },
+    /// Without the name of the image: another record of these bytes may ask.
+    Failed {
+        why: String,
+        until: Instant,
+    },
 }
 
 impl Job {
@@ -103,7 +107,7 @@ impl Downloads {
                     return Err(on_its_way(&download.image));
                 }
                 State::Failed { why, until } if now < *until => {
-                    return Err(HostError::failed(why));
+                    return Err(HostError::failed(format!("{}: {why}", download.image)));
                 }
                 _ => failed = job.failed,
             }
@@ -151,6 +155,9 @@ impl Downloads {
 
 async fn run(downloads: std::sync::Weak<Downloads>, key: Key, download: Download) {
     let done = download.run().await;
+    if let Err(why) = &done {
+        tracing::warn!(image = download.image, %why, "an image did not arrive");
+    }
     if let Some(downloads) = downloads.upgrade() {
         downloads.has_ended(&key, done);
     }

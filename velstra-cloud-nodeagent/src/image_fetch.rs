@@ -160,9 +160,14 @@ fn time_for(size_bytes: u64) -> Duration {
     AT_LEAST + Duration::from_secs(size_bytes / A_SECOND_FOR)
 }
 
+/// What the texts of a download call the image. Another record of the same bytes may
+/// ask for it as well, and each is answered with its own name.
+const THE_IMAGE: &str = "the image";
+
 /// One image to bring here, with all it takes to do that alone.
 struct Download {
     layout: Layout,
+    /// The record that asked first.
     image: String,
     digest: String,
     /// What the bytes are filed under.
@@ -188,7 +193,7 @@ impl Download {
         if incoming.join(&self.name).exists() {
             // Placed by hand, or by an earlier version that ended before it had
             // verified it.
-            return publish_image(&self.layout, &self.image, &self.digest).await;
+            return publish_image(&self.layout, THE_IMAGE, &self.digest).await;
         }
         std::fs::create_dir_all(incoming)?;
         let mut landing =
@@ -196,13 +201,12 @@ impl Download {
         let all = tokio::time::timeout(self.within, self.fetch(&mut landing)).await;
         all.map_err(|_| {
             let minutes = self.within.as_secs() / 60;
-            let image = &self.image;
             HostError::failed(format!(
-                "{image} did not arrive within the {minutes} minutes it has"
+                "{THE_IMAGE} did not arrive within the {minutes} minutes it has"
             ))
         })??;
         let arrived = landing.arrived().await?;
-        accept_image(&self.layout, &arrived, &self.image, &self.digest).await
+        accept_image(&self.layout, &arrived, THE_IMAGE, &self.digest).await
     }
 
     async fn fetch(&self, landing: &mut Landing) -> Result<()> {
@@ -220,7 +224,7 @@ impl Download {
                 why = failed.detail(),
                 "an image was not fetched"
             );
-            HostError::failed(format!("{}: {failed}", self.image))
+            HostError::failed(failed.to_string())
         };
         let answer = self.fetcher.open(&self.url, self.size_bytes).await;
         let mut pieces = Box::pin(answer.map_err(failed)?);
@@ -235,19 +239,19 @@ impl Download {
     ///
     /// One answer for whatever is wrong with the path.
     async fn copy(&self, path: &Path, landing: &mut Landing) -> Result<()> {
-        let image = &self.image;
         let (roots, name) = (self.local_roots.clone(), self.name.clone());
         let file = on_file(path, move |path| Ok(below_a_root(path, &name, &roots)))
             .await?
             .ok_or_else(|| {
                 HostError::failed(format!(
-                    "{image} names {}, and a file:// image is only read from a capture: a file \
+                    "{THE_IMAGE} names {}, and a file:// image is only read from a capture: a file \
                      below one of the cell's backup targets that is named after its digest",
                     path.display()
                 ))
             })?;
-        let failed =
-            |e: String| HostError::failed(format!("copying {image} from {}: {e}", file.display()));
+        let failed = |e: String| {
+            HostError::failed(format!("copying {THE_IMAGE} from {}: {e}", file.display()))
+        };
         let mut from = tokio::time::timeout(STALLED_AFTER, tokio::fs::File::open(&file))
             .await
             .map_err(|_| failed("it does not answer".into()))?
