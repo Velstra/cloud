@@ -28,6 +28,47 @@ fn place(volume: &str) -> String {
     format!("/srv/velstra/pool/{}.qcow2", slug(volume))
 }
 
+/// How the agent reads the cell. Through the API it is told its share of it, and
+/// what it is not told must not change the answer.
+#[derive(Clone, Copy)]
+enum Way {
+    Store,
+    Api,
+}
+
+macro_rules! both_ways {
+    ($($test:ident),* $(,)?) => {$(
+        mod $test {
+            #[tokio::test]
+            async fn from_the_store() {
+                super::$test(super::Way::Store).await;
+            }
+
+            #[tokio::test]
+            async fn through_the_api() {
+                super::$test(super::Way::Api).await;
+            }
+        }
+    )*};
+}
+
+both_ways!(
+    a_volume_is_opened_at_its_own_place_and_at_no_other,
+    a_volume_is_opened_for_a_guest_of_its_own_project,
+    a_guest_boots_from_its_own_volume_only,
+    a_disk_that_is_open_at_another_place_is_left_and_said,
+    a_disk_nobody_can_ask_about_is_not_called_right,
+    a_disk_at_another_place_goes_when_the_volume_is_detached,
+    a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong,
+    a_port_on_a_network_with_anothers_number_gets_no_wire,
+    a_wire_on_a_network_with_anothers_number_is_taken_out,
+    a_number_belongs_to_the_older_network_wherever_its_guests_are,
+    a_network_nobody_can_read_takes_no_wire_that_is_there,
+    a_port_that_names_something_of_another_project_has_no_wire,
+    a_guest_is_not_started_with_the_port_of_another_project,
+    a_guest_of_another_project_is_not_captured,
+);
+
 struct Cell {
     store: Arc<dyn Store>,
     vmm: FakeVmm,
@@ -36,9 +77,16 @@ struct Cell {
 }
 
 impl Cell {
-    fn new() -> Self {
+    async fn new(way: Way) -> Self {
         let (store, vmm, datapath) = (store(), FakeVmm::new(), FakeDatapath::new());
-        let agent = node_agent(store.clone(), NODE, &vmm, &datapath);
+        create_node(&store, NODE).await;
+        let agent = match way {
+            Way::Store => node_agent(store.clone(), NODE, &vmm, &datapath),
+            Way::Api => {
+                let client = api::client(&store, NODE, false).await;
+                api::agent(client, NODE, &vmm, &datapath)
+            }
+        };
         Self {
             store,
             vmm,
@@ -48,9 +96,8 @@ impl Cell {
     }
 
     /// A guest that runs here, with a volume attached and nothing opened yet.
-    async fn with_a_guest() -> Self {
-        let cell = Self::new();
-        create_node(&cell.store, NODE).await;
+    async fn with_a_guest(way: Way) -> Self {
+        let cell = Self::new(way).await;
         create_instance(&cell.store, GUEST, Some(NODE), Some(NODE), &[]).await;
         cell.settle().await;
         assert!(cell.vmm.is_running(GUEST));
@@ -90,9 +137,8 @@ fn open(volume: Option<&str>, place: String) -> OpenDisk {
     OpenDisk { volume, place }
 }
 
-#[tokio::test]
-async fn a_volume_is_opened_at_its_own_place_and_at_no_other() {
-    let cell = Cell::with_a_guest().await;
+async fn a_volume_is_opened_at_its_own_place_and_at_no_other(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     let others = [
         place(LONGER),
         place(THEIRS),
@@ -118,7 +164,7 @@ async fn a_volume_is_opened_at_its_own_place_and_at_no_other() {
         "/dev/vg0/velstra+projects+p1+volumes+a".to_string(),
         "rbd:volumes/projects~p1~volumes~a".to_string(),
     ] {
-        let cell = Cell::with_a_guest().await;
+        let cell = Cell::with_a_guest(way).await;
         cell.place_is(&own).await;
         cell.settle().await;
         assert_eq!(cell.vmm.open_places(GUEST), [own]);
@@ -127,14 +173,13 @@ async fn a_volume_is_opened_at_its_own_place_and_at_no_other() {
 }
 
 /// Each of the three names is right by itself, and they are not of one project.
-#[tokio::test]
-async fn a_volume_is_opened_for_a_guest_of_its_own_project() {
+async fn a_volume_is_opened_for_a_guest_of_its_own_project(way: Way) {
     for (attachment, volume) in [
         ("projects/p1/attachments/a2", THEIRS),
         ("projects/p2/attachments/a2", THEIRS),
         ("projects/p2/attachments/a2", LONGER),
     ] {
-        let cell = Cell::with_a_guest().await;
+        let cell = Cell::with_a_guest(way).await;
         create_attachment(&cell.store, attachment, volume, GUEST, NODE).await;
         cell.settle().await;
         assert_eq!(cell.vmm.open_places(GUEST), [place(VOLUME)], "{attachment}");
@@ -144,8 +189,7 @@ async fn a_volume_is_opened_for_a_guest_of_its_own_project() {
     }
 }
 
-#[tokio::test]
-async fn a_guest_boots_from_its_own_volume_only() {
+async fn a_guest_boots_from_its_own_volume_only(way: Way) {
     for (at, is_its_own) in [
         (place(VOLUME), true),
         ("rbd:volumes/projects~p1~volumes~a".into(), true),
@@ -154,7 +198,7 @@ async fn a_guest_boots_from_its_own_volume_only() {
         ("rbd:volumes/projects~p1~volumes~a-b".into(), false),
         ("/dev/vg0/root".into(), false),
     ] {
-        let cell = Cell::new();
+        let cell = Cell::new(way).await;
         create_instance(&cell.store, GUEST, Some(NODE), Some(NODE), &[]).await;
         edit_instance(&cell.store, GUEST, |s| s.boot_volume = VOLUME.into()).await;
         create_attachment(&cell.store, ATTACHMENT, VOLUME, GUEST, NODE).await;
@@ -171,11 +215,10 @@ async fn a_guest_boots_from_its_own_volume_only() {
 
 /// It is left open, and everybody who can do something about it is told: the
 /// owner on the guest and the attachment, the operator on the node.
-#[tokio::test]
-async fn a_disk_that_is_open_at_another_place_is_left_and_said() {
+async fn a_disk_that_is_open_at_another_place_is_left_and_said(way: Way) {
     // One hypervisor says which volume a disk was opened as, the other does not.
     for opened_as in [Some(VOLUME), None] {
-        let cell = Cell::with_a_guest().await;
+        let cell = Cell::with_a_guest(way).await;
         cell.vmm.has_open(GUEST, open(opened_as, place(THEIRS)));
         cell.settle().await;
 
@@ -216,9 +259,8 @@ async fn a_disk_that_is_open_at_another_place_is_left_and_said() {
 
 /// A hypervisor that does not answer says nothing about the disks of its guest, and
 /// that is not the same as having none.
-#[tokio::test]
-async fn a_disk_nobody_can_ask_about_is_not_called_right() {
-    let cell = Cell::with_a_guest().await;
+async fn a_disk_nobody_can_ask_about_is_not_called_right(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     cell.vmm.has_open(GUEST, open(Some(VOLUME), place(THEIRS)));
     cell.settle().await;
     let on_the_node = async || {
@@ -239,9 +281,8 @@ async fn a_disk_nobody_can_ask_about_is_not_called_right() {
     assert_eq!(on_the_node().await, ConditionStatus::True);
 }
 
-#[tokio::test]
-async fn a_disk_at_another_place_goes_when_the_volume_is_detached() {
-    let cell = Cell::with_a_guest().await;
+async fn a_disk_at_another_place_goes_when_the_volume_is_detached(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     cell.vmm.has_open(GUEST, open(Some(VOLUME), place(LONGER)));
     cell.settle().await;
     assert_eq!(cell.vmm.open_places(GUEST), [place(LONGER)]);
@@ -252,9 +293,8 @@ async fn a_disk_at_another_place_goes_when_the_volume_is_detached() {
 
 /// A guest that has just arrived has its disks before the attachments are this
 /// node's.
-#[tokio::test]
-async fn a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong() {
-    let cell = Cell::with_a_guest().await;
+async fn a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
     cell.vmm.has_open(GUEST, open(None, place(LONGER)));
     cell.settle().await;
     assert_eq!(cell.said_of_disks().await, None);
@@ -296,11 +336,10 @@ async fn a_guest_on(cell: &Cell, project: &str, network: &str) -> (String, Strin
 const FIRST: &str = "projects/p2/networks/z";
 const SECOND: &str = "projects/p1/networks/a";
 
-#[tokio::test]
-async fn a_port_on_a_network_with_anothers_number_gets_no_wire() {
+async fn a_port_on_a_network_with_anothers_number_gets_no_wire(way: Way) {
     // Made one after the other, and in the same millisecond.
     for (first, second) in [((1, "9"), (2, "1")), ((7, "1"), (7, "9"))] {
-        let cell = Cell::new();
+        let cell = Cell::new(way).await;
         a_network(&cell.store, SECOND, second.0, second.1).await;
         a_network(&cell.store, FIRST, first.0, first.1).await;
         let (theirs, their_port) = a_guest_on(&cell, "p2", FIRST).await;
@@ -323,9 +362,8 @@ async fn a_port_on_a_network_with_anothers_number_gets_no_wire() {
 }
 
 /// The wire was there before the other network was known.
-#[tokio::test]
-async fn a_wire_on_a_network_with_anothers_number_is_taken_out() {
-    let cell = Cell::new();
+async fn a_wire_on_a_network_with_anothers_number_is_taken_out(way: Way) {
+    let cell = Cell::new(way).await;
     a_network(&cell.store, SECOND, 2, "2").await;
     let (ours, our_port) = a_guest_on(&cell, "p1", SECOND).await;
     cell.settle().await;
@@ -343,11 +381,60 @@ async fn a_wire_on_a_network_with_anothers_number_is_taken_out() {
     assert_eq!(ready.reason, "NumberTaken", "{ready:?}");
 }
 
+/// None of its guests is on this node, and it may have none at all.
+async fn a_number_belongs_to_the_older_network_wherever_its_guests_are(way: Way) {
+    for is_there_before in [true, false] {
+        let cell = Cell::new(way).await;
+        a_network(&cell.store, SECOND, 2, "2").await;
+        let (_, port) = a_guest_on(&cell, "p1", SECOND).await;
+        if is_there_before {
+            cell.settle().await;
+            assert!(cell.datapath.is_programmed(&port));
+        }
+        a_network(&cell.store, FIRST, 1, "1").await;
+        cell.settle().await;
+        assert!(!cell.datapath.is_programmed(&port));
+        let stored = read_port(&cell.store, &port).await;
+        let ready = condition(&stored.status.conditions, "Ready");
+        assert_eq!(ready.reason, "NumberTaken", "{ready:?}");
+        assert!(!ready.message.contains(FIRST), "{ready:?}");
+
+        let key = velstra_cloud_store::key_for(CELL, "networks", FIRST);
+        let any = velstra_cloud_store::Expect::Any;
+        cell.store.delete(&key, any).await.unwrap();
+        cell.settle().await;
+        assert!(cell.datapath.is_programmed(&port), "the number is its own");
+    }
+}
+
+/// It says the number and nothing else of the network, so nothing is made from it.
+#[tokio::test]
+async fn a_network_that_is_told_in_short_carries_no_wire() {
+    let cell = Cell::new(Way::Store).await;
+    let short = |name: &str| {
+        let mut network = Resource::new(
+            meta(name),
+            NetworkSpec {
+                vni: 5001,
+                ..Default::default()
+            },
+            NetworkStatus::default(),
+        );
+        network.meta.generation = 0;
+        serde_json::to_vec(&network).unwrap()
+    };
+    let key = velstra_cloud_store::key_for(CELL, "networks", SECOND);
+    let absent = velstra_cloud_store::Expect::Absent;
+    cell.store.put(&key, short(SECOND), absent).await.unwrap();
+    let (guest, port) = a_guest_on(&cell, "p1", SECOND).await;
+    cell.settle().await;
+    assert!(!cell.vmm.is_running(&guest) && !cell.datapath.is_programmed(&port));
+}
+
 /// It may be the older one or not. No wire is made on its word, and none is taken
 /// out; what may talk to the guest is still kept up to date.
-#[tokio::test]
-async fn a_network_nobody_can_read_takes_no_wire_that_is_there() {
-    let cell = Cell::new();
+async fn a_network_nobody_can_read_takes_no_wire_that_is_there(way: Way) {
+    let cell = Cell::new(way).await;
     a_network(&cell.store, SECOND, 2, "2").await;
     let (ours, our_port) = a_guest_on(&cell, "p1", SECOND).await;
     cell.settle().await;
@@ -376,8 +463,7 @@ async fn a_network_nobody_can_read_takes_no_wire_that_is_there() {
 }
 
 /// Whichever of the three it is, and whether the wire is there already or not.
-#[tokio::test]
-async fn a_port_that_names_something_of_another_project_has_no_wire() {
+async fn a_port_that_names_something_of_another_project_has_no_wire(way: Way) {
     let changes: [fn(&mut PortSpec); 3] = [
         |spec| spec.network = FIRST.into(),
         |spec| spec.subnet = "projects/p2/subnets/s".into(),
@@ -385,7 +471,7 @@ async fn a_port_that_names_something_of_another_project_has_no_wire() {
     ];
     for change in changes {
         for is_there_before in [true, false] {
-            let cell = Cell::new();
+            let cell = Cell::new(way).await;
             a_network(&cell.store, SECOND, 1, "1").await;
             let (ours, our_port) = a_guest_on(&cell, "p1", SECOND).await;
             if is_there_before {
@@ -403,9 +489,8 @@ async fn a_port_that_names_something_of_another_project_has_no_wire() {
     }
 }
 
-#[tokio::test]
-async fn a_guest_is_not_started_with_the_port_of_another_project() {
-    let cell = Cell::new();
+async fn a_guest_is_not_started_with_the_port_of_another_project(way: Way) {
+    let cell = Cell::new(way).await;
     a_network(&cell.store, FIRST, 1, "1").await;
     let (_, their_port) = a_guest_on(&cell, "p2", FIRST).await;
     create_instance(&cell.store, GUEST, Some(NODE), Some(NODE), &[&their_port]).await;
@@ -416,10 +501,9 @@ async fn a_guest_is_not_started_with_the_port_of_another_project() {
     assert!(why.message.contains(&their_port), "{why:?}");
 }
 
-#[tokio::test]
-async fn a_guest_of_another_project_is_not_captured() {
+async fn a_guest_of_another_project_is_not_captured(way: Way) {
     const THEIR_GUEST: &str = "projects/p2/instances/i1";
-    let cell = Cell::new();
+    let cell = Cell::new(way).await;
     let dir = tempfile::tempdir().unwrap();
     let disk = dir.path().join("root.raw");
     std::fs::write(&disk, b"a disk").unwrap();

@@ -282,13 +282,25 @@ fn held_addresses(name: &str, port: &Port, floating: &[FloatingIp]) -> Vec<Strin
 
 /// A port on this node as the firewall is to have it, `None` when the cell has
 /// no such port any more, or why it cannot be said.
-fn judge(cell: &CellView, name: &str, tap: &str) -> Result<Option<Guarded>, String> {
+///
+/// One that is not this node's, and of no guest that is or may be, counts as gone.
+/// What this node is told of it may leave out which groups it is in.
+fn judge(cell: &CellView, node: &str, name: &str, tap: &str) -> Result<Option<Guarded>, String> {
     if cell.unread_ports.contains_key(name) {
         return Err("it cannot be read".to_string());
     }
     let Some(port) = cell.ports.get(name).or(cell.arriving_ports.get(name)) else {
         return Ok(None);
     };
+    let is_of = |of: &Option<String>| of.as_deref() == Some(node);
+    let is_here = is_of(&port.spec.node) || is_of(&port.status.node);
+    if !is_here && !cell.is_named_by_a_guest(name) && !cell.may_be_in_use(name) {
+        return Ok(None);
+    }
+    // Every port is on one. This one was told in short, and without its groups.
+    if port.spec.network.is_empty() {
+        return Err("it does not say which network it is on".to_string());
+    }
     if !cell.knows_floating() {
         return Err("this cell's public addresses cannot be read".to_string());
     }
@@ -394,7 +406,7 @@ impl Agent {
                 judged.why.insert(name.clone(), why);
                 continue;
             }
-            match judge(cell, name, tap) {
+            match judge(cell, &self.config.node, name, tap) {
                 Ok(Some(guarded)) => judged.guarded.push(guarded),
                 Ok(None) => {
                     let before = recorded.as_ref().and_then(|r| r.guarded(name));
@@ -459,7 +471,7 @@ impl Agent {
         }
         // The rest of the table has to be one that can be written, too.
         self.guarded(cell, taps)
-            .and_then(|_| judge(cell, port, "").map(|_| ()))
+            .and_then(|_| judge(cell, &self.config.node, port, "").map(|_| ()))
             .map_err(|why| {
                 format!(
                     "{port} gets no wire yet, because nothing could be put in front of it: {why}"
@@ -550,7 +562,7 @@ impl Agent {
         let Some(tap) = taps.get(name) else {
             return Err(format!("{name} is not programmed on this node"));
         };
-        judge(cell, name, tap)
+        judge(cell, &self.config.node, name, tap)
             .and_then(|judged| judged.ok_or_else(|| "it is not in the store yet".to_string()))
             .and_then(|guarded| match localnet.filters_same_segment() {
                 false if guarded.is_restricted() => Err(

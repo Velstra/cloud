@@ -250,6 +250,10 @@ pub struct NodeCredentialSpec {
     pub purpose: String,
 }
 
+/// How far the clocks of two API servers may be apart, in milliseconds, for a token
+/// that one of them made to count for a machine that the other one recorded.
+pub const CLOCKS_APART: u64 = 10_000;
+
 impl NodeCredentialSpec {
     /// Whether it is one of the agent of this name. A node and a pool may have the
     /// same.
@@ -261,10 +265,11 @@ impl NodeCredentialSpec {
     /// name before.
     ///
     /// One that does not say counts if it is not older than the machine. Refusing it
-    /// would cut every agent of an upgraded cell off.
+    /// would cut every agent of an upgraded cell off. The two times may be those of
+    /// two API servers, see [`CLOCKS_APART`].
     pub fn is_for(&self, machine: &Meta) -> bool {
         match self.agent_uid.is_empty() {
-            true => self.issued_at >= machine.created_at,
+            true => self.issued_at.0.saturating_add(CLOCKS_APART) >= machine.created_at.0,
             false => self.agent_uid == machine.uid,
         }
     }
