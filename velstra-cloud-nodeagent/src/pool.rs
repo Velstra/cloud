@@ -4114,6 +4114,7 @@ mod tests {
             Default::default(),
         );
         image.spec.digest = format!("sha256:{}", "a".repeat(64));
+        image.spec.source_url = "https://example.invalid/golden".into();
         image.status.was_verified(&image.spec, 1);
         let mut copies = agent.copies(&mut Pass::default()).await;
         copies.images.push(image);
