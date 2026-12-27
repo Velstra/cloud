@@ -1,0 +1,310 @@
+//! One volume and two guests on a real Cloud Hypervisor, with the controllers that give
+//! the volume to one of them and the agent that opens and closes it.
+//!
+//! Who has it open is read from the processes, not from what anybody says about them.
+//!
+//! Needs root, systemd, `/dev/kvm`, `cloud-hypervisor` and `qemu-img`, and a guest in
+//! `VELSTRA_TEST_GUEST` as in `guests_use_every_pool.rs` of the node agent. It says so
+//! when it is skipped.
+
+use std::{
+    io::{Read, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use velstra_cloud_controller::{
+    attachment::AttachmentController, disk::DiskController, instance::InstanceController, sweep,
+};
+use velstra_cloud_model::{
+    Writer,
+    meta::{ConditionStatus, Meta, Placement, ResourceName, Timestamp, condition},
+    resources::{
+        AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceState, InstanceStatus,
+        NODE_RELEASE_FINALIZER, Resource, VolumeSpec, VolumeStatus,
+    },
+};
+use velstra_cloud_nodeagent::{
+    Agent, AgentConfig, Boot, CloudHypervisorVmm, FakeDatapath, Layout, Scope,
+    hostfs::{slug, unit_slug},
+};
+use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+
+const REGION: &str = "eu-central";
+const CELL: &str = "cell-1";
+const WEB: &str = "projects/p1/instances/chweb1";
+const DB: &str = "projects/p1/instances/chdb1";
+const DATA: &str = "projects/p1/volumes/data";
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn can_start(guest: &Path) -> bool {
+    let on_path = |program: &str| {
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+    };
+    std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+        && Path::new("/dev/kvm").exists()
+        && guest.join("vmlinuz").exists()
+        && ["cloud-hypervisor", "qemu-img", "systemd-run"]
+            .into_iter()
+            .all(on_path)
+}
+
+/// Whatever this test started ends with it.
+struct Ends;
+
+impl Ends {
+    fn kill() {
+        for guest in [WEB, DB] {
+            let unit = format!("velstra-vm-{}.service", unit_slug(guest));
+            for args in [
+                &["kill", "--signal=SIGKILL", &unit][..],
+                &["stop", &unit],
+                &["reset-failed", &unit],
+            ] {
+                let _ = std::process::Command::new("systemctl").args(args).output();
+            }
+        }
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        Self::kill();
+    }
+}
+
+fn meta(name: &str) -> Meta {
+    let name = ResourceName::parse(name).unwrap();
+    Meta::new(name, Placement::new(REGION, CELL))
+}
+
+struct Cell {
+    store: Arc<dyn Store>,
+    instances: TypedStore<InstanceSpec, InstanceStatus>,
+    attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
+    layout: Layout,
+    agent: Agent,
+    root: PathBuf,
+}
+
+impl Cell {
+    fn new(root: &Path, guest: &Path) -> Self {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let layout = Layout {
+            run_dir: root.join("run"),
+            sockets_dir: Some(root.join("s")),
+            image_dir: root.join("images"),
+            incoming_dir: root.join("images/incoming"),
+            binary: "cloud-hypervisor".into(),
+            boot: Boot::Kernel {
+                kernel: guest.join("vmlinuz"),
+                cmdline: "console=ttyS0 quiet".into(),
+                initrd: Some(guest.join("initrd.gz")),
+            },
+            scope: Scope::System,
+            slice: "velstra-test.slice".into(),
+            ..Layout::default()
+        };
+        let mut config = AgentConfig::new("node-a", REGION, CELL);
+        config.resend_after = Duration::ZERO;
+        let vmm = Arc::new(CloudHypervisorVmm::new(layout.clone()));
+        let agent = Agent::new(store.clone(), config, vmm, Arc::new(FakeDatapath::new()));
+        Self {
+            instances: TypedStore::new(store.clone(), CELL, "instances"),
+            attachments: TypedStore::new(store.clone(), CELL, "attachments"),
+            store,
+            layout,
+            agent,
+            root: root.to_path_buf(),
+        }
+    }
+
+    fn place(&self, volume: &str) -> PathBuf {
+        self.root.join(format!("{}.qcow2", slug(volume)))
+    }
+
+    async fn volume(&self, name: &str) {
+        let at = self.place(name);
+        let made = std::process::Command::new("qemu-img")
+            .args(["create", "-q", "-f", "qcow2"])
+            .args([at.as_os_str(), "8M".as_ref()])
+            .status();
+        assert!(made.unwrap().success());
+        let mut volume = Resource::new(meta(name), VolumeSpec::default(), VolumeStatus::default());
+        volume.status.at = Some(at.display().to_string());
+        let volumes: TypedStore<VolumeSpec, VolumeStatus> =
+            TypedStore::new(self.store.clone(), CELL, "volumes");
+        let test = Writer::controller("test");
+        volumes.create(&volume, &test).await.unwrap();
+    }
+
+    async fn guest(&self, name: &str, root: &str, volumes: &[&str]) {
+        self.volume(root).await;
+        let spec = InstanceSpec {
+            vcpus: 1,
+            memory_mib: 256,
+            boot_volume: root.into(),
+            volumes: volumes.iter().map(|v| v.to_string()).collect(),
+            node: Some("node-a".into()),
+            ..Default::default()
+        };
+        let guest = Resource::new(meta(name), spec, InstanceStatus::default());
+        let test = Writer::controller("test");
+        self.instances.create(&guest, &test).await.unwrap();
+    }
+
+    async fn read(&self, name: &str) -> Option<Instance> {
+        self.instances.get(name).await.unwrap()
+    }
+
+    async fn change(&self, name: &str, change: impl FnOnce(&mut Instance)) {
+        let mut guest = self.read(name).await.unwrap();
+        let before = guest.spec.clone();
+        change(&mut guest);
+        guest.meta.generation += u64::from(guest.spec != before);
+        let test = Writer::controller("test");
+        self.instances.update(&guest, &test).await.unwrap();
+    }
+
+    /// The guests whose hypervisor has the file of the volume open.
+    fn has_it_open(&self) -> Vec<&'static str> {
+        let place = self.place(DATA);
+        let mut found = Vec::new();
+        for process in std::fs::read_dir("/proc").unwrap().flatten() {
+            let dir = process.path();
+            let Ok(files) = std::fs::read_dir(dir.join("fd")) else {
+                continue;
+            };
+            let is_it = |f: std::fs::DirEntry| std::fs::read_link(f.path()).ok();
+            if !files.flatten().filter_map(is_it).any(|at| at == place) {
+                continue;
+            }
+            let said = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+            let said = String::from_utf8_lossy(&said).into_owned();
+            let its = [WEB, DB]
+                .into_iter()
+                .find(|guest| said.contains(&slug(guest)));
+            found.push(its.unwrap_or_else(|| panic!("who is {said:?}")));
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// One turn of the controllers and the agent. The volume is never open twice, and
+    /// whoever has it open is the one its attachment is for.
+    async fn turn(&self) -> Vec<&'static str> {
+        let volumes = TypedStore::new(self.store.clone(), CELL, "volumes");
+        let nodes = TypedStore::new(self.store.clone(), CELL, "nodes");
+        let disks = DiskController::new(self.attachments.clone(), self.instances.clone())
+            .with_nodes(nodes.clone());
+        let guards = AttachmentController::new(self.attachments.clone(), volumes)
+            .with_guests(self.instances.clone(), nodes);
+        let guests = InstanceController::new(self.instances.clone());
+        sweep(&guests, &self.instances).await.unwrap();
+        sweep(&disks, &self.instances).await.unwrap();
+        sweep(&guards, &self.attachments).await.unwrap();
+        self.is_open_as_attached().await;
+        self.agent.resync().await;
+        let open = self.is_open_as_attached().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        open
+    }
+
+    async fn is_open_as_attached(&self) -> Vec<&'static str> {
+        let all = self.attachments.list().await.unwrap();
+        let of_data = all.iter().filter(|a| a.spec.volume == DATA);
+        let placed = of_data.filter(|a| !a.spec.at.is_empty());
+        let placed: Vec<&str> = placed.map(|a| a.spec.instance.as_str()).collect();
+        assert!(placed.len() < 2, "{placed:?}");
+        let open = self.has_it_open();
+        assert!(
+            open.iter().all(|guest| placed.contains(guest)),
+            "{open:?}, {placed:?}"
+        );
+        open
+    }
+
+    async fn turns_until_open_at(&self, guest: &'static str) {
+        let started = Instant::now();
+        while self.turn().await != [guest] {
+            let web = self.read(WEB).await.map(|g| g.status.conditions);
+            let db = self.read(DB).await.map(|g| g.status.conditions);
+            assert!(started.elapsed() < PATIENCE, "{web:#?}\n{db:#?}");
+        }
+    }
+
+    /// Stop the guest's processor, or let it go on. The agent has no such call.
+    fn stand_still(&self, guest: &str, still: bool) {
+        let call = if still { "pause" } else { "resume" };
+        let mut stream = UnixStream::connect(self.layout.socket(guest, "api.sock")).unwrap();
+        let asked = format!(
+            "PUT /api/v1/vm.{call} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(asked.as_bytes()).unwrap();
+        let wait = Some(Duration::from_secs(5));
+        stream.set_read_timeout(wait).unwrap();
+        let mut answer = [0; 512];
+        let read = stream.read(&mut answer).unwrap();
+        let answer = String::from_utf8_lossy(&answer[..read]);
+        assert!(answer.starts_with("HTTP/1.1 20"), "{call}: {answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
+    let guest = PathBuf::from(std::env::var("VELSTRA_TEST_GUEST").unwrap_or_default());
+    if !can_start(&guest) {
+        eprintln!("skipped: no root, no Cloud Hypervisor, no KVM or no VELSTRA_TEST_GUEST");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    Ends::kill();
+    let _ends = Ends;
+    let cell = Cell::new(dir.path(), &guest);
+    cell.volume(DATA).await;
+    cell.guest(WEB, "projects/p1/volumes/root-web", &[DATA])
+        .await;
+    cell.guest(DB, "projects/p1/volumes/root-db", &[]).await;
+    cell.turns_until_open_at(WEB).await;
+
+    // The second one runs, and waits.
+    cell.change(DB, |g| g.spec.volumes = vec![DATA.into()])
+        .await;
+    let started = Instant::now();
+    loop {
+        assert_eq!(cell.turn().await, [WEB]);
+        let db = cell.read(DB).await.unwrap().status;
+        let said = condition(&db.conditions, "VolumesAttached");
+        if said.is_some_and(|c| c.status == ConditionStatus::False) {
+            assert_eq!(db.state, InstanceState::Running);
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "{db:#?}");
+    }
+
+    // A guest that stands still does not let a disk go, whatever it was asked.
+    cell.stand_still(WEB, true);
+    cell.change(WEB, |g| g.spec.volumes.clear()).await;
+    for _ in 0..12 {
+        assert_eq!(cell.turn().await, [WEB]);
+    }
+    cell.stand_still(WEB, false);
+    cell.turns_until_open_at(DB).await;
+    eprintln!("ok: taken off the list");
+
+    // Back to the first one, because the second one is deleted while it runs.
+    cell.change(WEB, |g| g.spec.volumes = vec![DATA.into()])
+        .await;
+    assert_eq!(cell.turn().await, [DB]);
+    cell.change(DB, |g| {
+        g.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+        g.meta.deleted_at = Some(Timestamp::now());
+    })
+    .await;
+    cell.turns_until_open_at(WEB).await;
+    eprintln!("ok: the guest was deleted");
+}
