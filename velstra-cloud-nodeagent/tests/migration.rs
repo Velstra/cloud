@@ -1365,6 +1365,36 @@ async fn a_destination_takes_a_guest_only_with_its_own_boot_volume() {
     }
 }
 
+/// Nor does it listen before it has heard of every volume that comes with the
+/// guest, whatever the attachment is called. `/dev/null` cannot be synced.
+#[tokio::test]
+async fn a_destination_hears_of_the_volumes_that_arrive_with_a_guest() {
+    const VOLUME: &str = "projects/p1/volumes/data";
+    let pool = tempfile::tempdir().unwrap();
+    let at = pool.path().join("projects~p1~volumes~data.qcow2");
+    for can_be_synced in [false, true] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        let name = "projects/p1/attachments/by-hand";
+        create_attachment(&cell.store, name, VOLUME, I1, SOURCE).await;
+        let mut stored = read_attachment(&cell.store, name).await;
+        stored.spec.at = at.display().to_string();
+        stored.meta.generation += 1;
+        attachments(&cell.store)
+            .update(&stored, &velstra_cloud_model::Writer::controller("test"))
+            .await
+            .unwrap();
+        match can_be_synced {
+            true => {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::write(&at, [0; 4096]).unwrap();
+            }
+            false => std::os::unix::fs::symlink("/dev/null", &at).unwrap(),
+        }
+        cell.destination_listens().await;
+        assert_eq!(cell.destination_vmm.is_receiving(I1), can_be_synced);
+    }
+}
+
 #[tokio::test]
 async fn a_destination_takes_no_guest_with_the_port_of_another_project() {
     const THEIRS: &str = "projects/p2/ports/a";

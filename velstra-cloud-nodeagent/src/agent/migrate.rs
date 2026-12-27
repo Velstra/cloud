@@ -750,6 +750,26 @@ impl Agent {
         self.release_wires(current).await
     }
 
+    /// Hear what an earlier guest has left on the volumes that arrive with this one.
+    /// Its receiver opens them by itself, by what the sender tells it.
+    async fn hear_its_volumes(&self, instance: &Instance) -> Result<(), String> {
+        if !self.vmm.moves_with_volumes() {
+            return Ok(());
+        }
+        let name = instance.meta.name.to_string();
+        let attached = self.cell.attachments_of(&name).await;
+        for attachment in attached.map_err(|e| e.to_string())? {
+            // One that has no place yet, or not its own, is open nowhere.
+            if attachment.spec.at.is_empty() || crate::places::may_attach(&attachment).is_err() {
+                continue;
+            }
+            crate::old_errors::hear(&attachment.spec.at)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Why a guest cannot be moved live with the volumes that are attached to it.
     fn is_tied_by_volumes(&self, host: &HostState, instance: &str) -> Option<String> {
         if self.vmm.moves_with_volumes() {
@@ -1443,6 +1463,7 @@ impl Agent {
             },
             cloud_init,
         )?;
+        self.hear_its_volumes(instance).await?;
         let url = self
             .vmm
             .prepare_receiver(&request, mode)

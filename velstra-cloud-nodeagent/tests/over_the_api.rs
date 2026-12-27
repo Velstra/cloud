@@ -10,7 +10,12 @@ mod common;
 use std::time::Duration;
 
 use common::{scene::*, *};
-use velstra_cloud_model::{access::Writer, ha, resources::InstanceState};
+use velstra_cloud_model::{
+    access::Writer,
+    ha,
+    migration::{MigrationMode, MigrationStatus},
+    resources::InstanceState,
+};
 use velstra_cloud_nodeagent::{FakeDatapath, FakeVmm, Fault, cell::CellReader};
 
 const ELSEWHERE: &str = "node-b";
@@ -199,4 +204,33 @@ async fn a_node_is_told_what_it_needs_to_recover_a_guest() {
         assert!(disk.status.attached, "{:?}", disk.status);
         assert_eq!(vmm.open_places(GUEST).len(), 1);
     }
+}
+
+/// What is attached to a guest on its way here is still the other node's, and may
+/// have any name. Its receiver is told, and of no other guest's. The node's own
+/// list stays as it is.
+#[tokio::test]
+async fn a_receiver_is_told_what_is_attached_to_the_guest_that_arrives() {
+    let cell = Cell::new().await;
+    create_node(&cell.store, ELSEWHERE).await;
+    let [i1, i2] = ["i1", "i2"].map(|id| format!("projects/p2/instances/{id}"));
+    for guest in [&i1, &i2] {
+        create_instance(&cell.store, guest, Some(ELSEWHERE), Some(ELSEWHERE), &[]).await;
+        let id = guest.rsplit('/').next().unwrap();
+        let name = format!("projects/p2/attachments/by-hand-{id}");
+        let volume = format!("projects/p2/volumes/{id}");
+        create_attachment(&cell.store, &name, &volume, guest, ELSEWHERE).await;
+    }
+    let client = api::client(&cell.store, NODE, false).await;
+    let own = client.attachments().await.unwrap().items;
+    assert!(client.attachments_of(&i1).await.unwrap().is_empty());
+
+    let (name, live) = ("projects/p2/migrations/m1", MigrationMode::Live);
+    let begun = MigrationStatus::default();
+    create_migration(&cell.store, name, &i1, ELSEWHERE, NODE, live, begun).await;
+    let told = client.attachments_of(&i1).await.unwrap();
+    let names: Vec<String> = told.iter().map(|a| a.meta.name.to_string()).collect();
+    assert_eq!(names, ["projects/p2/attachments/by-hand-i1"]);
+    assert!(client.attachments_of(&i2).await.unwrap().is_empty());
+    assert_eq!(client.attachments().await.unwrap().items, own);
 }

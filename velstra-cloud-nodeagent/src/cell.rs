@@ -49,6 +49,7 @@ use velstra_cloud_model::{
         PortSpec, PortStatus, Resource, Subnet, SubnetSpec, SubnetStatus,
     },
     security::{SecurityGroup, SecurityGroupSpec, SecurityGroupStatus},
+    unread::Unread,
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -211,6 +212,11 @@ pub trait CellReader: Send + Sync + 'static {
     /// A migration receiver needs the source's boot attachment before ownership moves.
     async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
         one_of("attachments", self.attachments().await?, name)
+    }
+    /// Everything that is attached to a guest, also where the guest is another
+    /// node's. An error if there may be more than could be read.
+    async fn attachments_of(&self, instance: &str) -> Result<Vec<Attachment>> {
+        of_guest(self.attachments().await?, instance)
     }
 
     async fn ports(&self) -> Result<Listed<Port>>;
@@ -490,6 +496,19 @@ fn one_of<S, T>(
         ));
     }
     Ok(list.into_iter().find(|r| r.meta.name.to_string() == name))
+}
+
+/// What is attached to one guest, out of a list.
+pub(crate) fn of_guest(all: Listed<Attachment>, instance: &str) -> Result<Vec<Attachment>> {
+    let may_be_its_own = |unread: &&Unread| unread.may_be("spec/instance", instance);
+    if let Some(unread) = all.unreadable.iter().find(may_be_its_own) {
+        return Err(failed(
+            "attachments",
+            format!("{unread} may be one of {instance} and could not be read"),
+        ));
+    }
+    let is_its_own = |a: &Attachment| a.spec.instance == instance;
+    Ok(all.items.into_iter().filter(is_its_own).collect())
 }
 
 fn failed(what: &str, e: impl std::fmt::Display) -> HostError {

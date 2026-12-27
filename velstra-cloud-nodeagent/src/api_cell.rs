@@ -32,6 +32,7 @@ use rustls_pki_types::pem::PemObject;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use velstra_cloud_model::{
+    meta::ResourceName,
     migration::Migration,
     resources::{Attachment, Image, Instance, Network, Port, Subnet},
     security::SecurityGroup,
@@ -491,6 +492,17 @@ impl CellReader for ApiCell {
 
     async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
         self.get_one(name).await
+    }
+
+    /// By the project, and without this node's name: that list has the attachments
+    /// of a guest that is on its way here as well.
+    async fn attachments_of(&self, instance: &str) -> Result<Vec<Attachment>> {
+        let project = ResourceName::parse(instance)
+            .ok()
+            .and_then(|name| name.parent())
+            .ok_or_else(|| HostError::failed(format!("{instance} is in no project")))?;
+        let path = format!("/api/v1/{project}/attachments");
+        crate::cell::of_guest(self.list_at("attachments", &path).await?, instance)
     }
 
     /// Streamed to disk a frame at a time: an image is a gigabyte, and this
