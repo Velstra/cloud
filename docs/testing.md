@@ -134,6 +134,8 @@ cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
   --test pools_finish_what_they_start --test a_disk_is_only_itself \
   --test lvm_volumes --test guests_that_do_not_answer --test guests_that_fail_at_once \
   --test cloud_hypervisor_sockets -- --nocapture
+cargo test -p velstra-cloud-e2e --locked \
+  --test cloud_hypervisor_gives_a_volume_back -- --nocapture
 ```
 
 `guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a
@@ -141,6 +143,9 @@ pass: QEMU and Cloud Hypervisor, raw and qcow2, on local storage, a directory
 and LVM, and QEMU on Ceph. A line that begins with `skipped` is not one. Once for
 each QEMU a release supports; `PATH` decides which. Remove the volume group, the
 loop device and the two pools afterwards.
+
+`cloud_hypervisor_gives_a_volume_back` prints two `ok:` lines: a volume goes to the next
+guest only when the first one's hypervisor has closed it, taken off the list or deleted.
 
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual

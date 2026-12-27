@@ -294,8 +294,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   `VolumesAttached`, and gets the volume as soon as it is free.
   *Upgrading:* a volume that already has two attachments stays with both guests, and the
   new alert `volume-attached-twice` names them. Stop one of the guests and take the volume
-  off its list. `VolumesAttached` needs the new node agent; the rest needs only the new
-  control plane.
+  off its list. Upgrade the node agents as well: `VolumesAttached` is theirs, and with
+  Cloud Hypervisor only the new agent waits until the volume is closed.
 - **A volume is free only once its node has closed it.** That holds when it is taken off a
   guest's `spec.volumes` and when the guest is deleted: the attachment stays until the node
   that has the guest has closed the volume, and no other guest gets the volume before.
