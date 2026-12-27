@@ -83,6 +83,7 @@ use crate::{
     },
     hostfs::{self, Boot, Console, slug, unslug},
     image_fetch::{self, ImageSource},
+    old_errors,
     options::{Options, checked_path},
     release_gate::ReleaseGate,
 };
@@ -932,6 +933,7 @@ impl Vmm for CloudHypervisorVmm {
         if !self.make_way(&request.instance).await? {
             return Ok(());
         }
+        old_errors::hear(&self.layout.root_of(request)).await?;
         let dir = self.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
         // A socket left by a dead VMM would make the new one fail to bind.
@@ -1032,6 +1034,7 @@ impl Vmm for CloudHypervisorVmm {
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
         let _ = (instance, volume);
+        old_errors::hear(at).await?;
         let body = add_disk_body(at, read_only, limits)?.to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
@@ -1094,6 +1097,8 @@ impl Vmm for CloudHypervisorVmm {
                 self.incoming_unit(&request.instance)
             )));
         }
+
+        old_errors::hear(&self.layout.root_of(request)).await?;
 
         let url = match &self.layout.migration_address {
             Some(address) => {

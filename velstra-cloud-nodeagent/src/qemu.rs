@@ -54,6 +54,7 @@ use crate::{
     },
     hostfs::{self, Boot, Console, Layout, unslug},
     image_fetch::{self, ImageSource},
+    old_errors,
     options::{Options, checked_path, checked_transfer_url},
 };
 
@@ -878,6 +879,7 @@ impl Vmm for QemuVmm {
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
+        old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
             &self.layout,
             &self.unit(&request.instance),
@@ -958,6 +960,7 @@ impl Vmm for QemuVmm {
         let id = crate::hostfs::qmp_id(volume);
         let node = block_node_name(volume);
         self.layout.ceph.probe(at, &self.layout.binary).await?;
+        old_errors::hear(at).await?;
         self.qmp(
             instance,
             "blockdev-add",
@@ -1076,6 +1079,7 @@ impl Vmm for QemuVmm {
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
+        old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
             &self.layout,
             &self.incoming_unit(&request.instance),

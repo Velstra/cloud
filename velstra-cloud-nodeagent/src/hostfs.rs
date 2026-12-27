@@ -27,7 +27,7 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 use crate::{
     disk_image::{Disk, check_image, convert_image},
     file_calls::on_file_within,
-    host::{HostError, Result},
+    host::{HostError, Result, VmRequest},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
     progress,
 };
@@ -189,6 +189,12 @@ impl Layout {
 
     pub fn disk(&self, instance: &str) -> PathBuf {
         self.dir(instance).join(ROOT_DISK)
+    }
+
+    /// Where the root disk of a guest is, whether that is a volume or its own file.
+    pub fn root_of(&self, request: &VmRequest) -> String {
+        let own = || self.disk(&request.instance).display().to_string();
+        request.boot_disk.clone().unwrap_or_else(own)
     }
 
     /// Where the guest's serial output is kept.
