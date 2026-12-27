@@ -286,6 +286,18 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- **A volume has the limits of its attachment for as long as it is open (QEMU).** The
+  node compares what QEMU says a disk may take with the limits of the volume and the
+  ceiling of its pool, and sets them again where they differ. That holds for an attached
+  volume and for one a guest boots from, for limits that were changed, and after a
+  restart of the agent or the guest. Limits QEMU refuses are named in `HostActions` of
+  the attachment. Cloud Hypervisor takes limits only when a volume is attached.
+  *Upgrading:* volumes that are open get their limits on the first pass of the new agent,
+  while the guest runs. A guest whose volume or pool has a limit can become slower then.
+  Check `spec.limits` of the volumes and `spec.volumeCeiling` of the pools before you
+  upgrade a node.
+- A volume that a running QEMU guest could not get is closed again, and attaching it
+  works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - **A guest gets the devices it asks for in `spec.devices`.** The agent of its node

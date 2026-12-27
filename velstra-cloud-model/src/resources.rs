@@ -2796,10 +2796,9 @@ pub struct AttachmentSpec {
     /// opens, and it is told about neither the volume nor the pool. Computed
     /// once, where both are readable — see [`crate::throttle::effective`].
     ///
-    /// Applied when the disk is opened, so a change reaches a running guest at
-    /// its next attach rather than immediately. That is honest about what the
-    /// hypervisors here can do, and it is the same rule the CPU baseline
-    /// follows.
+    /// Under QEMU the node gives an open disk these limits whenever it has
+    /// others, so a change reaches a running guest. Cloud Hypervisor takes them
+    /// only when the disk is attached.
     #[serde(default)]
     pub limits: crate::throttle::Limits,
 }

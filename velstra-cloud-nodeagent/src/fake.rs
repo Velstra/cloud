@@ -53,6 +53,7 @@ pub enum Fault {
     Disk,
     Pull,
     OpenVolume,
+    LimitVolume,
     CloseVolume,
     PrepareReceiver,
     TearDownReceiver,
@@ -1129,6 +1130,7 @@ impl Vmm for FakeVmm {
                 said.map(|(volume, device)| (volume.clone(), device.clone()))
                     .collect()
             },
+            limits: m.throttled.clone(),
             silent_on_disks: m.silent_on_disks.clone(),
             open_disks: {
                 let says =
@@ -1428,6 +1430,18 @@ impl Vmm for FakeVmm {
                 place: at.to_string(),
             });
         Ok(device)
+    }
+
+    async fn limit_volume(
+        &self,
+        _instance: &str,
+        volume: &str,
+        limits: velstra_cloud_model::throttle::Limits,
+    ) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        check(&mut m, Fault::LimitVolume, volume)?;
+        m.throttled.insert(volume.to_string(), limits);
+        Ok(())
     }
 
     async fn close_volume(&self, instance: &str, volume: &str) -> Result<()> {
