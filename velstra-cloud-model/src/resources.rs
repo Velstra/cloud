@@ -2010,6 +2010,14 @@ pub struct InstanceStatus {
     /// re-derivation after an agent restart.
     pub vmm_pid: Option<u32>,
     pub started_at: Option<Timestamp>,
+    /// What this node says about a transfer of this guest to another node.
+    /// See [`crate::handover`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<crate::handover::GuestTransfer>,
+    /// The `onNodeLoss` this node goes by when it loses contact. It may be an
+    /// older one than the spec has. See [`crate::ha::policy_on_the_node`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_node_loss: Option<crate::ha::OnNodeLoss>,
     /// The size the running guest actually has.
     ///
     /// Recorded when it starts, by the agent that asked the VMM for it, and

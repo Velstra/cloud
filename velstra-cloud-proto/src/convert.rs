@@ -15,7 +15,9 @@
 //!   honest value — `Unknown` for a condition, `Unknown` for an instance state
 //!   — never to a plausible-looking one.
 
-use velstra_cloud_model::{ceph, cpu, installed, meta, migration, pci, release, resources};
+use velstra_cloud_model::{
+    ceph, cpu, handover, installed, meta, migration, pci, release, resources,
+};
 
 use crate::v1;
 
@@ -1232,10 +1234,7 @@ impl From<&resources::InstanceSpec> for v1::InstanceSpec {
             console: s.console,
             start_order: s.start_order,
             start_delay_s: s.start_delay_s,
-            on_node_loss: match s.on_node_loss {
-                velstra_cloud_model::ha::OnNodeLoss::Restart => "restart".to_string(),
-                velstra_cloud_model::ha::OnNodeLoss::Leave => "leave".to_string(),
-            },
+            on_node_loss: on_node_loss_out(s.on_node_loss),
         }
     }
 }
@@ -1276,6 +1275,13 @@ impl From<&v1::InstanceSpec> for resources::InstanceSpec {
     }
 }
 
+fn on_node_loss_out(policy: velstra_cloud_model::ha::OnNodeLoss) -> String {
+    match policy {
+        velstra_cloud_model::ha::OnNodeLoss::Restart => "restart".to_string(),
+        velstra_cloud_model::ha::OnNodeLoss::Leave => "leave".to_string(),
+    }
+}
+
 impl From<&resources::InstanceStatus> for v1::InstanceStatus {
     fn from(s: &resources::InstanceStatus) -> Self {
         Self {
@@ -1291,6 +1297,12 @@ impl From<&resources::InstanceStatus> for v1::InstanceStatus {
             console_tail: s.console_tail.clone(),
             console_bytes: s.console_bytes,
             running_size: s.running_size.as_ref().map(Into::into),
+            transfer: s.transfer.as_ref().map(|t| v1::GuestTransfer {
+                migration: t.migration.clone(),
+                state: format!("{:?}", t.state),
+                since: t.since.0,
+            }),
+            on_node_loss: s.on_node_loss.map(on_node_loss_out).unwrap_or_default(),
             stop_requested_at: s.stop_requested_at.map(|t| t.0 as i64).unwrap_or(0),
             usage: s.usage.as_ref().map(Into::into),
         }
@@ -1304,6 +1316,27 @@ impl From<&v1::InstanceStatus> for resources::InstanceStatus {
             console_tail: s.console_tail.clone(),
             console_bytes: s.console_bytes,
             running_size: s.running_size.as_ref().map(Into::into),
+            transfer: s.transfer.as_ref().map(|t| {
+                use handover::{GuestTransfer, TransferState};
+                GuestTransfer {
+                    migration: t.migration.clone(),
+                    state: match t.state.as_str() {
+                        "Sending" => TransferState::Sending,
+                        "Stayed" => TransferState::Stayed,
+                        // `Gone`, and any word from a newer agent: the reading
+                        // that starts nothing.
+                        _ => TransferState::Gone,
+                    },
+                    since: meta::Timestamp(t.since),
+                }
+            }),
+            // A word this build does not know is not an answer: recovery then asks
+            // for the machine to be off.
+            on_node_loss: match s.on_node_loss.as_str() {
+                "restart" => Some(velstra_cloud_model::ha::OnNodeLoss::Restart),
+                "leave" => Some(velstra_cloud_model::ha::OnNodeLoss::Leave),
+                _ => None,
+            },
             stop_requested_at: (s.stop_requested_at != 0).then_some(
                 velstra_cloud_model::meta::Timestamp(s.stop_requested_at as u64),
             ),
@@ -1920,6 +1953,16 @@ impl From<&migration::MigrationStatus> for v1::MigrationStatus {
             receiver_ready: s.receiver_ready,
             transferred_mib: s.transferred_mib,
             completed_at: s.completed_at.map(|at| at.0),
+            taken_up: s.taken_up.as_ref().map(|t| v1::MigrationTakenUp {
+                instance: t.instance.clone(),
+                from_node: t.from_node.clone(),
+                to_node: t.to_node.clone(),
+                mode: v1::MigrationMode::from(t.mode) as i32,
+            }),
+            receiver_state: match s.receiver_state {
+                handover::ReceiverState::Unreported => String::new(),
+                state => format!("{state:?}"),
+            },
         }
     }
 }
@@ -1934,6 +1977,23 @@ impl From<&v1::MigrationStatus> for migration::MigrationStatus {
             receiver_ready: s.receiver_ready,
             transferred_mib: s.transferred_mib,
             completed_at: s.completed_at.map(meta::Timestamp),
+            taken_up: s.taken_up.as_ref().map(|t| migration::TakenUp {
+                instance: t.instance.clone(),
+                from_node: t.from_node.clone(),
+                to_node: t.to_node.clone(),
+                mode: t.mode().into(),
+            }),
+            receiver_state: {
+                use handover::ReceiverState;
+                match s.receiver_state.as_str() {
+                    "Preparing" => ReceiverState::Preparing,
+                    "Waiting" => ReceiverState::Waiting,
+                    "Receiving" => ReceiverState::Receiving,
+                    "Holding" => ReceiverState::Holding,
+                    "Closed" => ReceiverState::Closed,
+                    _ => ReceiverState::Unreported,
+                }
+            },
         }
     }
 }
@@ -1953,6 +2013,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
     let why = match refusal {
         Refusal::AlreadyThere { .. } => "AlreadyThere",
         Refusal::NotRunning { .. } => "NotRunning",
+        Refusal::PostCopyNotAvailable => "PostCopyNotAvailable",
         Refusal::NotFromThere { .. } => "NotFromThere",
         Refusal::DestinationDraining { .. } => "DestinationDraining",
         Refusal::DestinationStartsNoGuests { .. } => "DestinationStartsNoGuests",
@@ -2200,6 +2261,7 @@ mod tests {
             InstanceStatus {
                 running_size: None,
                 stop_requested_at: None,
+                on_node_loss: None,
                 usage: None,
                 console_tail: String::new(),
                 console_bytes: 0,
@@ -2221,6 +2283,7 @@ mod tests {
                 node: Some("node-a".into()),
                 addresses: vec!["10.0.0.5".into()],
                 vmm_pid: Some(4242),
+                transfer: None,
                 started_at: Some(velstra_cloud_model::meta::Timestamp(1786732801000)),
             },
         );

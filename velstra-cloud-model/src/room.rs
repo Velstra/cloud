@@ -6,14 +6,15 @@
 //! same room out twice.
 //!
 //! So the promises are read from the objects that make them. Nothing is reserved
-//! and nothing has to be let go: a guest that is deleted and a move that is given
-//! up are no longer there to be counted.
+//! and nothing has to be let go: a guest that is deleted and a move that is over are
+//! no longer there to be counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    handover::{is_open, may_be_open},
     holdings::Read,
-    migration::{Migration, is_open, may_be_open},
+    migration::Migration,
     resources::{Capacity, Instance, Node},
     unread::{Told, Unread},
 };
@@ -90,8 +91,8 @@ pub(crate) fn arriving(
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut arriving: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for migration in migrations.objects.iter().filter(|m| is_open(m)) {
-        let to = migration.spec.to_node.clone();
-        let guest = migration.spec.instance.clone();
+        let to = migration.destination().to_string();
+        let guest = migration.guest().to_string();
         arriving.entry(guest).or_default().insert(to);
     }
     for migration in migrations.unread.iter().filter(|m| may_be_open(m)) {
@@ -153,7 +154,7 @@ mod tests {
     use super::*;
     use crate::{
         meta::{Meta, Placement, Timestamp},
-        migration::MigrationSpec,
+        migration::{MigrationMode, MigrationSpec},
         resources::Resource,
     };
 
@@ -232,6 +233,9 @@ mod tests {
         assert_eq!(moving("a", finished), [1024, 0]);
         let mut given_up = migration("m", "i", "b");
         given_up.meta.deleted_at = Some(Timestamp(1));
+        // Its guest may arrive all the same, until both nodes have let go of it.
+        assert_eq!(moving("a", given_up.clone()), [1024, 1024]);
+        given_up.spec.mode = MigrationMode::Reboot;
         assert_eq!(moving("a", given_up), [1024, 0]);
     }
 
@@ -272,5 +276,11 @@ mod tests {
             "spec": { "instance": i, "to_node": "b" }, "status": { "completed_at": 1 }
         });
         assert_eq!(moving(finished), [1024, 0]);
+        let given_up = |mode: &str| {
+            json!({ "meta": { "deleted_at": 1 },
+                    "spec": { "instance": i, "to_node": "b", "mode": mode } })
+        };
+        assert_eq!(moving(given_up("Live")), [1024, 1024]);
+        assert_eq!(moving(given_up("Reboot")), [1024, 0]);
     }
 }

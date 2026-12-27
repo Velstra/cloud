@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
-    meta::{Condition, ConditionStatus, ResourceName, set_condition},
+    meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
     resources::{Attachment, Instance, Node},
     storage::DISKS_IN_PLACE,
 };
@@ -112,6 +112,18 @@ impl Misplaced {
             "{what}: open at a place that is not the volume's own. It is left as it is, and the \
              guest is not moved with it. The operator of this cell decides what is done"
         ))
+    }
+
+    /// The same for a guest that is to go somewhere else. While nobody can say, what
+    /// was said last holds.
+    pub fn keeps_here(&self, guest: &Instance) -> Option<String> {
+        let name = guest.meta.name.to_string();
+        let said_last = || {
+            let said = condition(&guest.status.conditions, DISKS_IN_PLACE)?;
+            let is_wrong = said.status == ConditionStatus::False;
+            (is_wrong && self.unsure.contains(&name)).then(|| said.message.clone())
+        };
+        self.of(&name).or_else(said_last)
     }
 
     /// On the guest: from the first time something is wrong, and from then on

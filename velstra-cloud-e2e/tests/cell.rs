@@ -184,7 +184,12 @@ impl Cell {
         .await
         .unwrap();
         sweep(
-            &MigrationController::new(self.instances.clone(), CELL),
+            &MigrationController::new(
+                self.instances.clone(),
+                self.migrations.clone(),
+                self.nodes.clone(),
+                CELL,
+            ),
             &self.migrations,
         )
         .await
@@ -747,6 +752,10 @@ async fn a_running_guest_moves_to_another_node_and_nobody_is_ever_in_two_places(
         .clone();
     assert_eq!(moved["status"], "True", "{moved}");
     assert_eq!(moved["reason"], "Completed", "{moved}");
+
+    // The one write that is still due: the new node has reported the guest, so
+    // the note that it was handed over running goes.
+    cell.turn_with(&[&node_b]).await;
 
     // A settled cell writes nothing, and a finished migration is part of what
     // "settled" means — otherwise every resync pays for every guest ever moved.

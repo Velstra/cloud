@@ -49,7 +49,11 @@ impl Agent {
         let taps = guard.unwrap_or(TAPS);
         let localnet = self.localnet.as_ref();
         let recorded = localnet.and_then(LocalNet::recorded).map(|r| r.segments);
-        match localnet.unwrap_or(&other).itself(taps).await {
+        let itself = match &self.pretended {
+            Some(itself) => Ok(itself.clone()),
+            None => localnet.unwrap_or(&other).itself(taps).await,
+        };
+        match itself {
             Ok(itself) => {
                 // On a fabric a guest's range may be the one the node is on.
                 let networks = localnet.map_or(&[][..], |_| &itself.networks);

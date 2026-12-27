@@ -209,12 +209,13 @@ jobs:
         run: cargo test --workspace --locked
 
       # The firewall of a first-hop node, judged by packets between network
-      # namespaces. As root, because the runner's user may not make one; without
-      # it these tests skip in the step above.
-      - name: a guest's rules, with real nftables
+      # namespaces, and a guest's disk on a device that fails. As root, because
+      # the runner's user may make neither; without it these tests skip in the
+      # step above.
+      - name: a guest's rules and its disk, with the real kernel
         run: |
-          sudo apt-get install -y nftables
-          for suite in local_filter guest_isolation node_networks balancer_members; do
+          sudo apt-get install -y nftables dmsetup
+          for suite in local_filter guest_isolation node_networks balancer_members old_writes; do
             # cargo also names the package's own programs, which the test needs.
             bin=$(cargo test -p velstra-cloud-nodeagent --test "$suite" --locked \
               --no-run --message-format=json | jq -r --arg suite "$suite" \
@@ -224,7 +225,7 @@ jobs:
               echo "::error::no single test binary for $suite: $bin"
               exit 1
             fi
-            sudo env VELSTRA_NETNS_REQUIRED=1 "$bin"
+            sudo env VELSTRA_NETNS_REQUIRED=1 VELSTRA_BLOCK_REQUIRED=1 "$bin"
           done
 
   console:
@@ -425,6 +426,18 @@ jobs:
             exit 1
           fi
           echo "$booted guests booted."
+
+      # Needs the user manager from above as well, and skips itself without one.
+      - name: Kill a real unit that ignores being asked
+        run: |
+          set -euo pipefail
+          test=guest_cgroups::tests::a_real_unit_that_ignores_being_asked_is_gone_at_once
+          cargo test -p velstra-cloud-nodeagent --locked --lib "$test" \
+            -- --exact --nocapture 2>&1 | tee /tmp/kill.log
+          if grep -q 'skipping:' /tmp/kill.log || ! grep -q '1 passed' /tmp/kill.log; then
+            echo "::error::$test did not run"
+            exit 1
+          fi
 
   # The Nix checks, split by what they cost.
   #

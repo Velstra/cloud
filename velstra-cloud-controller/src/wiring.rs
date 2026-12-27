@@ -328,7 +328,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
     );
     spawn!(
         "migration",
-        MigrationController::new(instances.clone(), id),
+        MigrationController::new(instances.clone(), migrations.clone(), nodes.clone(), id),
         migrations.clone()
     );
     spawn!(
@@ -463,7 +463,11 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
     );
     spawn!(
         "recovery",
-        crate::recovery::RecoveryController::new(instances.clone(), nodes.clone()),
+        crate::recovery::RecoveryController::new(
+            instances.clone(),
+            nodes.clone(),
+            migrations.clone(),
+        ),
         instances.clone()
     );
     spawn!(

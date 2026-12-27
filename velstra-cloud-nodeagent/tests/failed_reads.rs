@@ -247,14 +247,16 @@ async fn a_node_that_still_reports_does_not_stop_its_guests_over_a_list() {
         .update(&node, &Writer::controller("test"))
         .await
         .unwrap();
+    cell.may_be_recovered(GUEST).await;
     let agent = cell.agent();
     agent.resync().await;
 
     cell.flaky.stop_answering("ports");
     for _ in 0..3 {
-        agent.pretend_last_report_was(Duration::from_secs(600));
+        agent.pretend_last_report_was(Duration::from_secs(50));
         agent.resync().await;
         assert!(cell.vmm.is_running(GUEST), "stopped over a list of ports");
+        assert!(agent.quiet_for().as_secs() < 20);
     }
 
     // Cut off altogether is another matter, and what the deadline is for.

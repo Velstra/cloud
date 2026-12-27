@@ -31,6 +31,30 @@ use crate::{
     shape,
 };
 
+/// Refuse a change to a label that says which node may run a guest.
+///
+/// One sent back exactly as it is stored is no change: a client that reads an
+/// object, alters something else and writes all of it back must go on working.
+pub(crate) fn refuse_labels_of_the_cell(
+    stored: &std::collections::BTreeMap<String, String>,
+    sent: &Value,
+) -> ApiResult<()> {
+    let Some(sent) = sent.as_object() else {
+        return Ok(());
+    };
+    for (label, value) in sent {
+        if velstra_cloud_model::handover::is_kept_by_the_cell(label)
+            && value.as_str() != stored.get(label).map(String::as_str)
+        {
+            return Err(ApiError::invalid(format!(
+                "{label} is written by the cell alone: it says which node may run a guest"
+            ))
+            .at("meta.labels"));
+        }
+    }
+    Ok(())
+}
+
 /// The identity every write from this API is made under.
 ///
 /// The API is a controller: it writes `spec` and metadata on an operator's
@@ -289,6 +313,7 @@ where
             );
         }
         if let Some(labels) = &patch.labels {
+            refuse_labels_of_the_cell(&stored.meta.labels, labels)?;
             let meta = document
                 .get_mut("meta")
                 .expect("a resource always has meta");
@@ -340,6 +365,15 @@ where
         next.meta.revision = stored.meta.revision;
 
         let spec_changed = next.spec != stored.spec;
+        if self.kind == "migrations" && spec_changed {
+            // Two nodes act on it, and each acts on what the other reports about
+            // it. Changed in between, the report is about something else.
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                "a migration cannot be changed once it is asked for; delete it and create a new one",
+            )
+            .at("spec"));
+        }
         let labels_changed = next.meta.labels != stored.meta.labels;
         let stamped = next.status != stored.status;
         if !spec_changed && !labels_changed && !stamped {

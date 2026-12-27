@@ -1886,6 +1886,10 @@ async fn a_gateway_announces_what_the_cell_claims_and_a_settled_one_is_quiet() {
 #[tokio::test]
 async fn a_node_that_cannot_read_the_world_still_fences_itself() {
     let (store, vmm, datapath, agent) = one_instance_on("node-a").await;
+    edit_instance(&store, I1, |spec| {
+        spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart
+    })
+    .await;
 
     // A running guest, and a node that has been told to fence after a minute.
     assert_eq!(agent.resync().await.failures, 0);
@@ -1909,6 +1913,8 @@ async fn a_node_that_cannot_read_the_world_still_fences_itself() {
     // One pass to learn the deadline, then the world goes away.
     assert_eq!(agent.resync().await.failures, 0);
     datapath.fail_observe("the datapath is unreachable");
+    // A hypervisor that does not answer goes on running its guest all the same.
+    vmm.silence(I1);
     agent.pretend_last_report_was(Duration::from_secs(600));
 
     let pass = agent.resync().await;

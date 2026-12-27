@@ -470,7 +470,11 @@ where
             let itself = previous.meta.name.id();
             Ownership::of(Some(itself), Some(itself))
         } else {
-            Ownership::of(previous.spec.assigned_owner(), previous.status.owner())
+            let assigned = previous.spec.assigned_owner();
+            let owner = previous.status.owner().filter(|owner| {
+                !velstra_cloud_model::ha::taken_from(&previous.meta.labels, assigned, owner)
+            });
+            Ownership::of(assigned, owner)
         }
         .reported_by_nobody(previous.status.written_by_the_platform());
         judge(writer, changed, held)?;

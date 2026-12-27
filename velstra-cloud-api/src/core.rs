@@ -28,6 +28,7 @@ use velstra_cloud_model::{
     migration::{Migration, MigrationSpec, MigrationStatus, may_migrate, migration_condition},
     place::CellName,
     reconcile::{TargetView, kind_of, operation_condition, operation_progress, place},
+    recovery::{self, Migrations},
     resources::{
         AttachmentSpec, AttachmentStatus, FloatingIpSpec, FloatingIpStatus, ImageSpec, ImageStatus,
         Instance, InstanceSpec, InstanceStatus, NetworkSpec, NetworkStatus, Node, NodeSpec,
@@ -3653,6 +3654,7 @@ impl Api {
                 ApiError::invalid(format!("labels are a flat map of strings: {e}"))
                     .at("meta.labels")
             })?;
+            crate::collection::refuse_labels_of_the_cell(&Default::default(), labels)?;
         }
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
         let turn = self.finish_with_the_name(&name).await;
@@ -6451,16 +6453,27 @@ impl Api {
             return Ok(());
         }
         let mut migration: Migration = serde_json::from_value(document.clone())?;
-        let instance = self.instance_of(&migration.spec.instance).await?;
-        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let instance = self.instance_of(migration.guest()).await?;
+        let condition = self.moved(&migration, instance.as_ref()).await?;
+        set_condition(&mut migration.status.conditions, condition);
+        *document = serde_json::to_value(&migration)?;
+        Ok(())
+    }
 
-        let mut condition = migration_condition(&migration, instance.as_ref(), age);
+    /// The `Moved` condition of a migration as of now.
+    async fn moved(
+        &self,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> ApiResult<Condition> {
+        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let mut condition = migration_condition(migration, instance, age);
         // A dead or wedged destination cannot report a receiver failure of its
         // own. Use the node heartbeat to turn an otherwise vague
         // "not listening yet" into the actual operator action while the move
         // is still recoverable.
         if condition.status == ConditionStatus::Unknown {
-            if let Some(destination) = self.node(&migration.spec.to_node).await? {
+            if let Some(destination) = self.node(migration.destination()).await? {
                 if migration_node_is_silent(&destination, Timestamp::now()) {
                     condition = Condition::new(
                         "Moved",
@@ -6468,7 +6481,7 @@ impl Api {
                         "DestinationUnreachable",
                         &format!(
                             "{} has not reported within the last {} seconds",
-                            migration.spec.to_node,
+                            migration.destination(),
                             velstra_cloud_model::ceph::NODE_STALE_AFTER_MS / 1000
                         ),
                         migration.meta.generation,
@@ -6491,9 +6504,7 @@ impl Api {
                 migration.meta.created_at.0 + u64::from(migration.spec.timeout_s) * 1_000,
             );
         }
-        set_condition(&mut migration.status.conditions, condition);
-        *document = serde_json::to_value(&migration)?;
-        Ok(())
+        Ok(condition)
     }
 
     /// The instance an object names, or `None` if it is not there.
@@ -8181,6 +8192,7 @@ impl Api {
         // Any open window that says so drains the node, not only the one shown.
         let draining =
             velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
+        let mut under_way = Vec::new();
         let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
             let nodes = self.nodes_with_promises().await?;
@@ -8216,9 +8228,32 @@ impl Api {
             > = self.typed_list("", "migrations").await?;
             let moving: Vec<String> = migrations
                 .iter()
-                .filter(|m| velstra_cloud_model::migration::is_open(m))
-                .map(|m| m.spec.instance.clone())
+                .filter(|m| velstra_cloud_model::handover::is_open(m))
+                .map(|m| m.guest().to_string())
                 .collect();
+            // A move that has begun and cannot end holds up the drain as much as
+            // one that cannot begin. That includes a guest that runs here no more
+            // and has not arrived either.
+            for migration in &migrations {
+                let guest = migration.guest();
+                let Some(guest) = all.iter().find(|i| i.meta.name.to_string() == guest) else {
+                    continue;
+                };
+                let is_here = match guest.status.node.as_deref() {
+                    Some(node) => node == here,
+                    None => migration.source() == here,
+                };
+                if is_here && velstra_cloud_model::handover::is_open(migration) {
+                    let moved = self.moved(migration, Some(guest)).await?;
+                    under_way.push(json!({
+                        "instance": migration.guest(),
+                        "migration": migration.meta.name.to_string(),
+                        "to": migration.destination(),
+                        "state": moved.reason,
+                        "detail": moved.message,
+                    }));
+                }
+            }
             let ranges = self.ranges(&nodes).await?;
             let segments = ranges.segments(&nodes);
             let mut brought = BTreeMap::new();
@@ -8263,6 +8298,7 @@ impl Api {
                 "instance": h.instance,
                 "to": h.to_node,
             })).collect::<Vec<_>>(),
+            "moving": under_way,
             // The half that decides whether tonight goes well. A guest that
             // cannot move will be stopped when the machine is, and the reason
             // is on each line rather than in a footnote.
@@ -9971,20 +10007,43 @@ impl Api {
             ApiError::invalid("a migration names the instance to move").at("spec.instance")
         })?;
         let instance: Instance = self.typed(&name).await?;
-        let pending: Vec<Migration> = self
-            .typed_list(
-                &name.parent().map(|p| p.to_string()).unwrap_or_default(),
-                "migrations",
+        // Of every project, as recovery counts them.
+        let (readable, unreadable) = self.every_readable("migrations").await?;
+        let pending = Migrations {
+            readable,
+            unreadable,
+        };
+        // Whoever creates a migration is an operator and may see all of them.
+        if let Some(unread) = pending.unreadable_of(&instance_name) {
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{unread} cannot be read and may be moving {instance_name}; repair it or take \
+                     it away before starting another migration"
+                ),
             )
-            .await?;
-        if let Some(active) = pending.iter().find(|m| {
-            m.spec.instance == instance_name
-                && !m.meta.is_deleting()
-                && m.status.completed_at.is_none()
-        }) {
-            return Err(ApiError::new(Code::FailedPrecondition,
-                format!("{} is still active; wait for completion or cancel it before starting another migration", active.meta.name))
-                .at("spec.instance"));
+            .at("spec.instance"));
+        }
+        if let Some(active) = pending
+            .readable
+            .iter()
+            .find(|m| m.guest() == instance_name && velstra_cloud_model::handover::is_open(m))
+        {
+            // One that is being deleted counts: until it is gone, its two nodes
+            // have not agreed where the guest is.
+            let what = if active.meta.is_deleting() {
+                "is being cancelled; wait until it is gone"
+            } else {
+                "is still active; wait for completion or cancel it"
+            };
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{} {what} before starting another migration",
+                    active.meta.name
+                ),
+            )
+            .at("spec.instance"));
         }
 
         let Some(from) = instance.status.node.clone().filter(|n| !n.is_empty()) else {
@@ -10058,6 +10117,7 @@ impl Api {
             let field = match &refusal {
                 velstra_cloud_model::migration::Refusal::NotRunning { .. }
                 | velstra_cloud_model::migration::Refusal::NotFromThere { .. } => "spec.instance",
+                velstra_cloud_model::migration::Refusal::PostCopyNotAvailable => "spec.mode",
                 _ => "spec.toNode",
             };
             return Err(ApiError::new(
@@ -10281,27 +10341,20 @@ impl Api {
             )
             .await?;
 
-        let guest = velstra_cloud_model::ha::GuestView {
-            name: name.to_string(),
-            on_node_loss: instance.spec.on_node_loss,
-            was_running: instance.status.state
-                == velstra_cloud_model::resources::InstanceState::Running,
-            devices: instance.status.devices.clone(),
-            deleting: instance.meta.is_deleting(),
+        let migrations = if recovery::needs_migrations(&node) {
+            let (readable, unreadable) = self.every_readable("migrations").await?;
+            Migrations {
+                readable,
+                unreadable,
+            }
+        } else {
+            Migrations::default()
         };
-        let view = velstra_cloud_model::ha::NodeView {
-            name: node_name.clone(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == velstra_cloud_model::meta::ConditionStatus::True),
-        };
-
-        let verdict = velstra_cloud_model::ha::may_recover(
-            &guest,
-            &view,
-            velstra_cloud_model::meta::Timestamp::now(),
+        let verdict = recovery::may_recover(
+            &instance,
+            &node,
+            &migrations,
+            Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
         Ok(match verdict {
@@ -10321,16 +10374,38 @@ impl Api {
                     N::NotQuietLongEnough { .. } => "WaitingForFencing",
                     N::NodeDoesNotFence { .. } => "NodeDoesNotFence",
                     N::HoldsDevices { .. } => "HoldsDevices",
+                    N::DiskOutOfPlace { .. } => "DiskOutOfPlace",
                     N::NotRunning => "NotRunning",
+                    N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
+                    N::MigrationNotSettled { .. } => "MigrationNotSettled",
+                    N::MigrationUnreadable { .. } => "MigrationUnreadable",
+                };
+                let detail = match why.migration() {
+                    Some(migration) if !self.may_see_migration(who, migration).await? => {
+                        why.without_the_migration()
+                    }
+                    _ => why.to_string(),
                 };
                 json!({
                     "node": node_name,
                     "recoverable": false,
                     "why": token,
-                    "detail": why.to_string(),
+                    "detail": detail,
                 })
             }
         })
+    }
+
+    /// Whether this caller may read the migration of that name.
+    async fn may_see_migration(&self, who: &Identity, migration: &str) -> ApiResult<bool> {
+        let Ok(name) = ResourceName::parse(migration) else {
+            return Ok(self.is_operator(who));
+        };
+        match self.judge(who, Verb::Read, &name, "migrations").await {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == Code::PermissionDenied => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Where this guest could go, with a verdict for **every** node.

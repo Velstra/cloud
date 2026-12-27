@@ -11,7 +11,7 @@ use clap::{Parser, ValueEnum};
 use velstra_cloud_fetch::Fetcher;
 use velstra_cloud_model::network::networks;
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, Boot, Datapath, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
+    Agent, AgentConfig, Boot, Datapath, Deadline, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
     api_cell::ApiCell,
     cloud_hypervisor::CloudHypervisorVmm,
     console_address,
@@ -558,10 +558,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     };
+    let deadline = Arc::new(Deadline::open(
+        Some(layout.guests_file(&args.node)),
+        &args.cell,
+        &args.node,
+    ));
+    let layout = Layout {
+        lease: deadline.lease(),
+        ..layout
+    };
     // Taken before the hypervisor is built, because building one moves fields
     // out of the layout — and the console service needs only where a guest's
     // directory is.
     let console_layout = layout.clone();
+    let vmm: Arc<dyn Vmm> = match args.vmm {
+        VmmKind::Fake => Arc::new(FakeVmm::new()),
+        VmmKind::CloudHypervisor => Arc::new(CloudHypervisorVmm::new(Layout {
+            binary: args.vmm_binary.clone().unwrap_or(layout.binary),
+            ..layout
+        })),
+        VmmKind::Qemu => Arc::new(QemuVmm::new(Layout {
+            binary: args
+                .vmm_binary
+                .clone()
+                .unwrap_or_else(|| "qemu-system-x86_64".to_string()),
+            ..layout
+        })),
+    };
+
+    // Before anything that can fail or hang, because it is what ends guests when
+    // something does.
+    deadline.watch(vmm.clone())?;
+
     // A fake hypervisor gets a fake network and a real one gets real taps,
     // unless told otherwise. Pairing a real VMM with the fake network is what
     // used to happen unconditionally, and it does not merely program nothing: a
@@ -619,21 +647,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(fabric.keeping_free(keeping.clone()))
         }
     };
-    let vmm: Arc<dyn Vmm> = match args.vmm {
-        VmmKind::Fake => Arc::new(FakeVmm::new()),
-        VmmKind::CloudHypervisor => Arc::new(CloudHypervisorVmm::new(Layout {
-            binary: args.vmm_binary.clone().unwrap_or(layout.binary),
-            ..layout
-        })),
-        VmmKind::Qemu => Arc::new(QemuVmm::new(Layout {
-            binary: args
-                .vmm_binary
-                .clone()
-                .unwrap_or_else(|| "qemu-system-x86_64".to_string()),
-            ..layout
-        })),
-    };
-
     // Asked before anything else happens, so the answer is in the log from the
     // first line on. The backend asks again before every guest it starts.
     if let Some(why) = vmm.refuses_to_start().await {
@@ -713,7 +726,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Every agent gets the speaker; the pass is a no-op until an operator
     // writes a `bgp-peers` object naming this machine, so a host without FRR
     // installed is never asked to reload it.
-    let agent = agent.with_bgp(Arc::new(velstra_cloud_nodeagent::bgp::FrrSpeaker::new()));
+    let agent = agent
+        .with_deadline(deadline)
+        .with_bgp(Arc::new(velstra_cloud_nodeagent::bgp::FrrSpeaker::new()));
     // Both would own the far end of the same taps, and the fabric's answer is
     // the one with the tenant separation in it. Said here rather than letting
     // the last writer win.
@@ -886,7 +901,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         forwarding_to = upstreams.len(), "agent up"
     );
 
-    agent
+    Arc::new(agent)
         .run(async {
             let signal = asked.await;
             tracing::info!(signal, "stopping; the guests keep running");

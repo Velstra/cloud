@@ -8,7 +8,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use velstra_cloud_api::{Api, Code, Identity, StaticTokenVerifier, TokenVerifier};
-use velstra_cloud_model::meta::ResourceName;
+use velstra_cloud_model::{
+    ha::{FENCED_HEARTBEAT_LABEL, OnNodeLoss},
+    meta::{Meta, Placement, ResourceName},
+    resources::{
+        Instance, InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
+    },
+};
 use velstra_cloud_store::{Expect, MemoryStore, Store};
 
 const OPERATOR: &str = "ops";
@@ -283,4 +289,94 @@ async fn force_is_a_parameter_of_the_delete() {
     let body = axum::body::to_bytes(gone.into_body(), 4096).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["passedOver"], json!(["projects/p1/volumes/v"]));
+}
+
+/// A guest that runs on `node-a` and is to be recovered from there.
+async fn guest(cell: &Cell, object: &str) {
+    let meta = Meta::new(name(object), Placement::new("eu-central", "cell-1"));
+    let on = Some("node-a".to_string());
+    let guest: Instance = Resource::new(
+        meta,
+        InstanceSpec {
+            node: on.clone(),
+            on_node_loss: OnNodeLoss::Restart,
+            ..Default::default()
+        },
+        InstanceStatus {
+            state: InstanceState::Running,
+            node: on,
+            ..Default::default()
+        },
+    );
+    cell.put(object, &serde_json::to_vec(&guest).unwrap()).await;
+}
+
+/// It keeps its guest where it is. If it does not say which one that is, it keeps
+/// those of its project, and no other project notices.
+#[tokio::test]
+async fn a_migration_nobody_can_read_holds_only_what_it_may_be_of() {
+    let cell = Cell::new().await;
+    let guests = ["projects/p1/instances/a", "projects/p1/instances/b"];
+    let other = "projects/p2/instances/c";
+    for object in guests.into_iter().chain([other]) {
+        guest(&cell, object).await;
+    }
+    let lost = "projects/p1/migrations/lost";
+    for (says, held) in [
+        (json!({"instance": guests[0]}), &guests[..1]),
+        (json!({}), &guests[..]),
+    ] {
+        cell.unreadable(lost, says).await;
+        for object in guests.into_iter().chain([other]) {
+            let spec = json!({"instance": object, "to_node": "node-b"});
+            let project = &object[..11];
+            let asked = json!({"id": "m", "spec": spec});
+            let ops = who(OPERATOR);
+            let answer = cell.api.create(project, "migrations", &asked, &ops).await;
+            // There are no nodes here, so one that is not held fails for that.
+            let why = answer.err().unwrap().to_string();
+            assert_eq!(
+                why.contains(lost),
+                held.contains(&object),
+                "{object}: {why}"
+            );
+            assert_eq!(why.contains("node-a"), !held.contains(&object), "{why}");
+        }
+    }
+}
+
+/// A migration names machines, so only who may read it is told which one it is.
+#[tokio::test]
+async fn a_tenant_is_not_told_which_migration_keeps_a_guest_from_recovery() {
+    let cell = Cell::new().await;
+    let lost = "projects/p2/migrations/lost";
+    let of_ada = "projects/p1/instances/a";
+    guest(&cell, of_ada).await;
+    let meta = Meta::new(name("nodes/node-a"), Placement::new("eu-central", "cell-1"));
+    let mut node: Node = Resource::new(
+        meta,
+        NodeSpec {
+            fence_after_s: 60,
+            ..Default::default()
+        },
+        NodeStatus::default(),
+    );
+    node.status.last_heartbeat.0 = 1_000;
+    let label = FENCED_HEARTBEAT_LABEL.to_string();
+    node.meta.labels.insert(label, "1000".to_string());
+    let bytes = serde_json::to_vec(&node).unwrap();
+    cell.put("nodes/node-a", &bytes).await;
+    cell.unreadable(lost, json!({"instance": of_ada, "to_node": "node-b"}))
+        .await;
+
+    for (subject, is_told) in [(OPERATOR, true), (ADA, false)] {
+        let answer = cell
+            .api
+            .explain_recovery(&name(of_ada), &who(subject))
+            .await
+            .unwrap();
+        assert_eq!(answer["why"], "MigrationUnreadable", "{answer}");
+        let detail = answer["detail"].as_str().unwrap();
+        assert_eq!(detail.contains(lost), is_told, "{subject}: {detail}");
+    }
 }

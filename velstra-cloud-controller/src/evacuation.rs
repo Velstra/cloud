@@ -32,10 +32,10 @@ use std::collections::BTreeSet;
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
+    handover::{is_open, may_be_open},
     meta::{Meta, ResourceName},
     migration::{
-        Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, is_open, may_be_open,
-        out_of_service,
+        Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, out_of_service,
     },
     reconcile::Footprint,
     resources::{
@@ -286,7 +286,7 @@ impl Reconciler for EvacuationController {
             .objects
             .iter()
             .filter(|m| is_open(m))
-            .map(|m| m.spec.instance.clone())
+            .map(|m| m.guest().to_string())
             .collect();
         // A guest an unreadable migration may be about may be on its way
         // already, and a second one would send it twice.

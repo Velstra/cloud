@@ -38,6 +38,8 @@ pub struct Cell {
     pub flaky: Arc<Brittle>,
     pub vmm: FakeVmm,
     pub datapath: FakeDatapath,
+    /// What outlives the agent on this machine.
+    pub disk: tempfile::TempDir,
 }
 
 impl Cell {
@@ -65,12 +67,34 @@ impl Cell {
             flaky,
             vmm: FakeVmm::new(),
             datapath: FakeDatapath::new().holding_rules_elsewhere(),
+            disk: tempfile::tempdir().unwrap(),
         }
     }
 
     /// An agent on this node, as if just started.
     pub fn agent(&self) -> Agent {
-        node_agent(self.flaky.clone(), NODE, &self.vmm, &self.datapath)
+        node_agent(self.flaky.clone(), NODE, &self.vmm, &self.datapath).pretend_no_networks()
+    }
+
+    /// The same, with a disk: it knows what an earlier agent knew.
+    pub fn agent_with_disk(&self) -> Agent {
+        let mut config = velstra_cloud_nodeagent::AgentConfig::new(NODE, REGION, CELL);
+        config.guests_file = Some(self.disk.path().join("guests.json"));
+        Agent::new(
+            self.flaky.clone(),
+            config,
+            Arc::new(self.vmm.clone()),
+            Arc::new(self.datapath.clone()),
+        )
+        .pretend_no_networks()
+    }
+
+    /// Recovery starts this guest on another node if this one is lost.
+    pub async fn may_be_recovered(&self, guest: &str) {
+        edit_instance(&self.store, guest, |spec| {
+            spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart
+        })
+        .await;
     }
 
     pub async fn add_second_guest(&self) {

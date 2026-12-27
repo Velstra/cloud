@@ -13,6 +13,7 @@ use common::{scene::*, *};
 use serde_json::json;
 use velstra_cloud_model::{
     access::Writer,
+    meta::Timestamp,
     migration::{MigrationMode, MigrationStatus},
     resources::{Port, PortSpec, PortStatus},
     security::Remote,
@@ -551,15 +552,17 @@ async fn a_fencing_cell() -> Cell {
     cell
 }
 
-/// The node counts from the heartbeat the store took, which is the number the
-/// control plane counts from.
+/// The node counts from just before it sent the heartbeat the store took, so not
+/// from later than the control plane, which counts from the time in it.
 #[tokio::test]
 async fn a_node_was_heard_from_when_its_heartbeat_says_so() {
     let cell = a_fencing_cell().await;
     let agent = cell.agent();
     settle(&agent).await;
     let heartbeat = read_node(&cell.store, NODE).await.status.last_heartbeat;
-    assert_eq!(agent.last_heard(), heartbeat);
+    let quiet = agent.quiet_for();
+    assert!(heartbeat.age(Timestamp::now()) <= quiet + Duration::from_millis(2));
+    assert!(quiet < Duration::from_secs(10));
 }
 
 /// An API that answers and has lost its store has heard nothing: the write is
@@ -567,13 +570,14 @@ async fn a_node_was_heard_from_when_its_heartbeat_says_so() {
 #[tokio::test]
 async fn a_heartbeat_nobody_kept_is_not_one() {
     let cell = a_fencing_cell().await;
+    cell.may_be_recovered(GUEST).await;
     let agent = cell.agent();
     settle(&agent).await;
     cell.flaky.cut();
     agent.pretend_last_report_was(Duration::from_secs(50));
     agent.resync().await;
     assert!(cell.vmm.is_running(GUEST), "stopped before its deadline");
-    agent.pretend_last_report_was(Duration::from_secs(61));
+    agent.pretend_time_passed(Duration::from_secs(16));
     agent.resync().await;
     assert!(!cell.vmm.is_running(GUEST), "ran on past its deadline");
 }
@@ -589,8 +593,9 @@ async fn a_guest_given_away_while_the_lists_failed_is_let_go_of_and_not_restarte
     let starts = cell.vmm.count(Fault::Start, GUEST);
     cell.flaky.stop_answering("instances");
     for _ in 0..3 {
-        agent.pretend_last_report_was(Duration::from_secs(600));
+        agent.pretend_last_report_was(Duration::from_secs(50));
         agent.resync().await;
+        assert!(agent.quiet_for().as_secs() < 20);
     }
     assert!(cell.vmm.is_running(GUEST));
 

@@ -70,7 +70,7 @@ impl Layout {
         let here = self.socket(instance, name);
         if let Some(earlier) = self.earlier_socket(instance, name)
             && !here.exists()
-            && earlier.exists()
+            && hostfs::is_there(&earlier).await
             && hostfs::unit_names(self.scope, unit, &earlier).await != Some(false)
         {
             return earlier;
@@ -95,6 +95,21 @@ impl Layout {
         make_private(&self.sockets(instance), self.sockets_dir.is_some())
     }
 
+    /// What a node has to know about its guests while the cell does not answer.
+    ///
+    /// Kept where the sockets are, for the same reason: `run_dir` can be every
+    /// machine's, and its storage can be what does not answer. It outlives the
+    /// agent and not the machine, and so do the guests it is about. Named after
+    /// the node, because one machine can have several.
+    pub fn guests_file(&self, node: &str) -> PathBuf {
+        let name = format!("guests-{}.json", slug(node));
+        match &self.sockets_dir {
+            Some(dir) => dir.join(name),
+            // Beside it: what is in it is taken for a guest.
+            None => self.run_dir.with_file_name(name),
+        }
+    }
+
     /// After the guest's VMMs have ended. A socket file outlives its process,
     /// and one that is left reads as a guest that has died.
     pub fn forget_sockets(&self, instance: &str) {
@@ -108,7 +123,7 @@ impl Layout {
     }
 }
 
-fn make_private(dir: &Path, private: bool) -> io::Result<()> {
+pub(crate) fn make_private(dir: &Path, private: bool) -> io::Result<()> {
     let mode = if private { 0o700 } else { 0o777 };
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -142,6 +157,21 @@ mod tests {
             assert!(!layout.socket(GUEST, name).starts_with(&layout.run_dir));
         }
         assert!(layout.disk(GUEST).starts_with(&layout.run_dir));
+    }
+
+    #[test]
+    fn what_a_node_knows_about_its_guests_is_its_own() {
+        let (_, layout) = layout("known");
+        let file = layout.guests_file("node-a");
+        assert!(!file.starts_with(&layout.run_dir), "{}", file.display());
+        assert_ne!(file, layout.guests_file("node-b"));
+        let layout = Layout {
+            sockets_dir: None,
+            ..layout
+        };
+        let file = layout.guests_file("node-a");
+        assert!(!file.starts_with(&layout.run_dir), "{}", file.display());
+        assert_ne!(file, layout.guests_file("node-b"));
     }
 
     #[test]

@@ -27,6 +27,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 velstra-cloud-api = { path = "../velstra-cloud-api" }
 velstra-cloud-console = { path = "../velstra-cloud-console" }
 velstra-cloud-controller = { path = "../velstra-cloud-controller" }
@@ -37,4 +38,5 @@ velstra-cloud-store = { workspace = true }
 axum = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde_json = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true }
