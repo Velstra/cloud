@@ -10003,8 +10003,24 @@ impl Api {
         })?;
         let instance: Instance = self.typed(&name).await?;
         // Of every project, as recovery counts them.
-        let pending: Vec<Migration> = self.typed_list("", "migrations").await?;
+        let (readable, unreadable) = self.every_readable("migrations").await?;
+        let pending = Migrations {
+            readable,
+            unreadable,
+        };
+        // Whoever creates a migration is an operator and may see all of them.
+        if let Some(unread) = pending.unreadable_of(&instance_name) {
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{unread} cannot be read and may be moving {instance_name}; repair it or take \
+                     it away before starting another migration"
+                ),
+            )
+            .at("spec.instance"));
+        }
         if let Some(active) = pending
+            .readable
             .iter()
             .find(|m| m.guest() == instance_name && velstra_cloud_model::handover::is_open(m))
         {
@@ -10019,7 +10035,7 @@ impl Api {
                 Code::FailedPrecondition,
                 format!(
                     "{} {what} before starting another migration",
-                    recovery::said_to(&instance_name, &active.meta.name.to_string())
+                    active.meta.name
                 ),
             )
             .at("spec.instance"));
@@ -10359,14 +10375,32 @@ impl Api {
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",
                     N::MigrationUnreadable { .. } => "MigrationUnreadable",
                 };
+                let detail = match why.migration() {
+                    Some(migration) if !self.may_see_migration(who, migration).await? => {
+                        why.without_the_migration()
+                    }
+                    _ => why.to_string(),
+                };
                 json!({
                     "node": node_name,
                     "recoverable": false,
                     "why": token,
-                    "detail": why.to_string(),
+                    "detail": detail,
                 })
             }
         })
+    }
+
+    /// Whether this caller may read the migration of that name.
+    async fn may_see_migration(&self, who: &Identity, migration: &str) -> ApiResult<bool> {
+        let Ok(name) = ResourceName::parse(migration) else {
+            return Ok(self.is_operator(who));
+        };
+        match self.judge(who, Verb::Read, &name, "migrations").await {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == Code::PermissionDenied => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Where this guest could go, with a verdict for **every** node.

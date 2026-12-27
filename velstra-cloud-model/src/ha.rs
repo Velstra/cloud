@@ -208,6 +208,29 @@ pub enum NotRecoverable {
     MigrationUnreadable { migration: String },
 }
 
+impl NotRecoverable {
+    /// The migration it is about, if it is about one.
+    pub fn migration(&self) -> Option<&str> {
+        match self {
+            Self::MayRunAtTheDestination { migration, .. }
+            | Self::MigrationNotSettled { migration, .. }
+            | Self::MigrationUnreadable { migration } => Some(migration),
+            _ => None,
+        }
+    }
+
+    /// The same for somebody who may read the guest and not that migration, whose
+    /// name and nodes are the cell's.
+    pub fn without_the_migration(&self) -> String {
+        match self.migration() {
+            Some(_) => "it was being moved when its node was lost, and where it is has to be \
+                        settled first. A cell operator can see what that waits for"
+                .to_string(),
+            None => self.to_string(),
+        }
+    }
+}
+
 /// One node, as this decision sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeView {

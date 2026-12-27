@@ -25,6 +25,18 @@ pub struct Migrations {
     pub unreadable: Vec<Unread>,
 }
 
+impl Migrations {
+    /// One that cannot be read and may be about this guest.
+    ///
+    /// One that does not say which guest it is of concerns those of its own project
+    /// and no other's: a single object must not stop the work of the whole cell.
+    pub fn unreadable_of(&self, guest: &str) -> Option<&Unread> {
+        self.unreadable
+            .iter()
+            .find(|unread| may_be_open(unread) && may_name(unread, guest))
+    }
+}
+
 /// Whether the migrations have to be read at all. They decide nothing about a
 /// guest whose node is not confirmed to be off.
 pub fn needs_migrations(node: &Node) -> bool {
@@ -54,19 +66,15 @@ pub fn may_recover(
     }
 
     let name = instance.meta.name.to_string();
-    if let Some(unread) = migrations
-        .unreadable
-        .iter()
-        .find(|unread| may_be_open(unread) && may_name(unread, &name))
-    {
+    if let Some(unread) = migrations.unreadable_of(&name) {
         return Err(NotRecoverable::MigrationUnreadable {
-            migration: said_to(&name, &unread.name),
+            migration: unread.name.clone(),
         });
     }
     let of_it = || migrations.readable.iter().filter(|m| m.guest() == name);
     if let Some(migration) = of_it().find(|m| may_hand_back(m, on)) {
         return Err(NotRecoverable::MigrationNotSettled {
-            migration: said_to(&name, &migration.meta.name.to_string()),
+            migration: migration.meta.name.to_string(),
             node: on.to_string(),
         });
     }
@@ -74,7 +82,7 @@ pub fn may_recover(
     // third would be the second copy.
     if let Some(migration) = of_it().find(|m| m.source() == on && holds_back_recovery(m)) {
         return Err(NotRecoverable::MayRunAtTheDestination {
-            migration: said_to(&name, &migration.meta.name.to_string()),
+            migration: migration.meta.name.to_string(),
             destination: migration.destination().to_string(),
         });
     }
@@ -104,8 +112,6 @@ fn guest(instance: &Instance) -> GuestView {
     }
 }
 
-/// One that does not say which guest it is of holds back those of its own project
-/// and no other's: a single object must not stop recovery in the whole cell.
 fn may_name(migration: &Unread, guest: &str) -> bool {
     match migration.text("spec/instance") {
         Told::Is(named) => named == guest,
@@ -118,16 +124,6 @@ fn may_name(migration: &Unread, guest: &str) -> bool {
 fn project_of(name: &str) -> Option<&str> {
     let end = name.match_indices('/').nth(1)?.0;
     Some(&name[..end])
-}
-
-/// A migration as whoever may read the guest can be told of it. The names in
-/// another project are not theirs to see.
-pub fn said_to(guest: &str, migration: &str) -> String {
-    if project_of(guest) == project_of(migration) {
-        migration.to_string()
-    } else {
-        "a migration that is stored in another project".to_string()
-    }
 }
 
 #[cfg(test)]

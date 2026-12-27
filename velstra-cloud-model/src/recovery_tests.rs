@@ -124,14 +124,23 @@ fn a_migration_of_any_project_holds_back_the_guest_it_names() {
     }
 }
 
+/// A migration names machines and may be another project's.
 #[test]
-fn a_migration_of_another_project_is_not_named_to_the_tenant() {
-    let theirs = migration("projects/p2/migrations/secret", GUEST, "node-a", "node-b");
-    let said = judged(readable(theirs)).unwrap_err().to_string();
-    assert!(!said.contains("secret") && !said.contains("p2"), "{said}");
-    let own = migration("projects/p1/migrations/own", GUEST, "node-a", "node-b");
-    let said = judged(readable(own)).unwrap_err().to_string();
-    assert!(said.contains("projects/p1/migrations/own"), "{said}");
+fn who_may_not_read_the_migration_is_told_neither_it_nor_its_nodes() {
+    let name = "projects/p2/migrations/secret";
+    let whys = [
+        judged(readable(migration(name, GUEST, "node-a", "node-b"))),
+        judged(readable(migration(name, GUEST, "node-b", "node-a"))),
+        judged(unreadable(name, Some(GUEST))),
+    ];
+    for why in whys.map(Result::unwrap_err) {
+        assert_eq!(why.migration(), Some(name));
+        assert!(why.to_string().contains(name));
+        let said = why.without_the_migration();
+        for theirs in ["secret", "p2", "node-"] {
+            assert!(!said.contains(theirs), "{said}");
+        }
+    }
 }
 
 #[test]
