@@ -539,6 +539,41 @@ mod tests {
         assert!(store.get(first).await.unwrap().is_none());
     }
 
+    /// One that had its place before volumes named their holder is the holder.
+    #[tokio::test]
+    async fn an_attachment_from_before_keeps_the_volume() {
+        let (raw, store, controller) = fixture().await;
+        let test = Writer::controller("test");
+        let volumes = TypedStore::new(raw, "cell-1", "volumes");
+        let mut volume = Volume::new(
+            Meta::new(
+                ResourceName::parse("projects/p1/volumes/v1").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        volume.status.at = Some("/srv/pool/v1.qcow2".into());
+        volumes.create(&volume, &test).await.unwrap();
+        let first = "projects/p1/attachments/a1";
+        let mut a = store.get(first).await.unwrap().unwrap();
+        a.spec.at = "/srv/pool/v1.qcow2".into();
+        a.meta.generation += 1;
+        store.update(&a, &test).await.unwrap();
+        let second = "projects/p1/attachments/a2";
+        a.meta = Meta::new(
+            ResourceName::parse(second).unwrap(),
+            Placement::new("eu", "cell-1"),
+        );
+        a.spec.at = String::new();
+        store.create(&a, &test).await.unwrap();
+        // The new one is looked at first.
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        assert!(store.get(first).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn an_object_a_node_still_holds_does_not_go() {
         // The failure this prevents: the record of the attachment disappearing

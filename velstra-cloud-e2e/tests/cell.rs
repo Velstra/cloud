@@ -33,8 +33,9 @@ use std::sync::{
 
 use velstra_cloud_api::{Api, StaticTokenVerifier};
 use velstra_cloud_controller::{
-    attachment::AttachmentController, disk::DiskController, instance::InstanceController,
-    migration::MigrationController, scheduler::Scheduler, status::StatusWriter, sweep,
+    Reconciler, attachment::AttachmentController, disk::DiskController,
+    instance::InstanceController, migration::MigrationController, scheduler::Scheduler,
+    status::StatusWriter, sweep,
 };
 use velstra_cloud_model::{
     Writer,
@@ -1080,18 +1081,24 @@ impl Cell {
         sweep(&guards, attachments).await.unwrap();
     }
 
-    /// The disk and attachment controllers of a process that may have been overtaken: a
-    /// write that comes too late is refused, and the next look decides anew.
-    async fn tries_to_lead(&self) {
-        let (instances, attachments) = (&self.instances, &self.attachments());
-        let disks = DiskController::new(attachments.clone(), instances.clone())
+    /// The disk controller of a process that may have been overtaken, for one guest.
+    async fn mints_for(&self, guest: &str) {
+        let disks = DiskController::new(self.attachments(), self.instances.clone())
             .with_nodes(self.nodes.clone());
-        let guards = AttachmentController::new(attachments.clone(), self.volumes())
-            .with_guests(instances.clone(), self.nodes.clone());
-        for _ in 0..3 {
-            let _ = sweep(&disks, instances).await;
-            tokio::task::yield_now().await;
-            let _ = sweep(&guards, attachments).await;
+        let stored = self.instances.get(guest).await.unwrap();
+        disks.reconcile(guest, stored.as_ref()).await.unwrap();
+    }
+
+    /// Its attachment controller, for the attachments of one guest. A write that comes
+    /// too late is refused, and the next look decides anew.
+    async fn places_for(&self, guest: &str) {
+        let guards = AttachmentController::new(self.attachments(), self.volumes())
+            .with_guests(self.instances.clone(), self.nodes.clone());
+        for attachment in self.attachments().list().await.unwrap() {
+            if attachment.spec.instance == guest {
+                let name = attachment.meta.name.to_string();
+                let _ = guards.reconcile(&name, Some(&attachment)).await;
+            }
         }
     }
 
@@ -1424,22 +1431,24 @@ async fn of_two_guests_that_ask_at_once_one_gets_the_volume() {
     }
 }
 
-/// Both lists are stored. Two control planes act on them at once, as after a leader that
-/// did not notice in time that it no longer is one.
+/// Both lists are stored. Two control planes act on them at once, each on another guest,
+/// as after a leader that did not notice in time that it no longer is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_leaders_give_a_volume_to_one_guest() {
     for _ in 0..4 {
         let cell = a_volume_for_two_guests().await;
         cell.lists_data(WEB).await;
         cell.lists_data(DB).await;
-        for _ in 0..4 {
-            cell.is_slow.store(true, Ordering::SeqCst);
-            tokio::join!(cell.tries_to_lead(), cell.tries_to_lead());
-            cell.is_slow.store(false, Ordering::SeqCst);
+        cell.is_slow.store(true, Ordering::SeqCst);
+        tokio::join!(cell.mints_for(WEB), cell.mints_for(DB));
+        let all = cell.attachments().list().await.unwrap();
+        assert_eq!(all.len(), 2, "the two never met");
+        for _ in 0..3 {
+            tokio::join!(cell.places_for(WEB), cell.places_for(DB));
             cell.holder().await;
-            cell.agent.resync().await;
         }
-        cell.turns(4).await;
+        cell.is_slow.store(false, Ordering::SeqCst);
+        cell.turns(6).await;
         assert!(cell.holder().await.is_some());
         assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
     }
@@ -1516,6 +1525,20 @@ async fn a_volume_that_two_guests_have_already_is_taken_from_neither() {
     let alerts = velstra_cloud_controller::alerts::for_volumes_attached_twice(&all);
     assert_eq!(alerts.len(), 1);
     assert!(alerts[0].message.contains(WEB) && alerts[0].message.contains(DB));
+
+    // Nor is one of them sent to another place while it is not known whose it is.
+    let place = all[0].spec.at.clone();
+    for now in ["/srv/velstra/elsewhere.qcow2", &place] {
+        let mut volume = cell.volumes().get(DATA).await.unwrap().unwrap();
+        let revision = volume.meta.revision;
+        cell.volumes().delete(DATA, revision, &test).await.unwrap();
+        volume.status.at = Some(now.into());
+        cell.volumes().create(&volume, &test).await.unwrap();
+        cell.control_plane().await;
+        for held in cell.attachments().list().await.unwrap() {
+            assert_eq!(held.spec.at, place);
+        }
+    }
 
     // One of them lets go, and the other one has the volume to itself.
     cell.asks_for(&[]).await;

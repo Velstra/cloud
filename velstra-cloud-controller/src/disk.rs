@@ -760,10 +760,19 @@ mod when_a_volume_is_put_back {
     use super::{tests::*, *};
     use crate::{LoopConfig, Metrics, run};
 
-    /// The guest is looked at again when the old attachment is gone, and not at the
-    /// next resync.
     #[tokio::test]
     async fn it_is_attached_anew_as_soon_as_the_detach_is_done() {
+        is_attached_when_the_other_is_gone(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_waits_for_another_one_gets_it_as_soon_as_that_let_go() {
+        is_attached_when_the_other_is_gone(false).await;
+    }
+
+    /// The guest is looked at again when the old attachment, its own or another one's,
+    /// is gone, and not at the next resync. Until then nothing is made for it.
+    async fn is_attached_when_the_other_is_gone(is_its_own: bool) {
         let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let attachments: TypedStore<AttachmentSpec, AttachmentStatus> =
             TypedStore::new(raw.clone(), "cell-1", "attachments");
@@ -771,10 +780,21 @@ mod when_a_volume_is_put_back {
         let disk = DiskController::new(attachments.clone(), instances.clone());
         let data = "projects/p1/volumes/data";
         let guest = guest(&instances, &[data], Some("nodes/n1")).await;
-        disk.reconcile(GUEST, Some(&guest)).await.unwrap();
         let name = attachment_name(GUEST, data).unwrap();
-        let old = attachments.get(&name).await.unwrap().unwrap();
+        disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+        let mut old = attachments.get(&name).await.unwrap().unwrap();
+        let test = Writer::controller("test");
+        if !is_its_own {
+            let revision = old.meta.revision;
+            attachments.delete(&name, revision, &test).await.unwrap();
+            old.meta = by_hand("projects/p1/attachments/other-data");
+            old.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+            old.spec.instance = "projects/p1/instances/other".into();
+            attachments.create(&old, &test).await.unwrap();
+            old = attachments.list().await.unwrap().remove(0);
+        }
         disk.ask_to_let_go(&old).await.unwrap();
+        let held_by = old.meta.name.to_string();
 
         let config = LoopConfig {
             resync: Duration::from_secs(3600),
@@ -792,12 +812,14 @@ mod when_a_volume_is_put_back {
             stopped,
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let going = attachments.get(&name).await.unwrap().unwrap();
+        let all = attachments.list().await.unwrap();
+        let [going] = &all[..] else {
+            panic!("{all:#?}");
+        };
         assert!(going.meta.uid == old.meta.uid && going.meta.is_deleting());
 
-        let test = Writer::controller("test");
         attachments
-            .delete(&name, going.meta.revision, &test)
+            .delete(&held_by, going.meta.revision, &test)
             .await
             .unwrap();
         let anew = async {
