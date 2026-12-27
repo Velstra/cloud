@@ -26,6 +26,18 @@ pub(super) struct Asked {
     last: u64,
 }
 
+impl Asked {
+    /// Whether it was asked for this migration, by its uid.
+    pub(super) fn is_for(&self, migration: &str) -> bool {
+        self.of.migration == migration
+    }
+
+    /// Whether it has had all the time there is to stop by itself.
+    pub(super) fn is_time_up(&self, timeout_s: u32, now: u64) -> bool {
+        now.saturating_sub(self.first) >= u64::from(timeout_s) * 1000
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Press,
@@ -38,7 +50,7 @@ pub(super) fn next(asked: Option<&Asked>, of: &AskedOf, timeout_s: u32, now: u64
     let Some(asked) = asked.filter(|asked| asked.of == *of) else {
         return Step::Press;
     };
-    if now.saturating_sub(asked.first) >= u64::from(timeout_s) * 1000 {
+    if asked.is_time_up(timeout_s, now) {
         Step::TakeDown
     } else if now.saturating_sub(asked.last) >= PRESS_AGAIN_AFTER_MS {
         Step::Press

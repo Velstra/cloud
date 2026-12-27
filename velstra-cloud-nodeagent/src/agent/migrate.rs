@@ -298,7 +298,21 @@ impl Agent {
             // Treating it like an absent guest freezes the very repair that
             // would let the migration continue; treating it like a handover
             // would release ownership without ever transferring the guest.
-            if failed_here {
+            //
+            // One that was asked to stop for this move has not failed. Its
+            // hypervisor goes silent a moment before its process ends, and may
+            // leave its socket behind.
+            let asked = self.handover_asked.lock().unwrap().get(&name).cloned();
+            let asked = asked
+                .filter(|asked| asked.is_for(&migration.meta.uid) && !migration.meta.is_deleting());
+            if failed_here && let Some(asked) = &asked {
+                let is_time_up = asked.is_time_up(migration.spec.timeout_s, Timestamp::now().0);
+                if host.unanswered.contains(&name) && !is_time_up {
+                    moving.stalled.insert(name);
+                    continue;
+                }
+            }
+            if failed_here && asked.is_none() {
                 moving.trouble.insert(
                     name,
                     "the source guest failed while migration was pending; it is being restarted automatically"
@@ -866,7 +880,9 @@ impl Agent {
         let running = host.vms.get(instance);
         let Some(vm) = running.filter(|vm| vm.state == InstanceState::Running) else {
             // On its way down or already gone.
-            self.handover_asked.lock().unwrap().remove(instance);
+            if running.is_none() {
+                self.handover_asked.lock().unwrap().remove(instance);
+            }
             return Ok(false);
         };
         let of = AskedOf {

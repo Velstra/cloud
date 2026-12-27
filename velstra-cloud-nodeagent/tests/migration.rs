@@ -840,6 +840,46 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
     assert!(cell.destination_vmm.is_running(I1));
 }
 
+/// Its hypervisor stops answering a moment before its process ends. A node that
+/// asked for that waits for the end and does not take it for a failure, which it
+/// would mend by starting the guest again.
+#[tokio::test]
+async fn a_guest_that_goes_down_for_a_cold_move_is_not_started_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    let boots = cell.source_vmm.boots(I1);
+    cell.source_vmm.deafen(I1);
+    cell.source.resync().await;
+    cell.source_vmm.silence(I1);
+    for _ in 0..3 {
+        cell.source.resync().await;
+        assert_eq!(cell.source_vmm.boots(I1), boots);
+        assert!(!cell.source_vmm.was_killed(I1));
+        let owner = read_instance(&cell.store, I1).await.status.node;
+        assert_eq!(owner.as_deref(), Some(SOURCE));
+    }
+
+    cell.source_vmm.vanish(I1);
+    cell.source.resync().await;
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    assert_eq!(cell.source_vmm.boots(I1), boots);
+}
+
+/// The same when its process has ended by the time the node looks, and only what
+/// it left behind is found.
+#[tokio::test]
+async fn a_guest_that_went_down_for_a_cold_move_is_handed_over() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    let boots = cell.source_vmm.boots(I1);
+    cell.source_vmm.deafen(I1);
+    cell.source.resync().await;
+    cell.source_vmm.crash(I1);
+    cell.source.resync().await;
+    assert_eq!(cell.source_vmm.boots(I1), boots);
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+}
+
 /// The destination does not start it while the source still has it.
 ///
 /// The whole two-copies invariant, in the one mode where the destination starts
@@ -935,28 +975,6 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
         "a guest that never answers the power button held the move open for ever"
     );
     assert!(!cell.source_vmm.is_running(I1));
-}
-
-/// A guest that goes down as it was asked to can look like a failed one for a
-/// moment, and is then started again. The new one has not been asked yet.
-#[tokio::test]
-async fn a_guest_that_was_started_again_is_asked_again() {
-    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
-    cell.source_vmm.deafen(I1);
-    cell.source.resync().await;
-    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 1);
-
-    cell.source_vmm.crash(I1);
-    let mut passes = 0;
-    while cell.source_vmm.count(Fault::Stop, I1) < 2 {
-        cell.source.resync().await;
-        passes += 1;
-        assert!(
-            passes < 5,
-            "the guest that was started again is never asked"
-        );
-    }
-    assert!(!cell.source_vmm.was_killed(I1));
 }
 
 /// What was asked of a guest for one move says nothing about the next one: moved
