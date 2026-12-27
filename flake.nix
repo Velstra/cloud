@@ -1753,6 +1753,7 @@
             imports = [
               controlPlaneNode
               self.nixosModules.node
+              ./nix/starts-guests.nix
             ];
             velstra.cloud.node = {
               enable = true;
@@ -1766,12 +1767,6 @@
               memorySize = 4096;
               cores = 2;
               diskSize = diskWithImages;
-              # Expose the host CPU's virtualisation extension to this VM so
-              # the guest-of-a-guest can be KVM, matching the agent's backend.
-              qemu.options = [
-                "-cpu"
-                "max"
-              ];
             };
           };
           testScript = ''

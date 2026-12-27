@@ -93,7 +93,10 @@ in
 pkgs.testers.runNixOSTest {
   name = "velstra-disks";
   nodes.machine = {
-    imports = [ nodeModule ];
+    imports = [
+      nodeModule
+      ./starts-guests.nix
+    ];
     # For its hypervisors: which ones they are is what this is about, so they
     # come from where a node gets them.
     velstra.cloud.node = {
@@ -106,10 +109,11 @@ pkgs.testers.runNixOSTest {
       memorySize = 4096;
       cores = 4;
       diskSize = 8192;
-      emptyDiskImages = [ 6144 ];
-      qemu.options = [
-        "-cpu"
-        "max"
+      emptyDiskImages = [
+        {
+          size = 6144;
+          driveConfig.deviceExtraOpts.serial = "pool";
+        }
       ];
     };
   };
@@ -129,7 +133,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.succeed("test -c /dev/kvm")
     machine.succeed("cloud-hypervisor --version", "qemu-system-x86_64 --version")
-    machine.succeed("vgcreate -y vgtest /dev/vdb")
+    machine.succeed("vgcreate -y vgtest /dev/disk/by-id/virtio-pool")
 
     with subtest("a conversion has its two files and its limits, and ends with its agent"):
         said = run("velstra_cloud_nodeagent", "disk_image:: --skip nothing_else")
