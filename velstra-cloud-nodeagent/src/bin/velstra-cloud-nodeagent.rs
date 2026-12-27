@@ -18,6 +18,7 @@ use velstra_cloud_nodeagent::{
     datapath::TapDatapath,
     dhcp,
     fabric::{FabricDatapath, Underlay},
+    fabric_agent::FabricAgent,
     hostguard,
     image_fetch::Fetching,
     keeping::{self, Keeping},
@@ -505,6 +506,11 @@ struct Args {
     /// the only SRv6 knob a node has.
     #[arg(long)]
     fabric_srv6_locator: Option<String>,
+
+    /// The `--query-socket` of Fabric's agent on this machine. A new port is then
+    /// left down until that agent says that its rules are in force.
+    #[arg(long, env = "VELSTRA_FABRIC_AGENT_SOCKET")]
+    fabric_agent_socket: Option<PathBuf>,
 }
 
 /// Which systemd scope guests run in.
@@ -676,6 +682,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let taps = TapDatapath::new(&args.tap_prefix, args.tap_owner);
             let fabric = FabricDatapath::new(taps, endpoint, &args.node, underlay);
+            let fabric = match &args.fabric_agent_socket {
+                Some(socket) => fabric.asking(FabricAgent::at(socket.clone())),
+                None => fabric,
+            };
             Arc::new(fabric.keeping_free(keeping.clone()))
         }
     };

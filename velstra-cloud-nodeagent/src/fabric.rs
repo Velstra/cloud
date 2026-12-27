@@ -68,6 +68,7 @@ use velstra_cloud_model::{
 
 use crate::{
     datapath::TapDatapath,
+    fabric_agent::{FabricAgent, Wanted},
     host::{Datapath, HostError, ProgrammedPort, Result},
     keeping::Keeping,
 };
@@ -205,9 +206,31 @@ pub struct FabricDatapath {
     left_over: std::sync::Mutex<BTreeSet<String>>,
     /// What this node keeps free of guests. The agent looks at it anew with every pass.
     keeping: Arc<Keeping>,
+    /// Who says whether a port is filtered. Without one a tap is set up when it
+    /// is made.
+    agent: Option<FabricAgent>,
 }
 
 impl FabricDatapath {
+    /// Set a new port up only once `agent` says that it is filtered.
+    pub fn asking(mut self, agent: FabricAgent) -> Self {
+        self.taps = self.taps.left_down();
+        self.agent = Some(agent);
+        self
+    }
+
+    /// Set a tap up if it is down and may go up. One that is up is left alone.
+    async fn set_up(&self, tap: &str, wanted: Wanted, is_new: bool) -> Result<()> {
+        let Some(agent) = &self.agent else {
+            return Ok(());
+        };
+        if !self.taps.down().await?.contains(tap) {
+            return Ok(());
+        }
+        agent.vouches_for(tap, wanted, is_new).await?;
+        self.taps.set_up(tap).await
+    }
+
     /// XDP redirects an encapsulated frame before the host can complete a
     /// TAP's partial checksum or segment a large packet. Both directions of
     /// a TCP connection need this setting, including a migration receiver.
@@ -483,6 +506,7 @@ impl FabricDatapath {
             fabric_rules: std::sync::Mutex::new(BTreeMap::new()),
             left_over: std::sync::Mutex::default(),
             keeping: Arc::default(),
+            agent: None,
         }
     }
 
@@ -802,6 +826,11 @@ impl Datapath for FabricDatapath {
         // restarted from an older topology). Conversely, a fabric port without
         // its host tap is not carried by this machine either.
         let mut carried = self.taps.observe().await?;
+        // One that is down is not programmed yet, and `program` sets it up.
+        if self.agent.is_some() {
+            let down = self.taps.down().await?;
+            carried.retain(|_, local| !down.contains(&local.tap));
+        }
         let mut client = self.client().await?;
         // Before there is a port: Fabric's agent here gets no configuration for a
         // node that nobody has declared, and asks again only after a pause. The
@@ -913,11 +942,13 @@ impl Datapath for FabricDatapath {
         translate_all(rules)?;
         // The source still owns the address. An unadvertised tap is enough for
         // QEMU's receiver; normal reconciliation activates it after handover.
+        let is_new = !self.taps.is_there(port).await;
         let tap = self
             .taps
             .program(port, &PortSpec::default(), network, &[])
             .await?;
         Self::configure_tap_offloads(&tap).await?;
+        self.set_up(&tap, Wanted::FilteredOrClosed, is_new).await?;
         Ok(tap)
     }
 
@@ -1001,6 +1032,7 @@ impl Datapath for FabricDatapath {
             self.check_address(ip, &tap).await?;
         }
 
+        let is_new = !self.taps.is_there(port).await;
         // The tap, with no rules — this datapath, not the tap one, is what
         // enforces them, so the tap half must not refuse the port for carrying
         // some.
@@ -1102,6 +1134,8 @@ impl Datapath for FabricDatapath {
             .await
             .map_err(|e| HostError::failed(format!("setting the ceiling for {port}: {e}")))?;
 
+        // Before the route, which a device that is down does not take.
+        self.set_up(&tap, Wanted::Filtered, is_new).await?;
         if let Some(ip) = spec.address.as_deref().and_then(Self::guest_v4) {
             Self::ensure_metadata_route(ip, &tap).await?;
         }

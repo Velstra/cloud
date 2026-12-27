@@ -76,7 +76,7 @@
 //! A tap must also be openable by whoever runs the VMM, which is what `ip tuntap
 //! add … user <uid>` arranges for the taps this creates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use velstra_cloud_model::{
@@ -146,6 +146,8 @@ pub struct TapDatapath {
     /// Set by whoever builds the agent, because that is the party that knows
     /// which of the two this node is.
     filtered_elsewhere: bool,
+    /// Whether a tap is left down, for somebody else to set it up.
+    left_down: bool,
 }
 
 impl TapDatapath {
@@ -155,7 +157,43 @@ impl TapDatapath {
             owner,
             ip: "ip".to_string(),
             filtered_elsewhere: false,
+            left_down: false,
         }
+    }
+
+    /// Leave taps down. Whoever filters them sets them up with [`Self::set_up`]
+    /// once they are filtered.
+    pub(crate) fn left_down(mut self) -> Self {
+        self.left_down = true;
+        self
+    }
+
+    pub(crate) async fn is_there(&self, port: &str) -> bool {
+        self.present(&self.tap_for(port)).await
+    }
+
+    pub(crate) async fn set_up(&self, tap: &str) -> Result<()> {
+        self.ip(&["link", "set", "dev", tap, "up"]).await
+    }
+
+    /// The interfaces of this machine that nobody has set up, or that somebody
+    /// has taken down.
+    pub(crate) async fn down(&self) -> Result<BTreeSet<String>> {
+        let output = self
+            .run(&["-o", "link", "show"])
+            .await
+            .map_err(|e| HostError::failed(format!("running `ip -o link show`: {e}")))?;
+        if !output.status.success() {
+            return Err(HostError::failed(format!(
+                "`ip -o link show` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !is_up(line))
+            .filter_map(|line| parse_link(line).map(|(name, _)| name))
+            .collect())
     }
 
     /// Say that this node puts security-group rules in force some other way.
@@ -245,6 +283,14 @@ fn parse_link(line: &str) -> Option<(String, Option<String>)> {
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty());
     Some((name, alias))
+}
+
+/// Whether an interface is set up, from the same line. Not whether it has a
+/// carrier: a tap has none before a guest opens it.
+fn is_up(line: &str) -> bool {
+    line.split_once('<')
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .is_some_and(|(flags, _)| flags.split(',').any(|flag| flag == "UP"))
 }
 
 fn link_alias(tap: &str, output: &str) -> Result<Option<String>> {
@@ -518,7 +564,9 @@ impl Datapath for TapDatapath {
             }
             return Err(error);
         }
-        self.ip(&["link", "set", "dev", &tap, "up"]).await?;
+        if !self.left_down {
+            self.set_up(&tap).await?;
+        }
 
         // A network the operator put on a host bridge is the machine's own wire.
         // The guest goes on it and this platform does nothing else for it: no
