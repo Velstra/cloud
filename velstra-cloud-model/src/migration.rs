@@ -762,6 +762,16 @@ pub fn migration_condition(
     condition
 }
 
+/// What the source says keeps the guest there.
+fn held_at_the_source<'a>(migration: &Migration, instance: &'a Instance) -> Option<&'a str> {
+    let conditions = &instance.status.conditions;
+    let is_there = instance.status.node.as_deref() == Some(migration.source());
+    conditions
+        .iter()
+        .find(|c| is_there && c.kind == "HostActions" && c.status == ConditionStatus::False)
+        .map(|c| c.message.as_str())
+}
+
 /// Current progress until the destination records its completion receipt.
 /// Completion is a historical fact: a later move or deletion of the instance
 /// does not reopen this request. Only the destination writes that receipt.
@@ -829,9 +839,12 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             .node
             .as_deref()
             .unwrap_or("neither node — the handover was interrupted");
+        // What its source says holds it is still what there is to do.
         let why = match is_destination_too_old(migration) {
             true => format!(". {}", too_old(migration)),
-            false => String::new(),
+            false => held_at_the_source(migration, instance)
+                .map(|why| format!(". {why}"))
+                .unwrap_or_default(),
         };
         return Condition::new(
             "Moved",
@@ -855,18 +868,8 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             at,
         );
     }
-    if instance.status.node.as_deref() == Some(migration.source()) {
-        if let Some(failure) = instance.status.conditions.iter().find(|condition| {
-            condition.kind == "HostActions" && condition.status == ConditionStatus::False
-        }) {
-            return Condition::new(
-                "Moved",
-                ConditionStatus::Unknown,
-                "SourceError",
-                &failure.message,
-                at,
-            );
-        }
+    if let Some(why) = held_at_the_source(migration, instance) {
+        return Condition::new("Moved", ConditionStatus::Unknown, "SourceError", why, at);
     }
     if migration.mode() == MigrationMode::Reboot {
         if let Some(copy) = instance
@@ -2233,6 +2236,23 @@ mod tests {
         assert_eq!(expired.status, ConditionStatus::False);
         assert_eq!(expired.reason, "Timeout");
         assert!(expired.message.contains("node-a"));
+    }
+
+    /// It is still there and says why. That is what there is to do, however long the
+    /// migration has waited.
+    #[test]
+    fn a_guest_that_its_source_keeps_says_why_after_the_timeout_too() {
+        const WHY: &str = "projects/p1/volumes/v cannot be moved live; use the mode Reboot";
+        let mut m = migration("node-b");
+        m.status.receiver_ready = true;
+        m.status.receiver_state = handover::ReceiverState::Waiting;
+        let mut i = instance(InstanceState::Running, Some("node-a"));
+        let held = Condition::new("HostActions", ConditionStatus::False, "Failed", WHY, 1);
+        i.status.conditions.push(held);
+        for age_s in [1, u64::from(m.spec.timeout_s) + 1] {
+            let said = migration_condition(&m, Some(&i), age_s);
+            assert!(said.message.contains(WHY), "{said:?}");
+        }
     }
 
     #[test]
