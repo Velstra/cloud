@@ -68,6 +68,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
     handover::ReceiverPhase,
+    hypervisor::{GuestHypervisor, NodeHypervisor},
     migration::MigrationMode,
     resources::{Capacity, ImageFormat, InstanceState},
 };
@@ -76,7 +77,8 @@ pub use crate::hostfs::Layout;
 use crate::{
     disk_image,
     guest_cgroups::GuestCgroups,
-    guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL},
+    guest_failures::{Failures, with_reason},
+    guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL, SENT},
     guest_units::{self, Silences},
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
@@ -105,6 +107,7 @@ pub struct CloudHypervisorVmm {
     release: ReleaseGate,
     cgroups: GuestCgroups,
     silences: Silences,
+    failures: Failures,
 }
 
 /// What a VMM says of its guest.
@@ -146,6 +149,7 @@ impl CloudHypervisorVmm {
             release: ReleaseGate::new(&layout.binary),
             cgroups: GuestCgroups::new(layout.scope, &layout.slice),
             silences: Silences::default(),
+            failures: Failures::default(),
             layout,
         }
     }
@@ -249,6 +253,13 @@ impl CloudHypervisorVmm {
         is_running
     }
 
+    /// What a running guest was started with, asked of its own process.
+    async fn running_hypervisor(&self, instance: &str) -> Option<GuestHypervisor> {
+        let (_, socket) = self.live(instance).await;
+        let answer = self.api_at(&socket, "GET", "/api/v1/vmm.ping", "").await;
+        guest_hypervisor(&answer.ok()?)
+    }
+
     async fn ask(&self, socket: &Path) -> Answer {
         let Ok(raw) = self.exchange(socket, "GET", "/api/v1/vm.info", "").await else {
             return Answer::Silent;
@@ -258,6 +269,11 @@ impl CloudHypervisorVmm {
             self.silences.heard(socket);
         }
         answer
+    }
+
+    /// Whether no VMM of this guest is left in either of its units.
+    async fn has_ended(&self, instance: &str) -> bool {
+        guest_units::are_over(self.layout.scope, &self.units(instance)).await
     }
 
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
@@ -271,6 +287,7 @@ impl CloudHypervisorVmm {
         for socket in &sockets {
             self.silences.heard(socket);
         }
+        self.failures.forget(&self.units(instance));
         Ok(())
     }
 
@@ -317,9 +334,7 @@ impl CloudHypervisorVmm {
                 idle.push(unit);
             }
         }
-        for socket in &silent {
-            self.silences.missed(socket, self.layout.patience)?;
-        }
+        self.silences.all_missed(&silent, self.layout.patience)?;
         guest_units::end(self.layout.scope, &idle).await?;
         for socket in &silent {
             self.silences.heard(socket);
@@ -542,7 +557,8 @@ impl CloudHypervisorVmm {
             &[OsString::from("--api-socket"), socket.clone().into()],
         )
         .await?;
-        self.await_socket(&socket).await?;
+        self.await_socket(&self.incoming_unit(instance), &socket)
+            .await?;
         // Then the receiver, which listens until the guest arrives.
         hostfs::systemd_run(
             &self.layout,
@@ -572,13 +588,13 @@ impl CloudHypervisorVmm {
     /// `ch-remote` is back before the VMM has bound the port, and until it has,
     /// a receiver looks like one that has failed.
     async fn await_receiver(&self, instance: &str, url: &str) -> Result<()> {
+        let (unit, waits) = (self.incoming_unit(instance), self.receive_unit(instance));
         let Some(port) = hostfs::port_of(url) else {
             return match url.strip_prefix("unix:") {
-                Some(path) => self.await_socket(Path::new(path)).await,
+                Some(path) => self.await_socket(&waits, Path::new(path)).await,
                 None => Ok(()),
             };
         };
-        let unit = self.incoming_unit(instance);
         let deadline = std::time::Instant::now() + SOCKET_TIMEOUT;
         while std::time::Instant::now() < deadline {
             if let Some(pid) = hostfs::main_pid(self.layout.scope, &unit).await {
@@ -587,6 +603,7 @@ impl CloudHypervisorVmm {
                     return Ok(());
                 }
             }
+            self.failures.is_over(self.layout.scope, &waits).await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Err(HostError::failed(format!(
@@ -601,18 +618,36 @@ impl CloudHypervisorVmm {
     /// handing `ch-remote` a receiver that is not listening yet.
     ///
     /// **Untested:** needs a live Cloud Hypervisor.
-    async fn await_socket(&self, socket: &Path) -> Result<()> {
+    async fn await_socket(&self, unit: &str, socket: &Path) -> Result<()> {
         let deadline = std::time::Instant::now() + SOCKET_TIMEOUT;
         while std::time::Instant::now() < deadline {
-            if socket.exists() {
+            if is_socket(socket) {
                 return Ok(());
             }
+            self.failures.is_over(self.layout.scope, unit).await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Err(HostError::failed(format!(
             "{} never appeared; the VMM did not come up",
             socket.display()
         )))
+    }
+
+    /// Wait until a VMM that was just started has its guest. An error with the
+    /// reason when it failed; one that takes long is not over, and is asked again
+    /// by the next pass.
+    async fn come_up(&self, unit: &str, socket: &Path) -> Result<()> {
+        let up = async {
+            while !matches!(self.ask(socket).await, Answer::Guest(_))
+                && !self.failures.is_over(self.layout.scope, unit).await?
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(guest_units::FAILS_WITHIN, up)
+            .await
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -703,19 +738,33 @@ impl Vmm for CloudHypervisorVmm {
                 Incoming::Absent => {}
             }
             let (unit, socket) = self.live(&instance).await;
-            if !socket.exists() {
+            // Before the guest is asked about: one that leaves in between is then
+            // one that was on its way, and not one that nobody sends.
+            let is_being_sent = socket.exists()
+                && (hostfs::unit_is_active(self.layout.scope, &self.send_unit(&instance)).await
+                    || self.is_sending(&socket).await);
+            let answer = match socket.exists() {
+                true => self.ask(&socket).await,
+                false => Answer::Silent,
+            };
+            // A guest that was being sent away when its VMM failed may be running
+            // where it was sent to. It is gone from here, however that ended.
+            let was_sent = self.layout.socket(&instance, SENT).exists();
+            let why = match answer {
+                Answer::Guest(_) => None,
+                _ if was_sent => None,
+                _ => self.failures.seen(self.layout.scope, &unit).await,
+            };
+            if !socket.exists() && why.is_none() {
                 // No socket: nothing of this guest is running, unless its unit
                 // says otherwise. The disk stays, which is why a stopped instance
                 // keeps its data.
-                let its = [self.unit(&instance), self.incoming_unit(&instance)];
-                if !guest_units::are_over(self.layout.scope, &its).await {
+                if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance);
                 }
                 continue;
             }
-            if hostfs::unit_is_active(self.layout.scope, &self.send_unit(&instance)).await
-                || self.is_sending(&socket).await
-            {
+            if is_being_sent {
                 host.sending.insert(instance.clone());
             }
             let started_at = socket
@@ -727,7 +776,6 @@ impl Vmm for CloudHypervisorVmm {
             // does, so the capture and everything above it is one feature for
             // both backends rather than two.
             let (console_tail, console_bytes) = (look.console_tail, look.console_bytes);
-            let answer = self.ask(&socket).await;
             let is_over = match answer {
                 Answer::Guest(_) => Some(false),
                 _ => guest_units::is_over(self.layout.scope, &unit).await.ok(),
@@ -735,8 +783,10 @@ impl Vmm for CloudHypervisorVmm {
             // One beside the disk may be another machine's, and only systemd can
             // say that it is not.
             let is_here = socket.starts_with(self.layout.sockets(&instance));
-            let is_unclear = matches!(answer, Answer::Unclear);
-            let is_silent = matches!(answer, Answer::Silent);
+            // One that has ended is neither, whatever it said last.
+            let has_ended = is_over == Some(true);
+            let is_unclear = !has_ended && matches!(answer, Answer::Unclear);
+            let is_silent = !has_ended && matches!(answer, Answer::Silent);
             let observation = match answer {
                 Answer::Guest(body) => {
                     // Which volumes this guest has open, out of the same answer.
@@ -785,7 +835,7 @@ impl Vmm for CloudHypervisorVmm {
                 // one beside the disk may be another machine's, and is not
                 // believed without a unit anyway. A guest that was moved into a
                 // new VMM on this machine goes on answering beside it.
-                _ if is_over == Some(true) => {
+                _ if has_ended && why.is_none() => {
                     if is_here {
                         let _ = std::fs::remove_file(&socket);
                     }
@@ -795,7 +845,7 @@ impl Vmm for CloudHypervisorVmm {
                     host.unanswered.insert(instance);
                     continue;
                 }
-                Answer::Unclear if unit == self.incoming_unit(&instance) => {
+                Answer::Unclear if is_unclear && unit == self.incoming_unit(&instance) => {
                     host.unanswered.insert(instance.clone());
                     host.silent_on_disks.insert(instance);
                     continue;
@@ -814,20 +864,22 @@ impl Vmm for CloudHypervisorVmm {
                     // Unreported reads as "nothing pending", which is the safe
                     // direction for a machine that is already failing.
                     size: None,
-                    console_tail: console_tail.clone(),
+                    console_tail: with_reason(console_tail, why),
                     console_bytes,
                     // Cloud Hypervisor passthrough is not in this phase: the
                     // backend never passes a device, so a guest here holds none.
                     devices: Vec::new(),
                     state: match answer {
-                        Answer::Empty | Answer::Unclear => InstanceState::Stopped,
+                        Answer::Empty | Answer::Unclear if !has_ended => InstanceState::Stopped,
                         _ => InstanceState::Failed,
                     },
-                    pid: None,
+                    pid: hostfs::main_pid(self.layout.scope, &unit).await,
                     started_at,
                 },
             };
-            if is_unclear || observation.state == InstanceState::Failed {
+            // One that has ended has nothing open, also when it is shown as failed.
+            let is_in_doubt = is_unclear || observation.state == InstanceState::Failed;
+            if is_in_doubt && !self.has_ended(&instance).await {
                 host.silent_on_disks.insert(instance.clone());
             }
             if is_unclear || is_silent {
@@ -836,6 +888,17 @@ impl Vmm for CloudHypervisorVmm {
             host.vms.insert(instance, observation);
         }
 
+        host.hypervisor = self.release.accepted().await.map(|version| NodeHypervisor {
+            version: version.to_string(),
+            ..Default::default()
+        });
+        for (instance, vm) in &host.vms {
+            if vm.state == InstanceState::Running
+                && let Some(process) = self.running_hypervisor(instance).await
+            {
+                host.hypervisors.insert(instance.clone(), process);
+            }
+        }
         Ok(host)
     }
 
@@ -940,6 +1003,10 @@ impl Vmm for CloudHypervisorVmm {
         if !self.make_way(&request.instance).await? {
             return Ok(());
         }
+        let unit = self.unit(&request.instance);
+        self.failures.may_start(self.layout.scope, &unit).await?;
+        // The one it arrived in, if it did and failed there.
+        hostfs::forget_failure(self.layout.scope, &self.incoming_unit(&request.instance)).await;
         old_errors::hear(&self.layout.root_of(request)).await?;
         let dir = self.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;
@@ -950,16 +1017,16 @@ impl Vmm for CloudHypervisorVmm {
 
         hostfs::systemd_run(
             &self.layout,
-            &self.unit(&request.instance),
+            &unit,
             &dir,
             &self.layout.binary,
             &vmm_args(&self.layout, request, &socket)?,
         )
         .await?;
-        // Boot is asynchronous, and this method does not wait for it. Whether
-        // the guest is running is answered by `observe`, on the next round of
-        // the same pass — there is no place here to write "starting".
-        Ok(())
+        // Whether the guest is running is answered by `observe`, on the next
+        // round of the same pass. What is waited for here is only that the VMM
+        // did not fail at once, because then this is where the reason is said.
+        self.come_up(&unit, &socket).await
     }
 
     /// **Untested:** ACPI power button, the graceful stop.
@@ -1049,6 +1116,7 @@ impl Vmm for CloudHypervisorVmm {
         hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
         // Both, because a guest that arrived by migration runs under the
         // incoming unit and stopping only the ordinary one would leave it up.
+        self.failures.forget(&[self.receive_unit(instance)]);
         self.end(instance).await?;
         self.layout.forget_sockets(instance);
         let dir = self.dir(instance);
@@ -1136,6 +1204,13 @@ impl Vmm for CloudHypervisorVmm {
                 self.incoming_unit(&request.instance)
             )));
         }
+        let (vmm, waits) = (
+            self.incoming_unit(&request.instance),
+            self.receive_unit(&request.instance),
+        );
+        for unit in [&vmm, &waits] {
+            self.failures.may_start(self.layout.scope, unit).await?;
+        }
 
         old_errors::hear(&self.layout.root_of(request)).await?;
 
@@ -1161,12 +1236,10 @@ impl Vmm for CloudHypervisorVmm {
         if let Err(why) = self.open_receiver(&request.instance, &dir, &url).await {
             // Nobody has been told of it, so no guest is on its way into it. Left
             // running it would hold its name, and be taken for one that is busy.
-            for unit in [
-                self.receive_unit(&request.instance),
-                self.incoming_unit(&request.instance),
-            ] {
-                hostfs::stop_unit(self.layout.scope, &unit).await;
-            }
+            guest_units::end(self.layout.scope, &[waits]).await?;
+            guest_units::end_empty(self.layout.scope, vmm).await?;
+            let socket = self.incoming_socket(&request.instance).await;
+            self.silences.heard(&socket);
             self.forget_receiver(&request.instance);
             return Err(why);
         }
@@ -1177,7 +1250,8 @@ impl Vmm for CloudHypervisorVmm {
     async fn tear_down_receiver(&self, instance: &str) -> Result<()> {
         // Once a transfer has landed, the receiver *is* the guest's VMM: stopping
         // that unit would kill the guest this migration just moved here.
-        match self.incoming(instance).await {
+        let incoming = self.incoming(instance).await;
+        match incoming {
             Incoming::Guest => return Ok(()),
             Incoming::Unanswered => {
                 return Err(HostError::NoAnswer(format!(
@@ -1191,6 +1265,18 @@ impl Vmm for CloudHypervisorVmm {
                 )));
             }
             Incoming::Receiver(_) | Incoming::Absent => {}
+        }
+        let units = [self.incoming_unit(instance), self.receive_unit(instance)];
+        match incoming {
+            // Why is asked before systemd forgets it: the next one is not tried
+            // all the time.
+            Incoming::Receiver(ReceiverPhase::Failed) => {
+                for unit in &units {
+                    self.failures.seen(self.layout.scope, unit).await;
+                }
+            }
+            Incoming::Receiver(_) => self.failures.forget(&units),
+            _ => {}
         }
         // The VMM before what waits for it, so that nothing lands in between.
         let socket = self.incoming_socket(instance).await;
@@ -1213,6 +1299,8 @@ impl Vmm for CloudHypervisorVmm {
         // under another name than one that was started here.
         let (_, socket) = self.live(&transfer.instance).await;
         let args = send_args(&self.layout, transfer, &socket)?;
+        self.layout.make_sockets_dir(&transfer.instance)?;
+        std::fs::write(self.layout.socket(&transfer.instance, SENT), "")?;
         hostfs::systemd_run(
             &self.layout,
             &self.send_unit(&transfer.instance),
@@ -1348,7 +1436,15 @@ fn vmm_args(
         // The MAC is stated so that the guest's NIC is the one the platform
         // recorded: DHCP, the metadata service and the fabric all key off it,
         // and a VMM-invented address is an identity nothing else has heard of.
-        let mut net = Options::cloud_hypervisor().set("tap", &nic.tap);
+        //
+        // Offloads off, as for QEMU: fabric redirects a frame before the host
+        // has completed its checksum or split it. Written out, because the
+        // default is not the same in every release.
+        let mut net = Options::cloud_hypervisor()
+            .set("tap", &nic.tap)
+            .set("offload_tso", "off")
+            .set("offload_ufo", "off")
+            .set("offload_csum", "off");
         if let Some(mac) = &nic.mac {
             net = net.set("mac", mac);
         }
@@ -1517,10 +1613,25 @@ fn incoming_is(
     }
 }
 
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|found| found.file_type().is_socket())
+}
+
 /// Whether there is a guest that runs, or that is only held for a moment.
 fn is_held(vm_info: &str) -> bool {
     let info: serde_json::Value = serde_json::from_str(vm_info).unwrap_or_default();
     matches!(info["state"].as_str(), Some("Running" | "Paused"))
+}
+
+/// The release in an answer to `vmm.ping`.
+fn guest_hypervisor(ping: &str) -> Option<GuestHypervisor> {
+    let ping: serde_json::Value = serde_json::from_str(ping).ok()?;
+    let version = ping.get("version")?.as_str()?;
+    Some(GuestHypervisor {
+        version: format!("v{}", version.trim_start_matches('v')),
+        machine_type: String::new(),
+    })
 }
 
 fn state_of(vm_info: &str) -> InstanceState {
@@ -2267,6 +2378,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let err = vmm
@@ -2449,6 +2561,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let why = node
@@ -2495,6 +2608,7 @@ mod tests {
                 },
             ],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         };
         let args = words(&vmm_args(
@@ -2506,7 +2620,14 @@ mod tests {
         // The MAC travels with the tap: a guest whose NIC comes up with an
         // address the platform never recorded is one DHCP cannot recognise and
         // the metadata service cannot describe.
-        assert_eq!(nets, vec!["tap=vt-a,mac=52:54:00:00:00:0a", "tap=vt-b"]);
+        let off = "offload_tso=off,offload_ufo=off,offload_csum=off";
+        assert_eq!(
+            nets,
+            [
+                &format!("tap=vt-a,{off},mac=52:54:00:00:00:0a"),
+                &format!("tap=vt-b,{off}"),
+            ]
+        );
         assert!(args.contains(&"boot=4".to_string()));
         assert!(args.contains(&"size=8192M".to_string()));
     }
@@ -2523,6 +2644,7 @@ mod tests {
             boot_volume: boot_disk.map(|_| "projects/p1/volumes/root".to_string()),
             nics: Vec::new(),
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
@@ -2587,6 +2709,14 @@ mod tests {
         assert!(r.contains("Content-Length: 2"));
         assert!(r.ends_with("\r\n\r\n{}"));
     }
+    #[test]
+    fn a_running_guest_says_its_release() {
+        let ping = r#"{"build_version":"v54.2.0","version":"54.2.0","pid":7,"features":[]}"#;
+        assert_eq!(guest_hypervisor(ping).unwrap().version, "v54.2.0");
+        assert_eq!(guest_hypervisor("{}"), None);
+        assert_eq!(guest_hypervisor(""), None);
+    }
+
     /// The size comes out of `vm.info`, which the VMM already answers.
     ///
     /// Without this, a resize of a Cloud Hypervisor guest showed nothing

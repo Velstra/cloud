@@ -422,6 +422,7 @@ mod tests {
                 InstanceSpec::default(),
                 InstanceStatus {
                     running_size: None,
+                    hypervisor: None,
                     console_tail: String::new(),
                     console_bytes: 0,
                     devices: Vec::new(),

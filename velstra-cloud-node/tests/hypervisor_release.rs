@@ -108,6 +108,8 @@ fn an_upgrade_is_judged_exactly_as_the_agent_will_judge_the_machine() {
         "cloud-hypervisor v54.2",
         "cloud-hypervisor v54.10",
         "cloud-hypervisor v55.0",
+        "cloud-hypervisor 55.0.0",
+        "cloud-hypervisor v55.1",
         "cloud-hypervisor 54.2.0",
         "cloud-hypervisor v54.1",
         "cloud-hypervisor v53.1",

@@ -195,6 +195,7 @@ async fn seed(h: &Harness) {
                 last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                 shared_state: false,
                 vmm: "qemu".into(),
+                hypervisor: None,
                 fetching: Vec::new(),
                 capacity: Capacity {
                     vcpus: 16,

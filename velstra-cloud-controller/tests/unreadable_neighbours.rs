@@ -52,6 +52,11 @@ async fn a_node(cell: &Cell, id: &str, memory_mib: u64, evacuate: bool) {
         last_heartbeat: Timestamp::now(),
         shared_state: true,
         vmm: "qemu".into(),
+        hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
+            version: "11.1.2".into(),
+            machine_types: vec!["pc-i440fx-11.1".into()],
+            ..Default::default()
+        }),
         capacity: Capacity {
             vcpus: 32,
             memory_mib,
@@ -698,6 +703,10 @@ async fn an_evacuation_leaves_out_the_node_a_window_nobody_can_read_names() {
 async fn a_guest_that_can_move(cell: &Cell) {
     let (mut spec, mut status) = guest(Some("a"));
     spec.image = "images/debian".into();
+    status.hypervisor = Some(velstra_cloud_model::hypervisor::GuestHypervisor {
+        version: "11.1.2".into(),
+        machine_type: "pc-i440fx-11.1".into(),
+    });
     status.cpu = Some(velstra_cloud_model::cpu::GuestCpu {
         model: "host".into(),
         arch: "x86_64".into(),

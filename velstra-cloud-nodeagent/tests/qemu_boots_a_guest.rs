@@ -178,6 +178,7 @@ async fn a_stock_cloud_image_boots_and_says_so() {
         boot_volume: None,
         nics: vec![],
         cpu_baseline: None,
+        machine_type: None,
         cloud_init: None,
     };
 

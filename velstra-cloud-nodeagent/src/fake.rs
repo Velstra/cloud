@@ -66,7 +66,8 @@ pub enum Fault {
 pub enum DevicesShown {
     /// The guest runs, and there is no word of them yet.
     Late,
-    /// It does not answer: the guest looks failed, and nobody can say what it holds.
+    /// It does not answer: the guest looks failed, its process is still there, and
+    /// nobody can say what it holds.
     Silent,
     /// It is not in the list of guests, and nobody can say what it holds.
     Unlisted,
@@ -479,12 +480,18 @@ impl FakeVmm {
     }
 
     /// The guest died in a way the machine could not repair — the VMM exited
-    /// and the object it left behind says so.
+    /// and the object it left behind says so. It has nothing open any more.
     pub fn crash(&self, instance: &str) {
-        if let Some(vm) = self.machine.lock().unwrap().vms.get_mut(instance) {
+        let mut m = self.machine.lock().unwrap();
+        if let Some(vm) = m.vms.get_mut(instance) {
             vm.state = InstanceState::Failed;
             vm.pid = None;
             vm.devices.clear();
+        }
+        for disk in m.open_disks.remove(instance).unwrap_or_default() {
+            if let Some(volume) = disk.volume {
+                m.volumes.remove(&volume);
+            }
         }
     }
 
@@ -985,7 +992,6 @@ fn hide_devices(
             DevicesShown::Late => continue,
             DevicesShown::Silent => {
                 vm.state = InstanceState::Failed;
-                vm.pid = None;
             }
             DevicesShown::Unlisted => {
                 vms.remove(guest);
@@ -1109,6 +1115,9 @@ impl Vmm for FakeVmm {
             devices: m.devices.clone(),
             ceph: m.ceph.clone(),
             cpu: m.cpu.clone(),
+            // It has none, so there is nothing to compare when a guest moves.
+            hypervisor: None,
+            hypervisors: BTreeMap::new(),
             pci_devices: m.pci_devices.clone(),
         })
     }
@@ -2014,6 +2023,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
