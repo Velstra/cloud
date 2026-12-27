@@ -30,10 +30,10 @@ use velstra_cloud_model::{
     Resource,
     access::Writer,
     ha,
-    meta::{Meta, ResourceName},
+    meta::{Meta, ResourceName, Timestamp},
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
-        MINTED_FOR,
+        MINTED_FOR, NODE_RELEASE_FINALIZER,
     },
 };
 use velstra_cloud_store::TypedStore;
@@ -160,6 +160,26 @@ impl DiskController {
         Ok(())
     }
 
+    /// Have a volume closed, and its attachment go once that is done.
+    ///
+    /// Not deleted here. A node closes what an attachment on its way out names, and
+    /// until it has, the attachment is all that keeps the volume from being given to
+    /// another guest. Only one that no node has taken up is open nowhere.
+    async fn ask_to_let_go(&self, attachment: &Attachment) -> Result<()> {
+        let who = Writer::controller(WHO);
+        if attachment.status.node.is_none() && attachment.meta.finalizers.is_empty() {
+            let name = attachment.meta.name.to_string();
+            let revision = attachment.meta.revision;
+            self.attachments.delete(&name, revision, &who).await?;
+            return Ok(());
+        }
+        let mut next = attachment.clone();
+        next.meta.deleted_at = Some(Timestamp::now());
+        next.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+        self.attachments.update(&next, &who).await?;
+        Ok(())
+    }
+
     /// Every disk this controller attached for a guest that no longer exists.
     ///
     /// Only its own, as everywhere else here: an attachment somebody made by
@@ -170,13 +190,7 @@ impl DiskController {
             if existing.meta.is_deleting() {
                 continue;
             }
-            self.attachments
-                .delete(
-                    &existing.meta.name.to_string(),
-                    existing.meta.revision,
-                    &Writer::controller(WHO),
-                )
-                .await?;
+            self.ask_to_let_go(&existing).await?;
             info!(
                 instance,
                 volume = %existing.spec.volume,
@@ -270,6 +284,8 @@ impl Reconciler for DiskController {
             };
             let mut meta = Meta::new(parsed, instance.meta.placement.clone());
             meta.labels.insert(MINTED_FOR.to_string(), name.to_string());
+            // From the start: a node may open it as soon as its place is known.
+            meta.add_finalizer(NODE_RELEASE_FINALIZER);
             let asked = Resource::new(
                 meta,
                 AttachmentSpec {
@@ -343,13 +359,7 @@ impl Reconciler for DiskController {
             if existing.meta.is_deleting() {
                 continue;
             }
-            self.attachments
-                .delete(
-                    &existing.meta.name.to_string(),
-                    existing.meta.revision,
-                    &Writer::controller(WHO),
-                )
-                .await?;
+            self.ask_to_let_go(existing).await?;
             info!(
                 instance = name,
                 volume = %existing.spec.volume,
@@ -493,6 +503,39 @@ pub mod tests {
         let object = guest(&instances, &["projects/p1/volumes/data"], None).await;
         disk.reconcile(GUEST, Some(&object)).await.unwrap();
         assert!(attachments.list().await.unwrap().is_empty());
+    }
+
+    /// The node that has it open is asked to close it. Until it has said that it did,
+    /// the attachment is there, and nobody else can have the volume.
+    #[tokio::test]
+    async fn a_disk_that_is_open_stays_attached_until_its_node_has_closed_it() {
+        for is_deleted in [false, true] {
+            let (disk, attachments, instances) = cell().await;
+            guest(&instances, &["projects/p1/volumes/data"], Some("nodes/n1")).await;
+            let mut object = instances.get(GUEST).await.unwrap().unwrap();
+            disk.reconcile(GUEST, Some(&object)).await.unwrap();
+            let mut open = attachments.list().await.unwrap().remove(0);
+            open.status.node = Some("nodes/n1".into());
+            open.status.attached = true;
+            attachments
+                .update(&open, &Writer::agent("nodes/n1"))
+                .await
+                .unwrap();
+
+            match is_deleted {
+                true => object.meta.deleted_at = Some(Timestamp::now()),
+                false => object.spec.volumes.clear(),
+            }
+            for _ in 0..3 {
+                disk.reconcile(GUEST, Some(&object)).await.unwrap();
+            }
+            disk.reconcile(GUEST, None).await.unwrap();
+            let left = attachments.list().await.unwrap();
+            assert_eq!(left.len(), 1, "deleted while the volume is open");
+            assert!(left[0].meta.is_deleting());
+            assert!(left[0].meta.has_finalizer(NODE_RELEASE_FINALIZER));
+            assert!(left[0].status.attached);
+        }
     }
 
     #[tokio::test]
