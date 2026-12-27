@@ -1213,7 +1213,7 @@ impl Api {
     /// documents can catch. A tenant told "runs on peter" in an error has
     /// learned precisely what the redaction exists to withhold, so the two
     /// halves now ask the same question in the same place.
-    fn may_see_machines(&self, who: &Identity) -> bool {
+    pub(crate) fn may_see_machines(&self, who: &Identity) -> bool {
         self.is_operator(who) || crate::sessions::is_agent(who)
     }
 

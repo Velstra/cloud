@@ -131,12 +131,16 @@ impl Service {
         if sent == T::default() {
             return Ok(());
         }
-        let stored: Resource<S, T> = self.api.typed(name).await?;
-        if sent == stored.status {
+        let told: Resource<S, T> = self.read(&name.to_string(), who).await?;
+        if sent == told.status {
             return Ok(());
         }
-        let told: Resource<S, T> = self.read(&name.to_string(), who).await?;
-        if sent != told.status {
+        // Only for whoever may read it as it is stored: the answer says that it is.
+        let is_stored = self.api.may_see_machines(who) && {
+            let stored: Resource<S, T> = self.api.typed(name).await?;
+            sent == stored.status
+        };
+        if !is_stored {
             return Err(ApiError::invalid(
                 "status is written by the agent that owns the object, and this update would change it",
             )

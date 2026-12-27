@@ -916,10 +916,10 @@ async fn a_project_sends_a_guest_back_as_it_read_it() {
 
     const GUEST: &str = "projects/p1/instances/web";
     let store: Arc<dyn velstra_cloud_store::Store> = Arc::new(MemoryStore::new());
-    let verifier = Arc::new(StaticTokenVerifier::new([(
-        TOKEN.to_string(),
-        Identity::new("ada"),
-    )]));
+    let verifier = Arc::new(StaticTokenVerifier::new([
+        (TOKEN.to_string(), Identity::new("ada")),
+        ("bobs".to_string(), Identity::new("bob")),
+    ]));
     let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
         .with_cell_admins(vec!["operator".into()]);
     let operator = Identity::new("operator");
@@ -957,6 +957,12 @@ async fn a_project_sends_a_guest_back_as_it_read_it() {
             ..Default::default()
         })
     };
+    let as_bob = |instance: &v1::Instance| {
+        let mut request = update(instance);
+        let token = "Bearer bobs".parse().unwrap();
+        request.metadata_mut().insert("authorization", token);
+        request
+    };
     read.spec.as_mut().unwrap().vcpus = 2;
     grpc.update_instance(update(&read)).await.unwrap();
     let after = guests.get(GUEST).await.unwrap().unwrap();
@@ -964,10 +970,32 @@ async fn a_project_sends_a_guest_back_as_it_read_it() {
     assert_eq!(after.spec.node.as_deref(), Some("hv-1"));
     assert_eq!(after.status, stored.status, "the status is as it was");
 
-    // Anything else in it is still an attempt to write it.
+    // Anything else in it is still an attempt to write it. What is stored is no
+    // exception: the answer would say that it is what is stored.
+    let mut answers = Vec::new();
+    for node in ["hv-1", "hv-2"] {
+        let mut guessed = v1::Instance::from(&after);
+        guessed.status.as_mut().unwrap().node = Some(node.into());
+        guessed.spec.as_mut().unwrap().node = None;
+        let refused = grpc.update_instance(update(&guessed)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        answers.push(refused.message().to_string());
+    }
+    assert_eq!(answers[0], answers[1]);
     read.status.as_mut().unwrap().console_bytes = 7;
     let refused = grpc.update_instance(update(&read)).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+    // Whoever may not read the guest hears the same of the right status and a wrong one.
+    let mut answers = Vec::new();
+    for bytes in [0, 7] {
+        let mut sent = v1::Instance::from(&after);
+        sent.status.as_mut().unwrap().console_bytes = bytes;
+        let refused = grpc.update_instance(as_bob(&sent)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+        answers.push(refused.message().to_string());
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 /// The place of a disk is not told either, and a client that sends the object back
