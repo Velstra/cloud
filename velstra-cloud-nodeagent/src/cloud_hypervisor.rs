@@ -167,11 +167,9 @@ impl CloudHypervisorVmm {
     }
 
     /// The socket the guest's own VMM answers on. See [`crate::guest_sockets`]
-    /// for where that is, and for the guests an earlier agent started.
-    async fn socket(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, API, &self.unit(instance))
-            .await
+    /// for where that is.
+    fn socket(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, API)
     }
 
     /// The socket a local transfer arrives over. Local means one machine, and
@@ -207,10 +205,8 @@ impl CloudHypervisorVmm {
         [self.unit(instance), self.incoming_unit(instance)]
     }
 
-    async fn incoming_socket(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, INCOMING_API, &self.incoming_unit(instance))
-            .await
+    fn incoming_socket(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, INCOMING_API)
     }
 
     /// Whether a guest's directory is all this machine has of it. With shared
@@ -279,10 +275,7 @@ impl CloudHypervisorVmm {
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
-        let sockets = [
-            self.socket(instance).await,
-            self.incoming_socket(instance).await,
-        ];
+        let sockets = [self.socket(instance), self.incoming_socket(instance)];
         guest_units::end(self.layout.scope, &self.units(instance)).await?;
         for socket in &sockets {
             self.silences.heard(socket);
@@ -299,7 +292,7 @@ impl CloudHypervisorVmm {
         let mut idle = Vec::new();
         let mut silent = Vec::new();
 
-        let (unit, socket) = (self.unit(instance), self.socket(instance).await);
+        let (unit, socket) = (self.unit(instance), self.socket(instance));
         if guest_units::is_over(self.layout.scope, &unit).await? {
             self.silences.heard(&socket);
         } else {
@@ -311,10 +304,7 @@ impl CloudHypervisorVmm {
             idle.push(unit);
         }
 
-        let (unit, socket) = (
-            self.incoming_unit(instance),
-            self.incoming_socket(instance).await,
-        );
+        let (unit, socket) = (self.incoming_unit(instance), self.incoming_socket(instance));
         match self.incoming(instance).await {
             Incoming::Absent => self.silences.heard(&socket),
             Incoming::Receiver(ReceiverPhase::Receiving) => {
@@ -347,9 +337,9 @@ impl CloudHypervisorVmm {
     /// The ordinary pair wins when both are present, which is the state during a
     /// transfer: the guest is still the outgoing one until it is not.
     async fn live(&self, instance: &str) -> (String, PathBuf) {
-        let socket = self.socket(instance).await;
+        let socket = self.socket(instance);
         if !socket.exists() {
-            let incoming = self.incoming_socket(instance).await;
+            let incoming = self.incoming_socket(instance);
             if incoming.exists() && self.has_arrived(&incoming).await {
                 return (self.incoming_unit(instance), incoming);
             }
@@ -453,7 +443,7 @@ impl CloudHypervisorVmm {
         let Incoming::Receiver(phase) = self.incoming(instance).await else {
             return None;
         };
-        let url = self.receiver_url(instance).await?;
+        let url = self.receiver_url(instance)?;
         Some(Receiver {
             // Cloud Hypervisor does not tell the receiving side how much has
             // arrived — there is no counter in `vm.info` and none in
@@ -474,11 +464,8 @@ impl CloudHypervisorVmm {
     }
 
     /// The URL of the receiver that was set up here, until its guest has run.
-    async fn receiver_url(&self, instance: &str) -> Option<String> {
-        let note = self
-            .incoming_socket(instance)
-            .await
-            .with_file_name(RECEIVER_URL);
+    fn receiver_url(&self, instance: &str) -> Option<String> {
+        let note = self.incoming_socket(instance).with_file_name(RECEIVER_URL);
         let url = std::fs::read_to_string(note).ok()?;
         let url = url.trim();
         (!url.is_empty()).then(|| url.to_string())
@@ -492,7 +479,7 @@ impl CloudHypervisorVmm {
     async fn incoming(&self, instance: &str) -> Incoming {
         let unit = self.incoming_unit(instance);
         let gone = guest_units::is_over(self.layout.scope, &unit).await.ok();
-        let url = self.receiver_url(instance).await;
+        let url = self.receiver_url(instance);
         if gone == Some(true) {
             return incoming_is(gone, url.is_some(), Default::default(), false, None);
         }
@@ -510,7 +497,7 @@ impl CloudHypervisorVmm {
         let answer = if sockets.connected || sockets.listening {
             None
         } else {
-            match self.ask(&self.incoming_socket(instance).await).await {
+            match self.ask(&self.incoming_socket(instance)).await {
                 Answer::Guest(body) => Some(vm_state(&body)),
                 Answer::Empty => Some(None),
                 Answer::Unclear | Answer::Silent => None,
@@ -718,7 +705,7 @@ impl Vmm for CloudHypervisorVmm {
                 // it, would be the second copy.
                 Incoming::Receiver(phase) => {
                     let receiver = Receiver {
-                        url: self.receiver_url(&instance).await.unwrap_or_default(),
+                        url: self.receiver_url(&instance).unwrap_or_default(),
                         phase,
                         received_mib: 0,
                     };
@@ -728,7 +715,7 @@ impl Vmm for CloudHypervisorVmm {
                 // The guest's own VMM from here on, and no receiver again: if it
                 // is slow to answer one day, that is not a guest arriving.
                 Incoming::Guest => {
-                    let socket = self.incoming_socket(&instance).await;
+                    let socket = self.incoming_socket(&instance);
                     let _ = std::fs::remove_file(socket.with_file_name(RECEIVER_URL));
                     host.arrived.insert(instance.clone());
                 }
@@ -1085,7 +1072,7 @@ impl Vmm for CloudHypervisorVmm {
             if pid.is_none() {
                 pid = hostfs::main_pid(self.layout.scope, &unit).await;
             }
-            let url = self.receiver_url(instance).await;
+            let url = self.receiver_url(instance);
             let port = url.as_deref().and_then(hostfs::port_of);
             // It answers nothing while it waits for a guest or takes one in, so
             // its own sockets are looked at first, as in `incoming`.
@@ -1097,7 +1084,7 @@ impl Vmm for CloudHypervisorVmm {
                 _ => false,
             };
             if !is_receiving {
-                let socket = self.incoming_socket(instance).await;
+                let socket = self.incoming_socket(instance);
                 if let Answer::Guest(body) = self.ask(&socket).await
                     && state_of(&body) == InstanceState::Running
                 {
@@ -1243,7 +1230,7 @@ impl Vmm for CloudHypervisorVmm {
             // running it would hold its name, and be taken for one that is busy.
             guest_units::end(self.layout.scope, &[waits]).await?;
             guest_units::end_empty(self.layout.scope, vmm).await?;
-            let socket = self.incoming_socket(&request.instance).await;
+            let socket = self.incoming_socket(&request.instance);
             self.silences.heard(&socket);
             self.forget_receiver(&request.instance);
             return Err(why);
@@ -1284,7 +1271,7 @@ impl Vmm for CloudHypervisorVmm {
             _ => {}
         }
         // The VMM before what waits for it, so that nothing lands in between.
-        let socket = self.incoming_socket(instance).await;
+        let socket = self.incoming_socket(instance);
         guest_units::end(self.layout.scope, &[self.incoming_unit(instance)]).await?;
         self.silences.heard(&socket);
         hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;

@@ -253,15 +253,6 @@ fn size_of_disk(path: &Path) -> Result<Option<u64>> {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Whether there is something at `path` in the directory of a guest. Not, if its
-/// storage does not say.
-pub async fn is_there(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_os_string();
-    let dir = path.parent().unwrap_or(path);
-    let looked = on_file_within(dir, LOOK_TAKES, move |dir| Ok(dir.join(name).exists()));
-    looked.await.unwrap_or(false)
-}
-
 /// What the files of a guest say about it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Look {
@@ -1072,40 +1063,6 @@ pub async fn unit_command(scope: Scope, unit: &str) -> Option<String> {
     unit_property(scope, unit, "ExecStart").await
 }
 
-/// Whether this machine has `unit` with a socket at `path`. A path alone can be
-/// another machine's, on a directory they share. `None` when systemd could not
-/// be asked: that is not a no, and a running guest must not be taken for a dead
-/// one because of it.
-///
-/// **Untested here:** needs systemd. [`names_socket`] is tested.
-pub async fn unit_names(scope: Scope, unit: &str, path: &Path) -> Option<bool> {
-    let mut command = tokio::process::Command::new("systemctl");
-    if let Some(flag) = scope.flag() {
-        command.arg(flag);
-    }
-    let output = command
-        .args(["show", "--property=ExecStart", "--value"])
-        .arg(format!("{unit}.service"))
-        .output()
-        .await
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| names_socket(&String::from_utf8_lossy(&output.stdout), path))
-}
-
-/// As QEMU is told of a socket, or as Cloud Hypervisor is.
-fn names_socket(command: &str, path: &Path) -> bool {
-    let path = path.display().to_string();
-    command.contains(&format!("unix:{path},"))
-        || command
-            .split("--api-socket ")
-            .skip(1)
-            .filter_map(|rest| rest.trim_start_matches(['"', '\'']).strip_prefix(&path))
-            .any(|after| after.is_empty() || after.starts_with([' ', '"', '\'', ';']))
-}
-
 /// Every guest unit this machine's systemd knows, in whatever state. `None`
 /// when it could not be asked, which is not the same as none.
 ///
@@ -1800,28 +1757,6 @@ mod tests {
             url_in("qemu -qmp unix:/run/qmp.sock,server=on,wait=off"),
             None
         );
-
-        // Whose socket a path is, read off the same line.
-        let guest = "{ argv[]=qemu -qmp unix:/shared/p~i1/qmp.sock,server=on,wait=off -m 512 ; }";
-        assert!(names_socket(guest, Path::new("/shared/p~i1/qmp.sock")));
-        assert!(!names_socket(guest, Path::new("/shared/p~i10/qmp.sock")));
-        assert!(!names_socket(
-            guest,
-            Path::new("/shared/p~i1/incoming-qmp.sock")
-        ));
-        assert!(!names_socket("", Path::new("/shared/p~i1/qmp.sock")));
-        for guest in [
-            "{ path=/bin/ch ; argv[]=/bin/ch --api-socket /shared/p~i1/api.sock --cpus boot=1 ; }",
-            "{ path=/bin/ch ; argv[]=/bin/ch --api-socket \"/shared/p~i1/api.sock\" ; }",
-        ] {
-            assert!(names_socket(guest, Path::new("/shared/p~i1/api.sock")));
-            assert!(!names_socket(guest, Path::new("/shared/p~i1/api")));
-            assert!(!names_socket(guest, Path::new("/shared/p~i10/api.sock")));
-            assert!(!names_socket(
-                guest,
-                Path::new("/shared/p~i1/incoming.sock")
-            ));
-        }
 
         // A unit that is not a receiver says nothing, rather than something
         // that would be sent to.

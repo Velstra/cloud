@@ -36,11 +36,10 @@ fn scope() -> Scope {
 }
 
 /// An agent on one of the machines that share `root`: its sockets are its own.
-/// `None` is an agent from before they were, which made them beside the disk.
-fn agent(root: &Path, machine: Option<&str>, boot: Boot) -> (Layout, CloudHypervisorVmm) {
+fn agent(root: &Path, machine: &str, boot: Boot) -> (Layout, CloudHypervisorVmm) {
     let layout = Layout {
         run_dir: root.join("shared"),
-        sockets_dir: machine.map(|name| root.join(name)),
+        sockets_dir: Some(root.join(machine)),
         migration_address: Some("127.0.0.1".into()),
         migration_tls_dir: Some(root.join("tls")),
         image_dir: root.join("images"),
@@ -54,14 +53,13 @@ fn agent(root: &Path, machine: Option<&str>, boot: Boot) -> (Layout, CloudHyperv
     (layout.clone(), CloudHypervisorVmm::new(layout))
 }
 
-/// A socket of another machine is a file here, and nobody answers on it.
+/// Whatever is called like a socket there: it is no guest of this machine.
 #[tokio::test]
-async fn what_another_machine_listens_on_is_not_this_ones_to_remove() {
+async fn what_lies_in_the_directory_machines_share_is_left_alone() {
     let root = tempfile::Builder::new().prefix("vs").tempdir().unwrap();
-    let (theirs, _) = agent(root.path(), None, Boot::Firmware(None));
-    // One that runs there, and one that is about to arrive there.
-    let runs = theirs.dir(GUEST);
-    let arrives = theirs.dir("projects/p1/instances/sock2");
+    let (layout, ours) = agent(root.path(), "b", Boot::Firmware(None));
+    let runs = layout.dir(GUEST);
+    let arrives = layout.dir("projects/p1/instances/sock2");
     for dir in [&runs, &arrives] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -72,7 +70,6 @@ async fn what_another_machine_listens_on_is_not_this_ones_to_remove() {
     let url = arrives.join("receiver.url");
     std::fs::write(&url, "tcp:10.0.0.2:4900").unwrap();
 
-    let (_, ours) = agent(root.path(), Some("b"), Boot::Firmware(None));
     let seen = ours.observe().await.unwrap();
     let removed: Vec<_> = sockets
         .iter()
@@ -272,9 +269,8 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
         .tempdir_in("/tmp")
         .unwrap();
     make_certificates(&root.path().join("tls"));
-    let (_, earlier) = agent(root.path(), None, boot.clone());
-    let (layout, ours) = agent(root.path(), Some("a"), boot.clone());
-    let (_, another) = agent(root.path(), Some("b"), boot);
+    let (layout, ours) = agent(root.path(), "a", boot.clone());
+    let (_, another) = agent(root.path(), "b", boot);
     let request = VmRequest {
         devices: Vec::new(),
         instance: GUEST.to_string(),
@@ -290,19 +286,11 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
         cloud_init: None,
     };
 
-    // One from before the upgrade keeps its socket, and stays in hand.
-    earlier
-        .create_disk(GUEST, 1, "projects/p1/images/i", ImageFormat::Raw)
+    ours.create_disk(GUEST, 1, "projects/p1/images/i", ImageFormat::Raw)
         .await
         .unwrap();
-    earlier.start(&request).await.unwrap();
-    until(&earlier, "started by an earlier agent", running).await;
-    until(&ours, "taken over by this agent", running).await;
-    ours.kill(GUEST).await.unwrap();
-    assert!(!is_up("velstra-vm-").await);
-    until(&ours, "killed", None).await;
 
-    // One started now has nothing where the others look.
+    // Nothing of it is where the others look.
     ours.start(&request).await.unwrap();
     until(&ours, "started by this agent", running).await;
     assert!(layout.sockets(GUEST).join("api.sock").exists());

@@ -11,10 +11,6 @@
 //! took the guests of all the others for its own dead ones, and the destination
 //! of a migration asked the source's monitor for the receiver it had just
 //! started. No move with a shared directory ever began.
-//!
-//! Guests outlive the agent, so one that was started before has its sockets in
-//! the old place until it is next started. There they are believed only on the
-//! word of this machine's service manager: see [`crate::hostfs::unit_names`].
 
 use std::{
     io,
@@ -22,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::hostfs::{self, Layout, slug};
+use crate::hostfs::{Layout, slug};
 
 /// Beside `/run/velstra` and not below it: that one belongs to a unit, and
 /// systemd takes it away whenever the unit stops.
@@ -55,41 +51,9 @@ impl Layout {
         }
     }
 
-    /// Where a VMM started now listens.
+    /// Where a VMM of this machine listens.
     pub fn socket(&self, instance: &str, name: &str) -> PathBuf {
         self.sockets(instance).join(name)
-    }
-
-    /// Where a VMM of an earlier agent listens, if that is somewhere else.
-    pub fn earlier_socket(&self, instance: &str, name: &str) -> Option<PathBuf> {
-        self.sockets_dir
-            .is_some()
-            .then(|| self.dir(instance).join(name))
-    }
-
-    /// The socket `unit` answers on, which is where one started now would,
-    /// unless the unit is one that an earlier agent started.
-    pub async fn socket_of(&self, instance: &str, name: &str, unit: &str) -> PathBuf {
-        let here = self.socket(instance, name);
-        if let Some(earlier) = self.earlier_socket(instance, name)
-            && !here.exists()
-            && hostfs::is_there(&earlier).await
-            && hostfs::unit_names(self.scope, unit, &earlier).await != Some(false)
-        {
-            return earlier;
-        }
-        here
-    }
-
-    /// The line into a guest to attach to. A socket of another machine that is
-    /// found this way refuses the connection, which is what a guest that does
-    /// not run here should answer.
-    pub fn line(&self, instance: &str, name: &str) -> PathBuf {
-        let here = self.socket(instance, name);
-        match self.earlier_socket(instance, name) {
-            Some(earlier) if !here.exists() && earlier.exists() => earlier,
-            _ => here,
-        }
     }
 
     /// Root's alone. Whoever reaches a monitor can do anything to the guest,
@@ -185,20 +149,6 @@ mod tests {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
         }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_guest_started_by_an_earlier_agent_keeps_its_console() {
-        let (root, layout) = layout("earlier");
-        std::fs::create_dir_all(layout.dir(GUEST)).unwrap();
-        layout.make_sockets_dir(GUEST).unwrap();
-        let earlier = layout.dir(GUEST).join(CONSOLE);
-        std::fs::write(&earlier, b"").unwrap();
-        assert_eq!(layout.line(GUEST, CONSOLE), earlier);
-
-        std::fs::write(layout.socket(GUEST, CONSOLE), b"").unwrap();
-        assert_eq!(layout.line(GUEST, CONSOLE), layout.socket(GUEST, CONSOLE));
         std::fs::remove_dir_all(root).unwrap();
     }
 

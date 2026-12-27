@@ -531,16 +531,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   guests as failed ones of its own, and the destination of a migration asked the
   source's monitor for its receiver: the migration stayed at `PreparingReceiver`.
   The five sockets are now in `/run/velstra-guests`, readable by root alone, or
-  where `--sockets-dir` says. *Upgrading:* guests keep running. Those started
-  before the upgrade keep their sockets where they are, and stay manageable,
-  until they are next started. After going back to an earlier version, that
-  version does not find the sockets of guests started since, and restarts these
-  guests.
+  where `--sockets-dir` says.
 - **A Cloud Hypervisor guest is reached by its own machine only.** Its sockets
   and the address of a receiver are where QEMU's are, on the machine that runs
   it. A guest that arrived by migration can be moved on, and is stopped when it
-  is told to. *Upgrading:* guests keep running, and those started before keep
-  their sockets until they are next started.
+  is told to.
 - **A guest whose hypervisor does not answer is given three minutes.** Until then
   the node reports it as failed and leaves it running, because a busy hypervisor
   answers late. After that it is ended and the guest is started again, never two
