@@ -454,7 +454,7 @@ async fn a_receiver_that_outlived_its_transfer_is_taken_down() {
     };
     // A receive process that did not exit when its transfer did: the guest is
     // here and something is still listening for it.
-    vmm.prepare_receiver(&request, MigrationMode::Live)
+    vmm.prepare_receiver(&request, &[], MigrationMode::Live)
         .await
         .unwrap();
     vmm.start(&request).await.unwrap();
@@ -1278,7 +1278,7 @@ async fn a_guest_is_not_sent_without_the_volumes_that_are_attached_to_it() {
     let volume = "projects/p1/volumes/data";
     for leaves_them_behind in [true, false] {
         let cell = two_nodes(MigrationStatus::default()).await;
-        cell.source_vmm.leaves_volumes_behind(leaves_them_behind);
+        cell.source_vmm.receives_with_volumes(leaves_them_behind);
         let own = OpenDisk {
             volume: Some(volume.into()),
             place: "/srv/pool/projects~p1~volumes~data.qcow2".into(),

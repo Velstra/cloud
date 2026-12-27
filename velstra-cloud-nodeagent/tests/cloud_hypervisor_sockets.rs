@@ -168,7 +168,9 @@ fn is_sending(layout: &Layout) -> bool {
 /// The receiver stands still, so that the transfer lasts until it is cancelled.
 /// Afterwards the guest runs where it was, and nothing is left of the other end.
 async fn cancel_a_move(ours: &CloudHypervisorVmm, layout: &Layout, request: &VmRequest) {
-    let url = ours.prepare_receiver(request, MigrationMode::Live).await;
+    let url = ours
+        .prepare_receiver(request, &[], MigrationMode::Live)
+        .await;
     signal("velstra-in-", "STOP");
     ours.send(&to(url.unwrap())).await.unwrap();
     let started = Instant::now();
@@ -201,7 +203,7 @@ async fn cancel_a_move(ours: &CloudHypervisorVmm, layout: &Layout, request: &VmR
 /// To another VMM on this machine, and from then on it answers elsewhere.
 async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, request: &VmRequest) {
     let url = ours
-        .prepare_receiver(request, MigrationMode::Live)
+        .prepare_receiver(request, &[], MigrationMode::Live)
         .await
         .unwrap();
     let waits = ours.observe().await.unwrap().receivers;

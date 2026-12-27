@@ -36,9 +36,8 @@ pub const READ_ONLY: &str = "read-only";
 pub struct Arriving {
     pub volume: String,
     pub at: String,
-    /// The uid and the generation of the attachment that says so.
+    /// The uid of the attachment that says so.
     pub attachment: String,
-    pub generation: u64,
     pub limits: Limits,
     pub device_options: DeviceOptions,
 }
@@ -95,7 +94,6 @@ pub fn to_open(
             volume: volume.clone(),
             at: spec.at.clone(),
             attachment: attachment.meta.uid.clone(),
-            generation: attachment.meta.generation,
             limits: spec.limits,
             device_options: status.device_options.clone(),
         });

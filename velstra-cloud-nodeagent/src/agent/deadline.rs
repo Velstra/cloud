@@ -271,6 +271,7 @@ mod tests {
             url: String::new(),
             phase: ReceiverPhase::Receiving,
             received_mib: 0,
+            volumes: None,
         };
         host.receivers.insert(LEFT.into(), receiver);
         let vmm = running();

@@ -64,7 +64,9 @@ async fn refusal(hypervisor: &str, way: &str, tools: &Path, disk: &Path) -> Stri
     let done = match way.split(' ').next().unwrap() {
         "start" => vmm.start(&request).await,
         "receive" => {
-            let listens = vmm.prepare_receiver(&request, MigrationMode::Live).await;
+            let listens = vmm
+                .prepare_receiver(&request, &[], MigrationMode::Live)
+                .await;
             listens.map(|_| ())
         }
         _ => {

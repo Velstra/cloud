@@ -29,7 +29,7 @@
 //! deserialise each other's device state.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -38,9 +38,11 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use velstra_cloud_model::{
+    carried::{Arriving, DeviceOptions},
     handover::ReceiverPhase,
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
+    throttle::Limits,
 };
 
 use crate::{
@@ -50,12 +52,14 @@ use crate::{
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{
-        HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
+        HostError, HostState, OpenDisk, ReceivedVolume, Receiver, Result, Transfer, VmObservation,
+        VmRequest, Vmm,
     },
     hostfs::{self, Boot, Console, Layout, unslug},
     image_fetch::{self, ImageSource},
     old_errors,
-    options::{Options, checked_path, checked_transfer_url},
+    options::{Options, checked_transfer_url},
+    volume_device::{self, block_node_name},
 };
 
 /// A guest's unit, and the unit of one that arrived by migration.
@@ -266,7 +270,19 @@ impl QemuVmm {
         arguments: Value,
         limit: std::time::Duration,
     ) -> Result<Value> {
+        let mut answers = self.qmp_all(socket, &[(command, arguments)], limit).await?;
+        answers.remove(0)
+    }
+
+    /// Several commands over one connection, each with its own answer.
+    async fn qmp_all(
+        &self,
+        socket: &Path,
+        commands: &[(&str, Value)],
+        limit: std::time::Duration,
+    ) -> Result<Vec<Result<Value>>> {
         let socket = socket.to_path_buf();
+        let named = commands.first().map_or("nothing", |(name, _)| *name);
         tokio::time::timeout(limit, async {
             let stream = tokio::net::UnixStream::connect(&socket)
                 .await
@@ -281,17 +297,18 @@ impl QemuVmm {
             let _greeting = lines.next_line().await?;
             ask(&mut write, &json!({ "execute": "qmp_capabilities" })).await?;
             answer(&mut lines, "qmp_capabilities").await?;
-            ask(
-                &mut write,
-                &json!({ "execute": command, "arguments": arguments }),
-            )
-            .await?;
-            answer(&mut lines, command).await
+            let mut answers = Vec::new();
+            for (command, arguments) in commands {
+                let asked = json!({ "execute": command, "arguments": arguments });
+                ask(&mut write, &asked).await?;
+                answers.push(answer(&mut lines, command).await);
+            }
+            Ok(answers)
         })
         .await
         .map_err(|_| {
             HostError::failed(format!(
-                "{} did not answer {command} within {} seconds",
+                "{} did not answer {named} within {} seconds",
                 socket.display(),
                 limit.as_secs_f32()
             ))
@@ -442,6 +459,7 @@ impl QemuVmm {
             // has and nothing when it has nothing.
             received_mib: progress.as_ref().map(transferred_mib).unwrap_or(0),
             phase: receiver_phase(progress.as_ref()),
+            volumes: self.received(&self.incoming_monitor(instance).await).await,
         })
     }
 
@@ -470,6 +488,69 @@ impl QemuVmm {
             Ok(Value::Array(devices)) => Some(devices),
             _ => None,
         }
+    }
+
+    /// How these volumes are plugged in, as this QEMU says. One it says nothing of
+    /// is not in the answer.
+    async fn device_options(
+        &self,
+        socket: &Path,
+        devices: &[Value],
+    ) -> BTreeMap<String, DeviceOptions> {
+        let attached: Vec<_> = attached_in(devices).collect();
+        let asked: Vec<(&str, Value)> = attached
+            .iter()
+            .flat_map(|(volume, _)| {
+                let path = volume_device::path_of(volume);
+                volume_device::settings_of_the_device().map(move |name| {
+                    let arguments = json!({ "path": path, "property": name });
+                    ("qom-get", arguments)
+                })
+            })
+            .collect();
+        if asked.is_empty() {
+            return BTreeMap::new();
+        }
+        let limit = std::time::Duration::from_secs(5);
+        let Ok(answers) = self.qmp_all(socket, &asked, limit).await else {
+            return BTreeMap::new();
+        };
+        let mut all = BTreeMap::new();
+        let settings = volume_device::settings_of_the_device().count();
+        for ((volume, block), answers) in attached.into_iter().zip(answers.chunks(settings)) {
+            let device = volume_device::settings_of_the_device().zip(answers);
+            // A setting this QEMU does not have is none its device can differ in.
+            let device = device.filter_map(|(name, answer)| {
+                let said = volume_device::read_device(name, answer.as_ref().ok()?)?;
+                Some((name.to_string(), said))
+            });
+            let options: DeviceOptions = device.chain(volume_device::read_storage(block)).collect();
+            // Without its place it cannot be made again, whatever else is known.
+            if options.contains_key("addr") {
+                all.insert(volume, options);
+            }
+        }
+        all
+    }
+
+    /// The volumes a receiver was started with. `None` when it does not say.
+    async fn received(&self, socket: &Path) -> Option<BTreeMap<String, ReceivedVolume>> {
+        let name = self.qmp_at(socket, "query-name", json!({})).await.ok()?;
+        let wanted = started_for(&name)?;
+        let devices = self.qmp_at(socket, "query-block", json!({})).await.ok()?;
+        let devices = devices.as_array()?;
+        let mut options = self.device_options(socket, devices).await;
+        let mut received = BTreeMap::new();
+        for (volume, block) in attached_in(devices) {
+            let it = ReceivedVolume {
+                attachment: wanted.get(&volume)?.clone(),
+                at: place_of(block["inserted"]["file"].as_str()?)?,
+                limits: limits_of(block),
+                device_options: options.remove(&volume)?,
+            };
+            received.insert(volume, it);
+        }
+        (received.len() == wanted.len()).then_some(received)
     }
 
     async fn remove_volume_block_node(&self, instance: &str, volume: &str) -> Result<()> {
@@ -571,8 +652,8 @@ impl Vmm for QemuVmm {
     /// **Partly untested:** the directory and image scan need only a
     /// filesystem and are exercised below; the run state of a live guest is
     /// not.
-    fn moves_with_volumes(&self) -> bool {
-        false
+    fn receives_with_volumes(&self) -> bool {
+        true
     }
 
     fn vmm_name(&self) -> &'static str {
@@ -772,6 +853,9 @@ impl Vmm for QemuVmm {
             }
             let devices = devices.unwrap_or_default();
             host.volumes.extend(volumes_in(&devices));
+            let monitor = self.live(&instance).await.1;
+            let options = self.device_options(&monitor, &devices).await;
+            host.device_options.extend(options);
             let own = self.layout.dir(&instance);
             let open: Vec<OpenDisk> = devices.iter().filter_map(|d| open_disk(d, &own)).collect();
             if !open.is_empty() {
@@ -1000,23 +1084,21 @@ impl Vmm for QemuVmm {
         volume: &str,
         at: &str,
         read_only: bool,
-        limits: velstra_cloud_model::throttle::Limits,
+        limits: Limits,
     ) -> Result<String> {
-        // Not `slug`: QEMU refuses `~` in a node-name. See `hostfs::qmp_id`.
-        let id = crate::hostfs::qmp_id(volume);
-        let node = block_node_name(volume);
+        let options = volume_device::when_attached(read_only);
         self.layout.ceph.probe(at, &self.layout.binary).await?;
         old_errors::hear(at).await?;
         self.qmp(
             instance,
             "blockdev-add",
-            volume_blockdev(&self.layout.ceph, at, &node, read_only)?,
+            volume_device::storage(&self.layout.ceph, volume, at, &options)?,
         )
         .await?;
         self.qmp(
             instance,
             "device_add",
-            json!({ "driver": "virtio-blk-pci", "drive": node, "id": id }),
+            volume_device::device(volume, &options)?,
         )
         .await?;
         // The ceiling, if there is one. `block_set_io_throttle` rather than
@@ -1031,7 +1113,7 @@ impl Vmm for QemuVmm {
             self.qmp(
                 instance,
                 "block_set_io_throttle",
-                throttle_args(&id, limits),
+                throttle_args(volume, limits),
             )
             .await?;
         }
@@ -1039,12 +1121,12 @@ impl Vmm for QemuVmm {
         // node can honestly report is the device it plugged in. The same string
         // comes back from `query-block`, which is what makes the next pass see
         // the disk as attached rather than plug it in again.
-        Ok(id)
+        Ok(volume_device::device_id(volume))
     }
 
     /// Unplug the device and wait until the block node releases its image.
     async fn close_volume(&self, instance: &str, volume: &str) -> Result<()> {
-        let id = crate::hostfs::qmp_id(volume);
+        let id = volume_device::device_id(volume);
         if self
             .open_volumes(instance)
             .await
@@ -1070,7 +1152,12 @@ impl Vmm for QemuVmm {
     /// One process and no second one: QEMU's receiver is the guest's own VMM,
     /// started with `-incoming` and sitting in `inmigrate` until the transfer
     /// lands.
-    async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
+    async fn prepare_receiver(
+        &self,
+        request: &VmRequest,
+        volumes: &[Arriving],
+        _mode: MigrationMode,
+    ) -> Result<String> {
         if self.layout.migration_address.is_some() {
             hostfs::migration_tls_dir(&self.layout)?;
         }
@@ -1126,16 +1213,33 @@ impl Vmm for QemuVmm {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
         old_errors::hear(&self.layout.root_of(request)).await?;
+        for volume in volumes {
+            self.layout
+                .ceph
+                .probe(&volume.at, &self.layout.binary)
+                .await?;
+            old_errors::hear(&volume.at).await?;
+        }
+        let mut args = qemu_args(&self.layout, request, &monitor, Some(&incoming))?;
+        args.extend(receiver_args(&self.layout, volumes)?);
         hostfs::systemd_run(
             &self.layout,
             &self.incoming_unit(&request.instance),
             &dir,
             &self.layout.binary,
-            &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
+            &args,
         )
         .await?;
         self.published_url(&incoming)
             .ok_or_else(|| HostError::failed("this node has no migration address to publish"))
+    }
+
+    async fn limit_received(&self, instance: &str, volume: &str, limits: Limits) -> Result<()> {
+        let monitor = self.incoming_monitor(instance).await;
+        let throttle = throttle_args(volume, limits);
+        self.qmp_at(&monitor, "block_set_io_throttle", throttle)
+            .await
+            .map(|_| ())
     }
 
     /// **Untested:** needs systemd.
@@ -1402,47 +1506,6 @@ fn levels_listed(listing: &str) -> bool {
         .all(|l| listing.contains(&l.to_string()))
 }
 
-/// QEMU block node names are limited to 31 bytes. Keep short historical IDs
-/// stable and use a deterministic digest for longer resource names.
-fn block_node_name(volume: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let id = crate::hostfs::qmp_id(volume);
-    if id.len() <= 31 {
-        id
-    } else {
-        let hex: String = Sha256::digest(volume.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        format!("v{hex}")[..31].to_string()
-    }
-}
-
-/// What `blockdev-add` is sent for a volume at `at`.
-fn volume_blockdev(
-    ceph: &crate::ceph_access::CephAccess,
-    at: &str,
-    node: &str,
-    read_only: bool,
-) -> Result<Value> {
-    let file = match crate::ceph_access::split(at) {
-        Some(rbd) => ceph.blockdev(&rbd),
-        None => {
-            let at = checked_path(Path::new(at))?;
-            // `file` is for regular files and refuses a device.
-            let is_device = at.starts_with("/dev/");
-            json!({ "driver": if is_device { "host_device" } else { "file" }, "filename": at })
-        }
-    };
-    let driver = disk_image::name(disk_image::volume_format(at));
-    Ok(json!({
-        "node-name": node,
-        "driver": driver,
-        "read-only": read_only,
-        "file": file,
-    }))
-}
-
 fn named_block_node_exists(listing: &Value, node: &str) -> Option<bool> {
     Some(
         listing
@@ -1533,7 +1596,7 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> Result<OsString> {
     let Some(volume) = request.boot_volume.as_deref() else {
         return drive.done();
     };
-    let (id, node) = (crate::hostfs::qmp_id(volume), block_node_name(volume));
+    let (id, node) = (volume_device::device_id(volume), block_node_name(volume));
     // One string cannot be both; the node name identifies it too.
     let drive = if id == node {
         drive
@@ -1908,16 +1971,86 @@ fn transferred_mib(answer: &Value) -> u64 {
 ///
 /// Named by the part of the device that has the disk. QEMU refuses the device
 /// itself: "does not have a block device backend".
-fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> serde_json::Value {
+fn throttle_args(volume: &str, limits: Limits) -> serde_json::Value {
     let mib = |n: u32| u64::from(n) * 1024 * 1024;
     json!({
-        "id": format!("/machine/peripheral/{id}/virtio-backend"),
+        "id": volume_device::storage_path_of(volume),
         "bps": 0,
         "bps_rd": mib(limits.read_mibps),
         "bps_wr": mib(limits.write_mibps),
         "iops": u64::from(limits.iops),
         "iops_rd": 0,
         "iops_wr": 0,
+    })
+}
+
+/// The limits of a disk, from its entry in `query-block`. What was set here is
+/// whole mebibytes.
+fn limits_of(block: &Value) -> Limits {
+    let said = |name: &str| block["inserted"][name].as_u64().unwrap_or(0);
+    let number = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+    let mib = |name: &str| number(said(name) / (1024 * 1024));
+    Limits {
+        iops: number(said("iops")),
+        read_mibps: mib("bps_rd"),
+        write_mibps: mib("bps_wr"),
+    }
+}
+
+/// What a receiver is started with on top of what describes its guest: the
+/// volumes that were attached to it while it ran.
+///
+/// QEMU opens every disk of a receiver without the right to write, and takes that
+/// right once the guest is there and its source has given it up.
+fn receiver_args(layout: &Layout, volumes: &[Arriving]) -> Result<Vec<OsString>> {
+    let mut args: Vec<OsString> = vec![
+        "-name".into(),
+        Options::qemu("")
+            .set("guest", received_for(volumes))
+            .done()?,
+    ];
+    for volume in volumes {
+        let Arriving {
+            volume,
+            at,
+            device_options,
+            ..
+        } = volume;
+        let storage = volume_device::storage(&layout.ceph, volume, at, device_options)?;
+        args.extend(["-blockdev".into(), storage.to_string().into()]);
+        let device = volume_device::device(volume, device_options)?;
+        args.extend(["-device".into(), device.to_string().into()]);
+    }
+    Ok(args)
+}
+
+/// Which attachments a receiver was started for. It carries that itself, as its
+/// name, which a guest does not see: an agent that was replaced can ask it.
+fn received_for(volumes: &[Arriving]) -> String {
+    let names: BTreeMap<&str, &str> = volumes
+        .iter()
+        .map(|v| (v.volume.as_str(), v.attachment.as_str()))
+        .collect();
+    json!({ "volumes": names }).to_string()
+}
+
+/// The same read back, from `query-name`. A receiver of an agent that did not give
+/// it a name was started for none.
+fn started_for(answer: &Value) -> Option<BTreeMap<String, String>> {
+    let Some(name) = answer["name"].as_str() else {
+        return Some(BTreeMap::new());
+    };
+    let said: Value = serde_json::from_str(name).ok()?;
+    serde_json::from_value(said["volumes"].clone()).ok()
+}
+
+/// The volumes among these disks that were attached while the guest ran, or given
+/// to its receiver for that. One the guest boots from has no id.
+fn attached_in(devices: &[Value]) -> impl Iterator<Item = (String, &Value)> {
+    devices.iter().filter_map(|block| {
+        let (volume, _) = volume_from_block(block)?;
+        let its = volume_device::storage_path_of(&volume);
+        (block["qdev"].as_str() == Some(its.as_str())).then_some((volume, block))
     })
 }
 
@@ -2230,45 +2363,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_plugged_volume_is_opened_as_the_storage_it_is_on() {
-        let ceph = crate::ceph_access::CephAccess::default();
-        for (at, storage, format) in [
-            ("/srv/pool/projects~p1~volumes~d.qcow2", "file", "qcow2"),
-            (
-                "/dev/vg0/velstra-projects-p1-volumes-d",
-                "host_device",
-                "raw",
-            ),
-            (
-                "/dev/vg0/velstra-projects-p1-volumes-d.qcow2",
-                "host_device",
-                "raw",
-            ),
-            ("rbd:volumes/projects~p1~volumes~d", "rbd", "raw"),
-        ] {
-            let sent = volume_blockdev(&ceph, at, "n1", true).unwrap();
-            assert_eq!(sent["driver"], format, "{at}");
-            assert_eq!(sent["file"]["driver"], storage, "{at}");
-            assert_eq!(sent["read-only"], true);
-        }
-    }
-
     /// QEMU takes limits for the part of the device that has the disk.
     #[test]
     fn a_volume_is_limited_by_the_name_qemu_has_for_its_disk() {
-        let limits = velstra_cloud_model::throttle::Limits {
+        let limits = Limits {
             iops: 77,
             read_mibps: 1,
             write_mibps: 0,
         };
-        let sent = throttle_args("projects_p1_volumes_data", limits);
+        let sent = throttle_args("projects/p1/volumes/data", limits);
         assert_eq!(
             sent["id"],
             "/machine/peripheral/projects_p1_volumes_data/virtio-backend"
         );
         assert_eq!(sent["bps_rd"], 1024 * 1024);
         assert_eq!(sent["iops"], 77);
+        // And what QEMU says of it afterwards is what was asked for.
+        assert_eq!(limits_of(&json!({ "inserted": sent })), limits);
     }
 
     /// QEMU keeps drive ids and node names in one namespace and refuses to

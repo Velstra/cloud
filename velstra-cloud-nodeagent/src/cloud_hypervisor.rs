@@ -67,6 +67,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::{
+    carried::Arriving,
     handover::ReceiverPhase,
     migration::MigrationMode,
     resources::{Capacity, ImageFormat, InstanceState},
@@ -448,6 +449,7 @@ impl CloudHypervisorVmm {
             phase,
             url,
             received_mib: 0,
+            volumes: None,
         })
     }
 
@@ -686,6 +688,7 @@ impl Vmm for CloudHypervisorVmm {
                         url: self.receiver_url(&instance).await.unwrap_or_default(),
                         phase,
                         received_mib: 0,
+                        volumes: None,
                     };
                     host.receivers.insert(instance, receiver);
                     continue;
@@ -1070,7 +1073,12 @@ impl Vmm for CloudHypervisorVmm {
     /// The two documented steps, in the documented order: an empty VMM, then a
     /// `receive-migration` pointed at it. Both are units, so a receiver started
     /// by one agent is found by its successor.
-    async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
+    async fn prepare_receiver(
+        &self,
+        request: &VmRequest,
+        _volumes: &[Arriving],
+        _mode: MigrationMode,
+    ) -> Result<String> {
         if self.layout.migration_address.is_some() {
             hostfs::migration_tls_dir(&self.layout)?;
         }
@@ -2238,7 +2246,7 @@ mod tests {
             cloud_init: None,
         };
         let err = vmm
-            .prepare_receiver(&request, MigrationMode::Live)
+            .prepare_receiver(&request, &[], MigrationMode::Live)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("root disk"), "{err}");
@@ -2281,7 +2289,7 @@ mod tests {
         std::fs::create_dir_all(vmm.dir(&request.instance)).unwrap();
         std::fs::write(vmm.disk(&request.instance), b"").unwrap();
         let receive = vmm
-            .prepare_receiver(&request, MigrationMode::Live)
+            .prepare_receiver(&request, &[], MigrationMode::Live)
             .await
             .unwrap_err();
         assert!(receive.to_string().contains("v54.2 or later"), "{receive}");
@@ -2420,7 +2428,7 @@ mod tests {
             cloud_init: None,
         };
         let why = node
-            .prepare_receiver(&request, MigrationMode::Live)
+            .prepare_receiver(&request, &[], MigrationMode::Live)
             .await
             .unwrap_err()
             .to_string();

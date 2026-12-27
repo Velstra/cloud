@@ -41,6 +41,7 @@ use super::{
     Agent, Ownership, Pass, Undone,
     power_button::{self, AskedOf},
     status::{fetching_condition, host_condition},
+    volumes::{self, Receives},
 };
 use crate::{
     clock::Moment,
@@ -526,8 +527,12 @@ impl Agent {
             return;
         }
         // A guest takes its open disks along, by their places.
-        let tied = cell.misplaced.keeps_here(current);
-        let tied = tied.or_else(|| self.is_tied_by_volumes(host, &name));
+        let mut tied = cell.misplaced.keeps_here(current);
+        if tied.is_none() && matches!(step, SourceStep::Announce | SourceStep::Send) {
+            let has_begun = step == SourceStep::Send;
+            let ready = self.has_its_volumes_there(migration, current, host, has_begun);
+            tied = ready.await.err();
+        }
         if step == SourceStep::Announce
             && let Some(why) = tied
         {
@@ -748,43 +753,6 @@ impl Agent {
         }
         pass.actions += 1;
         self.release_wires(current).await
-    }
-
-    /// Hear what an earlier guest has left on the volumes that arrive with this one.
-    /// Its receiver opens them by itself, by what the sender tells it.
-    async fn hear_its_volumes(&self, instance: &Instance) -> Result<(), String> {
-        if !self.vmm.moves_with_volumes() {
-            return Ok(());
-        }
-        let name = instance.meta.name.to_string();
-        let attached = self.cell.attachments_of(&name).await;
-        for attachment in attached.map_err(|e| e.to_string())? {
-            // One that has no place yet, or not its own, is open nowhere.
-            if attachment.spec.at.is_empty() || crate::places::may_attach(&attachment).is_err() {
-                continue;
-            }
-            crate::old_errors::hear(&attachment.spec.at)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// Why a guest cannot be moved live with the volumes that are attached to it.
-    fn is_tied_by_volumes(&self, host: &HostState, instance: &str) -> Option<String> {
-        if self.vmm.moves_with_volumes() {
-            return None;
-        }
-        let open = host.open_disks.get(instance)?;
-        let volumes: Vec<&str> = open.iter().filter_map(|d| d.volume.as_deref()).collect();
-        (!volumes.is_empty()).then(|| {
-            format!(
-                "{} cannot be moved live with this guest by {}. Detach what is attached, or \
-                 create the migration with the mode Reboot",
-                volumes.join(", "),
-                self.vmm.vmm_name()
-            )
-        })
     }
 
     async fn release_wires(&self, instance: &Instance) -> Result<(), String> {
@@ -1073,6 +1041,7 @@ impl Agent {
                 }
             };
             let transfer = handover::is_transfer(migration);
+            let mut fits = !(transfer && self.vmm.receives_with_volumes());
             match self.ownership(
                 migration.status.node.as_deref(),
                 Some(migration.destination()),
@@ -1122,6 +1091,19 @@ impl Agent {
                 DestinationStep::Nothing
             };
             let outcome = match step {
+                DestinationStep::Nothing if !fits => {
+                    let receiver = host.receivers.get(&name);
+                    match self
+                        .look_after(migration, instance.as_ref(), receiver)
+                        .await
+                    {
+                        Ok(after) => {
+                            fits = after == Receives::ItsVolumes;
+                            Ok(after == Receives::Anew)
+                        }
+                        Err(why) => Err(Undone::from(why)),
+                    }
+                }
                 DestinationStep::Nothing => Ok(false),
                 DestinationStep::Listen => {
                     self.prepare_to_receive(
@@ -1207,8 +1189,10 @@ impl Agent {
             next.status.receiver_url = receiver.map(|r| r.url.clone());
             // Not while anything that runs here would be ended as an old copy. Held
             // back here as well as by the source, for a source that is older.
-            next.status.receiver_ready = receiver
-                .is_some_and(|r| r.phase == ReceiverPhase::Waiting)
+            // Nor before it was seen that it has the guest's volumes, which is one
+            // pass after it was started.
+            next.status.receiver_ready = fits
+                && receiver.is_some_and(|r| r.phase == ReceiverPhase::Waiting)
                 && !(transfer
                     && instance
                         .as_ref()
@@ -1223,6 +1207,7 @@ impl Agent {
             // and a memory is the one thing a status may not be — whether the
             // guest arrived is computed from where it runs, not from a count
             // that was left behind.
+            next.status.receiver_volumes = receiver.and_then(volumes::reported);
             next.status.transferred_mib = receiver.map(|r| r.received_mib).unwrap_or(0);
             // Only what this node can say about itself goes in the conditions.
             // Whether the guest has moved is computed by whoever reads the two
@@ -1463,10 +1448,10 @@ impl Agent {
             },
             cloud_init,
         )?;
-        self.hear_its_volumes(instance).await?;
+        let volumes = self.volumes_to_receive(instance, from_node).await?;
         let url = self
             .vmm
-            .prepare_receiver(&request, mode)
+            .prepare_receiver(&request, &volumes, mode)
             .await
             .map_err(|e| e.to_string())?;
         if from_node != self.config.node && url.starts_with("unix:") {

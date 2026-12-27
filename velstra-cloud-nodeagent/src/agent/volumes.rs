@@ -1,0 +1,251 @@
+//! The volumes that were attached to a guest while it ran, when it is moved.
+//!
+//! Which node decides what is in [`velstra_cloud_model::carried`]. Here is what
+//! each of them does with it on its machine, and one rule of both: between the
+//! moment the source has written down that it sends and the moment one of the two
+//! nodes has the guest for good, nothing is plugged in or taken out, and nobody
+//! says that a volume was let go of.
+
+use std::collections::BTreeMap;
+
+use velstra_cloud_model::{
+    carried::{self, Arriving, Held},
+    handover::{self, ReceiverPhase, ReceiverState, TransferState},
+    migration::{Migration, ReceiverVolume},
+    resources::{Attachment, Instance},
+};
+
+use super::{Agent, CellView, migrate::Moving};
+use crate::{
+    host::{HostState, ReceivedVolume, Receiver},
+    old_errors, places,
+};
+
+/// What became of a receiver that was looked after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receives {
+    /// It has what the guest has.
+    ItsVolumes,
+    /// It could not say, or its limits were only just set.
+    Unseen,
+    /// It had something else and was ended. The next pass starts another one.
+    Anew,
+}
+
+/// What the migration says of a receiver.
+pub(super) fn reported(receiver: &Receiver) -> Option<BTreeMap<String, ReceiverVolume>> {
+    let volumes = receiver.volumes.as_ref()?.iter().map(|(name, volume)| {
+        let volume = ReceiverVolume {
+            attachment: volume.attachment.clone(),
+            device_options: volume.device_options.clone(),
+        };
+        (name.clone(), volume)
+    });
+    Some(volumes.collect())
+}
+
+/// Whether what a receiver has is what it has to have, apart from the limits: those
+/// can be set while it waits.
+fn is_the_same(has: &BTreeMap<String, ReceivedVolume>, wanted: &[Arriving]) -> bool {
+    has.len() == wanted.len()
+        && wanted.iter().all(|wanted| {
+            has.get(&wanted.volume).is_some_and(|has| {
+                has.attachment == wanted.attachment
+                    && has.at == wanted.at
+                    && wanted
+                        .device_options
+                        .iter()
+                        .all(|(name, value)| has.device_options.get(name) == Some(value))
+            })
+        })
+}
+
+/// Whether the source has written down that it sends. It keeps every volume where
+/// it is from then on.
+fn has_begun(migration: &Migration, instance: &Instance) -> bool {
+    let said = instance.status.transfer.as_ref();
+    said.is_some_and(|t| t.migration == migration.meta.uid && t.state == TransferState::Sending)
+}
+
+impl Agent {
+    // ---- the source ------------------------------------------------------
+
+    /// Whether the guest would find the volumes it has here where it is sent.
+    pub(super) async fn has_its_volumes_there(
+        &self,
+        migration: &Migration,
+        instance: &Instance,
+        host: &HostState,
+        has_begun: bool,
+    ) -> Result<(), String> {
+        if !self.vmm.receives_with_volumes() {
+            return Ok(());
+        }
+        let name = instance.meta.name.to_string();
+        let open = host.open_disks.get(&name).into_iter().flatten();
+        let held: BTreeMap<String, Held> = open
+            .filter_map(|disk| {
+                let volume = disk.volume.clone()?;
+                let device_options = host.device_options.get(&volume).cloned();
+                let held = Held {
+                    at: disk.place.clone(),
+                    device_options: device_options.unwrap_or_default(),
+                };
+                Some((volume, held))
+            })
+            .collect();
+        let there = migration.status.receiver_volumes.as_ref();
+        // Most guests have none, and need no look at the cell for that.
+        let attached = match held.is_empty() {
+            true => Vec::new(),
+            false => self.attached_to(&name).await?,
+        };
+        let to = migration.destination();
+        carried::may_send(instance, &held, &attached, there, to, has_begun)
+    }
+
+    /// Whether this node leaves an attachment as it is because its guest is moving, or
+    /// was moved, and has the volume with it.
+    ///
+    /// That the volume is not open here says nothing then. An attachment that is on
+    /// its way out would be let go of by the wrong node, and somebody else could
+    /// attach a volume the guest still writes to. The controller gives it to the
+    /// node that has the guest, and that one closes it.
+    pub(super) async fn goes_along(
+        &self,
+        attachment: &Attachment,
+        host: &HostState,
+        cell: &CellView,
+        moving: &Moving,
+    ) -> bool {
+        let guest = &attachment.spec.instance;
+        let me = self.config.node.as_str();
+        if attachment.spec.node != me {
+            return false;
+        }
+        if moving.transferring.contains(guest) {
+            return true;
+        }
+        if host.volumes.contains_key(&attachment.spec.volume) {
+            return false;
+        }
+        let instance = match self.cell.instance(guest).await {
+            Ok(Some(instance)) => instance,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, %guest, volume = %attachment.spec.volume,
+                    "it is not known where this guest is, so its volume is left as it is");
+                return true;
+            }
+        };
+        match instance.status.node.as_deref() {
+            Some(holder) => holder != me,
+            None if instance.spec.node.as_deref() != Some(me) => true,
+            // This node has just let go of it, and no controller has moved it yet.
+            None => cell.migrations.iter().any(|m| {
+                m.guest() == guest
+                    && m.source() == me
+                    && handover::is_transfer(m)
+                    && m.status.completed_at.is_none()
+                    && m.status.receiver_state == ReceiverState::Holding
+                    && !handover::destination_is_out(m)
+            }),
+        }
+    }
+
+    // ---- the destination -------------------------------------------------
+
+    /// The volumes a receiver here is started with, once an earlier guest's errors on
+    /// them have been heard of.
+    pub(super) async fn volumes_to_receive(
+        &self,
+        instance: &Instance,
+        source: &str,
+    ) -> Result<Vec<Arriving>, String> {
+        let attached = self.attached_to(&instance.meta.name.to_string()).await?;
+        if self.vmm.receives_with_volumes() {
+            return wanted(instance, source, &attached);
+        }
+        // Its receiver opens them by itself, by what the sender tells it.
+        for attachment in attached {
+            // One that has no place yet, or not its own, is open nowhere.
+            if attachment.spec.at.is_empty() || places::may_attach(&attachment).is_err() {
+                continue;
+            }
+            old_errors::hear(&attachment.spec.at)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Vec::new())
+    }
+
+    /// Keep a receiver that waits in step with what the guest has, for as long as
+    /// that can change: until the source has written down that it sends.
+    pub(super) async fn look_after(
+        &self,
+        migration: &Migration,
+        instance: Option<&Instance>,
+        receiver: Option<&Receiver>,
+    ) -> Result<Receives, String> {
+        let (Some(instance), Some(receiver)) = (instance, receiver) else {
+            return Ok(Receives::Unseen);
+        };
+        let Some(has) = &receiver.volumes else {
+            return Ok(Receives::Unseen);
+        };
+        if receiver.phase != ReceiverPhase::Waiting {
+            return Ok(Receives::Unseen);
+        }
+        let name = instance.meta.name.to_string();
+        let attached = self.attached_to(&name).await?;
+        let wanted = match wanted(instance, migration.source(), &attached) {
+            Ok(wanted) => wanted,
+            // It was started before that, and the source keeps what it has. A volume
+            // that is being detached is detached here, once the guest is here.
+            Err(_) if has_begun(migration, instance) => return Ok(Receives::ItsVolumes),
+            Err(why) => {
+                self.end_the_receiver(&name).await?;
+                return Err(why);
+            }
+        };
+        if !is_the_same(has, &wanted) {
+            tracing::info!(instance = %name, migration = %migration.meta.name,
+                "what is attached to this guest has changed; its receiver is made anew");
+            self.end_the_receiver(&name).await?;
+            return Ok(Receives::Anew);
+        }
+        let mut after = Receives::ItsVolumes;
+        for volume in wanted.iter().filter(|w| has[&w.volume].limits != w.limits) {
+            self.vmm
+                .limit_received(&name, &volume.volume, volume.limits)
+                .await
+                .map_err(|e| format!("{} was not given its limits: {e}", volume.volume))?;
+            after = Receives::Unseen;
+        }
+        Ok(after)
+    }
+
+    async fn end_the_receiver(&self, instance: &str) -> Result<(), String> {
+        let ended = self.vmm.tear_down_receiver(instance).await;
+        ended.map_err(|e| e.to_string())
+    }
+
+    async fn attached_to(&self, instance: &str) -> Result<Vec<Attachment>, String> {
+        let attached = self.cell.attachments_of(instance).await;
+        attached.map_err(|e| e.to_string())
+    }
+}
+
+/// What the cell says a receiver has to have, each volume at its own place.
+fn wanted(
+    instance: &Instance,
+    source: &str,
+    attached: &[Attachment],
+) -> Result<Vec<Arriving>, String> {
+    let wanted = carried::to_open(instance, source, attached)?;
+    let guest = instance.meta.name.to_string();
+    for volume in &wanted {
+        places::may_open(&guest, &volume.volume, &volume.at)?;
+    }
+    Ok(wanted)
+}

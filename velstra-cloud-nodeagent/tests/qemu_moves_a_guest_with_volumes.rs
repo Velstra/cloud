@@ -6,14 +6,23 @@
 //! `guests_use_every_pool.rs`. It says so when it is skipped.
 
 use std::{
-    os::unix::fs::MetadataExt,
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::MetadataExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
+use serde_json::{Value, json};
 use velstra_cloud_model::{
+    carried::Arriving,
     migration::MigrationMode,
     resources::{ImageFormat, InstanceState},
+    throttle::Limits,
 };
 use velstra_cloud_nodeagent::{
     Boot, Layout, QemuVmm, Scope, VmRequest, Vmm, host::Transfer, hostfs::unit_slug,
@@ -22,6 +31,14 @@ use velstra_cloud_nodeagent::{
 const GUEST: &str = "projects/p1/instances/qmove1";
 const FIRST: &str = "projects/p1/volumes/first";
 const SECOND: &str = "projects/p1/volumes/second";
+const THIRD: &str = "projects/p1/volumes/third";
+const LIMITS: Limits = Limits {
+    iops: 770,
+    read_mibps: 9,
+    write_mibps: 8,
+};
+/// More than what QEMU sends of a guest once it has stopped it.
+const LAST_BYTES: usize = 256 * 1024;
 const PATIENCE: Duration = Duration::from_secs(40);
 
 fn can_start(guest: &Path) -> bool {
@@ -65,13 +82,96 @@ fn another_qemu(root: &Path) -> String {
     path.display().to_string()
 }
 
+/// One command to a QEMU.
+fn qmp(socket: &Path, command: &str, arguments: Value) -> Value {
+    let stream = UnixStream::connect(socket).unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    lines.next().unwrap().unwrap();
+    let mut answer = Value::Null;
+    for asked in [
+        json!({ "execute": "qmp_capabilities" }),
+        json!({ "execute": command, "arguments": arguments }),
+    ] {
+        writeln!(&stream, "{asked}").unwrap();
+        answer = lines
+            .by_ref()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .find(|said| said.get("event").is_none())
+            .unwrap();
+    }
+    assert!(answer.get("error").is_none(), "{command}: {answer}");
+    answer["return"].clone()
+}
+
+/// The disks this unit's QEMU may write to, as the kernel says: QEMU holds a lock
+/// on byte 101 of an image for as long as it has the right.
+fn writes_to(prefix: &str, root: &Path) -> BTreeSet<String> {
+    let pid = systemctl(&["show", "--value", "--property=MainPID", &unit(prefix)]);
+    let held = |fd: &std::fs::DirEntry| {
+        let file = std::fs::read_link(fd.path()).ok()?;
+        let file = file.strip_prefix(root).ok()?.display().to_string();
+        let info = format!("/proc/{pid}/fdinfo/{}", fd.file_name().display());
+        let info = std::fs::read_to_string(info).ok()?;
+        let mut locks = info.lines().filter(|line| line.starts_with("lock:"));
+        let is_held = locks.any(|line| {
+            let mut range = line.split_whitespace().rev();
+            let to: u64 = range.next().and_then(|to| to.parse().ok()).unwrap_or(0);
+            let from: u64 = range.next().and_then(|from| from.parse().ok()).unwrap_or(0);
+            (from..=to).contains(&101)
+        });
+        is_held.then_some(file)
+    };
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd"));
+    let open = open.into_iter().flatten().flatten();
+    open.filter_map(|fd| held(&fd)).collect()
+}
+
+/// The wire between the two, which keeps the last of what is sent for itself until
+/// it is told what becomes of it.
+struct Wire {
+    url: String,
+    decide: mpsc::Sender<bool>,
+}
+
+impl Wire {
+    fn to(receiver: &str, root: &Path) -> Self {
+        let at = root.join("wire");
+        let _ = std::fs::remove_file(&at);
+        let listener = UnixListener::bind(&at).unwrap();
+        let receiver = receiver.strip_prefix("unix:").unwrap().to_string();
+        let (decide, decided) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut from, _) = listener.accept().unwrap();
+            let mut to = UnixStream::connect(receiver).unwrap();
+            let (mut kept, mut more) = (Vec::new(), vec![0; 1 << 20]);
+            while let Ok(read @ 1..) = from.read(&mut more) {
+                kept.extend_from_slice(&more[..read]);
+                let passes = kept.len().saturating_sub(LAST_BYTES);
+                if to.write_all(&kept[..passes]).is_err() {
+                    return;
+                }
+                kept.drain(..passes);
+            }
+            if decided.recv() == Ok(true) {
+                let _ = to.write_all(&kept);
+            }
+        });
+        Self {
+            url: format!("unix:{}", at.display()),
+            decide,
+        }
+    }
+}
+
 /// Whatever this test started ends with it.
 struct Ends;
 
 impl Drop for Ends {
     fn drop(&mut self) {
         for prefix in ["velstra-vm-", "velstra-in-"] {
+            // Until it is gone, or the next test would find it.
             systemctl(&["kill", "--signal=SIGKILL", &unit(prefix)]);
+            systemctl(&["stop", &unit(prefix)]);
             systemctl(&["reset-failed", &unit(prefix)]);
         }
     }
@@ -122,7 +222,7 @@ impl Machine {
     }
 
     /// A volume with its own mark on the second sector, which is what the guest says.
-    async fn attach(&self, volume: &str, mark: &[u8; 7]) {
+    async fn attach(&self, volume: &str, mark: &[u8; 7], read_only: bool, limits: Limits) {
         let mut bytes = vec![0u8; 8 << 20];
         bytes[512..519].copy_from_slice(mark);
         let raw = self.root.join("being-made.raw");
@@ -135,13 +235,7 @@ impl Machine {
             .unwrap();
         assert!(made.success());
         self.vmm
-            .open_volume(
-                GUEST,
-                volume,
-                &self.place(volume),
-                false,
-                Default::default(),
-            )
+            .open_volume(GUEST, volume, &self.place(volume), read_only, limits)
             .await
             .unwrap();
     }
@@ -176,65 +270,125 @@ impl Machine {
             .join(" | ")
     }
 
-    /// To another QEMU on this machine. The one it leaves is ended, as its agent does.
-    async fn move_it(&self, request: &VmRequest) -> Result<(), String> {
+    /// A receiver with what the guest has here, which is how two agents do it.
+    async fn receiver(&self, request: &VmRequest) -> String {
+        let here = self.vmm.observe().await.unwrap();
+        let volumes: Vec<Arriving> = here
+            .device_options
+            .iter()
+            .map(|(volume, options)| Arriving {
+                volume: volume.clone(),
+                at: self.place(volume),
+                attachment: format!("uid of {volume}"),
+                limits: Limits::default(),
+                device_options: options.clone(),
+            })
+            .collect();
         let url = self
             .another
-            .prepare_receiver(request, MigrationMode::Live)
+            .prepare_receiver(request, &volumes, MigrationMode::Live)
             .await
-            .map_err(|e| e.to_string())?;
+            .unwrap();
         let started = Instant::now();
         loop {
             let there = self.another.observe().await.unwrap();
-            if there.receivers.contains_key(GUEST) {
-                break;
+            let receiver = there.receivers.get(GUEST);
+            if let Some(received) = receiver.and_then(|r| r.volumes.as_ref()) {
+                let options: BTreeMap<_, _> = received
+                    .iter()
+                    .map(|(volume, it)| (volume.clone(), it.device_options.clone()))
+                    .collect();
+                assert_eq!(options, here.device_options);
+                for (volume, it) in received {
+                    assert_eq!(it.at, self.place(volume));
+                    assert_eq!(it.attachment, format!("uid of {volume}"));
+                }
+                return url;
             }
-            if started.elapsed() > PATIENCE {
-                return Err(format!("no receiver: {}", self.receiver_said()));
-            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "no receiver: {}",
+                self.receiver_said()
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    async fn send(&self, url: &str) {
         let transfer = Transfer {
             instance: GUEST.to_string(),
-            url,
+            url: url.to_string(),
             mode: MigrationMode::Live,
             connections: 1,
             downtime_ms: 300,
             timeout_s: 30,
         };
-        self.vmm.send(&transfer).await.map_err(|e| e.to_string())?;
+        self.vmm.send(&transfer).await.unwrap();
+    }
+
+    async fn arrives(&self) {
         let started = Instant::now();
         while !self.another.observe().await.unwrap().runs(GUEST) {
-            let here = self.vmm.observe().await.unwrap();
-            let why = here.migration_failures.get(GUEST).cloned();
-            if why.is_some() || started.elapsed() > PATIENCE {
-                let why = why.unwrap_or_else(|| "it did not arrive".into());
-                return Err(format!("{why}; the receiver: {}", self.receiver_said()));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                started.elapsed() < PATIENCE,
+                "it did not arrive: {}",
+                self.receiver_said()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        systemctl(&["kill", "--signal=SIGKILL", &unit("velstra-vm-")]);
-        Ok(())
+    }
+
+    fn source_may_write(&self) -> BTreeSet<String> {
+        writes_to("velstra-vm-", &self.root)
+    }
+
+    fn receiver_may_write(&self) -> BTreeSet<String> {
+        writes_to("velstra-in-", &self.root)
+    }
+
+    /// Everything was sent and nothing has arrived: the source has given its disks
+    /// up, and the receiver does not have them yet.
+    async fn is_between(&self) {
+        let started = Instant::now();
+        while !self.source_may_write().is_empty() {
+            assert!(self.receiver_may_write().is_empty());
+            assert!(started.elapsed() < PATIENCE, "it was never handed over");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..20 {
+            assert!(self.receiver_may_write().is_empty());
+            assert!(self.source_may_write().is_empty());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// What QEMU says is set for the disk of a volume.
+    fn limits_there(&self, volume: &str) -> [Value; 3] {
+        let monitor = self.another_layout().socket(GUEST, "incoming-qmp.sock");
+        let disks = qmp(&monitor, "query-block", json!({}));
+        let name = volume.replace('/', "_");
+        let its = disks.as_array().unwrap().iter().find(|disk| {
+            let qdev = disk["qdev"].as_str().unwrap_or("");
+            qdev.contains(&format!("/{name}/"))
+        });
+        let its = &its.unwrap()["inserted"];
+        ["iops", "bps_rd", "bps_wr"].map(|name| its[name].clone())
+    }
+
+    fn another_layout(&self) -> Layout {
+        Layout {
+            sockets_dir: Some(self.root.join("b")),
+            ..self.layout.clone()
+        }
+    }
+
+    fn end(&self, prefix: &str) {
+        systemctl(&["kill", "--signal=SIGKILL", &unit(prefix)]);
     }
 }
 
-/// Two volumes are plugged in and the first is taken out again, so that the
-/// second is where no freshly started QEMU would put it.
-#[tokio::test]
-async fn a_guest_takes_its_volumes_along() {
-    let guest = PathBuf::from(std::env::var_os("VELSTRA_TEST_GUEST").unwrap_or_default());
-    if !can_start(&guest) {
-        eprintln!("skipped: needs root, systemd, /dev/kvm, /dev/vhost-vsock, QEMU and a guest");
-        return;
-    }
-    // Short, because a unix socket path is capped at 108 bytes.
-    let root = tempfile::Builder::new()
-        .prefix("vq")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let _ends = Ends;
-    let machine = Machine::new(root.path(), &guest);
-    let request = VmRequest {
+fn a_guest() -> VmRequest {
+    VmRequest {
         devices: Vec::new(),
         instance: GUEST.to_string(),
         vcpus: 1,
@@ -246,7 +400,19 @@ async fn a_guest_takes_its_volumes_along() {
         nics: vec![],
         cpu_baseline: None,
         cloud_init: None,
-    };
+    }
+}
+
+/// A guest with three volumes that were plugged in while it ran, the first of them
+/// taken out again: the others are where no freshly started QEMU would put them.
+async fn a_guest_with_volumes(root: &Path) -> Option<Machine> {
+    let guest = PathBuf::from(std::env::var_os("VELSTRA_TEST_GUEST").unwrap_or_default());
+    if !can_start(&guest) {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, /dev/vhost-vsock, QEMU and a guest");
+        return None;
+    }
+    let machine = Machine::new(root, &guest);
+    let request = a_guest();
     machine
         .vmm
         .create_disk(GUEST, 1, &request.image, ImageFormat::Raw)
@@ -254,20 +420,153 @@ async fn a_guest_takes_its_volumes_along() {
         .unwrap();
     machine.vmm.start(&request).await.unwrap();
     machine.says(0, "DISK vda").await;
-    machine.attach(FIRST, b"FIRST..").await;
+    let none = Limits::default();
+    machine.attach(FIRST, b"FIRST..", false, none).await;
     machine.says(0, "DISK vdb FIRST..").await;
-    machine.attach(SECOND, b"SECOND.").await;
+    machine.attach(SECOND, b"SECOND.", false, LIMITS).await;
     machine.says(0, "DISK vdc SECOND.").await;
     machine.vmm.close_volume(GUEST, FIRST).await.unwrap();
+    machine.attach(THIRD, b"THIRD..", true, none).await;
+    machine.says(0, "DISK vdb THIRD..").await;
+    Some(machine)
+}
 
-    machine.move_it(&request).await.unwrap();
+/// Short, because a unix socket path is capped at 108 bytes.
+fn a_root() -> tempfile::TempDir {
+    let mut root = tempfile::Builder::new();
+    root.prefix("vq").tempdir_in("/tmp").unwrap()
+}
+
+#[tokio::test]
+async fn a_guest_takes_its_volumes_along() {
+    let root = a_root();
+    let _ends = Ends;
+    let Some(machine) = a_guest_with_volumes(root.path()).await else {
+        return;
+    };
+    let before = machine.vmm.observe().await.unwrap().device_options;
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[THIRD]["read-only"], "true");
+    let source = machine.source_may_write();
+    assert!(source.contains("second") && !source.contains("third"));
+
+    let url = machine.receiver(&a_guest()).await;
+    machine
+        .another
+        .limit_received(GUEST, SECOND, LIMITS)
+        .await
+        .unwrap();
+    let there = machine.another.observe().await.unwrap();
+    let received = there.receivers[GUEST].volumes.clone().unwrap();
+    assert_eq!(received[SECOND].limits, LIMITS);
+    assert!(machine.receiver_may_write().is_empty());
+    let wire = Wire::to(&url, &machine.root);
+    machine.send(&wire.url).await;
+    machine.is_between().await;
+    wire.decide.send(true).unwrap();
+    machine.arrives().await;
+    assert!(machine.source_may_write().is_empty());
+    assert_eq!(machine.receiver_may_write(), source);
+    machine.end("velstra-vm-");
 
     let here = machine.another.observe().await.unwrap();
     assert_eq!(here.vms[GUEST].state, InstanceState::Running);
     let open: Vec<_> = here.volumes.keys().cloned().collect();
-    assert_eq!(open, [SECOND]);
-    machine
-        .says(machine.console().len(), "DISK vdc SECOND.")
-        .await;
+    assert_eq!(open, [SECOND, THIRD]);
+    assert_eq!(here.device_options, before);
+    let limits = [770, 9 << 20, 8 << 20].map(Value::from);
+    assert_eq!(machine.limits_there(SECOND), limits);
+    assert_eq!(machine.limits_there(THIRD), [0, 0, 0].map(Value::from));
+    let said = machine.console().len();
+    machine.says(said, "DISK vdc SECOND.").await;
+    machine.says(said, "DISK vdb THIRD..").await;
+    // It is attached here now, and is detached like any other.
+    machine.another.close_volume(GUEST, SECOND).await.unwrap();
+    assert!(!machine.receiver_may_write().contains("second"));
+    let here = machine.another.observe().await.unwrap();
+    let open: Vec<_> = here.volumes.keys().cloned().collect();
+    assert_eq!(open, [THIRD]);
     machine.another.delete(GUEST).await.unwrap();
+}
+
+/// The source is gone once it has sent everything. What it sent is enough.
+#[tokio::test]
+async fn a_source_that_dies_after_the_handover_takes_no_volume_with_it() {
+    let root = a_root();
+    let _ends = Ends;
+    let Some(machine) = a_guest_with_volumes(root.path()).await else {
+        return;
+    };
+    let source = machine.source_may_write();
+    let url = machine.receiver(&a_guest()).await;
+    let wire = Wire::to(&url, &machine.root);
+    machine.send(&wire.url).await;
+    machine.is_between().await;
+    machine.end("velstra-vm-");
+    assert!(machine.receiver_may_write().is_empty());
+    wire.decide.send(true).unwrap();
+    machine.arrives().await;
+    assert_eq!(machine.receiver_may_write(), source);
+    let said = machine.console().len();
+    machine.says(said, "DISK vdc SECOND.").await;
+    machine.another.delete(GUEST).await.unwrap();
+}
+
+/// The last of it never arrives. The receiver does not take a volume for that.
+#[tokio::test]
+async fn a_receiver_that_got_only_a_part_never_writes() {
+    let root = a_root();
+    let _ends = Ends;
+    let Some(machine) = a_guest_with_volumes(root.path()).await else {
+        return;
+    };
+    let url = machine.receiver(&a_guest()).await;
+    let wire = Wire::to(&url, &machine.root);
+    machine.send(&wire.url).await;
+    machine.is_between().await;
+    machine.end("velstra-vm-");
+    wire.decide.send(false).unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        assert!(machine.receiver_may_write().is_empty());
+        assert!(!machine.another.observe().await.unwrap().runs(GUEST));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Called off while its memory is copied, the guest goes on where it is, and so do
+/// its volumes.
+#[tokio::test]
+async fn a_move_that_is_called_off_leaves_the_volumes_where_they_are() {
+    let root = a_root();
+    let _ends = Ends;
+    let Some(machine) = a_guest_with_volumes(root.path()).await else {
+        return;
+    };
+    let source = machine.source_may_write();
+    let url = machine.receiver(&a_guest()).await;
+    let slow = json!({ "max-bandwidth": 1 << 20 });
+    let monitor = machine.layout.socket(GUEST, "qmp.sock");
+    qmp(&monitor, "migrate-set-parameters", slow);
+    machine.send(&url).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(machine.receiver_may_write().is_empty());
+    machine.vmm.cancel_send(GUEST).await.unwrap();
+    // It ends by itself when the other side hangs up, and does not answer while it
+    // does. An agent asks again in its next pass, and so does this.
+    let started = Instant::now();
+    while let Err(why) = machine.another.tear_down_receiver(GUEST).await {
+        assert!(started.elapsed() < PATIENCE, "{why}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        assert_eq!(machine.source_may_write(), source);
+        assert!(machine.receiver_may_write().is_empty());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let said = machine.console().len();
+    machine.says(said, "DISK vdc SECOND.").await;
+    machine.vmm.close_volume(GUEST, SECOND).await.unwrap();
+    machine.vmm.delete(GUEST).await.unwrap();
 }
