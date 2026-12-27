@@ -658,10 +658,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The same for the rules that keep the guests apart. What is in force stays
     // in force, and every pass says which table could not be loaded.
+    let is_gateway = args.local_network;
+    let check = move || velstra_cloud_wire::nftables::check_nftables("nft", is_gateway);
     if kind != DatapathKind::Fake
-        && let Err(why) =
-            tokio::task::spawn_blocking(|| velstra_cloud_wire::nftables::check_nftables("nft"))
-                .await?
+        && let Err(why) = tokio::task::spawn_blocking(check).await?
     {
         tracing::error!(%why, "this node cannot put the rules of its guests in force with the nftables it has");
     }

@@ -28,7 +28,7 @@ systemctl status velstra-cloud-nodeagent --no-pager
 
 In **Nodes**, verify that the host reports capacity. In **Pools**, verify that the pool reports its backend before creating a volume. For provisioning only the seed, run `velstra-cloud-node setup`; that command leaves startup to the operator.
 
-A node with guests needs an `nft` that knows `icmpv6 taddr`. The one of Debian 13 does, and the one of Debian 12 does not. `setup` asks the installed one and writes nothing if it is too old; the node agent asks when it starts and says so in its log.
+A node with guests needs nftables. If the node is the gateway for its guests (`VELSTRA_LOCAL_NETWORK=1`), its `nft` has to know `icmpv6 taddr`. The one of Debian 13 does, and the one of Debian 12 does not. `setup` asks the installed one and writes nothing if it is missing or too old; the node agent asks when it starts and says so in its log.
 
 ### Use Cloud Hypervisor on Debian
 

@@ -666,7 +666,7 @@ fn refuse_an_old_nftables(m: &Machine, binary: &str) -> Result<()> {
     if !m.roles.contains(&Role::Hypervisor) || m.vmm == "fake" {
         return Ok(());
     }
-    velstra_cloud_wire::nftables::check_nftables(binary)
+    velstra_cloud_wire::nftables::check_nftables(binary, m.local_network)
         .map_err(|why| anyhow::anyhow!("{why}. Nothing was written"))
 }
 
@@ -2722,9 +2722,27 @@ mod join_tests {
 
     #[test]
     fn a_seed_is_refused_when_its_node_has_no_nftables_it_can_use() {
-        let node = from_join(&token(false), &scratch("old-nft")).expect("a machine");
-        let why = refuse_an_old_nftables(&node, "/nowhere/nft").expect_err("accepted");
-        assert!(why.to_string().contains("Nothing was written"), "{why}");
+        let dir = scratch("old-nft");
+        let node = from_join(&token(false), &dir).expect("a machine");
+        let with = |local_network| Machine {
+            local_network,
+            ..node.clone()
+        };
+        for local_network in [true, false] {
+            let why = refuse_an_old_nftables(&with(local_network), "/nowhere/nft")
+                .expect_err("accepted")
+                .to_string();
+            assert!(why.contains("Nothing was written"), "{why}");
+        }
+
+        // One that is there and does not know the rule. Only a gateway writes it.
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("nft");
+        fs::write(&old, "#!/bin/sh\necho 'syntax error' >&2\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        let old = old.to_str().unwrap();
+        assert!(refuse_an_old_nftables(&with(true), old).is_err());
+        assert!(refuse_an_old_nftables(&with(false), old).is_ok());
 
         // A machine without guests writes no such rules.
         let roles = vec![Role::Pool];

@@ -16,27 +16,33 @@ pub const NEWEST_RULE: &str = "table bridge velstra-probe {
 ";
 
 /// What a machine needs, for the end of a sentence.
-const NEEDED: &str = "a node with guests needs an nftables that knows `icmpv6 taddr`, \
-                      as the one of Debian 13 does";
+const NEEDED: &str = "a node with guests needs nftables";
+const NEEDED_FOR_A_GATEWAY: &str = "a node that is the gateway for its guests needs an nftables \
+                                    that knows `icmpv6 taddr`, as the one of Debian 13 does";
 
-/// Let `binary` read the rule without loading it.
+/// Ask whether there is a `binary`, and let it read the rule without loading it if
+/// this node `is_gateway`: only such a node writes it, see `local_network`.
 ///
 /// The error is a sentence for an operator. Only a program that is missing or
 /// does not know the words is refused. Whether this process may load rules, and
 /// whether the kernel takes them, is another question: `nft` reads the words
 /// first and complains about the rest afterwards.
-pub fn check_nftables(binary: &str) -> Result<(), String> {
+pub fn check_nftables(binary: &str, is_gateway: bool) -> Result<(), String> {
+    let release =
+        probe::run(binary, &["--version"], "").map_err(|why| format!("{why}; {NEEDED}"))?;
+    if !is_gateway {
+        return Ok(());
+    }
     let output = probe::run(binary, &["-c", "-f", "-"], NEWEST_RULE)
-        .map_err(|why| format!("{why}; {NEEDED}"))?;
+        .map_err(|why| format!("{why}; {NEEDED_FOR_A_GATEWAY}"))?;
     if !String::from_utf8_lossy(&output.stderr).contains("syntax error") {
         return Ok(());
     }
-    let release = probe::run(binary, &["--version"], "")
-        .map(|said| String::from_utf8_lossy(&said.stdout).trim().to_string())
-        .ok()
-        .filter(|said| !said.is_empty())
-        .unwrap_or_else(|| "its release is not known".into());
-    Err(format!("{binary} is too old ({release}); {NEEDED}"))
+    let release = String::from_utf8_lossy(&release.stdout);
+    Err(format!(
+        "{binary} is too old ({}); {NEEDED_FOR_A_GATEWAY}",
+        release.trim()
+    ))
 }
 
 #[cfg(test)]
@@ -61,7 +67,7 @@ mod tests {
     }
 
     fn asked(name: &str, complaint: &str) -> Result<(), String> {
-        check_nftables(nft(name, complaint).to_str().unwrap())
+        check_nftables(nft(name, complaint).to_str().unwrap(), true)
     }
 
     #[test]
@@ -81,8 +87,17 @@ mod tests {
 
     #[test]
     fn a_machine_without_one_is_refused() {
-        let why = check_nftables("/nowhere/nft").unwrap_err();
-        assert!(why.contains("/nowhere/nft"), "{why}");
-        assert!(why.contains("Debian 13"), "{why}");
+        for is_gateway in [true, false] {
+            let why = check_nftables("/nowhere/nft", is_gateway).unwrap_err();
+            assert!(why.contains("/nowhere/nft"), "{why}");
+            assert!(why.contains("needs nftables"), "{why}");
+        }
+    }
+
+    /// With Fabric, or without a network of its own, a node writes no such rule.
+    #[test]
+    fn an_old_one_is_enough_for_a_node_that_is_no_gateway() {
+        let old = nft("no-gateway", "Error: syntax error, unexpected string");
+        assert_eq!(check_nftables(old.to_str().unwrap(), false), Ok(()));
     }
 }
