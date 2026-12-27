@@ -110,7 +110,7 @@ fn writes_to(prefix: &str, root: &Path) -> BTreeSet<String> {
     let held = |fd: &std::fs::DirEntry| {
         let file = std::fs::read_link(fd.path()).ok()?;
         let file = file.strip_prefix(root).ok()?.display().to_string();
-        let info = format!("/proc/{pid}/fdinfo/{}", fd.file_name().display());
+        let info = format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy());
         let info = std::fs::read_to_string(info).ok()?;
         let mut locks = info.lines().filter(|line| line.starts_with("lock:"));
         let is_held = locks.any(|line| {
