@@ -184,6 +184,7 @@ struct Machine {
     /// sockets are its own.
     another: QemuVmm,
     root: PathBuf,
+    _ends: Ends,
 }
 
 impl Machine {
@@ -213,6 +214,7 @@ impl Machine {
             another: QemuVmm::new(arrives),
             layout,
             root: root.to_path_buf(),
+            _ends: Ends,
         }
     }
 
@@ -440,7 +442,6 @@ fn a_root() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_guest_takes_its_volumes_along() {
     let root = a_root();
-    let _ends = Ends;
     let Some(machine) = a_guest_with_volumes(root.path()).await else {
         return;
     };
@@ -493,7 +494,6 @@ async fn a_guest_takes_its_volumes_along() {
 #[tokio::test]
 async fn a_source_that_dies_after_the_handover_takes_no_volume_with_it() {
     let root = a_root();
-    let _ends = Ends;
     let Some(machine) = a_guest_with_volumes(root.path()).await else {
         return;
     };
@@ -516,7 +516,6 @@ async fn a_source_that_dies_after_the_handover_takes_no_volume_with_it() {
 #[tokio::test]
 async fn a_receiver_that_got_only_a_part_never_writes() {
     let root = a_root();
-    let _ends = Ends;
     let Some(machine) = a_guest_with_volumes(root.path()).await else {
         return;
     };
@@ -539,7 +538,6 @@ async fn a_receiver_that_got_only_a_part_never_writes() {
 #[tokio::test]
 async fn a_move_that_is_called_off_leaves_the_volumes_where_they_are() {
     let root = a_root();
-    let _ends = Ends;
     let Some(machine) = a_guest_with_volumes(root.path()).await else {
         return;
     };

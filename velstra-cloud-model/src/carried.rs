@@ -51,10 +51,14 @@ pub struct Held {
 
 /// The volumes a receiver for `instance` is started with, or what has to happen
 /// first. The volume it boots from is not one of them: a guest is described with it.
+///
+/// `has_begun` as for [`may_send`]: the source keeps a volume that is being detached
+/// from then on, so the guest arrives with it.
 pub fn to_open(
     instance: &Instance,
     source: &str,
     attachments: &[Attachment],
+    has_begun: bool,
 ) -> Result<Vec<Arriving>, String> {
     let mut arriving: Vec<Arriving> = Vec::new();
     for attachment in of_guest(instance, attachments) {
@@ -64,7 +68,7 @@ pub fn to_open(
             // Open nowhere. Who has the guest afterwards plugs it in, or lets it go.
             continue;
         }
-        if attachment.meta.is_deleting() {
+        if attachment.meta.is_deleting() && !has_begun {
             return Err(format!("{volume} is being detached from this guest"));
         }
         if status.node.as_deref() != Some(source)

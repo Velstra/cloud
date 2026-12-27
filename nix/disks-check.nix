@@ -67,7 +67,7 @@ let
       for module in virtio_pci virtio_blk; do modprobe $module; done
       echo "GUEST UP"
       while :; do
-        for d in vda vdb; do
+        for d in vda vdb vdc; do
           [ -b /dev/$d ] && echo "DISK $d $(head -c 519 /dev/$d | tail -c 7)"
         done
         sleep 1

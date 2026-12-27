@@ -1298,6 +1298,94 @@ async fn a_guest_is_not_sent_without_the_volumes_that_are_attached_to_it() {
     }
 }
 
+/// The receiver has every volume the guest has, plugged in the same way, and is not
+/// ready before their limits are set. When an attachment is changed or goes, it is
+/// ended before anything is sent.
+#[tokio::test]
+async fn a_receiver_is_ready_with_the_volumes_and_the_limits_of_the_guest() {
+    const DATA: &str = "projects/p1/volumes/data";
+    const LOGS: &str = "projects/p1/volumes/logs";
+    let limits = velstra_cloud_model::throttle::Limits {
+        iops: 77,
+        read_mibps: 5,
+        write_mibps: 3,
+    };
+    let test = velstra_cloud_model::Writer::controller("test");
+    let cell = two_nodes(MigrationStatus::default()).await;
+    let (source, destination) = (&cell.source_vmm, &cell.destination_vmm);
+    source.receives_with_volumes(true);
+    destination.receives_with_volumes(true);
+    let name = |volume: &str| volume.replace("volumes", "attachments");
+    for volume in [DATA, LOGS] {
+        create_attachment(&cell.store, &name(volume), volume, I1, SOURCE).await;
+    }
+    let mut data = read_attachment(&cell.store, &name(DATA)).await;
+    data.spec.limits = limits;
+    data.meta.generation += 1;
+    let all = attachments(&cell.store);
+    all.update(&data, &test).await.unwrap();
+
+    // They are plugged in, and the hypervisor chose otherwise than an agent would.
+    cell.source.resync().await;
+    source.is_plugged_in_with(DATA, "logical_block_size", "4096");
+    cell.source.resync().await;
+
+    destination.fail(Fault::LimitReceived, DATA, "not now");
+    cell.destination_listens().await;
+    let moving = read_migration(&cell.store, M1).await;
+    assert!(destination.is_receiving(I1), "{:?}", moving.status);
+    assert!(!moving.status.receiver_ready);
+    let why = condition(&moving.status.conditions, "HostActions");
+    assert!(why.message.contains("limits"), "{why:?}");
+    destination.heal(Fault::LimitReceived, DATA);
+    cell.destination.resync().await;
+    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+    let received = destination.received(I1);
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[DATA].limits, limits);
+    assert_eq!(received[DATA].device_options["logical_block_size"], "4096");
+
+    // One is on its way out: neither node goes on before it is closed.
+    let mut logs = read_attachment(&cell.store, &name(LOGS)).await;
+    logs.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    all.update(&logs, &test).await.unwrap();
+    cell.source.resync().await;
+    assert_eq!(source.count(Fault::Send, I1), 0);
+    cell.destination.resync().await;
+    let moving = read_migration(&cell.store, M1).await;
+    assert!(!moving.status.receiver_ready);
+    let logs = read_attachment(&cell.store, &name(LOGS)).await;
+    let released = condition(&logs.status.conditions, "Released");
+    assert_eq!(released.status, ConditionStatus::True, "{released:?}");
+    all.delete(&name(LOGS), logs.meta.revision, &test)
+        .await
+        .unwrap();
+
+    cell.destination.resync().await;
+    cell.destination.resync().await;
+    let received = destination.received(I1);
+    assert_eq!(received.keys().collect::<Vec<_>>(), [DATA]);
+    cell.source_sends().await;
+    cell.destination.resync().await;
+    assert!(destination.is_running(I1));
+    assert_eq!(destination.throttle_on(DATA), Some(limits));
+}
+
+/// Its hypervisor does not say which volumes it has. That is not a guest without any.
+#[tokio::test]
+async fn a_guest_is_not_sent_while_nobody_knows_which_volumes_it_has() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.source_vmm.receives_with_volumes(true);
+    cell.destination_vmm.receives_with_volumes(true);
+    cell.destination_listens().await;
+    cell.source_vmm.does_not_say_its_disks(I1, true);
+    cell.source_sends().await;
+    assert_eq!(cell.source_vmm.count(Fault::Send, I1), 0);
+    cell.source_vmm.does_not_say_its_disks(I1, false);
+    cell.source_sends().await;
+    assert_eq!(cell.source_vmm.count(Fault::Send, I1), 1);
+}
+
 /// Nor is it stopped for a cold move, also not while its hypervisor says nothing.
 #[tokio::test]
 async fn a_guest_with_a_disk_at_another_place_is_not_stopped_for_a_move() {

@@ -1041,7 +1041,6 @@ impl Agent {
                 }
             };
             let transfer = handover::is_transfer(migration);
-            let mut fits = !(transfer && self.vmm.receives_with_volumes());
             match self.ownership(
                 migration.status.node.as_deref(),
                 Some(migration.destination()),
@@ -1091,19 +1090,6 @@ impl Agent {
                 DestinationStep::Nothing
             };
             let outcome = match step {
-                DestinationStep::Nothing if !fits => {
-                    let receiver = host.receivers.get(&name);
-                    match self
-                        .look_after(migration, instance.as_ref(), receiver)
-                        .await
-                    {
-                        Ok(after) => {
-                            fits = after == Receives::ItsVolumes;
-                            Ok(after == Receives::Anew)
-                        }
-                        Err(why) => Err(Undone::from(why)),
-                    }
-                }
                 DestinationStep::Nothing => Ok(false),
                 DestinationStep::Listen => {
                     self.prepare_to_receive(
@@ -1137,7 +1123,7 @@ impl Agent {
                         .map_err(Undone::from)
                 }
             };
-            let (outcome, waits) = match outcome {
+            let (mut outcome, waits) = match outcome {
                 Ok(acted) => {
                     pass.actions += usize::from(acted);
                     (Ok(()), None)
@@ -1151,7 +1137,18 @@ impl Agent {
             // the pass where a receiver was started and died again before this
             // line: the URL would be published for something that is not there,
             // and the source would send into nothing.
-            let fresh = match self.look().await {
+            let mut has_its_volumes = !(transfer && self.vmm.receives_with_volumes());
+            let mut fresh = self.look().await;
+            if !has_its_volumes && let Ok(seen) = &fresh {
+                let after = self.look_after(migration, seen.receivers.get(&name)).await;
+                has_its_volumes = after == Ok(Receives::ItsVolumes);
+                if matches!(after, Ok(Receives::Anew) | Err(_)) {
+                    pass.actions += 1;
+                    fresh = self.look().await;
+                }
+                outcome = outcome.and(after.map(|_| ()));
+            }
+            let fresh = match fresh {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     tracing::error!(error = %e, "could not re-read this machine after preparing to receive");
@@ -1189,9 +1186,8 @@ impl Agent {
             next.status.receiver_url = receiver.map(|r| r.url.clone());
             // Not while anything that runs here would be ended as an old copy. Held
             // back here as well as by the source, for a source that is older.
-            // Nor before it was seen that it has the guest's volumes, which is one
-            // pass after it was started.
-            next.status.receiver_ready = fits
+            // Nor before it was seen to have the guest's volumes.
+            next.status.receiver_ready = has_its_volumes
                 && receiver.is_some_and(|r| r.phase == ReceiverPhase::Waiting)
                 && !(transfer
                     && instance
@@ -1448,7 +1444,7 @@ impl Agent {
             },
             cloud_init,
         )?;
-        let volumes = self.volumes_to_receive(instance, from_node).await?;
+        let volumes = self.volumes_to_receive(migration, instance).await?;
         let url = self
             .vmm
             .prepare_receiver(&request, &volumes, mode)

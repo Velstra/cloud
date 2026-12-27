@@ -10,10 +10,17 @@
 //!
 //! Nothing here knows how the nodes agree. It only looks at what the machines
 //! run and at what the cell has written down.
+//!
+//! The guest has two volumes that were attached to it. Its hypervisor is one that
+//! tells the next one nothing about them. No volume may ever be written to from two
+//! machines, or from any once nothing is written down about it.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod common;
@@ -21,8 +28,8 @@ mod common;
 use common::Line;
 use velstra_cloud_api::{Api, StaticTokenVerifier};
 use velstra_cloud_controller::{
-    instance::InstanceController, migration::MigrationController, recovery::RecoveryController,
-    sweep,
+    attachment::AttachmentController, disk::DiskController, instance::InstanceController,
+    migration::MigrationController, recovery::RecoveryController, sweep,
 };
 use velstra_cloud_model::{
     Writer,
@@ -30,10 +37,12 @@ use velstra_cloud_model::{
     meta::{Meta, Placement, ResourceName, Timestamp},
     migration::{Migration, MigrationMode, MigrationSpec, MigrationStatus},
     resources::{
-        DesiredState, Image, ImageFormat, ImageSpec, ImageStatus, Instance, InstanceSpec,
-        InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Node,
-        NodeSpec, NodeStatus, PortSpec, PortStatus, Resource,
+        AttachmentSpec, AttachmentStatus, DesiredState, Image, ImageFormat, ImageSpec, ImageStatus,
+        Instance, InstanceSpec, InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, NetworkSpec,
+        NetworkStatus, Node, NodeSpec, NodeStatus, PortSpec, PortStatus, Resource, VolumeSpec,
+        VolumeStatus,
     },
+    throttle::Limits,
 };
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm,
@@ -50,6 +59,15 @@ const MOVE_AGAIN: &str = "projects/p1/migrations/m2";
 const PORT: &str = "projects/p1/ports/web";
 const NETWORK: &str = "projects/p1/networks/n1";
 const IMAGE: &str = "projects/p1/images/sha256-abc";
+const DATA: &str = "projects/p1/volumes/data";
+const LOGS: &str = "projects/p1/volumes/logs";
+/// Not attached to begin with.
+const MORE: &str = "projects/p1/volumes/more";
+const LIMITS: Limits = Limits {
+    iops: 500,
+    read_mibps: 40,
+    write_mibps: 20,
+};
 const DIGEST: &str = "sha256:17bfebfb2d61335a30fb1119cc9894ed15605293c627cf8428f28864a832bf5a";
 
 /// How many turns of the cell a failure lasts.
@@ -76,6 +94,7 @@ impl Machine {
     ) -> Self {
         let vmm = Arc::new(network.host(id));
         vmm.drive_transfers();
+        vmm.receives_with_volumes(true);
         let datapath = Arc::new(fabric.datapath(id));
         let line = Arc::new(Line::to(store));
         let agent = agent(id, &line, &vmm, &datapath);
@@ -204,6 +223,8 @@ struct Cell {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
+    attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
+    volumes: TypedStore<VolumeSpec, VolumeStatus>,
     fabric: FakeFabric,
     source: Machine,
     destination: Machine,
@@ -361,6 +382,8 @@ impl Cell {
             instances: TypedStore::new(store.clone(), CELL, "instances"),
             migrations: TypedStore::new(store.clone(), CELL, "migrations"),
             nodes: TypedStore::new(store.clone(), CELL, "nodes"),
+            attachments: TypedStore::new(store.clone(), CELL, "attachments"),
+            volumes: TypedStore::new(store.clone(), CELL, "volumes"),
             source: Machine::new("node-a", &store, &network, &fabric),
             destination: Machine::new("node-b", &store, &network, &fabric),
             bystander: Machine::new("node-c", &store, &network, &fabric),
@@ -375,6 +398,18 @@ impl Cell {
             started_before: 0,
             said: Vec::new(),
         };
+        for name in [DATA, LOGS, MORE] {
+            let status = VolumeStatus {
+                at: Some(format!("rbd:volumes/{}", name.replace('/', "~"))),
+                ..Default::default()
+            };
+            let spec = VolumeSpec {
+                limits: LIMITS,
+                ..Default::default()
+            };
+            let volume = Resource::new(meta(name), spec, status);
+            cell.volumes.create(&volume, &test).await.unwrap();
+        }
         // One state directory: the root disk is there on both machines.
         for machine in cell.machines() {
             machine.vmm.cache_image(DIGEST);
@@ -391,6 +426,7 @@ impl Cell {
                 on_node_loss: OnNodeLoss::Restart,
                 node: Some(node.into()),
                 ports: vec![PORT.into()],
+                volumes: vec![DATA.into(), LOGS.into()],
                 ..Default::default()
             },
             InstanceStatus::default(),
@@ -402,12 +438,10 @@ impl Cell {
             cell.source.agent.resync().await;
             cell.destination.agent.resync().await;
         }
-        assert!(
-            cell.machines()
-                .iter()
-                .any(|m| m.id == node && m.vmm.is_running(GUEST)),
-            "the guest never started"
-        );
+        let machine = cell.machines().into_iter().find(|m| m.id == node).unwrap();
+        assert!(machine.vmm.is_running(GUEST), "the guest never started");
+        let open = machine.vmm.may_write();
+        assert_eq!(open, [DATA, LOGS].map(String::from).into());
         cell
     }
 
@@ -435,6 +469,11 @@ impl Cell {
     }
 
     async fn controllers(&self) {
+        let disks = DiskController::new(self.attachments.clone(), self.instances.clone())
+            .with_nodes(self.nodes.clone());
+        sweep(&disks, &self.instances).await.unwrap();
+        let attached = AttachmentController::new(self.attachments.clone(), self.volumes.clone());
+        sweep(&attached, &self.attachments).await.unwrap();
         sweep(
             &InstanceController::new(self.instances.clone()),
             &self.instances,
@@ -515,6 +554,30 @@ impl Cell {
         }
         self.note(&format!("{actor:?}")).await;
         self.check();
+        self.check_volumes().await;
+    }
+
+    /// Whoever attaches a volume next looks at what is written down.
+    async fn check_volumes(&self) {
+        let is_known = (self.acknowledgement_lost && self.starts() == 1) || self.fencing_failed;
+        let mut written = BTreeSet::new();
+        for volume in self.machines().iter().flat_map(|m| m.vmm.may_write()) {
+            let story = || self.said.join("\n");
+            let id = volume.rsplit('/').next().unwrap();
+            let attachment = format!("projects/p1/attachments/i1-{id}");
+            let attachment = self.attachments.get(&attachment).await.unwrap();
+            assert!(
+                attachment.is_some(),
+                "{volume} is written to and attached to nothing\n{}",
+                story()
+            );
+            let is_first = written.insert(volume.clone());
+            assert!(
+                is_first || is_known,
+                "{volume} is written to from two nodes\n{}",
+                story()
+            );
+        }
     }
 
     /// Both machines as the cell knows them: heard from a moment ago.
@@ -685,6 +748,16 @@ impl Cell {
         assert!(status < 300 || status == 404, "deleting answered {status}");
     }
 
+    /// Which volumes the guest is to have from now on.
+    async fn attach(&mut self, volumes: &[&str]) {
+        self.said.push(format!("** it is to have {volumes:?}"));
+        let mut guest = self.instances.get(GUEST).await.unwrap().unwrap();
+        guest.spec.volumes = volumes.iter().map(|v| v.to_string()).collect();
+        guest.meta.generation += 1;
+        let api = Writer::controller("api");
+        self.instances.update(&guest, &api).await.unwrap();
+    }
+
     async fn edit(&mut self, edit: Edit) {
         let Some(mut migration) = self.migrations.get(MOVE).await.unwrap() else {
             return;
@@ -830,6 +903,7 @@ impl Cell {
             Some(running[0]),
             "its traffic goes to another node\n{story}"
         );
+        self.check_its_volumes(&instance, running[0]).await;
         // A restart from disk loses everything the guest had not written, so it
         // does not pass for a guest that was saved.
         if !self.memory_lost {
@@ -841,6 +915,36 @@ impl Cell {
                 "the deleted migration never went away\n{story}"
             );
             assert!(!self.destination.vmm.is_receiving(GUEST), "{story}");
+        }
+    }
+}
+
+impl Cell {
+    /// The guest has what it is to have, limited as it is to be, and nothing else is
+    /// open or attached anywhere.
+    async fn check_its_volumes(&self, guest: &Instance, node: &str) {
+        let story = self.said.join("\n");
+        let wanted: BTreeSet<String> = guest.spec.volumes.iter().cloned().collect();
+        for machine in self.machines() {
+            let open = machine.vmm.may_write();
+            if machine.id != node {
+                assert!(open.is_empty(), "{open:?} on {}\n{story}", machine.id);
+                continue;
+            }
+            assert_eq!(open, wanted, "{story}");
+            for volume in &wanted {
+                let limits = machine.vmm.throttle_on(volume);
+                assert_eq!(limits, Some(LIMITS), "{volume}\n{story}");
+            }
+        }
+        let attached = self.attachments.list().await.unwrap();
+        let volumes: BTreeSet<String> = attached.iter().map(|a| a.spec.volume.clone()).collect();
+        assert_eq!(volumes, wanted, "{story}");
+        for attachment in attached {
+            let (name, status) = (&attachment.meta.name, &attachment.status);
+            assert_eq!(attachment.spec.node, node, "{name}\n{story}");
+            assert_eq!(status.node.as_deref(), Some(node), "{name}\n{story}");
+            assert!(status.attached, "{name}\n{story}");
         }
     }
 }
@@ -860,10 +964,13 @@ async fn length_after(before: Before) -> usize {
             cell.said.join("\n")
         );
     }
+    let steps = cell.step;
+    // Its attachments follow once the cell has seen where it is.
+    cell.come_to_rest().await;
     cell.check_the_end(false).await;
     assert!(cell.destination.vmm.is_running(GUEST));
     assert_eq!(cell.starts(), 1, "the guest was restarted on the way");
-    cell.step
+    steps
 }
 
 /// Run every scenario, and report all that went wrong rather than the first.
@@ -1576,4 +1683,77 @@ async fn a_port_leaves_its_node_after_a_confirmed_fencing_and_for_good() {
     );
     assert!(cell.source.vmm.is_running(GUEST));
     assert!(cell.source.datapath.is_programmed(PORT));
+}
+
+/// Volumes are attached and detached while the guest is on its way, and somebody
+/// fails as well or the migration is deleted. The guest ends up with what it is to
+/// have, and what was detached is written to by nobody any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn volumes_attached_or_detached_at_any_moment_end_up_where_the_guest_is() {
+    const CHANGES: [&[&str]; 4] = [&[DATA], &[], &[DATA, LOGS, MORE], &[MORE, LOGS]];
+    let disturbances = || {
+        let failures = FAILURES.map(Some).into_iter();
+        failures.chain([None]).flat_map(|f| [(f, false), (f, true)])
+    };
+    let steps = length().await;
+    all((0..=steps)
+        .flat_map(|at| CHANGES.map(|volumes| (at, volumes)))
+        .flat_map(|(at, volumes)| disturbances().map(move |d| (at, volumes, d)))
+        .flat_map(|(at, volumes, d)| [0, 2, 5].map(|later| (at, volumes, d, later)))
+        // All of them take some minutes: `ALL_OF_THEM=1`.
+        .enumerate()
+        .filter(|(i, _)| i % 7 == 0 || std::env::var_os("ALL_OF_THEM").is_some())
+        .map(|(_, scenario)| scenario)
+        .map(|(at, volumes, (failure, deleted), later)| {
+            let also = if deleted { ", and is deleted" } else { "" };
+            let what = format!("{volumes:?} after step {at}, {failure:?} {later} later{also}");
+            (what, async move {
+                let mut cell = Cell::moving().await;
+                for _ in 0..at {
+                    cell.take_step().await;
+                }
+                cell.attach(volumes).await;
+                for _ in 0..later {
+                    cell.take_step().await;
+                }
+                if let Some(failure) = failure {
+                    cell.fail(failure);
+                }
+                if deleted {
+                    cell.cancel().await;
+                }
+                cell.come_to_rest().await;
+                cell.check_the_end(deleted).await;
+            })
+        })
+        .collect())
+    .await;
+}
+
+/// Detached and attached again: the same volume by another attachment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_volume_attached_anew_on_the_way_is_not_taken_for_the_old_one() {
+    let steps = length().await;
+    all((0..=steps)
+        .flat_map(|at| (1..12).map(move |later| (at, later)))
+        .map(|(at, later)| {
+            let what = format!("detached after step {at}, attached again {later} later");
+            (what, async move {
+                let mut cell = Cell::moving().await;
+                for _ in 0..at {
+                    cell.take_step().await;
+                }
+                cell.attach(&[DATA]).await;
+                for _ in 0..later {
+                    cell.take_step().await;
+                }
+                cell.attach(&[LOGS, DATA]).await;
+                cell.come_to_rest().await;
+                cell.check_the_end(false).await;
+                let story = cell.said.join("\n");
+                assert!(cell.destination.vmm.is_running(GUEST), "{story}");
+            })
+        })
+        .collect())
+    .await;
 }

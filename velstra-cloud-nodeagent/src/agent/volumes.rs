@@ -15,7 +15,7 @@ use velstra_cloud_model::{
     resources::{Attachment, Instance},
 };
 
-use super::{Agent, CellView, migrate::Moving};
+use super::{Agent, CellView, migrate::Moving, open_disks};
 use crate::{
     host::{HostState, ReceivedVolume, Receiver},
     old_errors, places,
@@ -26,7 +26,7 @@ use crate::{
 pub(super) enum Receives {
     /// It has what the guest has.
     ItsVolumes,
-    /// It could not say, or its limits were only just set.
+    /// There is none that waits, or it could not say.
     Unseen,
     /// It had something else and was ended. The next pass starts another one.
     Anew,
@@ -82,6 +82,7 @@ impl Agent {
             return Ok(());
         }
         let name = instance.meta.name.to_string();
+        open_disks::is_answered(host, &name)?;
         let open = host.open_disks.get(&name).into_iter().flatten();
         let held: BTreeMap<String, Held> = open
             .filter_map(|disk| {
@@ -123,7 +124,8 @@ impl Agent {
         if attachment.spec.node != me {
             return false;
         }
-        if moving.transferring.contains(guest) {
+        // Let go of in this pass, too: what it has open was seen before that.
+        if moving.transferring.contains(guest) || moving.released.contains(guest) {
             return true;
         }
         if host.volumes.contains_key(&attachment.spec.volume) {
@@ -140,7 +142,8 @@ impl Agent {
         };
         match instance.status.node.as_deref() {
             Some(holder) => holder != me,
-            None if instance.spec.node.as_deref() != Some(me) => true,
+            // It is to be another node's, which has not said yet that it is.
+            None if instance.spec.node.as_deref().is_some_and(|node| node != me) => true,
             // This node has just let go of it, and no controller has moved it yet.
             None => cell.migrations.iter().any(|m| {
                 m.guest() == guest
@@ -159,12 +162,12 @@ impl Agent {
     /// them have been heard of.
     pub(super) async fn volumes_to_receive(
         &self,
+        migration: &Migration,
         instance: &Instance,
-        source: &str,
     ) -> Result<Vec<Arriving>, String> {
         let attached = self.attached_to(&instance.meta.name.to_string()).await?;
         if self.vmm.receives_with_volumes() {
-            return wanted(instance, source, &attached);
+            return wanted(migration, instance, &attached);
         }
         // Its receiver opens them by itself, by what the sender tells it.
         for attachment in attached {
@@ -184,50 +187,43 @@ impl Agent {
     pub(super) async fn look_after(
         &self,
         migration: &Migration,
-        instance: Option<&Instance>,
         receiver: Option<&Receiver>,
     ) -> Result<Receives, String> {
-        let (Some(instance), Some(receiver)) = (instance, receiver) else {
+        let Some(receiver) = receiver.filter(|r| r.phase == ReceiverPhase::Waiting) else {
             return Ok(Receives::Unseen);
         };
         let Some(has) = &receiver.volumes else {
             return Ok(Receives::Unseen);
         };
-        if receiver.phase != ReceiverPhase::Waiting {
+        let name = migration.guest();
+        let attached = self.attached_to(name).await?;
+        // Asked last, and not of what this pass began with: it may have waited for an
+        // image since, and the source may have begun.
+        let instance = self.cell.instance(name).await.map_err(|e| e.to_string())?;
+        let Some(instance) = instance else {
             return Ok(Receives::Unseen);
-        }
-        let name = instance.meta.name.to_string();
-        let attached = self.attached_to(&name).await?;
-        let wanted = match wanted(instance, migration.source(), &attached) {
-            Ok(wanted) => wanted,
-            // It was started before that, and the source keeps what it has. A volume
-            // that is being detached is detached here, once the guest is here.
-            Err(_) if has_begun(migration, instance) => return Ok(Receives::ItsVolumes),
-            Err(why) => {
-                self.end_the_receiver(&name).await?;
-                return Err(why);
-            }
         };
-        if !is_the_same(has, &wanted) {
+        let has_begun = has_begun(migration, &instance);
+        let wanted = wanted(migration, &instance, &attached);
+        if !has_begun && !wanted.as_ref().is_ok_and(|wanted| is_the_same(has, wanted)) {
+            let ended = self.vmm.tear_down_receiver(name).await;
+            wanted?;
+            ended.map_err(|e| e.to_string())?;
             tracing::info!(instance = %name, migration = %migration.meta.name,
                 "what is attached to this guest has changed; its receiver is made anew");
-            self.end_the_receiver(&name).await?;
             return Ok(Receives::Anew);
         }
-        let mut after = Receives::ItsVolumes;
-        for volume in wanted.iter().filter(|w| has[&w.volume].limits != w.limits) {
+        for volume in wanted.unwrap_or_default() {
+            let received = has.get(&volume.volume);
+            if received.is_none_or(|received| received.limits == volume.limits) {
+                continue;
+            }
             self.vmm
-                .limit_received(&name, &volume.volume, volume.limits)
+                .limit_received(name, &volume.volume, volume.limits)
                 .await
                 .map_err(|e| format!("{} was not given its limits: {e}", volume.volume))?;
-            after = Receives::Unseen;
         }
-        Ok(after)
-    }
-
-    async fn end_the_receiver(&self, instance: &str) -> Result<(), String> {
-        let ended = self.vmm.tear_down_receiver(instance).await;
-        ended.map_err(|e| e.to_string())
+        Ok(Receives::ItsVolumes)
     }
 
     async fn attached_to(&self, instance: &str) -> Result<Vec<Attachment>, String> {
@@ -238,11 +234,12 @@ impl Agent {
 
 /// What the cell says a receiver has to have, each volume at its own place.
 fn wanted(
+    migration: &Migration,
     instance: &Instance,
-    source: &str,
     attached: &[Attachment],
 ) -> Result<Vec<Arriving>, String> {
-    let wanted = carried::to_open(instance, source, attached)?;
+    let has_begun = has_begun(migration, instance);
+    let wanted = carried::to_open(instance, migration.source(), attached, has_begun)?;
     let guest = instance.meta.name.to_string();
     for volume in &wanted {
         places::may_open(&guest, &volume.volume, &volume.at)?;

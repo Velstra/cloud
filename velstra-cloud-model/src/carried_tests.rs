@@ -86,7 +86,7 @@ fn a_guest_is_sent_to_a_receiver_with_its_volumes() {
         attached(ROOT, "03.0"),
         attached(DATA, "06.0"),
     ];
-    let opened = to_open(&guest(), "node-a", &all).unwrap();
+    let opened = to_open(&guest(), "node-a", &all, false).unwrap();
     let volumes: Vec<&str> = opened.iter().map(|a| a.volume.as_str()).collect();
     assert_eq!(volumes, [DATA, LOGS], "not the one it boots from");
     let there = received(&opened);
@@ -113,11 +113,11 @@ fn a_volume_whose_attachment_changed_is_not_opened() {
     for (why, change) in cases {
         let mut all = [attached(DATA, "06.0"), attached(LOGS, "07.0")];
         change(&mut all[0]);
-        let said = to_open(&guest(), "node-a", &all).unwrap_err();
+        let said = to_open(&guest(), "node-a", &all, false).unwrap_err();
         assert!(said.contains(why) && said.contains(DATA), "{said}");
     }
     let twice = [attached(DATA, "06.0"), attached(DATA, "07.0")];
-    to_open(&guest(), "node-a", &twice).unwrap_err();
+    to_open(&guest(), "node-a", &twice, false).unwrap_err();
 }
 
 /// One that is open nowhere does not hold the guest back, whatever becomes of it.
@@ -128,7 +128,7 @@ fn a_volume_that_is_not_plugged_in_is_nobodys_to_wait_for() {
         waits.status = AttachmentStatus::default();
         waits.meta.deleted_at = is_deleting.then(Timestamp::now);
         let all = [waits, attached(LOGS, "07.0")];
-        let opened = to_open(&guest(), "node-a", &all).unwrap();
+        let opened = to_open(&guest(), "node-a", &all, false).unwrap();
         assert_eq!(opened.len(), 1);
         let there = received(&opened);
         let here = held(&all[1..]);
@@ -167,7 +167,7 @@ fn a_guest_is_not_sent_to_a_receiver_that_is_not_the_same() {
     ];
     for (why, change) in cases {
         let mut all = [attached(DATA, "06.0"), attached(LOGS, "07.0")];
-        let mut there = received(&to_open(&guest(), "node-a", &all).unwrap());
+        let mut there = received(&to_open(&guest(), "node-a", &all, false).unwrap());
         let mut here = held(&all);
         change(&mut here, &mut all, &mut there);
         let said = may_send(&guest(), &here, &all, Some(&there), "node-b", false).unwrap_err();
@@ -180,7 +180,7 @@ fn a_guest_is_not_sent_to_a_receiver_that_is_not_the_same() {
 #[test]
 fn what_is_detached_once_the_guest_is_sent_goes_along() {
     let mut all = [attached(DATA, "06.0")];
-    let there = received(&to_open(&guest(), "node-a", &all).unwrap());
+    let there = received(&to_open(&guest(), "node-a", &all, false).unwrap());
     all[0].meta.deleted_at = Some(Timestamp::now());
     let may = |has_begun| {
         let here = held(&all);
@@ -188,13 +188,17 @@ fn what_is_detached_once_the_guest_is_sent_goes_along() {
     };
     may(false).unwrap_err();
     may(true).unwrap();
+    // Nor is it missing from a receiver that has to be made again.
+    to_open(&guest(), "node-a", &all, false).unwrap_err();
+    let again = to_open(&guest(), "node-a", &all, true).unwrap();
+    assert_eq!(received(&again), there);
 }
 
 /// A receiver that knows more than this agent does is no reason to stay.
 #[test]
 fn a_newer_receiver_may_say_more() {
     let all = [attached(DATA, "06.0")];
-    let mut there = received(&to_open(&guest(), "node-a", &all).unwrap());
+    let mut there = received(&to_open(&guest(), "node-a", &all, false).unwrap());
     let options = &mut there.get_mut(DATA).unwrap().device_options;
     options.insert("invented-later".into(), "yes".into());
     may_send(&guest(), &held(&all), &all, Some(&there), "node-b", false).unwrap();

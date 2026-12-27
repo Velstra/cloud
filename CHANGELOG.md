@@ -29,8 +29,11 @@ is. A tag makes that revision a real one instead of `dirty`.
   of its project.
 - **Post-copy migration is refused.** The mode stays known, and a console does not offer
   it.
-- **Under QEMU a guest with an attached volume is moved with `Reboot`.** That takes the
-  volume along. A live migration of it waits, and names the volume.
+- **Under QEMU a guest is moved live with the volumes attached to it.** Each one arrives in
+  the same slot of the guest, with the same settings and its limits. Volumes are attached
+  and detached before the guest is sent or after it has arrived. *Upgrading:* the agents of
+  both nodes have to be of this version. Until then a live migration of such a guest waits,
+  and names the volume; `Reboot` takes it along as well.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
@@ -251,6 +254,14 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A volume that is taken off a guest's list stays attached until its node has closed
+  it.** So do the volumes of a guest that is deleted. Until then no other guest can have
+  them.
+- **The limits of an attached volume hold under QEMU.** *Upgrading:* they are set when a
+  volume is attached or its guest is moved or started, not on one that is attached already.
+- **The volumes of a guest that was moved follow it when the node it left is lost,** once
+  that node is confirmed off. One that is being detached is closed by the node that has the
+  guest.
 - etcd and the API can be named with an IPv6 address over TLS, as in
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - **A guest gets the devices it asks for in `spec.devices`.** The agent of its node

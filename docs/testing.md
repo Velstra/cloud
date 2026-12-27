@@ -121,7 +121,7 @@ cat > guest/root/init <<'INIT'
 /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 while :; do
-  for d in vda vdb; do
+  for d in vda vdb vdc; do
     [ -b /dev/$d ] && echo "DISK $d $(head -c 519 /dev/$d | tail -c 7)"
   done
   sleep 1
@@ -134,7 +134,8 @@ export VELSTRA_TEST_GUEST=$PWD/guest VELSTRA_TEST_VG=velstratest VELSTRA_TEST_CE
 cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
   --test pools_finish_what_they_start --test a_disk_is_only_itself \
   --test lvm_volumes --test guests_that_do_not_answer \
-  --test cloud_hypervisor_sockets -- --nocapture
+  --test cloud_hypervisor_sockets \
+  --test qemu_moves_a_guest_with_volumes -- --nocapture --test-threads=1
 ```
 
 `guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a
@@ -142,6 +143,9 @@ pass: QEMU and Cloud Hypervisor, raw and qcow2, on local storage, a directory
 and LVM, and QEMU on Ceph. A line that begins with `skipped` is not one. Once for
 each QEMU a release supports; `PATH` decides which. Remove the volume group, the
 loop device and the two pools afterwards.
+
+`qemu_moves_a_guest_with_volumes` moves a guest from one QEMU to another on the same
+machine, with volumes in a directory. It needs `/dev/vhost-vsock` as well.
 
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual
