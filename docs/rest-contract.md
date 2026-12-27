@@ -2863,6 +2863,9 @@ merged.
   and by 2 objects that you may not read`.
 * `:explainRecovery` answers a project with `recoverable`, `why` and a `detail`
   without the machine, and leaves `node` out.
+* `?node=` narrows a list or a watch for node agents and operators. For a project it
+  is refused with `INVALID_ARGUMENT`, whatever it says. `?pool=` is not: a project
+  names the pool of a volume itself.
 * **Migrations are the operator's entirely** — create, read and list. A
   migration names the machines a guest moves between, and its record is
   meaningless with them removed. The guest's own object tells a tenant
