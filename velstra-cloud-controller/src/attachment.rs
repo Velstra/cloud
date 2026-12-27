@@ -17,12 +17,15 @@ use velstra_cloud_model::{
     meta::{ConditionStatus, condition},
     reconcile::{FinalizerStep, finalizer_step},
     references::stranger_in,
-    resources::{Attachment, AttachmentSpec, AttachmentStatus, NODE_RELEASE_FINALIZER},
+    resources::{
+        Attachment, AttachmentSpec, AttachmentStatus, InstanceSpec, InstanceStatus,
+        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus,
+    },
     unread::Told,
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Error, Result, runner::Reconciler};
+use crate::{Error, Result, disk::is_off, runner::Reconciler};
 
 pub struct AttachmentController {
     attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
@@ -40,6 +43,13 @@ pub struct AttachmentController {
             velstra_cloud_model::resources::PoolStatus,
         >,
     >,
+    /// Read for a node that will never say that it has let go.
+    guests: Option<Guests>,
+}
+
+struct Guests {
+    instances: TypedStore<InstanceSpec, InstanceStatus>,
+    nodes: TypedStore<NodeSpec, NodeStatus>,
 }
 
 impl AttachmentController {
@@ -54,7 +64,36 @@ impl AttachmentController {
             attachments,
             volumes,
             pools: None,
+            guests: None,
         }
+    }
+
+    /// Without them an attachment on its way out waits for its node, whatever has
+    /// become of that.
+    pub fn with_guests(
+        mut self,
+        instances: TypedStore<InstanceSpec, InstanceStatus>,
+        nodes: TypedStore<NodeSpec, NodeStatus>,
+    ) -> Self {
+        self.guests = Some(Guests { instances, nodes });
+        self
+    }
+
+    /// Whether the guest is gone and the node that would have to answer is confirmed
+    /// to be off.
+    ///
+    /// While the guest is there, its attachments go where it goes, and the node that
+    /// has it closes the volume: see [`crate::disk`]. That a node is silent is no
+    /// answer.
+    async fn nobody_has_it_any_more(&self, attachment: &Attachment) -> Result<bool> {
+        let Some(Guests { instances, nodes }) = &self.guests else {
+            return Ok(false);
+        };
+        if instances.exists(&attachment.spec.instance).await? {
+            return Ok(false);
+        }
+        let holder = attachment.status.node.as_deref();
+        is_off(nodes, holder.unwrap_or(&attachment.spec.node)).await
     }
 
     /// Where the ceiling comes from.
@@ -142,6 +181,8 @@ impl AttachmentController {
             next.spec.at = at;
         }
         next.spec.limits = limits;
+        // A node opens it from here on, so it is guarded from here on.
+        next.meta.add_finalizer(NODE_RELEASE_FINALIZER);
         // A spec change moves the generation — the store refuses one that does
         // not, and it is right to: an observer comparing `observedGeneration`
         // against a spec that changed underneath it would report on a shape it
@@ -240,7 +281,10 @@ impl Reconciler for AttachmentController {
                 // finalizer by hand to get to the case it was interested in,
                 // which is exactly the shape of a test that would pass with the
                 // code under it deleted.
-                if !attachment.meta.is_deleting() || !node_has_let_go(attachment) {
+                if !attachment.meta.is_deleting() {
+                    return Ok(());
+                }
+                if !node_has_let_go(attachment) && !self.nobody_has_it_any_more(attachment).await? {
                     return Ok(());
                 }
                 let mut next = attachment.clone();
@@ -248,7 +292,7 @@ impl Reconciler for AttachmentController {
                 self.attachments
                     .update(&next, &Writer::controller("attachment"))
                     .await?;
-                info!(attachment = name, "the node let go; the guard is off");
+                info!(attachment = name, "no node has it open; the guard is off");
                 Ok(())
             }
         }
@@ -337,6 +381,28 @@ mod tests {
         );
     }
 
+    /// A node opens the volume as soon as it reads the place.
+    #[tokio::test]
+    async fn the_guard_comes_with_the_place() {
+        let (raw, store, controller) = fixture().await;
+        let name = ResourceName::parse("projects/p1/volumes/v1").unwrap();
+        let mut volume = velstra_cloud_model::resources::Volume::new(
+            Meta::new(name, Placement::new("eu", "cell-1")),
+            Default::default(),
+            Default::default(),
+        );
+        volume.status.at = Some("/srv/pool/v1.qcow2".into());
+        TypedStore::new(raw, "cell-1", "volumes")
+            .create(&volume, &Writer::controller("test"))
+            .await
+            .unwrap();
+        let a = reload(&store).await.unwrap();
+        let name = "projects/p1/attachments/a1";
+        controller.reconcile(name, Some(&a)).await.unwrap();
+        let a = reload(&store).await.unwrap();
+        assert!(!a.spec.at.is_empty() && a.meta.has_finalizer(NODE_RELEASE_FINALIZER));
+    }
+
     #[tokio::test]
     async fn an_object_a_node_still_holds_does_not_go() {
         // The failure this prevents: the record of the attachment disappearing
@@ -382,6 +448,64 @@ mod tests {
             reload(&store).await.is_none(),
             "a fully released object stayed"
         );
+    }
+
+    /// The node that had it is lost for good. Its silence is no answer; that somebody
+    /// has confirmed that it is off is one, once the guest is gone as well.
+    #[tokio::test]
+    async fn an_attachment_of_a_lost_node_goes_once_that_node_is_confirmed_off() {
+        for (is_confirmed, has_its_guest) in [(false, false), (true, true), (true, false)] {
+            let (raw, store, controller) = fixture().await;
+            let name = "projects/p1/attachments/a1";
+            let test = Writer::controller("test");
+            let instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+            let nodes: TypedStore<NodeSpec, NodeStatus> =
+                TypedStore::new(raw.clone(), "cell-1", "nodes");
+            let controller = controller.with_guests(instances.clone(), nodes.clone());
+            let meta = |name: &str| {
+                let name = ResourceName::parse(name).unwrap();
+                Meta::new(name, Placement::new("eu", "cell-1"))
+            };
+
+            let heard = Timestamp(1_000);
+            let mut node = Resource::new(
+                meta("nodes/node-a"),
+                NodeSpec::default(),
+                NodeStatus {
+                    last_heartbeat: heard,
+                    ..Default::default()
+                },
+            );
+            if is_confirmed {
+                let label = velstra_cloud_model::ha::FENCED_HEARTBEAT_LABEL;
+                node.meta.labels.insert(label.into(), heard.0.to_string());
+            }
+            nodes.create(&node, &test).await.unwrap();
+            if has_its_guest {
+                let guest: velstra_cloud_model::resources::Instance = Resource::new(
+                    meta("projects/p1/instances/i1"),
+                    Default::default(),
+                    Default::default(),
+                );
+                instances.create(&guest, &test).await.unwrap();
+            }
+            let mut held = reload(&store).await.unwrap();
+            held.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+            held.meta.deleted_at = Some(Timestamp::now());
+            store.update(&held, &test).await.unwrap();
+            let mut held = reload(&store).await.unwrap();
+            held.status.node = Some("node-a".into());
+            held.status.attached = true;
+            store.update(&held, &Writer::agent("node-a")).await.unwrap();
+
+            for _ in 0..3 {
+                if let Some(held) = reload(&store).await {
+                    controller.reconcile(name, Some(&held)).await.unwrap();
+                }
+            }
+            let is_gone = reload(&store).await.is_none();
+            assert_eq!(is_gone, is_confirmed && !has_its_guest);
+        }
     }
 
     #[tokio::test]

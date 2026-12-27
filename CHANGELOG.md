@@ -262,6 +262,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A volume is free only once its node has closed it.** That holds when it is taken off a
+  guest's `spec.volumes` and when the guest is deleted: the attachment stays until the node
+  that has the guest has closed the volume, and no other guest gets the volume before.
+  A volume that is put back on the list meanwhile is detached first and then attached anew.
+  If the node is lost, the attachment goes with the guest to another node, or goes once the
+  guest is gone and the node is confirmed off (`velstra.io/fenced-heartbeat`).
 - etcd and the API can be named with an IPv6 address over TLS, as in
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - **A guest gets the devices it asks for in `spec.devices`.** The agent of its node

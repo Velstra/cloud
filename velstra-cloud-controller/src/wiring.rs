@@ -242,13 +242,15 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
     );
     spawn!(
         "disk",
-        DiskController::new(attachments.clone(), instances.clone()),
+        DiskController::new(attachments.clone(), instances.clone()).with_nodes(nodes.clone()),
         instances.clone()
     );
     let pools: TypedStore<PoolSpec, PoolStatus> = TypedStore::new(store.clone(), id, "pools");
     spawn!(
         "attachment",
-        AttachmentController::new(attachments.clone(), volumes.clone()).with_pools(pools.clone()),
+        AttachmentController::new(attachments.clone(), volumes.clone())
+            .with_pools(pools.clone())
+            .with_guests(instances.clone(), nodes.clone()),
         attachments.clone()
     );
     spawn!(

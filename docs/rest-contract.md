@@ -1831,6 +1831,10 @@ rather than attachments made by hand. Unlike `networks` it is **kept**, not
 consumed — taking an entry out is how you detach, and a field that emptied itself
 could not express that.
 
+A volume is free only once its node has closed it. Its attachment is shown with a
+`meta.deletedAt` until then, and attaching the volume to another guest is refused with
+`FAILED_PRECONDITION`.
+
 ## Networking, from the guest's side
 
 Two things a guest talks to are not part of this REST surface at all, and they
