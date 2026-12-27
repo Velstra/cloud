@@ -74,6 +74,7 @@ mod known;
 mod members;
 mod migrate;
 mod open_disks;
+mod power_button;
 mod reading;
 mod remembered;
 mod returned;
@@ -580,15 +581,15 @@ pub struct Agent {
     /// bound. Kept because a listener is a running task and the pass has to be
     /// able to tell "already serving this" from "serve this now".
     balancing: std::sync::Mutex<BTreeMap<std::net::SocketAddr, crate::balancer::Running>>,
-    /// When this node last asked a guest to power down for a cold move, per
-    /// instance, in milliseconds since the epoch.
+    /// The guests this node asked to power down for a cold move, by instance.
+    /// See [`power_button`].
     ///
     /// Process-local on purpose, and the same shape as the `sending` guard: it
     /// is an observation about what this machine has already done, not a fact
     /// about the cell. An agent restarted mid-handover asks again, which is
     /// right — level-triggered, and a power button pressed twice costs nothing
     /// where pressing it four times a second for ever does.
-    handover_asked: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    handover_asked: std::sync::Mutex<BTreeMap<String, power_button::Asked>>,
     disk_copies: std::sync::Mutex<BTreeMap<String, tokio::task::JoinHandle<Result<(), String>>>>,
     /// The last reason a moving guest was warned about, so that a pass every
     /// two seconds does not repeat it.
@@ -677,7 +678,7 @@ impl Agent {
             probed_ceph_reads: AtomicBool::new(false),
             warned_about_node: AtomicBool::new(false),
             sink: None,
-            handover_asked: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            handover_asked: std::sync::Mutex::new(BTreeMap::new()),
             disk_copies: std::sync::Mutex::new(BTreeMap::new()),
             said_about: std::sync::Mutex::new(BTreeMap::new()),
             asked_at: std::sync::Mutex::new(BTreeMap::new()),

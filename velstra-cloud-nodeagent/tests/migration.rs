@@ -889,14 +889,14 @@ async fn a_cold_move_that_is_abandoned_leaves_the_guest_to_the_source() {
     );
 }
 
-/// The power button is a request, and it is pressed once.
+/// The power button is a request, and it is not pressed on every pass.
 ///
 /// `stop` is ACPI. Level-triggered and unguarded, a cold move pressed it seven
 /// times in three seconds on a real machine while the guest wound down — and a
 /// guest that ignores the button would have been asked four times a second for
 /// as long as the migration stayed open.
 ///
-/// So: asked once, then waited for. And when the wait is over, the honest end is
+/// So: asked, then waited for. And when the wait is over, the honest end is
 /// to take the guest down — a node that cannot finish a handover is a node that
 /// never drains.
 #[tokio::test]
@@ -917,6 +917,7 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
         !cell.source_vmm.was_killed(I1),
         "the wait was never given: the guest's plug was pulled straight away"
     );
+    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 1);
 
     // The migration's own timeout is what the wait is measured against, and
     // this cell's is zero — so the very next pass is past it.
@@ -933,6 +934,78 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
         cell.source_vmm.was_killed(I1),
         "a guest that never answers the power button held the move open for ever"
     );
+    assert!(!cell.source_vmm.is_running(I1));
+}
+
+/// A guest that goes down as it was asked to can look like a failed one for a
+/// moment, and is then started again. The new one has not been asked yet.
+#[tokio::test]
+async fn a_guest_that_was_started_again_is_asked_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source_vmm.deafen(I1);
+    cell.source.resync().await;
+    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 1);
+
+    cell.source_vmm.crash(I1);
+    let mut passes = 0;
+    while cell.source_vmm.count(Fault::Stop, I1) < 2 {
+        cell.source.resync().await;
+        passes += 1;
+        assert!(
+            passes < 5,
+            "the guest that was started again is never asked"
+        );
+    }
+    assert!(!cell.source_vmm.was_killed(I1));
+}
+
+/// What was asked of a guest for one move says nothing about the next one: moved
+/// away, back, and away again, it is asked again and has its time again.
+#[tokio::test]
+async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source.resync().await;
+    // It goes down at once, and this node does not look again before it has arrived.
+    assert!(!cell.source_vmm.is_running(I1));
+    reassign_instance(&cell.store, I1, DESTINATION).await;
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(cell.destination_vmm.is_running(I1));
+    let first = read_migration(&cell.store, M1).await;
+    assert!(first.status.completed_at.is_some(), "{:?}", first.status);
+
+    let (back, again) = ("projects/p1/migrations/back", "projects/p1/migrations/m2");
+    let cold = MigrationMode::Reboot;
+    let new = MigrationStatus::default;
+    create_migration(&cell.store, back, I1, DESTINATION, SOURCE, cold, new()).await;
+    cell.destination.resync().await;
+    cell.destination.resync().await;
+    reassign_instance(&cell.store, I1, SOURCE).await;
+    for _ in 0..3 {
+        cell.source.resync().await;
+    }
+    assert!(cell.source_vmm.is_running(I1));
+
+    // It does not go at once, so what is done to it can be seen.
+    cell.source_vmm.deafen(I1);
+    let before = cell.source_vmm.count(Fault::Stop, I1);
+    create_migration(&cell.store, again, I1, SOURCE, DESTINATION, cold, new()).await;
+    cell.source.resync().await;
+    cell.source.resync().await;
+    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), before + 1);
+    assert!(cell.source_vmm.is_running(I1), "it was not given its time");
+}
+
+/// A button that could not be pressed is tried again with the next pass.
+#[tokio::test]
+async fn a_guest_that_could_not_be_asked_is_asked_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source_vmm.fail(Fault::Stop, I1, "the monitor is busy");
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_running(I1));
+    cell.source_vmm.heal(Fault::Stop, I1);
+    cell.source.resync().await;
     assert!(!cell.source_vmm.is_running(I1));
 }
 

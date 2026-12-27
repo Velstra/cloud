@@ -39,6 +39,7 @@ use velstra_cloud_model::{
 
 use super::{
     Agent, Ownership, Pass, Undone,
+    power_button::{self, AskedOf},
     status::{fetching_condition, host_condition},
 };
 use crate::{
@@ -835,65 +836,44 @@ impl Agent {
         // only then does the destination claim and start it. There is
         // no second signal and no flag — the same path a live move
         // takes once its transfer lands.
-        if host
-            .vms
-            .get(instance)
-            .is_none_or(|vm| vm.state != InstanceState::Running)
-        {
-            // On its way down or already gone. Forgetting the ask here
-            // is what makes a re-opened migration of the same guest ask
-            // again rather than kill it on sight.
+        let running = host.vms.get(instance);
+        let Some(vm) = running.filter(|vm| vm.state == InstanceState::Running) else {
+            // On its way down or already gone.
             self.handover_asked.lock().unwrap().remove(instance);
             return Ok(false);
-        }
-        // **Asked once, not on every pass.** `stop` is a power button:
-        // ACPI, a request, and the guest takes seconds to act on it.
-        // Level-triggered and unguarded, this pressed it seven times in
-        // three seconds on a real machine — and a guest that ignores
-        // the button would have been asked four times a second for ever.
-        let now = velstra_cloud_model::meta::Timestamp::now().0;
-        let waited = {
-            let mut asked = self.handover_asked.lock().unwrap();
-            match asked.get(instance) {
-                None => {
-                    asked.insert(instance.to_string(), now);
-                    None
-                }
-                Some(at) => Some(now.saturating_sub(*at) / 1000),
-            }
         };
-        match waited {
-            None => {
-                tracing::info!(%instance, migration = %migration.meta.name,
-                    "stopping this guest so it can be started on the destination");
-                self.vmm
-                    .stop(instance)
-                    .await
-                    .map(|()| true)
-                    .map_err(|e| e.to_string())
-            }
+        let of = AskedOf {
+            migration: migration.meta.uid.clone(),
+            pid: vm.pid,
+        };
+        let now = Timestamp::now().0;
+        let asked = self.handover_asked.lock().unwrap().get(instance).cloned();
+        let done = match power_button::next(asked.as_ref(), &of, timeout_s, now) {
             // Asked, and the guest is still winding down. Nothing to do
             // and nothing to count.
-            Some(waited) if waited < u64::from(timeout_s) => Ok(false),
+            power_button::Step::Wait => return Ok(false),
+            power_button::Step::Press => {
+                tracing::info!(%instance, migration = %migration.meta.name,
+                    "stopping this guest so it can be started on the destination");
+                self.vmm.stop(instance).await
+            }
             // It will not go politely. A cold move has already accepted
             // an outage, so the honest end is to take the guest down —
             // a migration that waits for ever on a guest ignoring its
             // power button is a node that never drains.
-            Some(waited) => {
-                tracing::warn!(%instance, migration = %migration.meta.name, %waited,
+            power_button::Step::TakeDown => {
+                tracing::warn!(%instance, migration = %migration.meta.name, timeout_s,
                     "this guest did not shut down when asked; taking it down so the \
                      move can finish");
-                self.handover_asked
-                    .lock()
-                    .unwrap()
-                    .insert(instance.to_string(), now);
-                self.vmm
-                    .kill(instance)
-                    .await
-                    .map(|()| true)
-                    .map_err(|e| e.to_string())
+                self.vmm.kill(instance).await
             }
-        }
+        };
+        done.map_err(|e| e.to_string())?;
+        // Only once it was: a button that could not be pressed is tried again.
+        let asked = power_button::pressed(asked.as_ref(), of, now);
+        let mut all = self.handover_asked.lock().unwrap();
+        all.insert(instance.to_string(), asked);
+        Ok(true)
     }
 
     /// Say that this node no longer has the guest.
