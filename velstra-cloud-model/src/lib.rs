@@ -43,6 +43,7 @@ pub mod pci;
 pub mod place;
 pub mod public;
 pub mod reconcile;
+pub mod recovery;
 pub mod references;
 pub mod release;
 pub mod resources;

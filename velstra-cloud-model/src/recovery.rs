@@ -1,0 +1,121 @@
+//! Whether a guest may be started on another node than the one it is on.
+//!
+//! [`ha::may_recover`] judges the node and the guest. This adds what a migration
+//! says about where the guest is, so that the controller that acts on it and the
+//! API that explains it have one answer.
+
+use crate::{
+    ha::{self, GuestView, NodeView, NotRecoverable},
+    handover::{
+        HANDED_OVER_LABEL, holds_back_recovery, may_be_open, may_hand_back, proven_dead, unsettled,
+    },
+    meta::Timestamp,
+    migration::Migration,
+    resources::{Instance, InstanceState, Node},
+    unread::{Told, Unread},
+};
+
+/// The migrations of a cell, and those that cannot be read.
+///
+/// Of every project: a node carries out what names it, wherever that is stored.
+#[derive(Clone, Debug, Default)]
+pub struct Migrations {
+    pub readable: Vec<Migration>,
+    pub unreadable: Vec<Unread>,
+}
+
+/// Whether the migrations have to be read at all. They decide nothing about a
+/// guest whose node is not confirmed to be off.
+pub fn needs_migrations(node: &Node) -> bool {
+    proven_dead(node).is_some()
+}
+
+/// Whether this guest may be started elsewhere now, and if not, why.
+///
+/// `node` is the one it is assigned to.
+pub fn may_recover(
+    instance: &Instance,
+    node: &Node,
+    migrations: &Migrations,
+    now: Timestamp,
+    margin_s: u32,
+) -> Result<(), NotRecoverable> {
+    let on = instance.spec.node.as_deref().unwrap_or_default();
+    let view = NodeView {
+        name: on.to_string(),
+        ..NodeView::of(node)
+    };
+    ha::may_recover(&guest(instance), &view, now, margin_s)?;
+
+    let name = instance.meta.name.to_string();
+    if let Some(unread) = migrations
+        .unreadable
+        .iter()
+        .find(|unread| may_be_open(unread) && may_name(unread, &name))
+    {
+        return Err(NotRecoverable::MigrationUnreadable {
+            migration: said_to(&name, &unread.name),
+        });
+    }
+    let of_it = || migrations.readable.iter().filter(|m| m.guest() == name);
+    if let Some(migration) = of_it().find(|m| may_hand_back(m, on)) {
+        return Err(NotRecoverable::MigrationNotSettled {
+            migration: said_to(&name, &migration.meta.name.to_string()),
+            node: on.to_string(),
+        });
+    }
+    // The other node has not said that it does not have it. Starting it on a
+    // third would be the second copy.
+    if let Some(migration) = of_it().find(|m| m.source() == on && holds_back_recovery(m)) {
+        return Err(NotRecoverable::MayRunAtTheDestination {
+            migration: said_to(&name, &migration.meta.name.to_string()),
+            destination: migration.destination().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn guest(instance: &Instance) -> GuestView {
+    let on = instance.spec.node.as_ref();
+    let handed_over = on.is_some() && instance.meta.labels.get(HANDED_OVER_LABEL) == on;
+    GuestView {
+        name: instance.meta.name.to_string(),
+        on_node_loss: instance.spec.on_node_loss,
+        // In the middle of a transfer its node could not say where it was.
+        was_running: instance.status.state == InstanceState::Running
+            || unsettled(instance).is_some()
+            || handed_over,
+        devices: instance.status.devices.clone(),
+        deleting: instance.meta.is_deleting(),
+    }
+}
+
+/// One that does not say which guest it is of holds back those of its own project
+/// and no other's: a single object must not stop recovery in the whole cell.
+fn may_name(migration: &Unread, guest: &str) -> bool {
+    match migration.text("spec/instance") {
+        Told::Is(named) => named == guest,
+        Told::Nothing | Told::Unknown => migration
+            .project()
+            .is_some_and(|project| project_of(guest) == Some(project)),
+    }
+}
+
+fn project_of(name: &str) -> Option<&str> {
+    let end = name.match_indices('/').nth(1)?.0;
+    Some(&name[..end])
+}
+
+/// A migration as whoever may read the guest can be told of it. The names in
+/// another project are not theirs to see.
+pub fn said_to(guest: &str, migration: &str) -> String {
+    if project_of(guest) == project_of(migration) {
+        migration.to_string()
+    } else {
+        "a migration that is stored in another project".to_string()
+    }
+}
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod tests;

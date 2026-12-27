@@ -42,13 +42,14 @@
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
-    ha::{self, GuestView, NodeView, OnNodeLoss},
-    handover::{HANDED_OVER_LABEL, holds_back_recovery, may_hand_back, proven_dead, unsettled},
+    ha::{self, NotRecoverable, OnNodeLoss},
+    handover::HANDED_OVER_LABEL,
     meta::Timestamp,
-    migration::{Migration, MigrationSpec, MigrationStatus},
-    resources::{Instance, InstanceSpec, InstanceState, InstanceStatus, NodeSpec, NodeStatus},
+    migration::{MigrationSpec, MigrationStatus},
+    recovery::{self, Migrations},
+    resources::{Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
 };
-use velstra_cloud_store::{TypedStore, parse_key};
+use velstra_cloud_store::TypedStore;
 
 use crate::{Result, runner::Reconciler};
 
@@ -90,26 +91,13 @@ impl RecoveryController {
 }
 
 impl RecoveryController {
-    /// Every migration of the guest's project, or the name of one that nobody
-    /// can read. That one may say that the guest runs somewhere already.
-    async fn migrations_beside(
-        &self,
-        guest: &str,
-    ) -> Result<std::result::Result<Vec<Migration>, String>> {
-        let project = guest.split("/instances/").next().unwrap_or_default();
-        let mut migrations = Vec::new();
-        for entry in self.migrations.entries_at().await?.0 {
-            let name = parse_key(&entry.key).map(|(_, _, name)| name);
-            let beside = name.is_none_or(|n| n.split("/migrations/").next() == Some(project));
-            if !beside {
-                continue;
-            }
-            match self.migrations.decode(&entry.value, entry.revision) {
-                Ok(migration) => migrations.push(migration),
-                Err(_) => return Ok(Err(name.unwrap_or(&entry.key).to_string())),
-            }
-        }
-        Ok(Ok(migrations))
+    /// Every migration there is. See [`Migrations`].
+    async fn migrations(&self) -> Result<Migrations> {
+        let found = self.migrations.list_accounted().await?;
+        Ok(Migrations {
+            readable: found.objects,
+            unreadable: found.unreadable,
+        })
     }
 }
 
@@ -151,71 +139,23 @@ impl Reconciler for RecoveryController {
             return Ok(());
         };
 
-        // Read only for a node that is confirmed to be dead, which is the only
-        // one anything is recovered from.
-        let migrations = match proven_dead(&node) {
-            Some(_) => match self.migrations_beside(name).await? {
-                Ok(migrations) => migrations,
-                Err(unreadable) => {
-                    warn!(
-                        instance = %name,
-                        node = %node_name,
-                        migration = %unreadable,
-                        "not recovered: this migration cannot be read, and the guest may already \
-                         run where it was being moved to"
-                    );
-                    return Ok(());
-                }
-            },
-            None => Vec::new(),
+        let migrations = if recovery::needs_migrations(&node) {
+            self.migrations().await?
+        } else {
+            Migrations::default()
         };
-        if migrations
-            .iter()
-            .any(|m| m.guest() == name && may_hand_back(m, &node_name))
-        {
-            // The migration has not been told that this node is dead, and would
-            // hand the guest back to it. It is told in a moment.
-            return Ok(());
-        }
-        let handed_over = instance.meta.labels.get(HANDED_OVER_LABEL) == Some(&node_name);
-
-        let guest = GuestView {
-            name: name.to_string(),
-            on_node_loss: instance.spec.on_node_loss,
-            // In the middle of a transfer its node could not say where it was.
-            was_running: instance.status.state == InstanceState::Running
-                || unsettled(instance).is_some()
-                || handed_over,
-            devices: instance.status.devices.clone(),
-            deleting: instance.meta.is_deleting(),
-        };
-        let view = NodeView {
-            name: node_name.clone(),
-            ..NodeView::of(&node)
-        };
-
-        match ha::may_recover(&guest, &view, (self.now)(), self.margin_s) {
+        match recovery::may_recover(instance, &node, &migrations, (self.now)(), self.margin_s) {
+            Err(
+                why @ (NotRecoverable::MayRunAtTheDestination { .. }
+                | NotRecoverable::MigrationUnreadable { .. }),
+            ) => {
+                warn!(instance = %name, node = %node_name, %why, "not recovered");
+                Ok(())
+            }
             // Nothing, and nothing written. Why is answerable at
             // `:explainRecovery`, which runs this same function on demand.
             Err(_) => Ok(()),
             Ok(()) => {
-                // It was being moved when its node died, and the other node has
-                // not said that it does not have it. Starting it on a third
-                // would be the second copy. The migration says whom it waits
-                // for.
-                let open = migrations.iter().find(|m| {
-                    m.guest() == name && m.source() == node_name && holds_back_recovery(m)
-                });
-                if let Some(migration) = open {
-                    warn!(
-                        instance = %name,
-                        node = %node_name,
-                        migration = %migration.meta.name,
-                        waiting_for = %migration.destination(),
-                        "not recovered: it may already run where it was being moved to"
-                    );
-                    return Ok(());
-                }
                 info!(
                     instance = %name,
                     node = %node_name,
@@ -253,7 +193,7 @@ mod tests {
 
     use velstra_cloud_model::{
         meta::{Condition, Meta, Placement, ResourceName, set_condition},
-        resources::Resource,
+        resources::{InstanceState, Resource},
     };
     use velstra_cloud_store::{MemoryStore, Store};
 
@@ -401,18 +341,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            ha::may_recover(
-                &GuestView {
-                    name: GUEST.into(),
-                    on_node_loss: i.spec.on_node_loss,
-                    was_running: i.status.state == InstanceState::Running,
-                    devices: i.status.devices.clone(),
-                    deleting: i.meta.is_deleting(),
-                },
-                &NodeView::of(&n),
-                Timestamp(self.now.load(Ordering::Relaxed)),
-                60,
-            )
+            let migrations = self.controller.migrations().await.unwrap();
+            let now = Timestamp(self.now.load(Ordering::Relaxed));
+            recovery::may_recover(&i, &n, &migrations, now, 60)
         }
     }
 
@@ -477,6 +408,48 @@ mod tests {
         f.confirm(Some(&f.heard.to_string())).await;
         f.pass().await;
         assert_eq!(f.placed_on().await, None);
+    }
+
+    /// It may run where it was being moved to, whatever project that is written in.
+    #[tokio::test]
+    async fn a_stored_migration_of_another_project_holds_back_recovery() {
+        for project in ["projects/p1", "projects/p2"] {
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let name = format!("{project}/migrations/m1");
+            let migration = Resource::new(
+                Meta::new(
+                    ResourceName::parse(&name).unwrap(),
+                    Placement::new("eu", "cell-1"),
+                ),
+                MigrationSpec {
+                    instance: GUEST.into(),
+                    from_node: "node-b".into(),
+                    to_node: "node-c".into(),
+                    ..Default::default()
+                },
+                MigrationStatus {
+                    node: Some("node-c".into()),
+                    ..Default::default()
+                },
+            );
+            let (migrations, test) = (&f.controller.migrations, Writer::controller("test"));
+            migrations.create(&migration, &test).await.unwrap();
+            f.quiet_for(130);
+            f.pass().await;
+            assert_eq!(f.placed_on().await.as_deref(), Some("node-b"), "{name}");
+            assert!(matches!(
+                f.verdict().await,
+                Err(NotRecoverable::MayRunAtTheDestination { .. })
+            ));
+
+            let stored = migrations.get(&name).await.unwrap().unwrap();
+            migrations
+                .delete(&name, stored.meta.revision, &test)
+                .await
+                .unwrap();
+            f.pass().await;
+            assert_eq!(f.placed_on().await, None, "{name}");
+        }
     }
 
     /// A node that does not fence is never recovered from, however long it has

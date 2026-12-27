@@ -28,6 +28,7 @@ use velstra_cloud_model::{
     migration::{Migration, MigrationSpec, MigrationStatus, may_migrate, migration_condition},
     place::CellName,
     reconcile::{TargetView, kind_of, operation_condition, operation_progress, place},
+    recovery::{self, Migrations},
     resources::{
         AttachmentSpec, AttachmentStatus, FloatingIpSpec, FloatingIpStatus, ImageSpec, ImageStatus,
         Instance, InstanceSpec, InstanceStatus, NetworkSpec, NetworkStatus, Node, NodeSpec,
@@ -10001,12 +10002,8 @@ impl Api {
             ApiError::invalid("a migration names the instance to move").at("spec.instance")
         })?;
         let instance: Instance = self.typed(&name).await?;
-        let pending: Vec<Migration> = self
-            .typed_list(
-                &name.parent().map(|p| p.to_string()).unwrap_or_default(),
-                "migrations",
-            )
-            .await?;
+        // Of every project, as recovery counts them.
+        let pending: Vec<Migration> = self.typed_list("", "migrations").await?;
         if let Some(active) = pending
             .iter()
             .find(|m| m.guest() == instance_name && velstra_cloud_model::handover::is_open(m))
@@ -10022,7 +10019,7 @@ impl Api {
                 Code::FailedPrecondition,
                 format!(
                     "{} {what} before starting another migration",
-                    active.meta.name
+                    recovery::said_to(&instance_name, &active.meta.name.to_string())
                 ),
             )
             .at("spec.instance"));
@@ -10323,23 +10320,20 @@ impl Api {
             )
             .await?;
 
-        let guest = velstra_cloud_model::ha::GuestView {
-            name: name.to_string(),
-            on_node_loss: instance.spec.on_node_loss,
-            was_running: instance.status.state
-                == velstra_cloud_model::resources::InstanceState::Running,
-            devices: instance.status.devices.clone(),
-            deleting: instance.meta.is_deleting(),
+        let migrations = if recovery::needs_migrations(&node) {
+            let (readable, unreadable) = self.every_readable("migrations").await?;
+            Migrations {
+                readable,
+                unreadable,
+            }
+        } else {
+            Migrations::default()
         };
-        let view = velstra_cloud_model::ha::NodeView {
-            name: node_name.clone(),
-            ..velstra_cloud_model::ha::NodeView::of(&node)
-        };
-
-        let verdict = velstra_cloud_model::ha::may_recover(
-            &guest,
-            &view,
-            velstra_cloud_model::meta::Timestamp::now(),
+        let verdict = recovery::may_recover(
+            &instance,
+            &node,
+            &migrations,
+            Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
         Ok(match verdict {
@@ -10360,6 +10354,9 @@ impl Api {
                     N::NodeDoesNotFence { .. } => "NodeDoesNotFence",
                     N::HoldsDevices { .. } => "HoldsDevices",
                     N::NotRunning => "NotRunning",
+                    N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
+                    N::MigrationNotSettled { .. } => "MigrationNotSettled",
+                    N::MigrationUnreadable { .. } => "MigrationUnreadable",
                 };
                 json!({
                     "node": node_name,

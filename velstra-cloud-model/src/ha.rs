@@ -182,6 +182,22 @@ pub enum NotRecoverable {
         what_a_confirmation_says(node)
     )]
     FenceNotConfirmed { node: String },
+    /// Being moved when its node was lost, and the other node may have it.
+    #[error(
+        "{migration} was moving it to {destination}, and {destination} has not said that it \
+         does not run there; it is recovered once it has, or once it is confirmed to be off"
+    )]
+    MayRunAtTheDestination {
+        migration: String,
+        destination: String,
+    },
+    /// Being moved to the node that was lost.
+    #[error("{migration} was moving it to {node} and does not count {node} as lost yet")]
+    MigrationNotSettled { migration: String, node: String },
+    #[error(
+        "{migration} cannot be read, and the guest may already run where it was being moved to"
+    )]
+    MigrationUnreadable { migration: String },
 }
 
 /// One node, as this decision sees it.
