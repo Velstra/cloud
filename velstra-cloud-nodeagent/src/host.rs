@@ -174,6 +174,9 @@ pub struct HostState {
     /// Volume name to the device the guest sees, for the volumes this node
     /// currently holds open.
     pub volumes: BTreeMap<String, String>,
+    /// What each open volume may take, as its hypervisor says. One that is in
+    /// `volumes` and not here has a hypervisor that does not say.
+    pub limits: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
     /// The disks each guest has open beside the one this agent keeps for it, and
     /// where they are. As the hypervisor says it, whatever they were opened for.
     pub open_disks: BTreeMap<String, Vec<OpenDisk>>,
@@ -548,6 +551,19 @@ pub trait Vmm: Send + Sync + 'static {
         read_only: bool,
         limits: velstra_cloud_model::throttle::Limits,
     ) -> Result<String>;
+
+    /// Give a volume that is open these limits. Asked for only where
+    /// [`HostState::limits`] says that it has others.
+    async fn limit_volume(
+        &self,
+        _instance: &str,
+        volume: &str,
+        _limits: velstra_cloud_model::throttle::Limits,
+    ) -> Result<()> {
+        Err(HostError::failed(format!(
+            "this hypervisor sets the limits of {volume} only when it is attached"
+        )))
+    }
 
     async fn close_volume(&self, instance: &str, volume: &str) -> Result<()>;
 

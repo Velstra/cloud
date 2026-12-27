@@ -42,6 +42,7 @@ use velstra_cloud_model::{
     hypervisor::{GuestHypervisor, board_version, to_start_with},
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
+    throttle::Limits,
 };
 
 use crate::{
@@ -60,6 +61,8 @@ use crate::{
     options::{Options, checked_path, checked_transfer_url},
     qemu_release::QemuRelease,
 };
+
+const MIB: u64 = 1024 * 1024;
 
 /// A guest's unit, and the unit of one that arrived by migration.
 const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
@@ -823,6 +826,7 @@ impl Vmm for QemuVmm {
             }
             let devices = devices.unwrap_or_default();
             host.volumes.extend(volumes_in(&devices));
+            host.limits.extend(devices.iter().filter_map(limits_in));
             let own = self.layout.dir(&instance);
             let open: Vec<OpenDisk> = devices.iter().filter_map(|d| open_disk(d, &own)).collect();
             if !open.is_empty() {
@@ -1080,7 +1084,7 @@ impl Vmm for QemuVmm {
         volume: &str,
         at: &str,
         read_only: bool,
-        limits: velstra_cloud_model::throttle::Limits,
+        limits: Limits,
     ) -> Result<String> {
         // Not `slug`: QEMU refuses `~` in a node-name. See `hostfs::qmp_id`.
         let id = crate::hostfs::qmp_id(volume);
@@ -1099,27 +1103,31 @@ impl Vmm for QemuVmm {
             json!({ "driver": "virtio-blk-pci", "drive": node, "id": id }),
         )
         .await?;
-        // The ceiling, if there is one. `block_set_io_throttle` rather than
-        // arguments on the blockdev, because it is the same call for a disk
-        // being opened now and one already open — so a changed ceiling has one
-        // path to take rather than two.
-        //
-        // Every field must be sent: QMP's own default for an omitted member is
-        // zero, which is "unlimited", so a partial message would quietly clear
-        // whatever it did not mention.
+        // The ceiling, if there is one. The same call as for a disk that is
+        // open already, so a changed ceiling has one path to take rather than
+        // two.
         if !limits.is_unlimited() {
-            self.qmp(
-                instance,
-                "block_set_io_throttle",
-                throttle_args(&id, limits),
-            )
-            .await?;
+            self.limit_volume(instance, volume, limits).await?;
         }
         // The name the guest's kernel gives it depends on the guest; what this
         // node can honestly report is the device it plugged in. The same string
         // comes back from `query-block`, which is what makes the next pass see
         // the disk as attached rather than plug it in again.
         Ok(id)
+    }
+
+    async fn limit_volume(&self, instance: &str, volume: &str, limits: Limits) -> Result<()> {
+        let devices = self.block_devices(instance).await.unwrap_or_default();
+        let disk = disk_of(&devices, volume).ok_or_else(|| {
+            HostError::failed(format!("QEMU names no disk of {instance} for {volume}"))
+        })?;
+        self.qmp(
+            instance,
+            "block_set_io_throttle",
+            throttle_args(disk, limits),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Unplug the device and wait until the block node releases its image.
@@ -1545,6 +1553,30 @@ fn named_block_node_exists(listing: &Value, node: &str) -> Option<bool> {
 
 fn volumes_in(devices: &[Value]) -> Vec<(String, String)> {
     devices.iter().filter_map(volume_from_block).collect()
+}
+
+/// What QEMU calls the disk this volume is, which is the name it takes limits
+/// for. That is the part of a device that has the disk, and not the device:
+/// "does not have a block device backend".
+fn disk_of<'a>(devices: &'a [Value], volume: &str) -> Option<&'a str> {
+    let is_it = |block: &&Value| volume_from_block(block).is_some_and(|(name, _)| name == volume);
+    devices.iter().find(is_it)?["qdev"].as_str()
+}
+
+/// What a volume may take, out of `query-block`.
+///
+/// Rounded up where it is no whole number of mebibytes: this agent did not set it
+/// then, and a limit that is not the wanted one must not look like it.
+fn limits_in(block: &Value) -> Option<(String, Limits)> {
+    let (volume, _) = volume_from_block(block)?;
+    let said = |key: &str| block["inserted"][key].as_u64();
+    let whole = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    let limits = Limits {
+        iops: whole(said("iops")?),
+        read_mibps: whole(said("bps_rd")?.div_ceil(MIB)),
+        write_mibps: whole(said("bps_wr")?.div_ceil(MIB)),
+    };
+    Some((volume, limits))
 }
 
 /// A disk a guest has open beside those in its `own` directory, and where QEMU
@@ -2020,8 +2052,11 @@ fn transferred_mib(answer: &Value) -> u64 {
 /// Mebibytes become bytes per second, because that is the unit QEMU takes and
 /// the platform's is the one a person reads. Zero stays zero, which QEMU also
 /// reads as unlimited — so the two vocabularies agree without a special case.
-fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> serde_json::Value {
-    let mib = |n: u32| u64::from(n) * 1024 * 1024;
+///
+/// Every field is sent: one that is missing means unlimited, so a partial message
+/// would clear what it does not mention.
+fn throttle_args(id: &str, limits: Limits) -> serde_json::Value {
+    let mib = |n: u32| u64::from(n) * MIB;
     json!({
         "id": id,
         "bps": 0,
@@ -2402,6 +2437,71 @@ mod tests {
             assert_eq!(sent["file"]["driver"], storage, "{at}");
             assert_eq!(sent["read-only"], true);
         }
+    }
+
+    /// Recorded from QEMU 7.2 and 10.0, which say the same: a volume the guest boots
+    /// from, one with a name too long for a node name, and one that was attached.
+    #[test]
+    fn every_volume_has_a_disk_that_takes_limits_and_says_which_it_has() {
+        let block = |device: &str, qdev: &str, node: &str, iops: u64, read: u64| {
+            json!({ "device": device, "qdev": format!("/machine/{qdev}/virtio-backend"),
+                "inserted": { "node-name": node, "bps": 0, "bps_rd": read, "bps_wr": 0,
+                    "iops": iops, "iops_rd": 0, "iops_wr": 0 } })
+        };
+        let devices = [
+            block("virtio0", "peripheral-anon/device[0]", "#block112", 5, 0),
+            block(
+                "virtio1",
+                "peripheral-anon/device[1]",
+                "projects_p1_volumes_boot",
+                0,
+                0,
+            ),
+            block(
+                "projects_p1_volumes_long",
+                "peripheral-anon/device[2]",
+                "vabc",
+                72,
+                MIB,
+            ),
+            block(
+                "",
+                "peripheral/projects_p1_volumes_data",
+                "vdef",
+                73,
+                MIB + 1,
+            ),
+        ];
+        let disk = |volume| disk_of(&devices, volume);
+        let anon = |n| format!("/machine/peripheral-anon/device[{n}]/virtio-backend");
+        assert_eq!(disk("projects/p1/volumes/boot"), Some(anon(1).as_str()));
+        assert_eq!(disk("projects/p1/volumes/long"), Some(anon(2).as_str()));
+        assert_eq!(
+            disk("projects/p1/volumes/data"),
+            Some("/machine/peripheral/projects_p1_volumes_data/virtio-backend")
+        );
+        assert_eq!(disk("projects/p1/volumes/other"), None);
+
+        let limits = |iops, read_mibps| Limits {
+            iops,
+            read_mibps,
+            write_mibps: 0,
+        };
+        let said: Vec<_> = devices.iter().filter_map(limits_in).collect();
+        let wanted = [
+            ("projects/p1/volumes/boot", limits(0, 0)),
+            ("projects/p1/volumes/long", limits(72, 1)),
+            // Not one MiB per second, so not what was asked for.
+            ("projects/p1/volumes/data", limits(73, 2)),
+        ];
+        assert_eq!(said, wanted.map(|(volume, it)| (volume.to_string(), it)));
+
+        let sent = throttle_args("disk", limits(77, 3));
+        assert_eq!((&sent["id"], &sent["iops"]), (&json!("disk"), &json!(77)));
+        assert_eq!(
+            (&sent["bps_rd"], &sent["bps_wr"]),
+            (&json!(3 * MIB), &json!(0))
+        );
     }
 
     /// QEMU keeps drive ids and node names in one namespace and refuses to

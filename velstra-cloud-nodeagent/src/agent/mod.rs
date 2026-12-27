@@ -3009,6 +3009,24 @@ impl Agent {
             };
         }
 
+        // An open volume with other limits than its own is not finished, however it
+        // came to have them.
+        if outcome.is_ok()
+            && !stored.meta.is_deleting()
+            && let Some(limits) = host.limits.get(&volume)
+            && *limits != stored.spec.limits
+        {
+            let guest = &stored.spec.instance;
+            match self
+                .vmm
+                .limit_volume(guest, &volume, stored.spec.limits)
+                .await
+            {
+                Ok(()) => pass.actions += 1,
+                Err(e) => outcome = Err(e.to_string()),
+            }
+        }
+
         // A disappearing QEMU device does not prove that its block node has
         // closed the backing image. Retry that second cleanup step even when
         // query-block no longer lists the attachment; a failed attempt must
