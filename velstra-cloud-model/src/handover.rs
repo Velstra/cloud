@@ -666,9 +666,12 @@ pub fn taken_from_a_dead_source(migration: &Migration, instance: &Instance) -> b
 
 /// Whether this migration could still hand the guest back to its destination,
 /// because it has not been told yet that this node is dead.
+///
+/// Recovery may put the guest on the node it came from. There, a migration that is
+/// open and says that the destination has the guest, or is to have it, takes it away
+/// from that node once more.
 pub fn may_hand_back(migration: &Migration, node: &str) -> bool {
-    is_transfer(migration)
-        && migration.destination() == node
+    migration.destination() == node
         && migration.status.completed_at.is_none()
         && !destination_is_out(migration)
 }

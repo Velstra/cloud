@@ -274,8 +274,10 @@ impl Agent {
                     "this guest is not moved: the migration is another project's");
                 continue;
             }
-            if handover::waits_for_the_destination(migration, &current) {
-                // Until then it is a guest like any other.
+            if handover::waits_for_the_destination(migration, &current)
+                || handover::destination_is_out(migration)
+            {
+                // Until then, or for good, it is a guest like any other.
                 continue;
             }
             let running_here = host

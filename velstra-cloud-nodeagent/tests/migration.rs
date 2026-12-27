@@ -1298,3 +1298,37 @@ async fn a_guest_is_moved_by_its_own_project_only() {
         }
     }
 }
+
+/// The destination of a cold move is off, and somebody has confirmed that. The guest
+/// is an ordinary guest of its node again, whether it had been stopped already or not.
+#[tokio::test]
+async fn a_cold_move_to_a_node_that_was_fenced_leaves_the_guest_where_it_is() {
+    for was_stopped in [false, true] {
+        let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+        if was_stopped {
+            cell.source.resync().await;
+            assert!(!cell.source_vmm.is_running(I1));
+            assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+        }
+        let mut fenced = read_migration(&cell.store, M1).await;
+        let label = velstra_cloud_model::handover::DESTINATION_FENCED_LABEL;
+        fenced.meta.labels.insert(label.into(), "17".into());
+        let test = velstra_cloud_model::Writer::controller("test");
+        migrations(&cell.store)
+            .update(&fenced, &test)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            cell.source.resync().await;
+        }
+        assert!(cell.source_vmm.is_running(I1), "stopped: {was_stopped}");
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+        let said = velstra_cloud_model::migration::migration_condition(&fenced, Some(&guest), 1);
+        assert_eq!(
+            (said.status, said.reason.as_str()),
+            (ConditionStatus::False, "NotMoved")
+        );
+        assert!(said.message.contains(DESTINATION), "{}", said.message);
+    }
+}

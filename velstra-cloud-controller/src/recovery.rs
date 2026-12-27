@@ -192,13 +192,17 @@ mod tests {
     };
 
     use velstra_cloud_model::{
+        handover::ReceiverState,
         meta::{Condition, Meta, Placement, ResourceName, set_condition},
+        migration::{Migration, MigrationMode},
         resources::{InstanceState, Resource},
     };
     use velstra_cloud_store::{MemoryStore, Store};
 
     use super::*;
+    use crate::migration::MigrationController;
 
+    const MOVE: &str = "projects/p1/migrations/m1";
     const GUEST: &str = "projects/p1/instances/i1";
     const NODE: &str = "nodes/node-b";
     const S: u64 = 1000;
@@ -449,6 +453,108 @@ mod tests {
                 .unwrap();
             f.pass().await;
             assert_eq!(f.placed_on().await, None, "{name}");
+        }
+    }
+
+    fn moved(mode: MigrationMode, from: &str, to: &str, says: ReceiverState) -> Migration {
+        Resource::new(
+            Meta::new(
+                ResourceName::parse(MOVE).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            MigrationSpec {
+                instance: GUEST.into(),
+                from_node: from.into(),
+                to_node: to.into(),
+                mode,
+                ..Default::default()
+            },
+            MigrationStatus {
+                node: Some(to.into()),
+                receiver_state: says,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The source is off and the guest was on its way. Only the destination can say
+    /// whether it arrived, and starting it on a third node before that is a second copy.
+    #[tokio::test]
+    async fn a_guest_that_was_being_sent_waits_for_the_word_of_its_destination() {
+        for (says, held) in [
+            (ReceiverState::Waiting, true),
+            (ReceiverState::Receiving, true),
+            (ReceiverState::Holding, true),
+            (ReceiverState::Closed, false),
+        ] {
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let sent = moved(MigrationMode::Live, "node-b", "node-c", says);
+            let test = Writer::controller("test");
+            f.controller.migrations.create(&sent, &test).await.unwrap();
+            f.quiet_for(130);
+            f.pass().await;
+            let expected = held.then_some("node-b");
+            assert_eq!(f.placed_on().await.as_deref(), expected, "{says:?}");
+        }
+    }
+
+    /// The guest had been handed to a node that is off now, and the migration has no
+    /// end yet. If recovery put the guest on the node it came from before the
+    /// migration has noted that the other one is off, the migration would take it away
+    /// from there again: for good, if that node is heard from in between.
+    #[tokio::test]
+    async fn a_recovered_guest_is_not_handed_back_to_the_node_it_was_lost_on() {
+        let modes = [MigrationMode::Live, MigrationMode::Reboot];
+        for (mode, returns) in modes.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let what = format!("{mode:?}, the lost node returns: {returns}");
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let test = Writer::controller("test");
+            let (instances, migrations) = (&f.instances, &f.controller.migrations);
+            let nodes = &f.controller.nodes;
+            let handed = moved(mode, "node-a", "node-b", ReceiverState::Holding);
+            migrations.create(&handed, &test).await.unwrap();
+            // It was lost before it had said that it has the guest.
+            let mut i = instances.get(GUEST).await.unwrap().unwrap();
+            i.status.node = None;
+            let there = Writer::agent("node-b");
+            instances.update(&i, &there).await.unwrap();
+            let moving = MigrationController::new(
+                instances.clone(),
+                migrations.clone(),
+                nodes.clone(),
+                "cell-1",
+            );
+
+            f.quiet_for(130);
+            let mut was_on = Vec::new();
+            for round in 0..3 {
+                f.pass().await;
+                // The scheduler, and the node the guest came from is the one with room.
+                let mut i = instances.get(GUEST).await.unwrap().unwrap();
+                if i.spec.node.is_none() {
+                    i.spec.node = Some("node-a".into());
+                    i.meta.generation += 1;
+                    instances.update(&i, &test).await.unwrap();
+                }
+                was_on.extend(f.placed_on().await);
+                if returns && round == 0 {
+                    let mut n = nodes.get(NODE).await.unwrap().unwrap();
+                    n.status.last_heartbeat = Timestamp(f.heard + 131 * S);
+                    nodes.update(&n, &there).await.unwrap();
+                }
+                for _ in 0..3 {
+                    let m = migrations.get(MOVE).await.unwrap();
+                    moving.reconcile(MOVE, m.as_ref()).await.unwrap();
+                }
+                was_on.extend(f.placed_on().await);
+            }
+            was_on.dedup();
+            let expected: &[&str] = match returns {
+                // Heard from again, it goes on with the guest it was handed.
+                true => &["node-b"],
+                false => &["node-b", "node-a"],
+            };
+            assert_eq!(was_on, expected, "{what}");
         }
     }
 

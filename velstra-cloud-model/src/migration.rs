@@ -807,6 +807,18 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
     {
         return Condition::new("Moved", status, reason, &message, at);
     }
+    if !handover::is_transfer(migration) && handover::destination_is_out(migration) {
+        return Condition::new(
+            "Moved",
+            ConditionStatus::False,
+            "NotMoved",
+            &format!(
+                "{} was fenced before the move had ended; the guest is not moved there any more",
+                migration.destination()
+            ),
+            at,
+        );
+    }
     // Checked after arrival, never before: a guest that landed on second 3601
     // landed. Only a migration that is still not there has run out of time.
     // Checked before a destination error: a persistent failure must not leave

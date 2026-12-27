@@ -150,22 +150,32 @@ impl MigrationController {
         migration: &Migration,
         instance: Option<&Instance>,
     ) -> Result<bool> {
-        if !handover::is_transfer(migration) || migration.status.completed_at.is_some() {
+        if migration.status.completed_at.is_some() {
             return Ok(false);
         }
+        let is_transfer = handover::is_transfer(migration);
         let mut next = migration.clone();
         for (node, label) in [
             (migration.source(), handover::SOURCE_FENCED_LABEL),
             (migration.destination(), handover::DESTINATION_FENCED_LABEL),
         ] {
-            if next.meta.labels.contains_key(label) {
+            // Nobody waits for the source of a cold move: the guest is on its disk. Its
+            // destination may be on its way back until it has had to do with the move.
+            let is_asked = is_transfer
+                || (label == handover::DESTINATION_FENCED_LABEL
+                    && (migration.status.node.is_some()
+                        || instance.is_some_and(|i| i.spec.node.as_deref() == Some(node))));
+            if !is_asked || next.meta.labels.contains_key(label) {
                 continue;
             }
             let Some(node) = self.nodes.get(&format!("nodes/{node}")).await? else {
                 continue;
             };
             if let Some(heartbeat) = handover::proven_dead(&node) {
-                if label == handover::DESTINATION_FENCED_LABEL
+                // A cold move brings nothing to a node before the guest is assigned to
+                // it, and then recovery takes it from there.
+                if is_transfer
+                    && label == handover::DESTINATION_FENCED_LABEL
                     && migration.status.node.is_some()
                     && let Some(instance) = instance
                     && instance.spec.node.as_deref() != Some(migration.destination())
