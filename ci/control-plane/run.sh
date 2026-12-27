@@ -6,7 +6,7 @@
 # BIN_DIR holds velstra-cloud-api, -controller and -nodeagent. The machines are
 # privileged containers with systemd: three control planes, two that join and
 # leave again, and one that is not in the inventory. With 6 the inventory has
-# IPv6 addresses. Takes about twelve minutes.
+# IPv6 addresses. Takes about twenty minutes.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
