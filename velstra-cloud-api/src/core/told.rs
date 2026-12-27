@@ -194,6 +194,22 @@ const NOT_DONE: Phrases = &[
     (" while it was being moved to ", MOVES),
     (" is on its way in; it is not started ", MOVES),
     (
+        " could not be ended here: ",
+        "it runs on another machine now, and an old copy of it has not ended yet",
+    ),
+    (
+        " was fenced after this guest had arrived there; ",
+        "an old copy of it has to end before it is started again",
+    ),
+    (
+        " and no further one is begun; ",
+        "it could not be moved to another machine, and that is not tried again by itself",
+    ),
+    (
+        ", so no guest is given it: ",
+        "a disk of the guest cannot be used on its machine at the moment",
+    ),
+    (
         " cannot be moved live with this guest ",
         "a volume that is attached to it keeps it from being moved while it runs, and it runs \
          on where it is. Detach the volume to let it move",

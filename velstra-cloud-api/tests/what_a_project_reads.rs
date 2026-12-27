@@ -479,6 +479,12 @@ async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
                          clear where it runs";
     const ATTACHED: &str = "a volume that is attached to it keeps it from being moved while it \
                             runs, and it runs on where it is. Detach the volume to let it move";
+    const OLD_COPY: &str =
+        "it runs on another machine now, and an old copy of it has not ended yet";
+    const ENDS_FIRST: &str = "an old copy of it has to end before it is started again";
+    const NOT_MOVED: &str = "it could not be moved to another machine, and that is not tried again \
+                             by itself";
+    const DISK: &str = "a disk of the guest cannot be used on its machine at the moment";
     const ANY: &str = "its machine could not do what is asked; the operators of this cell can \
                        read why";
     let cell = Cell::new().await;
@@ -508,21 +514,21 @@ async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
         ),
         (
             format!("this guest runs on {NODE} and could not be ended here: no answer"),
-            ANY,
+            OLD_COPY,
         ),
         (
             format!(
                 "{NODE} was fenced after this guest had arrived there; the copy here has to end \
                  before the guest is started again: no answer"
             ),
-            ANY,
+            ENDS_FIRST,
         ),
         (
             format!(
                 "3 transfers to {NODE} failed, and no further one is begun; delete {m} and look \
                  at the hypervisors' logs on both nodes"
             ),
-            ANY,
+            NOT_MOVED,
         ),
         (
             "projects/p1/volumes/v cannot be moved live with this guest by QEMU. Detach what is \
@@ -534,7 +540,7 @@ async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
             "/var/lib/cell/web/root.raw cannot be synced, so no guest is given it: \
              Input/output error (os error 5)"
                 .to_string(),
-            ANY,
+            DISK,
         ),
         (
             "projects/p1/instances/x is on its way in; it is not started from its disk now"
@@ -564,9 +570,11 @@ async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
         let read = told(&cell, "instances", "ActionFailed", &message).await;
         assert_eq!(read, said, "{message}");
     }
-    let disk = "/var/lib/cell/v.raw cannot be read, so no guest is given it: No such device";
-    let read = told(&cell, "attachments", "ActionFailed", disk).await;
-    assert_eq!(read, ANY);
+    for be in ["opened", "synced", "read"] {
+        let disk = format!("/var/lib/cell/v.raw cannot be {be}, so no guest is given it: failed");
+        let read = told(&cell, "attachments", "ActionFailed", &disk).await;
+        assert_eq!(read, DISK);
+    }
 }
 
 #[tokio::test]
