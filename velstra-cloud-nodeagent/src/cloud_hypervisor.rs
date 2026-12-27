@@ -767,9 +767,6 @@ impl Vmm for CloudHypervisorVmm {
                 Answer::Guest(_) => Some(false),
                 _ => guest_units::is_over(self.layout.scope, &unit).await.ok(),
             };
-            // One beside the disk may be another machine's, and only systemd can
-            // say that it is not.
-            let is_here = socket.starts_with(self.layout.sockets(&instance));
             // One that has ended is neither, whatever it said last.
             let has_ended = is_over == Some(true);
             let is_unclear = !has_ended && matches!(answer, Answer::Unclear);
@@ -820,22 +817,14 @@ impl Vmm for CloudHypervisorVmm {
                 // The stale file goes with it, so the next pass does not have to
                 // work this out again, and nothing else does: the guest may have
                 // arrived in another VMM on this machine, and goes on answering
-                // there. Only from where this machine makes them: one beside the
-                // disk may be another machine's, and is not believed without a
-                // unit anyway.
+                // there.
                 _ if has_ended && why.is_none() => {
                     if was_sent {
                         // Without the note it would be a guest that failed here.
                         self.failures.seen(self.layout.scope, &unit).await;
                         hostfs::forget_failure(self.layout.scope, &unit).await;
                     }
-                    if is_here {
-                        forget_ended(&socket);
-                    }
-                    continue;
-                }
-                _ if is_over.is_none() && !is_here => {
-                    host.unanswered.insert(instance);
+                    forget_ended(&socket);
                     continue;
                 }
                 Answer::Unclear if is_unclear && unit == self.incoming_unit(&instance) => {
@@ -1318,6 +1307,10 @@ impl Vmm for CloudHypervisorVmm {
             Err(why) if self.is_sending(&socket).await => Err(why),
             _ => Ok(()),
         }
+    }
+
+    fn has_stayed(&self, instance: &str) {
+        let _ = std::fs::remove_file(self.layout.socket(instance, SENT));
     }
 }
 

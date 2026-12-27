@@ -474,6 +474,7 @@ impl Agent {
             moving.released.insert(name);
         }
         self.forget_settled_transfers(migrations, &cell.instances, host, &mut moving);
+        self.forget_sends(cell, host);
         moving
     }
 
@@ -878,6 +879,19 @@ impl Agent {
                     .into(),
             );
             moving.transferring.insert(name);
+        }
+    }
+
+    /// Tell the hypervisor which guests are not being moved any more. As long as
+    /// a migration of one is open, or may be, it can still turn out to have left.
+    fn forget_sends(&self, cell: &super::CellView, host: &HostState) {
+        let is_moved = |guest: &str| {
+            let mut open = cell.migrations.iter().filter(|m| handover::is_open(m));
+            open.any(|m| m.guest() == guest) || cell.untouchable(guest).is_some()
+        };
+        let here = host.vms.keys().filter(|guest| host.runs(guest));
+        for guest in here.filter(|guest| !host.sending.contains(*guest) && !is_moved(guest)) {
+            self.vmm.has_stayed(guest);
         }
     }
 

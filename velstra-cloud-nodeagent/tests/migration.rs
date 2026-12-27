@@ -548,6 +548,38 @@ async fn abandoning_a_migration_keeps_the_guest_and_stops_the_receiver() {
     assert_eq!(cell.source_vmm.count(Fault::CancelSend, I1), 1);
 }
 
+/// If it fails while it is being moved, it may run on the other node. Once it is
+/// settled that it stayed, a failure is one of this node again.
+#[tokio::test]
+async fn that_a_guest_was_sent_is_forgotten_once_its_migration_is_over() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    cell.source_vmm.stall(I1);
+    cell.source_sends().await;
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_noted_as_sent(I1), "it is on its way");
+
+    request_delete_migration(&cell.store, M1).await;
+    cell.source.resync().await;
+    assert!(!cell.source_vmm.is_sending(I1) && cell.source_vmm.is_running(I1));
+    assert!(
+        cell.source_vmm.is_noted_as_sent(I1),
+        "the destination has not said yet that it does not have it"
+    );
+
+    for _ in 0..3 {
+        cell.destination.resync().await;
+        cell.source.resync().await;
+    }
+    let test = velstra_cloud_model::Writer::controller("test");
+    let revision = read_migration(&cell.store, M1).await.meta.revision;
+    let all = migrations(&cell.store);
+    all.delete(M1, revision, &test).await.unwrap();
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_running(I1));
+    assert!(!cell.source_vmm.is_noted_as_sent(I1));
+}
+
 #[tokio::test]
 async fn a_destination_that_cannot_listen_says_so_and_the_source_stays_put() {
     let cell = two_nodes(MigrationStatus::default()).await;

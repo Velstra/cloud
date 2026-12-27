@@ -187,6 +187,8 @@ struct Machine {
     /// Transfers this machine has begun and not yet finished, and where each
     /// one is going.
     sending: BTreeMap<String, String>,
+    /// Guests that were sent, until it is known that they stayed.
+    noted_as_sent: BTreeSet<String>,
     /// Instances whose transfer is to stay in flight until a test says
     /// otherwise, so the agent can be asked what it does *during* a move.
     stalled: BTreeSet<String>,
@@ -653,6 +655,12 @@ impl FakeVmm {
 
     pub fn is_sending(&self, instance: &str) -> bool {
         self.machine.lock().unwrap().sending.contains_key(instance)
+    }
+
+    /// Whether it is still noted here that this guest was sent away.
+    pub fn is_noted_as_sent(&self, instance: &str) -> bool {
+        let machine = self.machine.lock().unwrap();
+        machine.noted_as_sent.contains(instance)
     }
 
     /// Whether this guest's plug was pulled, as opposed to being asked politely.
@@ -1524,6 +1532,7 @@ impl Vmm for FakeVmm {
             }
             m.sending
                 .insert(transfer.instance.clone(), transfer.url.clone());
+            m.noted_as_sent.insert(transfer.instance.clone());
             (
                 m.faults
                     .get(&(Fault::Send, transfer.instance.clone()))
@@ -1576,6 +1585,10 @@ impl Vmm for FakeVmm {
                     .sending
                     .remove(&transfer.instance);
             })
+    }
+
+    fn has_stayed(&self, instance: &str) {
+        self.machine.lock().unwrap().noted_as_sent.remove(instance);
     }
 
     async fn cancel_send(&self, instance: &str) -> Result<()> {

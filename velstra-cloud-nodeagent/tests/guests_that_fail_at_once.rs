@@ -111,6 +111,18 @@ impl Node {
         write_vmm(Path::new(&self.layout.binary), self.hypervisor, option);
     }
 
+    /// Away from here, to where nobody listens.
+    fn to_nobody(&self) -> Transfer {
+        Transfer {
+            instance: self.instance().to_string(),
+            url: format!("unix:{}", self.layout.run_dir.join("nobody").display()),
+            mode: MigrationMode::Live,
+            downtime_ms: 300,
+            timeout_s: 10,
+            connections: 1,
+        }
+    }
+
     fn instance(&self) -> &str {
         &self.request.instance
     }
@@ -396,15 +408,7 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     let node = Node::new("cloud-hypervisor", "fails-5", &guest).await;
     node.vmm.start(&node.request).await.unwrap();
     node.until(InstanceState::Running).await;
-    let transfer = Transfer {
-        instance: node.instance().to_string(),
-        url: format!("unix:{}", node.layout.run_dir.join("nobody").display()),
-        mode: MigrationMode::Live,
-        downtime_ms: 300,
-        timeout_s: 10,
-        connections: 1,
-    };
-    node.vmm.send(&transfer).await.unwrap();
+    node.vmm.send(&node.to_nobody()).await.unwrap();
     node.until(InstanceState::Running).await;
     node.kill_it().await;
     let started = Instant::now();
@@ -415,6 +419,26 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     }
     // And stays so, for whoever looks again.
     assert!(!is_here().await);
+    node.vmm.delete(node.instance()).await.unwrap();
+    assert_forgotten(node.instance());
+}
+
+/// The same, but the transfer has come to nothing, and that is settled.
+#[tokio::test]
+async fn a_guest_that_fails_after_it_has_stayed_has_failed_here() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::new("cloud-hypervisor", "fails-8", &guest).await;
+    node.vmm.start(&node.request).await.unwrap();
+    node.until(InstanceState::Running).await;
+    node.vmm.send(&node.to_nobody()).await.unwrap();
+    node.until(InstanceState::Running).await;
+    node.vmm.has_stayed(node.instance());
+    node.kill_it().await;
+    let said = node.until(InstanceState::Failed).await;
+    assert!(said.contains(OTHER), "{said}");
     node.vmm.delete(node.instance()).await.unwrap();
     assert_forgotten(node.instance());
 }
