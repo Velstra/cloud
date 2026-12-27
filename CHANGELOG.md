@@ -37,6 +37,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **`setup` and the node agent say when nftables is missing, or too old** for a node that is
   the gateway for its guests. Such a node needs one that knows `icmpv6 taddr`, as the one of
   Debian 13 does. `setup` writes nothing then.
+- **Nodes that share their state directory are updated independently of each other.** Each
+  notes its update in a directory of its own, `updates/<node>/`. *Upgrading:* with
+  `--shared-state`, an update that failed or was interrupted under the earlier agent is
+  started once more if it is still wanted.
 - **A guest whose live migration fails in its last step is started again** from its disk
   on the node it was on.
 - **The label `velstra.io/fenced-heartbeat` means that the machine is off, and nothing

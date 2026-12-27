@@ -174,7 +174,7 @@ pub struct AgentConfig {
     /// Where a build this machine is told to run is fetched to before it is
     /// verified and applied. Under the state directory: a gigabyte that is
     /// not on the volatile root of an appliance.
-    pub updates_dir: std::path::PathBuf,
+    pub updates: crate::update::Place,
     /// Where this node keeps what it has to know about its guests while the cell
     /// does not answer. `None` keeps it for as long as the agent lives.
     pub guests_file: Option<std::path::PathBuf>,
@@ -220,7 +220,7 @@ impl AgentConfig {
             stuck_after: Duration::from_secs(5 * 60),
             reached_at: Vec::new(),
             ceph_client_dir: None,
-            updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
+            updates: crate::update::Place::new("/var/lib/velstra/updates".as_ref(), node, false),
             guests_file: None,
         }
     }
@@ -663,7 +663,7 @@ impl Agent {
             cell: reader,
             known: Known::new(),
             baseline: std::sync::Mutex::new(None),
-            updater: crate::update::Updater::new(config.updates_dir.clone()),
+            updater: crate::update::Updater::new(config.updates.clone()),
             config,
             vmm,
             datapath,
