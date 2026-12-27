@@ -37,6 +37,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
+- **Nodes that share their state directory are updated independently of each other.** Each
+  notes its update in a directory of its own, `updates/<node>/`. *Upgrading:* with
+  `--shared-state`, an update that failed or was interrupted under the earlier agent is
+  started once more if it is still wanted.
 - **A guest whose live migration fails in its last step is started again** from its disk
   on the node it was on.
 - **The label `velstra.io/fenced-heartbeat` means that the machine is off, and nothing
@@ -46,6 +50,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A recovered guest takes its ports and volumes along,** also on a cell with Fabric, once
   the lost node is confirmed off. That node takes neither back when it returns, and no
   open migration gives the guest back to it. The guest can be moved back later.
+- **A port is created together with its security groups.**
+- **The port of a guest that is moved live follows as soon as the guest runs on the
+  destination,** also with Fabric. When a move fails, the guest has its port on the source,
+  also if it had arrived for a moment and the destination was restarted.
 - **Recovery begins when the machine is confirmed off,** or when its quiet time is over if
   it was confirmed before that.
 - **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by

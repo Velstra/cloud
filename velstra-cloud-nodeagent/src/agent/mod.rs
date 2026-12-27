@@ -65,6 +65,7 @@ use crate::{
     progress::{self, Progress},
 };
 
+mod arrival;
 mod asked;
 mod ceph;
 mod deadline;
@@ -150,6 +151,9 @@ pub struct AgentConfig {
     pub shared_state: bool,
     /// How often to look at a live transfer that involves this node.
     pub transfer_poll: Duration,
+    /// How often to ask whether a guest that is on its way here runs by now.
+    /// This is how long it may have no network after it moved, so it is short.
+    pub arrival_poll: Duration,
     /// How long after beginning a transfer it may be begun again.
     pub resend_after: Duration,
     pub disk_transfer: Option<crate::disk_transfer::Config>,
@@ -175,7 +179,7 @@ pub struct AgentConfig {
     /// Where a build this machine is told to run is fetched to before it is
     /// verified and applied. Under the state directory: a gigabyte that is
     /// not on the volatile root of an appliance.
-    pub updates_dir: std::path::PathBuf,
+    pub updates: crate::update::Place,
     /// Where this node keeps what it has to know about its guests while the cell
     /// does not answer. `None` keeps it for as long as the agent lives.
     pub guests_file: Option<std::path::PathBuf>,
@@ -207,6 +211,7 @@ impl AgentConfig {
             console_tls: false,
             shared_state: false,
             transfer_poll: Duration::from_secs(2),
+            arrival_poll: Duration::from_millis(50),
             resend_after: Duration::from_secs(30),
             disk_transfer: None,
             image_signing_keys: Vec::new(),
@@ -221,7 +226,7 @@ impl AgentConfig {
             stuck_after: Duration::from_secs(5 * 60),
             reached_at: Vec::new(),
             ceph_client_dir: None,
-            updates_dir: std::path::PathBuf::from("/var/lib/velstra/updates"),
+            updates: crate::update::Place::new("/var/lib/velstra/updates".as_ref(), node, false),
             guests_file: None,
         }
     }
@@ -608,6 +613,8 @@ pub struct Agent {
     /// Whether a live transfer involves this node, and the next pass should not
     /// wait for an event: a hypervisor that is done does not write to the cell.
     transfer_open: AtomicBool,
+    /// The guests on their way here, watched between the passes. See [`arrival`].
+    arrivals: arrival::Arrivals,
     /// Which guests it is over for, and what ends them.
     deadline: Arc<Deadline>,
     /// The half of the host that speaks BGP, when it has one. `None` — the
@@ -664,7 +671,7 @@ impl Agent {
             cell: reader,
             known: Known::new(),
             baseline: std::sync::Mutex::new(None),
-            updater: crate::update::Updater::new(config.updates_dir.clone()),
+            updater: crate::update::Updater::new(config.updates.clone()),
             config,
             vmm,
             datapath,
@@ -689,6 +696,7 @@ impl Agent {
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
             sent_at: std::sync::Mutex::new(BTreeMap::new()),
             transfer_open: AtomicBool::new(false),
+            arrivals: arrival::Arrivals::default(),
             lease: deadline.lease(),
             try_again: AtomicBool::new(false),
             progress: Progress::default(),
@@ -948,6 +956,7 @@ impl Agent {
                     if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
                 _ = tokio::time::sleep(TRY_AGAIN_AFTER),
                     if self.try_again.load(Ordering::Relaxed) => Next::Woken,
+                _ = self.arrivals.landed() => Next::Woken,
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
                 }
@@ -2503,8 +2512,8 @@ impl Agent {
                             .take_over(port, &p.spec, network, &fenced)
                             .await
                     {
-                        // It may have given it back before it was.
-                        tracing::debug!(%port, ?fenced, "nothing taken over: {why}");
+                        // Making it fails as well then, and says so.
+                        tracing::debug!(%port, ?fenced, "not taken over: {why}");
                     }
                     match self.datapath.program(port, &p.spec, network, &rules).await {
                         Ok(_) => return Ok(self.far_end(cell, port).await?),

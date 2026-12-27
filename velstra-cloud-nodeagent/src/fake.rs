@@ -1875,6 +1875,14 @@ impl FakeDatapath {
         self.fabric.lock().unwrap().faults.remove(port);
     }
 
+    /// The machine was switched off: no wire is left, and nobody gave the ports
+    /// back.
+    pub fn lose_the_wires(&self) {
+        let mut f = self.fabric.lock().unwrap();
+        f.taps.clear();
+        f.rules.clear();
+    }
+
     pub fn is_programmed(&self, port: &str) -> bool {
         self.fabric.lock().unwrap().taps.contains_key(port)
     }
@@ -2002,9 +2010,9 @@ impl Datapath for FakeDatapath {
         _spec: &PortSpec,
         _network: &NetworkSpec,
         from: &[&str],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some((fabric, host)) = &self.cell else {
-            return Ok(());
+            return Ok(true);
         };
         let mut f = self.fabric.lock().unwrap();
         if let Some(why) = f.faults.get(port) {
@@ -2012,14 +2020,14 @@ impl Datapath for FakeDatapath {
         }
         let mut ports = fabric.ports.lock().unwrap();
         let Some(bound) = ports.get_mut(port) else {
-            return Err(HostError::failed("there is no such port to take over"));
+            return Ok(false);
         };
         if bound.host != *host && !from.contains(&bound.host.as_str()) {
-            return Err(HostError::failed(format!("{port} is on {}", bound.host)));
+            return Ok(false);
         }
         bound.host = host.clone();
         f.rules.insert(port.to_string(), bound.rules.clone());
-        Ok(())
+        Ok(true)
     }
 
     async fn unprogram(&self, port: &str) -> Result<()> {

@@ -922,7 +922,7 @@ impl Datapath for FabricDatapath {
         spec: &PortSpec,
         network: &NetworkSpec,
         from: &[&str],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tap = self.taps.tap_for(port);
         let address = spec.address.as_deref().and_then(Self::guest_v4);
         let mut client = self.client().await?;
@@ -936,17 +936,15 @@ impl Datapath for FabricDatapath {
         // the same one on two nodes.
         let there = ports
             .iter()
-            .find(|p| p.tap == tap && p.vni == network.vni && Self::guest_v4(&p.ip) == address)
-            .ok_or_else(|| {
-                HostError::failed(format!("the fabric has no port to take over for {port}"))
-            })?;
+            .find(|p| p.tap == tap && p.vni == network.vni && Self::guest_v4(&p.ip) == address);
+        let Some(there) = there else {
+            tracing::debug!(%port, "the fabric has no port to take over");
+            return Ok(false);
+        };
         if there.host != self.host {
             if !from.contains(&there.host.as_str()) {
-                return Err(HostError::failed(format!(
-                    "{port} is on {} and not on {}; it stays there",
-                    there.host,
-                    from.join(" or ")
-                )));
+                tracing::info!(%port, on = %there.host, ?from, "it is on none of these and stays where it is");
+                return Ok(false);
             }
             self.declare_host(&mut client).await?;
             // Its security groups first, as with a port that is created.
@@ -966,10 +964,14 @@ impl Datapath for FabricDatapath {
                 .await
                 .map_err(|e| HostError::failed(format!("moving {port} to this host: {e}")))?;
         }
-        if let Some(ip) = address {
+        // Without a wire there is nothing to route to. Programming the port makes
+        // both.
+        if let Some(ip) = address
+            && self.taps.observe().await?.contains_key(port)
+        {
             Self::ensure_metadata_route(ip, &tap).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn program(
@@ -1034,16 +1036,16 @@ impl Datapath for FabricDatapath {
             .groups
             .into_iter()
             .find(|g| g.name == group);
-        if !declared.as_ref().is_some_and(|g| {
+        let Some(declared) = declared.filter(|g| {
             g.default_action() == pb::Action::Pass
                 && g.egress_default_drop
                 && g.stateful
                 && same_rules(&g.rules, &fabric_rules)
-        }) {
+        }) else {
             return Err(HostError::failed(format!(
                 "fabric did not confirm the guest ingress policy for {port}"
             )));
-        }
+        };
 
         let info = client
             .create_port(pb::CreatePortRequest {
@@ -1051,7 +1053,8 @@ impl Datapath for FabricDatapath {
                 host: self.host.clone(),
                 tap: tap.clone(),
                 ip: spec.address.clone().unwrap_or_default(),
-                policy: None,
+                // Created together with its security groups.
+                policy: Some(declared.policy_id),
                 // The platform's MAC, not one the fabric derives. Two allocators
                 // for one identity is every frame dropped and a network that
                 // looks like it simply does not work.

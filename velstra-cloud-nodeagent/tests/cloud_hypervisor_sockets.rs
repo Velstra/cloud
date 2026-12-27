@@ -209,8 +209,15 @@ async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, requ
     let waits = ours.observe().await.unwrap().receivers;
     assert_eq!(waits.get(GUEST).map(|receiver| &receiver.url), Some(&url));
     assert!(another.observe().await.unwrap().receivers.is_empty());
+    // Looked at all the time, which must not disturb what is on its way.
+    let mut arrival = std::pin::pin!(ours.arrival(GUEST, Duration::from_millis(50)));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut arrival).await;
+    assert!(early.is_err(), "arrived before it was sent");
     ours.send(&to(url)).await.unwrap();
     let started = Instant::now();
+    let arrived = tokio::time::timeout(Duration::from_secs(20), &mut arrival).await;
+    assert!(arrived.is_ok(), "nobody noticed that it arrived");
+    eprintln!("arrived {:?} after it was sent", started.elapsed());
     while is_up("velstra-vm-").await && started.elapsed() < Duration::from_secs(20) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
