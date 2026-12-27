@@ -45,6 +45,7 @@ use super::{
 use crate::{
     clock::Moment,
     host::{HostState, Transfer},
+    hostfs::unit_slug,
     progress,
 };
 
@@ -54,6 +55,18 @@ use crate::{
 const MAX_SENDS: u32 = 5;
 /// Longer than any migration lasts after its last attempt.
 const FORGET_SENDS_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Why no receiver is opened here, for the operator who has to look at this machine.
+fn does_not_answer(migration: &Migration) -> String {
+    let (from, to) = (migration.source(), migration.destination());
+    format!(
+        "a hypervisor of this guest is on {to} and does not answer, so the guest cannot be \
+         received there. It is not ended, because a guest may be in it. The guest stays on {from}. \
+         Look at it on {to} with `systemctl status 'velstra-*-{}.service'`. Once it has ended, \
+         this migration goes on; or delete this migration",
+        unit_slug(migration.guest())
+    )
+}
 
 /// What this node did as the source of a migration, for the instance pass to
 /// finish saying.
@@ -1282,10 +1295,17 @@ impl Agent {
                     && instance
                         .as_ref()
                         .is_some_and(|i| handover::is_marked_at_the_destination(migration, i)));
+            let mut outcome = outcome;
             if transfer {
                 let here = self.destination_view(&fresh, &name).await;
                 next.status.receiver_state =
                     handover::receiver_state(migration, instance.as_ref(), here, Timestamp::now());
+                let is_silent = here.receiver.is_some() && receiver.is_none();
+                if let Some(instance) = instance.as_ref().filter(|_| is_silent && outcome.is_ok())
+                    && handover::nothing_was_sent(migration, instance)
+                {
+                    outcome = Err(does_not_answer(migration));
+                }
             }
             // Zero when nothing is listening any more, because that is what
             // this machine can see. Keeping the last number would be a memory,

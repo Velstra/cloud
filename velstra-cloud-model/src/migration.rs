@@ -786,6 +786,15 @@ fn held_at_the_source<'a>(migration: &Migration, instance: &'a Instance) -> Opti
         .map(|c| c.message.as_str())
 }
 
+/// What the destination says it could not do.
+fn failed_at_the_destination(migration: &Migration) -> Option<&str> {
+    let conditions = &migration.status.conditions;
+    conditions
+        .iter()
+        .find(|c| c.kind == "HostActions" && c.status == ConditionStatus::False)
+        .map(|c| c.message.as_str())
+}
+
 /// Current progress until the destination records its completion receipt.
 /// Completion is a historical fact: a later move or deletion of the instance
 /// does not reopen this request. Only the destination writes that receipt.
@@ -853,10 +862,11 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             .node
             .as_deref()
             .unwrap_or("neither node — the handover was interrupted");
-        // What its source says holds it is still what there is to do.
+        // What a node says holds it is still what there is to do.
         let why = match is_destination_too_old(migration) {
             true => format!(". {}", too_old(migration)),
             false => held_at_the_source(migration, instance)
+                .or_else(|| failed_at_the_destination(migration))
                 .map(|why| format!(". {why}"))
                 .unwrap_or_default(),
         };
@@ -871,14 +881,12 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             at,
         );
     }
-    if let Some(failure) = migration.status.conditions.iter().find(|condition| {
-        condition.kind == "HostActions" && condition.status == ConditionStatus::False
-    }) {
+    if let Some(why) = failed_at_the_destination(migration) {
         return Condition::new(
             "Moved",
             ConditionStatus::Unknown,
             "DestinationError",
-            &failure.message,
+            why,
             at,
         );
     }

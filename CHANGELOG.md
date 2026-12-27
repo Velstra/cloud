@@ -89,6 +89,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A receiver that waits for a guest is ended at once** when its migration is given up,
   also under Cloud Hypervisor. One that ends by itself again and again is made anew after a
   growing pause.
+- **A migration says when a hypervisor at its destination does not answer:** on which node,
+  and what to do. Such a hypervisor is not ended, because a guest may be in it, and the guest
+  stays where it is. The migration can be deleted.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,

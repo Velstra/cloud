@@ -15,8 +15,9 @@ mod common;
 
 use common::*;
 use velstra_cloud_model::{
+    handover::may_forget,
     meta::ConditionStatus,
-    migration::{MigrationMode, MigrationStatus},
+    migration::{MigrationMode, MigrationStatus, migration_condition},
     resources::{Capacity, InstanceState},
 };
 use velstra_cloud_nodeagent::{
@@ -1263,6 +1264,84 @@ async fn what_an_earlier_guest_left_makes_way_for_a_receiver() {
     cell.destination_listens().await;
     assert!(cell.destination_vmm.was_killed(I1));
     assert!(cell.destination_vmm.is_receiving(I1));
+}
+
+/// A cell whose destination has a hypervisor of the guest from before, which runs and
+/// answers nothing. Both nodes have looked at the migration.
+async fn a_silent_one_is_at_the_destination() -> Cell {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.start_detached(I1);
+    cell.destination_vmm.silence(I1);
+    for _ in 0..3 {
+        cell.destination.resync().await;
+        cell.source.resync().await;
+    }
+    cell
+}
+
+/// It is not ended, because a guest may be in it. Whoever reads the migration learns
+/// where it is and what to do, and the guest runs on.
+#[tokio::test]
+async fn a_migration_says_that_a_hypervisor_at_its_destination_does_not_answer() {
+    let cell = a_silent_one_is_at_the_destination().await;
+    let read = || read_migration(&cell.store, M1);
+    let migration = read().await;
+    let instance = read_instance(&cell.store, I1).await;
+    let said = condition(&migration.status.conditions, "HostActions").clone();
+    assert_eq!(said.status, ConditionStatus::False);
+    let units = "velstra-*-projects_p1_instances_i1.service";
+    for part in ["does not answer", DESTINATION, SOURCE, units, "delete"] {
+        assert!(said.message.contains(part), "{part}: {}", said.message);
+    }
+    for age_s in [1, 1_000_000] {
+        let moved = migration_condition(&migration, Some(&instance), age_s);
+        assert!(moved.message.contains(&said.message), "{moved:?}");
+    }
+
+    assert!(!cell.destination_vmm.was_killed(I1));
+    assert!(migration.status.receiver_url.is_none() && !migration.status.receiver_ready);
+    assert_eq!(cell.source_vmm.count(Fault::Send, I1), 0);
+    assert!(cell.source_vmm.is_running(I1));
+    assert_eq!(instance.status.state, InstanceState::Running);
+    // Its project reads the guest, and is not told of any of this there.
+    let status = serde_json::to_string(&instance.status).unwrap();
+    assert!(!status.contains(DESTINATION), "{status}");
+
+    // Once it has been ended the move goes on by itself.
+    cell.destination_vmm.kill_hypervisor(I1);
+    cell.destination_listens().await;
+    let migration = read().await;
+    assert!(migration.status.receiver_ready);
+    let said = condition(&migration.status.conditions, "HostActions");
+    assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+}
+
+#[tokio::test]
+async fn a_migration_is_cancelled_beside_a_hypervisor_that_does_not_answer() {
+    let cell = a_silent_one_is_at_the_destination().await;
+    request_delete_migration(&cell.store, M1).await;
+    for _ in 0..2 {
+        cell.source.resync().await;
+        cell.destination.resync().await;
+    }
+    let migration = read_migration(&cell.store, M1).await;
+    let instance = read_instance(&cell.store, I1).await;
+    assert!(may_forget(&migration, Some(&instance)), "{migration:?}");
+    assert!(cell.source_vmm.is_running(I1));
+    assert_eq!(instance.status.node.as_deref(), Some(SOURCE));
+    assert!(!cell.destination_vmm.was_killed(I1));
+
+    // Nor is it ended once the migration is gone.
+    let test = velstra_cloud_model::Writer::controller("test");
+    let revision = migration.meta.revision;
+    let all = migrations(&cell.store);
+    all.delete(M1, revision, &test).await.unwrap();
+    for _ in 0..2 {
+        cell.destination.resync().await;
+        cell.source.resync().await;
+    }
+    assert!(cell.source_vmm.is_running(I1));
+    assert!(!cell.destination_vmm.was_killed(I1));
 }
 
 /// The two nodes' clocks are apart. What is still on the wire gets its time to
