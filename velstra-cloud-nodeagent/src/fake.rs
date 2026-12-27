@@ -158,6 +158,8 @@ struct Machine {
     pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
     open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// Like QEMU, which knows only what a guest was started with.
+    leaves_volumes_behind: bool,
     /// Guests whose hypervisor does not answer what it has open.
     silent_on_disks: BTreeSet<String>,
     /// What each open volume was throttled to, as the VMM was told.
@@ -485,6 +487,10 @@ impl FakeVmm {
             .entry(instance.to_string())
             .or_default()
             .push(disk);
+    }
+
+    pub fn leaves_volumes_behind(&self, does: bool) {
+        self.machine.lock().unwrap().leaves_volumes_behind = does;
     }
 
     /// Whether the hypervisor of this guest leaves the question for its disks
@@ -930,6 +936,10 @@ fn count(machine: &mut Machine, what: Fault, target: &str) {
 impl Vmm for FakeVmm {
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
         self.disks_on_disk.lock().unwrap().get(instance).cloned()
+    }
+
+    fn moves_with_volumes(&self) -> bool {
+        !self.machine.lock().unwrap().leaves_volumes_behind
     }
 
     fn vmm_name(&self) -> &'static str {

@@ -1229,6 +1229,32 @@ async fn a_guest_with_a_disk_at_another_place_is_not_sent() {
     assert!(why.message.contains("projects/p1/volumes/data"), "{why:?}");
 }
 
+/// It would not arrive, and stand still on its node after everything was sent.
+#[tokio::test]
+async fn a_guest_is_not_sent_without_the_volumes_that_are_attached_to_it() {
+    let volume = "projects/p1/volumes/data";
+    for leaves_them_behind in [true, false] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        cell.source_vmm.leaves_volumes_behind(leaves_them_behind);
+        let own = OpenDisk {
+            volume: Some(volume.into()),
+            place: "/srv/pool/projects~p1~volumes~data.qcow2".into(),
+        };
+        cell.source_vmm.has_open(I1, own);
+        cell.destination_listens().await;
+        cell.source.resync().await;
+        cell.source.resync().await;
+        let sent = cell.source_vmm.count(Fault::Send, I1);
+        assert_eq!(sent == 0, leaves_them_behind);
+        if leaves_them_behind {
+            assert!(cell.source_vmm.is_running(I1));
+            let guest = read_instance(&cell.store, I1).await;
+            let why = condition(&guest.status.conditions, "HostActions");
+            assert!(why.message.contains(volume), "{why:?}");
+        }
+    }
+}
+
 /// Nor is it stopped for a cold move, also not while its hypervisor says nothing.
 #[tokio::test]
 async fn a_guest_with_a_disk_at_another_place_is_not_stopped_for_a_move() {

@@ -333,7 +333,7 @@ impl QemuVmm {
     /// the pathname of a monitor is removed there is no way to reconnect, and
     /// every later migration stalls without moving a byte.
     ///
-    /// A VMM that only waits for a guest is ended, and so is one whose monitor
+    /// A VMM without a guest is ended, and so is one whose monitor
     /// is missing or silent, because it can be neither managed nor migrated. The
     /// silent one may only be busy, and is given time.
     async fn make_way(&self, instance: &str) -> Result<bool> {
@@ -352,7 +352,11 @@ impl QemuVmm {
                 continue;
             }
             match self.run_state_at(&monitor).await.as_deref() {
-                Some("inmigrate") => {}
+                // The second has sent its guest away, and the guest did not arrive:
+                // whoever asks for a start knows that. It would stand still for
+                // ever. It is not resumed but started from its disk, because
+                // nobody can say that nothing was written there meanwhile.
+                Some("inmigrate" | "postmigrate") => {}
                 Some(_) => return Ok(false),
                 None => silent.push(monitor),
             }
@@ -533,6 +537,10 @@ impl Vmm for QemuVmm {
     /// **Partly untested:** the directory and image scan need only a
     /// filesystem and are exercised below; the run state of a live guest is
     /// not.
+    fn moves_with_volumes(&self) -> bool {
+        false
+    }
+
     fn vmm_name(&self) -> &'static str {
         "qemu"
     }

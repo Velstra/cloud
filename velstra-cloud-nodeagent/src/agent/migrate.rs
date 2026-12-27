@@ -499,9 +499,10 @@ impl Agent {
             return;
         }
         // A guest takes its open disks along, by their places.
-        let misplaced = cell.misplaced.keeps_here(current);
+        let tied = cell.misplaced.keeps_here(current);
+        let tied = tied.or_else(|| self.is_tied_by_volumes(host, &name));
         if step == SourceStep::Announce
-            && let Some(why) = misplaced
+            && let Some(why) = tied
         {
             moving.trouble.insert(name, why);
             return;
@@ -548,7 +549,7 @@ impl Agent {
         };
         let result = match step {
             SourceStep::Nothing | SourceStep::Announce => Ok(()),
-            SourceStep::Send => match misplaced {
+            SourceStep::Send => match tied {
                 Some(why) => Err(why),
                 None => match self.send_live(migration, current, seen, pass).await {
                     Ok(()) => failure(),
@@ -720,6 +721,23 @@ impl Agent {
         }
         pass.actions += 1;
         self.release_wires(current).await
+    }
+
+    /// Why a guest cannot be moved live with the volumes that are attached to it.
+    fn is_tied_by_volumes(&self, host: &HostState, instance: &str) -> Option<String> {
+        if self.vmm.moves_with_volumes() {
+            return None;
+        }
+        let open = host.open_disks.get(instance)?;
+        let volumes: Vec<&str> = open.iter().filter_map(|d| d.volume.as_deref()).collect();
+        (!volumes.is_empty()).then(|| {
+            format!(
+                "{} cannot be moved live with this guest by {}. Detach what is attached, or \
+                 create the migration with the mode Reboot",
+                volumes.join(", "),
+                self.vmm.vmm_name()
+            )
+        })
     }
 
     async fn release_wires(&self, instance: &Instance) -> Result<(), String> {

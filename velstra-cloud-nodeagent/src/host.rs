@@ -358,6 +358,12 @@ pub trait Vmm: Send + Sync + 'static {
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
 
+    /// Whether a guest that is moved live takes the volumes along that were attached
+    /// to it. Where not, its new hypervisor would not know them and refuse the guest.
+    fn moves_with_volumes(&self) -> bool {
+        true
+    }
+
     /// Every guest that has a hypervisor process on this machine, arrived or
     /// not. From the kernel, and without waiting for anything.
     fn guests_alive(&self) -> Vec<String>;

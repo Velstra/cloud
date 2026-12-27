@@ -302,6 +302,42 @@ async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
     }
 }
 
+/// Its hypervisor has sent everything and the guest did not arrive. QEMU keeps it
+/// standing still then; once it is known to have stayed it is started again.
+#[tokio::test]
+async fn a_guest_that_was_sent_and_did_not_arrive_is_started_again() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::with("qemu-system-x86_64", "sent-1", &guest).await;
+    let unit = "velstra-vm-";
+    let before = node.pid(unit).await;
+    let socket = node.layout.socket(node.instance(), "qmp.sock");
+    let (read, mut write) = tokio::net::UnixStream::connect(&socket)
+        .await
+        .unwrap()
+        .into_split();
+    let mut lines = BufReader::new(read).lines();
+    for command in [
+        r#"{"execute":"qmp_capabilities"}"#,
+        r#"{"execute":"migrate","arguments":{"uri":"exec:cat >/dev/null"}}"#,
+    ] {
+        write.write_all(command.as_bytes()).await.unwrap();
+        while !lines.next_line().await.unwrap().unwrap().contains("return") {}
+    }
+    drop((lines, write));
+    node.until(InstanceState::Stopped).await;
+    assert_eq!(node.pid(unit).await, before);
+
+    node.vmm.start(&node.request).await.unwrap();
+    node.until(InstanceState::Running).await;
+    assert_ne!(node.pid(unit).await, before);
+    node.vmm.delete(node.instance()).await.unwrap();
+    eprintln!("ok");
+}
+
 /// A VMM that answers every question with this error, as v54.2 does at the very end of
 /// sending its guest away.
 async fn refuse(listener: tokio::net::UnixListener) {
@@ -334,6 +370,7 @@ async fn an_error_says_nothing_of_the_disks() {
     let state = host.vms.get(node.instance()).map(|vm| vm.state);
     assert_eq!(state, Some(InstanceState::Stopped));
     assert!(host.silent_on_disks.contains(node.instance()));
+    assert!(host.unanswered.contains(node.instance()));
 
     server.abort();
     std::fs::rename(&aside, &socket).unwrap();
