@@ -12,11 +12,13 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$here/lib.sh"
+# shellcheck source=etcd-ports.sh
+source "$here/etcd-ports.sh"
 load_inventory "${1:-}"
 [[ "$etcd_scheme" == https ]] || { echo "this sets up mutual TLS; etcd.scheme is $etcd_scheme" >&2; exit 1; }
 
-endpoint="https://$leader_address:2379"
-peer="https://$leader_address:2380"
+endpoint="https://$leader_host:2379"
+peer="https://$leader_host:2380"
 plain=http://127.0.0.1:2379
 plainctl="${root}env ETCDCTL_API=3"
 
@@ -42,6 +44,8 @@ if secured=$(remote "$leader" "$etcdctl etcdctl --command-timeout=5s --endpoints
   fi
   echo "$leader already serves etcd over mutual TLS"
   install_etcd_identity "$leader"
+  trap put_ports_back EXIT
+  limit_etcd_ports "$leader"
 else
   members=$(remote "$leader" "$plainctl etcdctl --command-timeout=5s --endpoints=$plain member list -w json") || {
     echo "$leader answers neither at $endpoint with its certificate nor at $plain; start its etcd first" >&2
@@ -77,6 +81,7 @@ else
       remote "$leader" "if ${root}test -e $saved; then ${root}mv $saved /etc/default/etcd; else ${root}rm -f /etc/default/etcd; fi; ${root}systemctl restart etcd; for i in \$(seq 1 15); do $plainctl etcdctl --command-timeout=1s --endpoints=$plain member update $member --peer-urls='$old_peer' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1" >&2 ||
         echo "that did not work either: look at 'journalctl -u etcd' on $leader. The snapshot above is intact" >&2
     fi
+    put_ports_back
     exit "$rc"
   }
   trap put_back EXIT
@@ -89,6 +94,8 @@ else
   # it had written the new settings, when the copy is what they replaced.
   saved=$(remote "$leader" "saved=/etc/default/etcd.before-tls; if ! ${root}grep -qs '^ETCD_CERT_FILE=/etc/velstra/etcd/' /etc/default/etcd; then if ${root}test -e \$saved; then saved=\$saved-\$(date +%s); fi; if ${root}test -e /etc/default/etcd; then ${root}cp -a /etc/default/etcd \$saved; fi; fi; echo \$saved")
   changing=yes
+  # Before etcd has an address that others reach.
+  limit_etcd_ports "$leader"
   # Recorded in the store while it still answers in plaintext. Left for later,
   # the member would tell the ones that join to reach it at localhost.
   remote "$leader" "$plainctl etcdctl --endpoints=$plain member update $member --peer-urls='$peer'" >/dev/null
@@ -100,6 +107,7 @@ else
   echo "etcd keeps its $after keys"
 fi
 
+confirm_etcd_ports
 echo "== point the control plane at it =="
 publish_store "$leader" "$endpoint" "$leader=$peer"
 unpublished=

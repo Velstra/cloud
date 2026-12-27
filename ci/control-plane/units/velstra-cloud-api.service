@@ -1,0 +1,11 @@
+[Unit]
+After=network-online.target etcd.service
+
+[Service]
+EnvironmentFile=/etc/velstra/node.env
+ExecStart=/usr/bin/velstra-cloud-api
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
