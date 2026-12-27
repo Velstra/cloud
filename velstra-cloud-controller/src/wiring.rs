@@ -250,7 +250,11 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
         "attachment",
         AttachmentController::new(attachments.clone(), volumes.clone())
             .with_pools(pools.clone())
-            .with_guests(instances.clone(), nodes.clone()),
+            .with_guests(instances.clone(), nodes.clone())
+            .with_operations(
+                operations.clone(),
+                StatusWriter::new(store.clone(), id, "operations", "attachment"),
+            ),
         attachments.clone()
     );
     spawn!(

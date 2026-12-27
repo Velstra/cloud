@@ -31,7 +31,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use velstra_cloud_api::{Api, StaticTokenVerifier};
+use velstra_cloud_api::{Api, Identity, StaticTokenVerifier};
 use velstra_cloud_controller::{
     Reconciler, attachment::AttachmentController, disk::DiskController,
     instance::InstanceController, migration::MigrationController, scheduler::Scheduler,
@@ -60,6 +60,8 @@ const IMAGE: &str = "projects/p1/images/sha256-abc";
 const IMAGE_DIGEST: &str =
     "sha256:17bfebfb2d61335a30fb1119cc9894ed15605293c627cf8428f28864a832bf5a";
 const TOKEN: &str = "e2e-token";
+/// Somebody with a role in one project and no part in the cell.
+const ADA: &str = "ada-token";
 
 /// Everything a cell is made of, sharing one store — which is the point: there
 /// is one place state lives, and every component reads and writes it under its
@@ -171,7 +173,10 @@ impl Cell {
             store.clone(),
             REGION,
             CELL,
-            Arc::new(StaticTokenVerifier::single(TOKEN)),
+            Arc::new(StaticTokenVerifier::new([
+                (TOKEN.to_string(), Identity::new("dev")),
+                (ADA.to_string(), Identity::new("ada")),
+            ])),
         )
         .with_cell_admins(vec!["dev".into()]);
 
@@ -1073,7 +1078,11 @@ impl Cell {
         let disks = DiskController::new(attachments.clone(), instances.clone())
             .with_nodes(self.nodes.clone());
         let guards = AttachmentController::new(attachments.clone(), self.volumes())
-            .with_guests(instances.clone(), self.nodes.clone());
+            .with_guests(instances.clone(), self.nodes.clone())
+            .with_operations(
+                TypedStore::new(self.store.clone(), CELL, "operations"),
+                StatusWriter::new(self.store.clone(), CELL, "operations", "attachment"),
+            );
         sweep(&self.scheduler(), instances).await.unwrap();
         sweep(&InstanceController::new(instances.clone()), instances)
             .await
@@ -1276,6 +1285,7 @@ async fn a_guest_that_never_started_leaves_no_attachment_behind() {
 }
 
 const DB: &str = "projects/p1/instances/db";
+const LATE: &str = "projects/p1/instances/late";
 
 impl Cell {
     async fn guest_with(&self, id: &str, volumes: &[&str]) -> (u16, serde_json::Value) {
@@ -1312,6 +1322,48 @@ impl Cell {
         assert!(placed.next().is_none(), "{all:#?}");
         assert!(!(self.has_data_open(WEB) && self.has_data_open(DB)));
         first
+    }
+
+    /// `p1` is a project of Ada's.
+    async fn let_ada_in(&self) {
+        let hers = serde_json::json!([{ "role": "admin", "members": ["ada"] }]);
+        let project = serde_json::json!({ "id": "p1", "spec": { "bindings": hers } });
+        let (status, body) = self.post("/api/v1/projects", project).await;
+        assert!(status < 300, "{status} {body}");
+    }
+
+    async fn ada_reads(&self, name: &str) -> serde_json::Value {
+        let request = reqwest::Client::new()
+            .get(format!("{}/api/v1/{name}", self.address))
+            .bearer_auth(ADA);
+        let read: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+        assert!(!read.to_string().contains("node-a"), "{read}");
+        read
+    }
+
+    /// What Ada reads in this condition of her guest.
+    async fn ada_is_told(&self, guest: &str, kind: &str) -> String {
+        let read = self.ada_reads(guest).await;
+        let all = read["status"]["conditions"].as_array().unwrap();
+        let said = all.iter().find(|c| c["kind"] == kind);
+        said.unwrap_or_else(|| panic!("{read:#}"))["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A guest that boots from the volume, put past the API as in [`Self::lists_data`].
+    async fn boots_from_data(&self, name: &str) {
+        let like = self.instances.get(DB).await.unwrap().unwrap();
+        let mut spec = like.spec;
+        spec.boot_volume = DATA.into();
+        spec.volumes.clear();
+        spec.node = None;
+        let name = ResourceName::parse(name).unwrap();
+        let meta = Meta::new(name, Placement::new(REGION, CELL));
+        let guest = Resource::new(meta, spec, InstanceStatus::default());
+        let api = Writer::controller("api");
+        self.instances.create(&guest, &api).await.unwrap();
     }
 
     async fn says_of_its_volumes(&self, id: &str) -> Condition {
@@ -1464,10 +1516,18 @@ async fn a_guest_that_waits_for_a_volume_says_so_and_gets_it() {
         cell.says_of_its_volumes("web").await.status,
         ConditionStatus::True
     );
+    cell.let_ada_in().await;
     cell.lists_data(DB).await;
     cell.turns(6).await;
     assert_eq!(cell.holder().await.as_deref(), Some(WEB));
     assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
+    assert_eq!(
+        cell.ada_is_told(DB, "VolumesAttached").await,
+        format!(
+            "the guest runs without {DATA}. A volume is attached once its pool has placed it and \
+             no other guest has it"
+        )
+    );
     let said = cell.says_of_its_volumes("db").await;
     assert_eq!(said.status, ConditionStatus::False);
     assert_eq!(said.reason, "WaitingForVolumes");
@@ -1495,6 +1555,94 @@ async fn a_guest_that_waits_for_a_volume_says_so_and_gets_it() {
             .iter()
             .all(|c| c.kind != "VolumesAttached")
     );
+}
+
+/// A guest that waits for the volume it boots from does not start. Its project reads
+/// why, and it starts when the volume is free.
+#[tokio::test]
+async fn a_guest_that_waits_for_its_boot_volume_starts_when_that_is_free() {
+    let cell = two_guests_and_a_volume().await;
+    cell.let_ada_in().await;
+    cell.boots_from_data(LATE).await;
+    cell.turns(6).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(WEB));
+    assert!(!cell.vmm.is_running(LATE));
+    assert_eq!(
+        cell.ada_is_told(LATE, "HostActions").await,
+        "its boot volume is not attached yet. That is done once it is ready and no other guest \
+         has it"
+    );
+
+    cell.vmm.fail(Fault::CloseVolume, DATA, "not now");
+    cell.asks_for(&[]).await;
+    cell.turns(4).await;
+    assert!(!cell.vmm.is_running(LATE));
+    cell.vmm.heal(Fault::CloseVolume, DATA);
+    cell.turns(8).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(LATE));
+    assert!(cell.vmm.is_running(LATE) && cell.has_data_open(LATE));
+}
+
+/// The disk one guest boots from is nobody else's either, at the API and behind it.
+#[tokio::test]
+async fn the_boot_volume_of_one_guest_is_not_attached_to_another() {
+    let cell = a_volume_for_two_guests().await;
+    cell.boots_from_data(LATE).await;
+    let refused = |body: serde_json::Value, field: &str| {
+        assert_eq!(body["error"]["code"], "FAILED_PRECONDITION", "{body}");
+        assert_eq!(body["error"]["field"], field, "{body}");
+    };
+    // Before anything is attached, and after.
+    for _ in 0..2 {
+        let one = serde_json::json!({ "volumes": [DATA] });
+        refused(cell.patched(DB, one).await, "spec.volumes");
+        refused(cell.guest_with("third", &[DATA]).await.1, "spec.volumes");
+        refused(cell.attach_to_db().await.1, "spec.volume");
+        cell.turns(6).await;
+        assert!(cell.vmm.is_running(LATE) && cell.has_data_open(LATE));
+    }
+
+    cell.lists_data(DB).await;
+    for _ in 0..4 {
+        cell.turns(1).await;
+        assert_eq!(cell.holder().await.as_deref(), Some(LATE));
+        assert!(!cell.has_data_open(DB));
+    }
+    assert!(cell.delete(&format!("/api/v1/{LATE}")).await.0 < 300);
+    cell.turns(8).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(DB));
+    assert!(cell.has_data_open(DB) && !cell.vmm.is_running(LATE));
+}
+
+/// Somebody made an attachment, and the volume went to another guest. The operation that
+/// was the answer says why it is not there, to its project too.
+#[tokio::test]
+async fn an_attachment_that_does_not_get_its_volume_says_why() {
+    let cell = a_volume_for_two_guests().await;
+    cell.let_ada_in().await;
+    let (status, body) = cell.attach_to_db().await;
+    assert!(status < 300, "{status} {body}");
+    let operation = body["operation"].as_str().unwrap().to_string();
+    // The other guest's is given the volume first.
+    cell.lists_data(WEB).await;
+    let mut other = cell.attachments().list().await.unwrap().remove(0);
+    let made = other.meta.name.to_string();
+    let name = ResourceName::parse("projects/p1/attachments/first").unwrap();
+    other.meta = Meta::new(name, Placement::new(REGION, CELL));
+    other.spec.instance = WEB.into();
+    other.spec.at = "/srv/velstra/pool/projects~p1~volumes~data.qcow2".into();
+    let test = Writer::controller("test");
+    cell.attachments().create(&other, &test).await.unwrap();
+
+    cell.turns(2).await;
+    assert!(cell.attachments().get(&made).await.unwrap().is_none());
+    let read = cell.ada_reads(&operation).await;
+    assert_eq!(read["status"]["done"], true, "{read}");
+    let why = format!(
+        "InUse: {DATA} is in use, so this attachment was removed again. Attach the volume once \
+         it is free"
+    );
+    assert_eq!(read["status"]["error"], why, "{read}");
 }
 
 /// Two guests that had one volume before volumes named their holder keep it, both.

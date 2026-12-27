@@ -14,18 +14,19 @@
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
-    meta::{ConditionStatus, condition},
-    reconcile::{FinalizerStep, finalizer_step},
+    meta::{ConditionStatus, Timestamp, condition, set_condition},
+    reconcile::{FinalizerStep, OperationProgress, finalizer_step},
     references::stranger_in,
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, HELD_BY, InstanceSpec, InstanceStatus,
-        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Volume, holds,
+        MINTED_FOR, NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, OperationSpec, OperationStatus,
+        Volume, holds,
     },
     unread::{Told, Unread},
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Error, Result, disk::is_off, runner::Reconciler};
+use crate::{Error, Result, disk::is_off, runner::Reconciler, status::StatusWriter};
 
 pub struct AttachmentController {
     attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
@@ -45,6 +46,13 @@ pub struct AttachmentController {
     >,
     /// Read for a node that will never say that it has let go.
     guests: Option<Guests>,
+    /// Where whoever asked for an attachment reads why it is not there any more.
+    asked: Option<Asked>,
+}
+
+struct Asked {
+    operations: TypedStore<OperationSpec, OperationStatus>,
+    status: StatusWriter<OperationSpec, OperationStatus>,
 }
 
 struct Guests {
@@ -65,6 +73,7 @@ impl AttachmentController {
             volumes,
             pools: None,
             guests: None,
+            asked: None,
         }
     }
 
@@ -77,6 +86,56 @@ impl AttachmentController {
     ) -> Self {
         self.guests = Some(Guests { instances, nodes });
         self
+    }
+
+    /// Where to say why an attachment that somebody made is not there any more.
+    pub fn with_operations(
+        mut self,
+        operations: TypedStore<OperationSpec, OperationStatus>,
+        status: StatusWriter<OperationSpec, OperationStatus>,
+    ) -> Self {
+        self.asked = Some(Asked { operations, status });
+        self
+    }
+
+    /// End the operation that made this attachment with the reason why it goes. The
+    /// object itself cannot say it. No guest is named: it may be anybody's.
+    async fn say_why_it_goes(&self, attachment: &Attachment) -> Result<()> {
+        let Some(Asked { operations, status }) = &self.asked else {
+            return Ok(());
+        };
+        // Its guest says it for one that was made for a list.
+        if attachment.meta.labels.contains_key(MINTED_FOR) {
+            return Ok(());
+        }
+        let name = attachment.meta.name.to_string();
+        let open = operations.list().await?;
+        let open = open
+            .iter()
+            .filter(|o| !o.status.done && o.spec.target == name);
+        for operation in open {
+            let why = format!(
+                "InUse: {} is in use, so this attachment was removed again. Attach the volume \
+                 once it is free",
+                attachment.spec.volume
+            );
+            let said = OperationProgress {
+                done: true,
+                error: Some(why),
+            };
+            let mut next = operation.clone();
+            let generation = operation.meta.generation;
+            set_condition(
+                &mut next.status.conditions,
+                said.ready_condition(generation),
+            );
+            next.status.done = said.done;
+            next.status.error = said.error;
+            next.status.observed_generation = generation;
+            next.status.finished_at = Some(Timestamp::now());
+            status.write(operation, &next).await?;
+        }
+        Ok(())
     }
 
     /// Whether the guest is gone and the node that would have to answer is confirmed
@@ -139,6 +198,7 @@ impl AttachmentController {
             if attachment.spec.at.is_empty() {
                 // No node was ever told where the volume is, and only this controller
                 // tells it: the revision says that it has not in the meantime.
+                self.say_why_it_goes(attachment).await?;
                 let who = Writer::controller("attachment");
                 let revision = attachment.meta.revision;
                 self.attachments.delete(&name, revision, &who).await?;
@@ -387,7 +447,7 @@ mod tests {
     use std::sync::Arc;
 
     use velstra_cloud_model::{
-        meta::{Meta, Placement, ResourceName, Timestamp},
+        meta::{Meta, Placement, ResourceName},
         resources::Resource,
     };
     use velstra_cloud_store::{MemoryStore, Store};
