@@ -38,9 +38,9 @@ in
         Ranges that no guest of this cell may have and no image comes from: a
         management network, or a company's networks behind the router.
 
-        Set the same on every control plane, node and pool. A
-        `VELSTRA_RESERVED_NETWORKS` in the machine's `node.env`, where the
-        service reads one, is used instead of this list.
+        Set the same on every control plane, node and pool. Ranges that
+        `VELSTRA_RESERVED_NETWORKS` in the machine's `node.env` names, where the
+        service reads one, are reserved as well.
       '';
     };
   };
@@ -51,6 +51,7 @@ in
       VELSTRA_IMAGE_SERVERS = lib.concatStringsSep "," cfg.imageServers;
     }
     // lib.optionalAttrs (cfg.reservedNetworks != [ ]) {
-      VELSTRA_RESERVED_NETWORKS = lib.concatStringsSep "," cfg.reservedNetworks;
+      # A variable of its own: `node.env` replaces one of the same name.
+      VELSTRA_MODULE_RESERVED_NETWORKS = lib.concatStringsSep "," cfg.reservedNetworks;
     };
 }

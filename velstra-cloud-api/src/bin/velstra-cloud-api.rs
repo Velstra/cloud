@@ -69,6 +69,14 @@ struct Args {
     /// cell: its node agent looks for itself before it sets a network up.
     #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
     reserved_network: Vec<String>,
+    /// The same from the NixOS module, which counts beside the ones above.
+    #[arg(
+        long,
+        env = "VELSTRA_MODULE_RESERVED_NETWORKS",
+        value_delimiter = ',',
+        hide = true
+    )]
+    module_reserved_network: Vec<String>,
     /// Servers that images may be fetched from without being at a public address, as
     /// the controller, the nodes and the pools have them. An image whose URL names
     /// another address is refused.
@@ -316,9 +324,11 @@ async fn main() -> anyhow::Result<()> {
         let fingerprints: Vec<String> = signing_keys.iter().map(|k| k.fingerprint()).collect();
         tracing::info!(keys = ?fingerprints, "image signatures verify under these keys");
     }
-    let reserved =
-        velstra_cloud_model::network::networks("--reserved-network", &args.reserved_network)
-            .map_err(anyhow::Error::msg)?;
+    let reserved = velstra_cloud_model::network::reserved_networks(
+        &args.reserved_network,
+        &args.module_reserved_network,
+    )
+    .map_err(anyhow::Error::msg)?;
     let image_servers = velstra_cloud_fetch::internal_servers(&args.image_server)
         .map_err(|e| anyhow::anyhow!("--image-server: {e}"))?;
     let mut api = velstra_cloud_api::Api::new(store, &args.region, &args.cell, verifier)

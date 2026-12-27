@@ -292,19 +292,18 @@ pub trait CellReader: Send + Sync + 'static {
         one_of("console-sessions", self.console_sessions().await?, name)
     }
     async fn networks(&self) -> Result<Listed<Network>>;
-    /// The cell's PCI device classes, by resource id.
+    /// One of the cell's PCI device classes by its id, or `None` if there is none.
     ///
-    /// Cell-wide, like the images: the hardware belongs to the cell, and a
-    /// class defined per project would be a different name for the same
-    /// silicon in every tenancy.
+    /// Asked for when a guest that names it starts, and by name: that a class is
+    /// missing from a list may also mean that this node was not told of it.
     ///
     /// A default rather than a required method, so a reader need not grow a
-    /// collection for it — and an error rather than an empty map, because this is
-    /// only asked for a guest that wants hardware. "There is no such class" said
-    /// by a reader that never looked sends somebody to define one that is there.
-    async fn device_classes(
+    /// collection for it, and an error rather than `None`: "there is no such class"
+    /// said by a reader that never looked sends somebody to define one that is there.
+    async fn device_class(
         &self,
-    ) -> Result<std::collections::BTreeMap<String, velstra_cloud_model::pci::DeviceClassSpec>> {
+        _id: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::DeviceClass>> {
         Err(HostError::failed(
             "this agent has no way to read them from its cell",
         ))
@@ -415,6 +414,10 @@ pub struct StoreCell {
         velstra_cloud_model::console::ConsoleSessionStatus,
     >,
     images: TypedStore<ImageSpec, ImageStatus>,
+    device_classes: TypedStore<
+        velstra_cloud_model::pci::DeviceClassSpec,
+        velstra_cloud_model::resources::DeviceClassStatus,
+    >,
     floating_ips: TypedStore<
         velstra_cloud_model::resources::FloatingIpSpec,
         velstra_cloud_model::resources::FloatingIpStatus,
@@ -465,6 +468,7 @@ impl StoreCell {
             networks: TypedStore::new(store.clone(), cell, "networks"),
             console_sessions: TypedStore::new(store.clone(), cell, "console-sessions"),
             images: TypedStore::new(store.clone(), cell, "images"),
+            device_classes: TypedStore::new(store.clone(), cell, "device-classes"),
             migrations: TypedStore::new(store, cell, "migrations"),
         }
     }
@@ -549,6 +553,15 @@ impl CellReader for StoreCell {
     }
     async fn port(&self, name: &str) -> Result<Option<Port>> {
         self.ports.get(name).await.map_err(|e| failed("ports", e))
+    }
+    async fn device_class(
+        &self,
+        id: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::DeviceClass>> {
+        self.device_classes
+            .get(&format!("device-classes/{id}"))
+            .await
+            .map_err(|e| failed("device classes", e))
     }
     async fn migration(&self, name: &str) -> Result<Option<Migration>> {
         self.migrations

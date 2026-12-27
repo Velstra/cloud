@@ -32,8 +32,8 @@ use crate::{
     json::to_camel,
 };
 
-/// The fields of a kind whose spelling is checked here and that keep what they
-/// name from being deleted. The table is the model's.
+/// The fields of a kind that keep what they name from being deleted. The table is
+/// the model's.
 fn fields(kind: &str) -> impl Iterator<Item = &'static Reference> {
     references::of(kind).filter(|reference| reference.is_held)
 }
@@ -143,55 +143,75 @@ pub fn names_to_authorize(kind: &str, spec: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The fields of a kind whose spelling is checked: those that hold what they name,
+/// and everything that is named by its id alone. Others follow such an id by putting
+/// it into a name, and into the path of a request.
+///
+/// A flavor is the exception. It may be written either way, and whoever puts its
+/// numbers into the spec reads it.
+fn spelled(kind: &str) -> impl Iterator<Item = &'static Reference> {
+    references::of(kind).filter(|reference| {
+        let is_an_id = reference.form == Form::BareId && reference.into != ["flavors"];
+        reference.is_held || is_an_id
+    })
+}
+
 /// Check every reference in a spec — whole or partial, since a change carries
 /// only what it changes and that is exactly what needs checking.
 pub fn check(kind: &str, spec: &Value) -> ApiResult<()> {
-    for Reference { field, form, .. } in fields(kind) {
-        let Some(value) = spec.get(field) else {
-            continue;
-        };
-        match value {
-            Value::String(one) => one_of(one, *form, &format!("spec.{}", to_camel(field)))?,
-            Value::Array(many) => {
-                for (i, item) in many.iter().enumerate() {
-                    if let Value::String(one) = item {
-                        one_of(one, *form, &format!("spec.{}[{i}]", to_camel(field)))?;
-                    }
-                }
+    spelled(kind).try_for_each(|reference| {
+        let at = format!("spec.{}", to_camel(&reference.field.replace('/', ".")));
+        match spec.get(reference.field) {
+            Some(Value::String(one)) => one_of(one, reference, &at),
+            Some(Value::Array(many)) => {
+                many.iter()
+                    .enumerate()
+                    .try_for_each(|(i, item)| match item.as_str() {
+                        Some(one) => one_of(one, reference, &format!("{at}[{i}]")),
+                        None => Ok(()),
+                    })
             }
-            _ => {}
+            _ => {
+                let mut deeper = reference.named(spec).into_iter();
+                deeper.try_for_each(|one| one_of(one, reference, &at))
+            }
         }
-    }
-    Ok(())
+    })
 }
 
-fn one_of(value: &str, form: Form, field: &str) -> ApiResult<()> {
+fn one_of(value: &str, reference: &Reference, field: &str) -> ApiResult<()> {
     // An empty reference is an unset one. A machine with no image yet is a
     // perfectly ordinary thing to create.
     if value.is_empty() {
         return Ok(());
     }
-    match form {
-        Form::BareId => {
-            if ResourceName::parse(&format!("nodes/{value}")).is_err() {
-                return Err(ApiError::invalid(format!(
-                    "a node is named by its id — `node-a`, not `{value}`: that is the name the \
-                     scheduler writes and the name an agent answers to"
-                ))
-                .at(field));
-            }
-        }
-        Form::Name => {
-            if ResourceName::parse(value).is_err() {
-                return Err(ApiError::invalid(format!(
-                    "`{value}` is not a resource name: give the whole thing, like \
-                     `projects/p1/images/sha256-3f9a2b`, because something has to follow it"
-                ))
-                .at(field));
-            }
-        }
+    let why = match reference.form {
+        Form::BareId => match ResourceName::of_the_cell(reference.into[0], value) {
+            Ok(_) => return Ok(()),
+            Err(_) => wrong_id(value, reference.into[0]),
+        },
+        Form::Name => match ResourceName::parse(value) {
+            Ok(_) => return Ok(()),
+            Err(_) => format!(
+                "`{value}` is not a resource name: give the whole thing, like \
+                 `projects/p1/images/sha256-3f9a2b`, because something has to follow it"
+            ),
+        },
+    };
+    Err(ApiError::invalid(why).at(field))
+}
+
+fn wrong_id(value: &str, collection: &str) -> String {
+    match collection {
+        "nodes" => format!(
+            "a node is named by its id — `node-a`, not `{value}`: that is the name the \
+             scheduler writes and the name an agent answers to"
+        ),
+        _ => format!(
+            "`{value}` is not an id of {collection}: give the last part of the name alone, of \
+             a-z, 0-9, `-` and `.`"
+        ),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -248,6 +268,27 @@ mod tests {
         assert!(refused.message.contains("node-a"));
         assert!(check("instances", &json!({ "node": "node-a" })).is_ok());
         assert!(check("attachments", &json!({ "node": "node-a" })).is_ok());
+        for refused in ["node-a/instances/i", "..", "node-a?x=1", "Node"] {
+            assert!(check("instances", &json!({ "node": refused })).is_err());
+        }
+    }
+
+    /// Also where nothing has to stay for it, and further down in a spec.
+    #[test]
+    fn an_id_is_one_segment_of_a_name() {
+        let good = json!({ "devices": ["gpu-a100", "nic.2"] });
+        assert!(check("instances", &good).is_ok());
+        for wrong in ["device-classes/gpu", "..", "gpu/x/y", "gpu?x=1", "GPU", " "] {
+            let refused = check("instances", &json!({ "devices": ["gpu", wrong] })).unwrap_err();
+            assert_eq!(refused.field.as_deref(), Some("spec.devices[1]"), "{wrong}");
+            assert!(refused.message.contains("device-classes"), "{wrong}");
+        }
+        let osds = |node: &str| json!({ "osds": [{ "node": "node-a" }, { "node": node }] });
+        assert!(check("ceph-clusters", &osds("node-b")).is_ok());
+        let refused = check("ceph-clusters", &osds("../x")).unwrap_err();
+        assert_eq!(refused.field.as_deref(), Some("spec.osds.node"));
+        // Either spelling of a flavor is read where its numbers are taken over.
+        assert!(check("instances", &json!({ "flavor": "flavors/small" })).is_ok());
     }
 
     #[test]

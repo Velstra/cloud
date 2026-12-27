@@ -388,7 +388,9 @@ fn sending(pieces: impl IntoIterator<Item = (Duration, usize)>) -> Response {
 
 /// How much arrives, for somebody who needs this long for each piece.
 async fn arrives(answer: Response, each: Duration) -> Result<usize, Failed> {
-    let mut pieces = Box::pin(no_more_than(u64::MAX, answer));
+    let from = answer.url().clone();
+    let body = Box::pin(answer.bytes_stream());
+    let mut pieces = Box::pin(no_more_than(u64::MAX, from, body));
     let mut all = 0;
     while let Some(piece) = pieces.next().await {
         all += piece?.len();
@@ -438,4 +440,89 @@ async fn only_the_waiting_for_the_source_counts() {
     let answer = sending(vec![(Duration::ZERO, KIB); 100]);
     let all = arrives(answer, Duration::from_secs(10)).await;
     assert_eq!(all, Ok(100 * KIB));
+}
+
+/// What a server says, and how long before each part of it.
+type Said = Vec<(Duration, String)>;
+
+/// A server that takes its time and does not hang up.
+async fn slow_server(says: impl Fn(SocketAddr) -> Said) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (count, says) = (asked.clone(), says(at));
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let says = says.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 2048];
+                let _ = client.read(&mut request).await;
+                for (after, part) in says {
+                    tokio::time::sleep(after).await;
+                    let _ = client.write_all(part.as_bytes()).await;
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    Server { at, asked }
+}
+
+fn patient_for(limit: Duration, server: &Server) -> Fetcher {
+    let mut fetcher = Fetcher::new(vec![server.named("127.0.0.1")]);
+    fetcher.begins_within = limit;
+    fetcher
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_nobody_answers_for_is_left_after_a_minute() {
+    let fetcher = Fetcher::with_resolver(vec![], |_, _| Box::pin(std::future::pending()));
+    let began = Instant::now();
+    let failed = read(&fetcher, "http://images.test/a", 10).await;
+    assert_eq!(failed.unwrap_err().why, Why::NotFetched);
+    assert_eq!(began.elapsed(), Duration::from_secs(60));
+}
+
+/// Each redirect is quick enough by itself.
+#[tokio::test]
+async fn redirects_share_one_limit() {
+    let server = slow_server(|at| {
+        let to =
+            format!("HTTP/1.1 302 Found\r\nlocation: http://{at}/\r\ncontent-length: 0\r\n\r\n");
+        vec![(Duration::from_millis(400), to)]
+    })
+    .await;
+    let fetcher = patient_for(Duration::from_secs(1), &server);
+    let failed = read(&fetcher, &server.url(), 10).await.unwrap_err();
+    assert_eq!(failed.why, Why::NotFetched);
+    assert!(failed.detail().contains("within"), "{}", failed.detail());
+    assert!(server.was_asked() <= MOST_REDIRECTS / 2 + 1);
+}
+
+#[tokio::test]
+async fn the_first_byte_of_the_file_counts_and_not_the_rest() {
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n".to_string();
+    let limit = Duration::from_secs(2);
+    let later = limit + Duration::from_millis(500);
+
+    let says = |parts: Said| move |_| parts.clone();
+    let silent = slow_server(says(vec![(Duration::ZERO, head.clone())])).await;
+    let failed = read(&patient_for(limit, &silent), &silent.url(), 10).await;
+    let failed = failed.unwrap_err();
+    assert_eq!(failed.why, Why::NotFetched);
+    assert!(failed.detail().contains("within"), "{}", failed.detail());
+
+    let parts = vec![(Duration::ZERO, head + "a"), (later, "bc".into())];
+    let slow = slow_server(says(parts)).await;
+    let all = read(&patient_for(limit, &slow), &slow.url(), 10).await;
+    assert_eq!(all.unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn an_empty_file_is_one() {
+    let server = Server::with("").await;
+    let fetcher = Fetcher::new(vec![server.named("127.0.0.1")]);
+    assert_eq!(read(&fetcher, &server.url(), 10).await.unwrap(), b"");
 }

@@ -234,3 +234,20 @@ async fn a_receiver_is_told_what_is_attached_to_the_guest_that_arrives() {
     assert!(client.attachments_of(&i2).await.unwrap().is_empty());
     assert_eq!(client.attachments().await.unwrap().items, own);
 }
+
+/// A name goes into the path of a request, and most come out of a spec.
+#[tokio::test]
+async fn what_is_no_name_is_not_asked_for() {
+    let cell = Cell::new().await;
+    let client = api::client(&cell.store, NODE, false).await;
+    for name in ["projects/p1/instances/..", "instances", "", "nodes/a?x=1"] {
+        let answer = client.instance(name).await.map_err(|e| e.to_string());
+        let why = answer.expect_err(name);
+        assert!(!why.contains("/api/v1"), "it was asked for: {why}");
+        assert!(client.port(name).await.is_err(), "{name}");
+    }
+    for id in ["..", "a/instances/b", "node-b?x=1"] {
+        assert!(client.node(id).await.is_err(), "{id}");
+    }
+    assert!(client.node(NODE).await.unwrap().is_some());
+}

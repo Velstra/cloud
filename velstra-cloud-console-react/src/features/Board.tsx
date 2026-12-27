@@ -29,7 +29,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "sonner";
 import { call } from "@/api/transport";
 import { cellText, disagreements, idOf, nameOf, verdict, VERDICT_ORDER, VERDICT_WORD, type Resource, type Verdict } from "@/lib/model";
-import { ALL, at, basePath, projectOf, routeId, type Collection } from "@/lib/schema";
+import { ALL, at, basePath, columnsFor, projectOf, routeId, type Collection } from "@/lib/schema";
 import { entry, collectionActions } from "@/registry";
 import { getState, setState, useStore } from "@/app/store";
 import { useCan } from "@/lib/iam";
@@ -142,7 +142,7 @@ export function Board({ coll, selectedId, narrow, onRefreshed }: {
     }] : []),
     // The one column that tells rows apart: the first that carries a word or
     // a name, not a yes/no or a count.
-    ...(asList ? [] : coll.columns).map<ColumnDef<Resource>>((c) => ({
+    ...(asList ? [] : columnsFor(coll, !!who?.cellAdmin)).map<ColumnDef<Resource>>((c) => ({
       id: c.path, accessorFn: (r) => at(r, c.path) as any, header: c.label, size: Math.max(c.width, 120),
       cell: ({ row }) => {
         const override = custom.cells?.[c.path];
@@ -157,7 +157,7 @@ export function Board({ coll, selectedId, narrow, onRefreshed }: {
         );
       },
     })),
-  ], [coll, custom, asList, project, converges]);
+  ], [coll, custom, asList, project, converges, who?.cellAdmin]);
 
   const maySelect = (r: Resource) => {
     const here = projectOf(nameOf(r)) ?? project;

@@ -13,7 +13,7 @@ use velstra_cloud_model::{
     place::CellName,
     unread::{Told, Unread},
 };
-use velstra_cloud_store::{Admission, Expect, key_for};
+use velstra_cloud_store::{Admission, Expect, StoreError, key_for};
 
 use super::{Api, half_done};
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
 /// given is taken away.
 pub(crate) const KEPT_NAMES: &str = "kept-names";
 
-/// How often one object is read again because somebody changed it in between.
+/// How often one object is looked at again because somebody changed it in between.
 const OVERTAKEN: usize = 5;
 
 /// That a name is kept, as whoever holds this has read or written it.
@@ -213,9 +213,10 @@ impl Api {
     }
 
     /// Whose turn it is with the names. A create of an account or a project commits
-    /// against it, and a delete moves it before anything goes. So a create that has
-    /// looked before the delete looks again.
-    async fn turn_of_the_names(&self) -> ApiResult<Admission> {
+    /// against it, and so does whatever gives a name something: see [`super::grants`].
+    /// A delete moves it before anything goes, and again when the object is gone. So
+    /// whoever has looked before looks again.
+    pub(super) async fn turn_of_the_names(&self) -> ApiResult<Admission> {
         let key = key_for(&self.inner.placement.cell, "admission", "names");
         Ok(Admission::read_key(self.inner.store.as_ref(), key).await?)
     }
@@ -226,25 +227,40 @@ impl Api {
         if !has_a_kept_name(name) {
             return Ok(None);
         }
-        let keep = || async {
-            let turn = self.turn_of_the_names().await?;
-            let (store, at) = (&self.inner.store, self.kept_at(name));
-            let was_there = store.get(&at).await?.is_some();
-            let put = store.put_admitted(&at, b"{}".to_vec(), Expect::Any, &turn);
-            let revision = put.await?;
-            Ok(Kept {
-                revision,
-                was_there,
-            })
-        };
-        self.inner.turns.judged(keep).await.map(Some)
+        let kept = self.inner.turns.judged(|| self.keep_it_once(name)).await;
+        kept.map(Some)
     }
 
-    /// Everything is taken away. If this fails, the next create does it once more, and
-    /// it fails when another delete of that name has kept it since.
-    pub(super) async fn release_the_name(&self, name: &ResourceName, kept: &Kept) {
+    async fn keep_it_once(&self, name: &ResourceName) -> ApiResult<Kept> {
+        let turn = self.turn_of_the_names().await?;
+        let (store, at) = (&self.inner.store, self.kept_at(name));
+        let was_there = store.get(&at).await?.is_some();
+        let put = store.put_admitted(&at, b"{}".to_vec(), Expect::Any, &turn);
+        Ok(Kept {
+            revision: put.await?,
+            was_there,
+        })
+    }
+
+    /// Whether something that this name was given may still be stored.
+    pub(super) async fn is_kept(&self, name: &ResourceName) -> ApiResult<bool> {
+        Ok(self.inner.store.get(&self.kept_at(name)).await?.is_some())
+    }
+
+    /// Everything is taken away. The name stays kept when another delete of it has kept
+    /// it since, which is no error: that one releases it.
+    async fn release_the_name(&self, name: &ResourceName, kept: &Kept) -> ApiResult<()> {
         let expect = Expect::Revision(kept.revision);
-        if let Err(error) = self.inner.store.delete(&self.kept_at(name), expect).await {
+        match self.inner.store.delete(&self.kept_at(name), expect).await {
+            Err(StoreError::Conflict { .. } | StoreError::Missing { .. }) => Ok(()),
+            released => Ok(released.map(drop)?),
+        }
+    }
+
+    /// The same at the end of a delete. If it fails, the next create or delete of that
+    /// name does all of it once more.
+    pub(super) async fn release_or_leave(&self, name: &ResourceName, kept: &Kept) {
+        if let Err(error) = self.release_the_name(name, kept).await {
             tracing::warn!(%name, %error, "the name stays kept");
         }
     }
@@ -258,27 +274,29 @@ impl Api {
         if !has_a_kept_name(name) {
             return Ok(None);
         }
-        let turn = self.turn_of_the_names().await?;
-        let Some(kept) = self.inner.store.get(&self.kept_at(name)).await? else {
-            return Ok(Some(turn));
-        };
-        // Refused here and not by the store: it may be on its way out, and be gone when
-        // the create is there.
-        let collection = self.collection(name.collection())?;
-        if collection.get(&name.to_string()).await?.is_some() {
-            return Err(ApiError::new(Code::AlreadyExists, "it exists"));
+        for _ in 0..OVERTAKEN {
+            let turn = self.turn_of_the_names().await?;
+            if !self.is_kept(name).await? {
+                return Ok(Some(turn));
+            }
+            // Refused here and not by the store: it may be on its way out, and be gone
+            // when the create is there.
+            let collection = self.collection(name.collection())?;
+            if collection.get(&name.to_string()).await?.is_some() {
+                return Err(ApiError::new(Code::AlreadyExists, "it exists"));
+            }
+            // The delete may have been cut off before it did this itself. And then
+            // looked at again: another one may have kept the name since.
+            let kept = self.keep_it_once(name).await?;
+            let done = match CellName::of("users", name) {
+                Some(user) => self.offboard(&user).await,
+                None => self.unshare_everywhere(name).await,
+            };
+            done.map_err(|error| half_done::name_is_kept(error, name))?;
+            let released = self.release_the_name(name, &kept).await;
+            released.map_err(|error| half_done::name_is_not_released(error, name))?;
         }
-        let done = match CellName::of("users", name) {
-            Some(user) => self.offboard(&user).await,
-            None => self.unshare_everywhere(name).await,
-        };
-        done.map_err(|error| half_done::name_is_kept(error, name))?;
-        let kept = Kept {
-            revision: kept.revision,
-            was_there: true,
-        };
-        self.release_the_name(name, &kept).await;
-        Ok(Some(turn))
+        Err(half_done::name_is_kept_again(name))
     }
 }
 

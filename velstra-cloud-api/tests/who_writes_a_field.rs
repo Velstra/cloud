@@ -76,7 +76,6 @@ fn of_the_cell() -> Vec<Field> {
             json!("folders/eng"),
             json!("folders/own"),
         ),
-        field(JOIN, "at", json!("/dev/vg/data"), json!("/dev/vg/other")),
         field(JOIN, "limits", slow, json!({ "iops": 0 })),
         field(NET, "vni", json!(5001), json!(5002)),
         field(NET, "external", json!(true), json!(false)),
@@ -172,11 +171,12 @@ fn shown() -> Vec<Field> {
     of_the_cell().into_iter().chain(of_the_maker()).collect()
 }
 
-/// Those that name a machine, which a tenant does not see. Not even the right
-/// one may be said, or the answer would tell which it is.
+/// Those that name a machine or a place on one, which a tenant does not see. Not even
+/// the right one may be said, or the answer would tell which it is.
 fn hidden() -> Vec<Field> {
     let on = |object| field(object, "node", json!("n1"), json!("n2"));
-    vec![on(GUEST), on(JOIN), on(PORT), on(CAPTURE)]
+    let at = field(JOIN, "at", json!("/dev/vg/data"), json!("/dev/vg/other"));
+    vec![on(GUEST), on(JOIN), on(PORT), on(CAPTURE), at]
 }
 
 struct Cell {
@@ -405,14 +405,14 @@ async fn a_field_that_stays_as_it_is_is_no_change() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// The answer is the same for the right machine, a wrong one, and none.
+/// The answer is the same for the right machine or place, a wrong one, and none.
 #[tokio::test]
-async fn a_machine_is_not_told_by_a_refusal() {
+async fn what_is_not_shown_is_not_told_by_a_refusal() {
     for one in hidden() {
         let cell = Cell::new().await;
         let mut answers = Vec::new();
-        for sent in [json!("n1"), json!("n2"), json!(""), Value::Null] {
-            let refused = cell.patch(one.object, only("node", sent), TENANT).await;
+        for sent in [one.is, one.wanted, json!(""), Value::Null] {
+            let refused = cell.patch(one.object, only(one.name, sent), TENANT).await;
             let refused = refused.map(|_| ()).expect_err(one.object);
             answers.push((refused.code, refused.field, refused.message));
         }

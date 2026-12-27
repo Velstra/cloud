@@ -104,12 +104,11 @@ impl Service {
 
     async fn read<S, T>(&self, name: &str, who: &Identity) -> ApiResult<Resource<S, T>>
     where
-        S: DeserializeOwned,
+        S: DeserializeOwned + Default + Serialize,
         T: DeserializeOwned,
     {
         let name = ResourceName::parse(name)?;
-        let document = self.api.get(&name, who).await?;
-        Ok(serde_json::from_value(document)?)
+        typed(self.api.get(&name, who).await?)
     }
 
     /// Refuse an update that would move `status`.
@@ -117,17 +116,31 @@ impl Service {
     /// A client that read an object and is sending it back carries the status
     /// it read, and that is not an attempt to write it — so only a *difference*
     /// is refused, and a message with no status at all says nothing and is
-    /// left alone.
-    async fn refuse_status_change<S, T>(&self, name: &ResourceName, sent: T) -> ApiResult<()>
+    /// left alone. What was read is what this caller is told, which for a project
+    /// is less than what is stored.
+    async fn refuse_status_change<S, T>(
+        &self,
+        name: &ResourceName,
+        sent: T,
+        who: &Identity,
+    ) -> ApiResult<()>
     where
-        S: DeserializeOwned,
+        S: DeserializeOwned + Default + Serialize,
         T: DeserializeOwned + Default + PartialEq + Serialize,
     {
         if sent == T::default() {
             return Ok(());
         }
-        let stored: Resource<S, T> = self.api.typed(name).await?;
-        if sent != stored.status {
+        let told: Resource<S, T> = self.read(&name.to_string(), who).await?;
+        if sent == told.status {
+            return Ok(());
+        }
+        // Only for whoever may read it as it is stored: the answer says that it is.
+        let is_stored = self.api.may_see_machines(who) && {
+            let stored: Resource<S, T> = self.api.typed(name).await?;
+            sent == stored.status
+        };
+        if !is_stored {
             return Err(ApiError::invalid(
                 "status is written by the agent that owns the object, and this update would change it",
             )
@@ -247,11 +260,19 @@ fn expect(revision: &str) -> ApiResult<Option<Revision>> {
         .map_err(|_| ApiError::invalid("a revision is one this API handed out").at("revision"))
 }
 
-fn typed<S, T>(document: Value) -> ApiResult<Resource<S, T>>
+/// An answer as the message of its kind is made from it. A project is not told which
+/// machine an object is on, and a message has a field for that: it stays empty.
+fn typed<S, T>(mut document: Value) -> ApiResult<Resource<S, T>>
 where
-    S: DeserializeOwned,
+    S: DeserializeOwned + Default + Serialize,
     T: DeserializeOwned,
 {
+    if let Some(spec) = document.get_mut("spec").and_then(Value::as_object_mut)
+        && !spec.contains_key("node")
+        && let Some(unsaid) = json!(S::default()).get("node")
+    {
+        spec.insert("node".into(), unsaid.clone());
+    }
     Ok(serde_json::from_value(document)?)
 }
 
@@ -358,14 +379,14 @@ macro_rules! service {
                     let meta = sent.meta.unwrap_or_default();
                     let name = ResourceName::parse(&meta.name).map_err(ApiError::from)?;
                     if let Some(status) = sent.status.as_ref() {
-                        self.refuse_status_change::<$spec, $status>(&name, <$status>::from(status))
+                        self.refuse_status_change::<$spec, $status>(&name, <$status>::from(status), &who)
                             .await?;
                     }
                     let spec = <$spec>::from(&sent.spec.unwrap_or_default());
                     let mut whole = json!({ "spec": spec, "meta": { "labels": meta.labels } });
-                    if request.update_mask.as_ref().is_none_or(|mask| mask.paths.is_empty()) {
-                        self.api.leave_out_a_machine_not_named($kind, &mut whole["spec"], &who);
-                    }
+                    // Also when a mask names all of `spec`. One that names the machine itself
+                    // still does.
+                    self.api.leave_out_a_machine_not_named($kind, &mut whole["spec"], &who);
                     // Only what the mask names. Empty is everything, which is
                     // what every client had before this existed — see
                     // `velstra_cloud_model::mask`, where the reasoning lives.
