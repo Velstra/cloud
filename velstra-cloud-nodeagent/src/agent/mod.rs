@@ -1808,10 +1808,14 @@ impl Agent {
             Ok(attachments) => {
                 for attachment in &attachments {
                     progress::step(&format!("attaching {}", attachment.spec.volume));
-                    match self.ownership(
-                        attachment.status.node.as_deref(),
-                        Some(attachment.spec.node.as_str()),
-                    ) {
+                    let assigned = Some(attachment.spec.node.as_str());
+                    // As for the guest: the entry of a node it was recovered from does
+                    // not count any more.
+                    let holder = attachment.status.node.as_deref().filter(|holder| {
+                        let labels = &attachment.meta.labels;
+                        !velstra_cloud_model::ha::taken_from(labels, assigned, holder)
+                    });
+                    match self.ownership(holder, assigned) {
                         Ownership::Mine => {
                             self.attachment_pass(attachment, &host, cell, pass).await
                         }
@@ -1820,7 +1824,12 @@ impl Agent {
                             self.claim(
                                 &self.attachments,
                                 attachment,
-                                |status| status.node = Some(me),
+                                |status| {
+                                    status.node = Some(me);
+                                    // What the last holder said it had open.
+                                    status.attached = false;
+                                    status.device = None;
+                                },
                                 pass,
                             )
                             .await
