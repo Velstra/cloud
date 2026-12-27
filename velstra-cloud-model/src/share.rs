@@ -77,6 +77,7 @@ pub struct Share {
     subnets: BTreeSet<String>,
     groups: BTreeSet<String>,
     images: BTreeSet<String>,
+    classes: BTreeSet<String>,
     backups: BTreeSet<String>,
     doubts: BTreeSet<String>,
     until: Option<Timestamp>,
@@ -108,6 +109,7 @@ impl Share {
             subnets: BTreeSet::new(),
             groups: BTreeSet::new(),
             images: BTreeSet::new(),
+            classes: BTreeSet::new(),
             backups: BTreeSet::new(),
             doubts: BTreeSet::new(),
             until: None,
@@ -202,6 +204,11 @@ impl Share {
             self.ports.extend(texts(instance, "ports"));
             self.networks.extend(texts(instance, "networks"));
             self.images.extend(text(instance, "image"));
+            // A class is asked for when a guest starts. So of a guest that only comes
+            // here none is needed yet, and one that cannot be read does not start.
+            if concerns(instance, node) {
+                self.classes.extend(texts(instance, "devices"));
+            }
         }
         for instance in instances.unread {
             if !instance.may_concern_node(node) && !self.guests.contains(&instance.name) {
@@ -482,6 +489,7 @@ impl Share {
     fn needs(&self, kind: &str, name: &str, object: &Value) -> bool {
         match (kind, &self.who) {
             ("ceph-clusters", Assignee::Node(_)) => true,
+            ("device-classes", Assignee::Node(_)) => self.names_class(name),
             ("captures" | "bgp-peers" | "console-sessions", Assignee::Node(me)) => {
                 concerns(object, me)
             }
@@ -515,6 +523,12 @@ impl Share {
         }
     }
 
+    /// Whether one of its guests asks for this device class. A guest names it by its id.
+    fn names_class(&self, name: &str) -> bool {
+        let id = name.strip_prefix("device-classes/");
+        id.is_some_and(|id| self.classes.contains(id))
+    }
+
     /// The ones it reports on, writes to or reads from, and the ones an image it
     /// needs lies on.
     fn needs_target(&self, name: &str, target: &Value) -> bool {
@@ -545,6 +559,7 @@ impl Share {
         let name = unread.name.as_str();
         match (kind, &self.who) {
             ("nodes" | "ceph-clusters", Assignee::Node(_)) => true,
+            ("device-classes", Assignee::Node(_)) => self.names_class(name),
             ("pools", Assignee::Pool(me)) => name.rsplit('/').next() == Some(me.as_str()),
             ("captures" | "bgp-peers" | "console-sessions", Assignee::Node(me)) => {
                 unread.may_concern_node(me)

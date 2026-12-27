@@ -473,9 +473,12 @@ impl Datapath for TapDatapath {
         if existing.status.success() {
             match link_alias(&tap, &String::from_utf8_lossy(&existing.stdout))? {
                 Some(owner) if owner == port => {}
+                // The project of this port reads the error, and the other port may be
+                // of another one.
                 Some(owner) => {
+                    tracing::error!("interface {tap} already belongs to {owner}, not {port}");
                     return Err(HostError::failed(format!(
-                        "interface {tap} already belongs to {owner}, not {port}"
+                        "interface {tap} already belongs to another port, not {port}"
                     )));
                 }
                 None => {
@@ -670,7 +673,9 @@ mod tests {
             .program(port, &PortSpec::default(), &NetworkSpec::default(), &[])
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("already belongs to"));
+        let error = error.to_string();
+        assert!(error.contains("already belongs to another port"), "{error}");
+        assert!(!error.contains("projects/p1"), "{error}");
         let error = dp.unprogram(port).await.unwrap_err();
         assert!(error.to_string().contains("refusing to delete"));
     }

@@ -84,13 +84,12 @@ function keptFromTenants(coll) {
 
 /// The columns a board shows this account.
 ///
-/// One filter, one reason: machine names are not part of a tenant's view. The
-/// API already takes them off the objects, so for a tenant these columns could
-/// only ever be a header over blanks — a question the page keeps asking with
-/// no answer coming.
+/// One filter, one reason: machines are not part of a tenant's view. The API
+/// takes them off the objects, so for a tenant these columns could only ever be
+/// a header over blanks, or over a 0 where nobody has counted for them.
 function columnsFor(coll) {
   if (session.who && session.who.cellAdmin) return coll.columns;
-  return coll.columns.filter((c) => !/(^|\.)node$/.test(c.path));
+  return coll.columns.filter((c) => !/(^|\.)(node|cachedOn|fetchingOn)$/.test(c.path));
 }
 
 const CELL_ONLY = [

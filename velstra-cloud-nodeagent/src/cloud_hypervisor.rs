@@ -647,7 +647,7 @@ impl Vmm for CloudHypervisorVmm {
         // device is *not* known here and is deliberately left blank: a device
         // passed to a guest is bound to `vfio-pci` exactly like a free one, so
         // sysfs cannot tell them apart. The agent overlays that from the
-        // instances it holds — see `Agent::mark_held_devices`.
+        // instances it holds — see `agent::hardware`.
         host.pci_devices = crate::pcidev::observe(&Default::default());
         host.installed = crate::installed::observe();
 
@@ -911,6 +911,13 @@ impl Vmm for CloudHypervisorVmm {
     }
 
     async fn start(&self, request: &VmRequest) -> Result<()> {
+        if !request.devices.is_empty() {
+            return Err(HostError::failed(format!(
+                "{} wants a PCI device and this machine runs cloud-hypervisor, which passes none on. \
+                 Run this guest on a machine whose VMM is qemu.",
+                request.instance
+            )));
+        }
         if let Some(why) = self.release.refusal().await {
             return Err(HostError::failed(why));
         }
@@ -1216,15 +1223,21 @@ impl Vmm for CloudHypervisorVmm {
         .await
     }
 
-    /// **Untested:** needs systemd.
-    ///
-    /// This ends the client that asked for the transfer, and not the transfer:
-    /// before v54 Cloud Hypervisor has no command for that. It runs on until the
-    /// guest has moved or its `timeout_s` is up, whichever is first, and either
-    /// way both nodes agree afterwards on where the guest is.
+    /// Asked of the VMM itself. It says yes to that as long as it is sending, and
+    /// does not heed it any more once it hands the guest over. How it ended, the
+    /// next `observe` says.
     async fn cancel_send(&self, instance: &str) -> Result<()> {
+        // The client first, so that it does not begin one after this.
         hostfs::stop_unit(self.layout.scope, &self.send_unit(instance)).await;
-        Ok(())
+        let (_, socket) = self.live(instance).await;
+        let asked = self
+            .api_at(&socket, "PUT", "/api/v1/vm.cancel-migration", "")
+            .await;
+        match asked {
+            // Without a transfer it is an error as well, and nothing is left to do.
+            Err(why) if self.is_sending(&socket).await => Err(why),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -2269,6 +2282,16 @@ mod tests {
             migration_tls_dir: Some(PathBuf::from("/etc/velstra/migration")),
             ..Default::default()
         }
+    }
+
+    /// Started without it, the guest would run and nobody would say what is missing.
+    #[tokio::test]
+    async fn a_guest_that_wants_a_device_is_not_started_without_it() {
+        let vmm = CloudHypervisorVmm::new(Layout::default());
+        let mut request = request_booting(Some("/dev/vg/root"));
+        request.devices = vec!["0000:41:00.0".into()];
+        let why = vmm.start(&request).await.unwrap_err().to_string();
+        assert!(why.contains("PCI device") && why.contains("qemu"), "{why}");
     }
 
     /// `echo` stands in for a binary that is no Cloud Hypervisor release.

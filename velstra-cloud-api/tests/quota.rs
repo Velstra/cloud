@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use velstra_cloud_api::{Api, Identity, StaticTokenVerifier, TokenVerifier};
+use velstra_cloud_api::{Api, Code, Identity, StaticTokenVerifier, TokenVerifier};
+use velstra_cloud_model::ResourceName;
 use velstra_cloud_store::{MemoryStore, Store};
 
 const OPS: &str = "ops";
@@ -122,7 +123,7 @@ async fn a_device_limit_is_a_limit() {
         "instances",
         &json!({"id": "gpu-1", "spec": {
             "vcpus": 1, "memory_mib": 512, "root_disk_gib": 1, "networks": [],
-            "devices": ["device-classes/gpu"]
+            "devices": ["gpu"]
         }}),
         &who(),
     )
@@ -135,7 +136,7 @@ async fn a_device_limit_is_a_limit() {
             "instances",
             &json!({"id": "gpu-2", "spec": {
                 "vcpus": 1, "memory_mib": 512, "root_disk_gib": 1, "networks": [],
-                "devices": ["device-classes/gpu"]
+                "devices": ["gpu"]
             }}),
             &who(),
         )
@@ -144,6 +145,36 @@ async fn a_device_limit_is_a_limit() {
         panic!("a second device was taken against a limit of one");
     };
     assert!(why.to_string().contains("devices"), "{why}");
+}
+
+/// The agent puts the id into the name of the class, and that into a request.
+#[tokio::test]
+async fn a_device_class_is_asked_for_by_its_id() {
+    let api = cell(json!({})).await;
+    let guest = |id: &str, class: &str| {
+        json!({"id": id, "spec": {
+            "vcpus": 1, "memory_mib": 512, "root_disk_gib": 1, "networks": [],
+            "devices": ["gpu", class]
+        }})
+    };
+    let made = guest("gpu-1", "nic");
+    let made = api.create("projects/p1", "instances", &made, &who()).await;
+    made.expect("both are ids");
+    let name = ResourceName::parse("projects/p1/instances/gpu-1").unwrap();
+    for wrong in ["device-classes/gpu", "../nodes/a", "gpu?watch=true", "GPU"] {
+        let new = guest("gpu-2", wrong);
+        let created = api.create("projects/p1", "instances", &new, &who()).await;
+        let change = json!({ "spec": { "devices": [wrong] } });
+        let changed = api.patch(&name, &change, None, &who()).await;
+        for (refused, field) in [
+            (created.map(drop), "spec.devices[1]"),
+            (changed.map(drop), "spec.devices[0]"),
+        ] {
+            let why = refused.expect_err(wrong);
+            assert_eq!(why.code, Code::InvalidArgument, "{why}");
+            assert_eq!(why.field.as_deref(), Some(field), "{why}");
+        }
+    }
 }
 
 /// Snapshots were the one thing a project could make without limit. They are

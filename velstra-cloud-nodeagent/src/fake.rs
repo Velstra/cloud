@@ -60,6 +60,18 @@ pub enum Fault {
     CancelSend,
 }
 
+/// How a hypervisor shows the PCI devices of a guest that holds some, when it does not
+/// simply name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicesShown {
+    /// The guest runs, and there is no word of them yet.
+    Late,
+    /// It does not answer: the guest looks failed, and nobody can say what it holds.
+    Silent,
+    /// It is not in the list of guests, and nobody can say what it holds.
+    Unlisted,
+}
+
 /// The processor every fake machine reports unless a test says otherwise.
 fn ordinary_cpu() -> velstra_cloud_model::cpu::NodeCpu {
     let flags: BTreeSet<String> = [
@@ -164,6 +176,10 @@ struct Machine {
     leaves_volumes_behind: bool,
     /// Guests whose hypervisor does not answer what it has open.
     silent_on_disks: BTreeSet<String>,
+    /// Guests that do not show their PCI devices as they should, and how.
+    devices_shown: BTreeMap<String, DevicesShown>,
+    /// Whether it cannot say who runs here.
+    may_run_others: bool,
     /// What each open volume was throttled to, as the VMM was told.
     throttled: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
     receivers: BTreeMap<String, Receiver>,
@@ -468,6 +484,7 @@ impl FakeVmm {
         if let Some(vm) = self.machine.lock().unwrap().vms.get_mut(instance) {
             vm.state = InstanceState::Failed;
             vm.pid = None;
+            vm.devices.clear();
         }
     }
 
@@ -503,6 +520,27 @@ impl FakeVmm {
             true => m.silent_on_disks.insert(instance.to_string()),
             false => m.silent_on_disks.remove(instance),
         };
+    }
+
+    /// Whether, and how, the hypervisor of this guest hides which devices it holds.
+    pub fn shows_its_devices(&self, instance: &str, how: Option<DevicesShown>) {
+        let shown = &mut self.machine.lock().unwrap().devices_shown;
+        match how {
+            Some(how) => shown.insert(instance.to_string(), how),
+            None => shown.remove(instance),
+        };
+    }
+
+    /// Whether this machine leaves open which guests run on it.
+    pub fn may_run_others(&self, it_may: bool) {
+        self.machine.lock().unwrap().may_run_others = it_may;
+    }
+
+    /// The devices this guest really holds, whatever is shown of them.
+    pub fn devices_held(&self, instance: &str) -> Vec<String> {
+        let m = self.machine.lock().unwrap();
+        let guest = m.vms.get(instance).filter(|vm| is_up(vm));
+        guest.map(|vm| vm.devices.clone()).unwrap_or_default()
     }
 
     /// The places a guest has disks open at.
@@ -927,6 +965,37 @@ impl Machine {
     }
 }
 
+fn is_up(vm: &VmObservation) -> bool {
+    vm.state == InstanceState::Running
+}
+
+/// Take from what is shown what these guests do not show. Returns those of which nobody
+/// can say what they hold. One that has ended hides nothing.
+fn hide_devices(
+    vms: &mut BTreeMap<String, VmObservation>,
+    shown: &BTreeMap<String, DevicesShown>,
+) -> BTreeSet<String> {
+    let mut silent = BTreeSet::new();
+    for (guest, how) in shown {
+        let Some(vm) = vms.get_mut(guest).filter(|vm| is_up(vm)) else {
+            continue;
+        };
+        vm.devices.clear();
+        match how {
+            DevicesShown::Late => continue,
+            DevicesShown::Silent => {
+                vm.state = InstanceState::Failed;
+                vm.pid = None;
+            }
+            DevicesShown::Unlisted => {
+                vms.remove(guest);
+            }
+        }
+        silent.insert(guest.clone());
+    }
+    silent
+}
+
 /// Count the request, and fail it if a test asked for that.
 fn check(machine: &mut Machine, what: Fault, target: &str) -> Result<()> {
     count(machine, what, target);
@@ -990,6 +1059,7 @@ impl Vmm for FakeVmm {
                 unanswered.insert(name.clone());
             }
         }
+        let silent_on_devices = hide_devices(&mut vms, &m.devices_shown);
         Ok(HostState {
             arrived: m
                 .arrived
@@ -998,6 +1068,9 @@ impl Vmm for FakeVmm {
                 .cloned()
                 .collect(),
             unanswered,
+            silent_on_devices,
+            also_held: BTreeMap::new(),
+            may_run_others: m.may_run_others,
             // A fake machine was installed no way at all, and says so.
             installed: Default::default(),
             vms,
@@ -1121,6 +1194,15 @@ impl Vmm for FakeVmm {
         }
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Start, &request.instance)?;
+        // One that does not answer is waited for, and not started a second time.
+        let is_there = m.vms.get(&request.instance).is_some_and(is_up);
+        let is_hidden = matches!(
+            m.devices_shown.get(&request.instance),
+            Some(DevicesShown::Silent | DevicesShown::Unlisted)
+        );
+        if is_there && is_hidden {
+            return Ok(());
+        }
         // A real VMM refuses these too, and it matters that this one does: an
         // agent that got the order wrong must fail loudly here rather than
         // produce a guest with no disk and no network for somebody to find
@@ -1139,6 +1221,10 @@ impl Vmm for FakeVmm {
                 HostError::failed("already running")
             });
         }
+        let holds = |vm: &VmObservation| vm.devices.iter().any(|d| request.devices.contains(d));
+        if m.vms.values().any(holds) {
+            return Err(HostError::failed("the device is held by another guest"));
+        }
         m.arrived.remove(&request.instance);
         *m.boots.entry(request.instance.clone()).or_default() += 1;
         m.next_pid += 1;
@@ -1149,7 +1235,7 @@ impl Vmm for FakeVmm {
                 size: None,
                 console_tail: String::new(),
                 console_bytes: 0,
-                devices: Vec::new(),
+                devices: request.devices.clone(),
                 state: InstanceState::Running,
                 pid: Some(pid),
                 started_at: Some(Timestamp::now()),
@@ -1169,6 +1255,7 @@ impl Vmm for FakeVmm {
         if let Some(vm) = m.vms.get_mut(instance) {
             vm.state = InstanceState::Stopped;
             vm.pid = None;
+            vm.devices.clear();
         }
         Ok(())
     }
@@ -1233,6 +1320,7 @@ impl Vmm for FakeVmm {
         if let Some(vm) = m.vms.get_mut(instance) {
             vm.state = InstanceState::Stopped;
             vm.pid = None;
+            vm.devices.clear();
         }
         m.silent.remove(instance);
         let to = m.sending.remove(instance);

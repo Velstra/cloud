@@ -52,6 +52,15 @@ export type Collection = {
 
 export const SCHEMA = raw as unknown as Collection[];
 
+/** What names a machine or counts them. The API tells it to a cell operator
+ *  only, so for anybody else such a column is a header over blanks, or over a
+ *  0 where nobody has counted for them. */
+const OF_MACHINES = /(^|\.)(node|cachedOn|fetchingOn)$/;
+
+/** The columns this account is shown. */
+export const columnsFor = (coll: Collection, cellAdmin: boolean) =>
+  cellAdmin ? coll.columns : coll.columns.filter((c) => !OF_MACHINES.test(c.path));
+
 export const collection = (id: string) => SCHEMA.find((c) => c.id === id);
 
 /** Rail order. Two vocabularies, because there are two readers.
