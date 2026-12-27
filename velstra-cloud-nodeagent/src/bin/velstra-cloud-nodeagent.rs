@@ -656,6 +656,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // The same for the rules that keep the guests apart. What is in force stays
+    // in force, and every pass says which table could not be loaded.
+    if kind != DatapathKind::Fake
+        && let Err(why) =
+            tokio::task::spawn_blocking(|| velstra_cloud_wire::nftables::check_nftables("nft"))
+                .await?
+    {
+        tracing::error!(%why, "this node cannot put the rules of its guests in force with the nftables it has");
+    }
+
     // The cell's store. There is no client to a remote cell yet — that surface
     // belongs to the API crate — so this process currently reconciles against
     // an empty in-process store and is useful for exercising the loop, the

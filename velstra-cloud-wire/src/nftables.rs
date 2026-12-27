@@ -1,0 +1,88 @@
+//! Whether the `nft` of this machine knows the rules a node writes.
+//!
+//! Asked by the node agent when it starts and by `velstra-cloud-node setup`
+//! before it writes a seed. The program is asked and not its version number: a
+//! distribution may have added the words to an older release.
+
+use crate::probe;
+
+/// The words not every release knows, in a table that is never loaded: which
+/// address an IPv6 neighbour advertisement is about.
+pub const NEWEST_RULE: &str = "table bridge velstra-probe {
+  chain probe {
+    icmpv6 type nd-neighbor-advert icmpv6 taddr fe80::1 accept
+  }
+}
+";
+
+/// What a machine needs, for the end of a sentence.
+const NEEDED: &str = "a node with guests needs an nftables that knows `icmpv6 taddr`, \
+                      as the one of Debian 13 does";
+
+/// Let `binary` read the rule without loading it.
+///
+/// The error is a sentence for an operator. Only a program that is missing or
+/// does not know the words is refused. Whether this process may load rules, and
+/// whether the kernel takes them, is another question: `nft` reads the words
+/// first and complains about the rest afterwards.
+pub fn check_nftables(binary: &str) -> Result<(), String> {
+    let output = probe::run(binary, &["-c", "-f", "-"], NEWEST_RULE)
+        .map_err(|why| format!("{why}; {NEEDED}"))?;
+    if !String::from_utf8_lossy(&output.stderr).contains("syntax error") {
+        return Ok(());
+    }
+    let release = probe::run(binary, &["--version"], "")
+        .map(|said| String::from_utf8_lossy(&said.stdout).trim().to_string())
+        .ok()
+        .filter(|said| !said.is_empty())
+        .unwrap_or_else(|| "its release is not known".into());
+    Err(format!("{binary} is too old ({release}); {NEEDED}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    use super::*;
+
+    /// A stand-in for `nft` that says `complaint` about every ruleset.
+    fn nft(name: &str, complaint: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("velstra-nft-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("nft");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'nftables v1.0.6 (Lester Gooch #5)'; exit; }}\n\
+             cat >/dev/null\n[ -z '{complaint}' ] || {{ echo '{complaint}' >&2; exit 1; }}\n"
+        );
+        fs::write(&file, script).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    fn asked(name: &str, complaint: &str) -> Result<(), String> {
+        check_nftables(nft(name, complaint).to_str().unwrap())
+    }
+
+    #[test]
+    fn one_that_does_not_know_the_words_is_named_with_what_is_needed() {
+        let said = "/dev/stdin:3:43-47: Error: syntax error, unexpected string";
+        let why = asked("old", said).unwrap_err();
+        assert!(why.contains("too old (nftables v1.0.6"), "{why}");
+        assert!(why.contains("Debian 13"), "{why}");
+    }
+
+    #[test]
+    fn one_that_knows_them_is_accepted_whoever_asks() {
+        assert_eq!(asked("new", ""), Ok(()));
+        let said = "netlink: Error: cache initialization failed: Operation not permitted";
+        assert_eq!(asked("unprivileged", said), Ok(()));
+    }
+
+    #[test]
+    fn a_machine_without_one_is_refused() {
+        let why = check_nftables("/nowhere/nft").unwrap_err();
+        assert!(why.contains("/nowhere/nft"), "{why}");
+        assert!(why.contains("Debian 13"), "{why}");
+    }
+}

@@ -6,21 +6,15 @@
 //! script because nothing of the new package is on the machine yet, and a test
 //! there holds its number to this one.
 
-use std::{
-    fmt,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::fmt;
+
+use crate::probe;
 
 /// The oldest release a guest is started with, and the one that is shipped.
 pub const CLOUD_HYPERVISOR_MINIMUM: Version = Version {
     major: 54,
     minor: 2,
 };
-
-/// How long `--version` may take. It prints one line and exits.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -44,27 +38,7 @@ pub fn check_cloud_hypervisor(binary: &str) -> Result<Version, String> {
 }
 
 fn ask(binary: &str) -> Result<String, String> {
-    let failed = |e: std::io::Error| format!("could not run `{binary} --version`: {e}");
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(failed)?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    while child.try_wait().map_err(failed)?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "`{binary} --version` did not finish within {} seconds",
-                PROBE_TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(PROBE_INTERVAL);
-    }
-    let output = child.wait_with_output().map_err(failed)?;
+    let output = probe::run(binary, &["--version"], "")?;
     if !output.status.success() {
         return Err(format!("`{binary} --version` failed: {}", output.status));
     }

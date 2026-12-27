@@ -658,6 +658,18 @@ fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
         })
 }
 
+/// Where Debian's package puts it, which is not in everybody's `PATH`.
+const NFT_BINARY: &str = "/usr/sbin/nft";
+
+/// Refuse a seed whose node could not keep its guests apart.
+fn refuse_an_old_nftables(m: &Machine, binary: &str) -> Result<()> {
+    if !m.roles.contains(&Role::Hypervisor) || m.vmm == "fake" {
+        return Ok(());
+    }
+    velstra_cloud_wire::nftables::check_nftables(binary)
+        .map_err(|why| anyhow::anyhow!("{why}. Nothing was written"))
+}
+
 /// Ask — or read a file — then write, then say what happens next.
 pub fn run_with(
     dir: Option<PathBuf>,
@@ -733,6 +745,7 @@ pub fn run_with(
     // one this machine will run may not have been built yet.
     if !nixos {
         refuse_an_unsafe_hypervisor(&machine, CLOUD_HYPERVISOR_BINARY)?;
+        refuse_an_old_nftables(&machine, NFT_BINARY)?;
     }
     let from = if config.is_some() && join.is_none() {
         Answers::File
@@ -2705,6 +2718,18 @@ mod join_tests {
         assert!(refuse_an_unsafe_hypervisor(&with("qemu", hypervisor()), "echo").is_ok());
         let pool_only = with("cloud-hypervisor", vec![Role::Pool]);
         assert!(refuse_an_unsafe_hypervisor(&pool_only, "echo").is_ok());
+    }
+
+    #[test]
+    fn a_seed_is_refused_when_its_node_has_no_nftables_it_can_use() {
+        let node = from_join(&token(false), &scratch("old-nft")).expect("a machine");
+        let why = refuse_an_old_nftables(&node, "/nowhere/nft").expect_err("accepted");
+        assert!(why.to_string().contains("Nothing was written"), "{why}");
+
+        // A machine without guests writes no such rules.
+        let roles = vec![Role::Pool];
+        let pool_only = Machine { roles, ..node };
+        assert!(refuse_an_old_nftables(&pool_only, "/nowhere/nft").is_ok());
     }
 
     /// One string in, a machine out: every fact the six routes used to carry,
