@@ -5619,6 +5619,22 @@ async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
     assert_eq!(moving["to"], "node-b");
     assert_eq!(moving["state"], "DestinationTooOld", "{told}");
     assert!(moving["detail"].as_str().unwrap().contains("Upgrade"));
+
+    // Gone from here and not reported there: it is not on this node any more, and
+    // the machine is still not done with it.
+    let instances = TypedStore::<
+        velstra_cloud_model::resources::InstanceSpec,
+        velstra_cloud_model::resources::InstanceStatus,
+    >::new(h.store.clone(), "cell-1", "instances");
+    let agent = velstra_cloud_model::access::Writer::agent("node-a");
+    for (state, node) in [("Stopped", Some("node-a")), ("Unknown", None)] {
+        let mut guest = instances.get(&name).await.unwrap().unwrap();
+        guest.status.state = serde_json::from_value(json!(state)).unwrap();
+        guest.status.node = node.map(str::to_string);
+        instances.update(&guest, &agent).await.unwrap();
+        let told = h.get("nodes/node-a:explainMaintenance").await.body;
+        assert_eq!(told["moving"][0]["instance"], name, "{state}: {told}");
+    }
 }
 
 /// A port is one guest's NIC, and the API is where that is said.

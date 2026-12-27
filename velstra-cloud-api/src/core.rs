@@ -8232,13 +8232,18 @@ impl Api {
                 .map(|m| m.guest().to_string())
                 .collect();
             // A move that has begun and cannot end holds up the drain as much as
-            // one that cannot begin.
+            // one that cannot begin. That includes a guest that runs here no more
+            // and has not arrived either.
             for migration in &migrations {
                 let guest = migration.guest();
-                let Some(guest) = mine.iter().find(|i| i.meta.name.to_string() == guest) else {
+                let Some(guest) = all.iter().find(|i| i.meta.name.to_string() == guest) else {
                     continue;
                 };
-                if velstra_cloud_model::handover::is_open(migration) {
+                let is_here = match guest.status.node.as_deref() {
+                    Some(node) => node == here,
+                    None => migration.source() == here,
+                };
+                if is_here && velstra_cloud_model::handover::is_open(migration) {
                     let moved = self.moved(migration, Some(guest)).await?;
                     under_way.push(json!({
                         "instance": migration.guest(),
