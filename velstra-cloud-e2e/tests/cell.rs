@@ -30,16 +30,17 @@ use std::sync::Arc;
 
 use velstra_cloud_api::{Api, StaticTokenVerifier};
 use velstra_cloud_controller::{
-    instance::InstanceController, migration::MigrationController, scheduler::Scheduler,
-    status::StatusWriter, sweep,
+    attachment::AttachmentController, disk::DiskController, instance::InstanceController,
+    migration::MigrationController, scheduler::Scheduler, status::StatusWriter, sweep,
 };
 use velstra_cloud_model::{
     Writer,
     meta::{Condition, ConditionStatus, Meta, Placement, ResourceName, set_condition},
     migration::{MigrationSpec, MigrationStatus},
     resources::{
-        Capacity, Image, ImageFormat, ImageSpec, ImageStatus, InstanceSpec, InstanceState,
-        InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
+        AttachmentSpec, AttachmentStatus, Capacity, Image, ImageFormat, ImageSpec, ImageStatus,
+        InstanceSpec, InstanceState, InstanceStatus, Node, NodeSpec, NodeStatus, Resource,
+        VolumeSpec, VolumeStatus,
     },
 };
 use velstra_cloud_nodeagent::{Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Fault};
@@ -978,4 +979,205 @@ async fn an_open_window_empties_a_machine_without_anybody_flipping_a_switch() {
         Some("node-a"),
         "a guest was placed onto a machine that is out of service"
     );
+}
+
+// ---- a volume and its one guest ------------------------------------------
+
+const DATA: &str = "projects/p1/volumes/data";
+const WEB: &str = "projects/p1/instances/web";
+
+impl Cell {
+    fn attachments(&self) -> TypedStore<AttachmentSpec, AttachmentStatus> {
+        TypedStore::new(self.store.clone(), CELL, "attachments")
+    }
+
+    fn volumes(&self) -> TypedStore<VolumeSpec, VolumeStatus> {
+        TypedStore::new(self.store.clone(), CELL, "volumes")
+    }
+
+    /// The controllers of a cell with volumes, and no node.
+    async fn control_plane(&self) {
+        let (instances, attachments) = (&self.instances, &self.attachments());
+        let disks = DiskController::new(attachments.clone(), instances.clone())
+            .with_nodes(self.nodes.clone());
+        let guards = AttachmentController::new(attachments.clone(), self.volumes())
+            .with_guests(instances.clone(), self.nodes.clone());
+        sweep(&self.scheduler(), instances).await.unwrap();
+        sweep(&InstanceController::new(instances.clone()), instances)
+            .await
+            .unwrap();
+        sweep(&disks, instances).await.unwrap();
+        sweep(&guards, attachments).await.unwrap();
+    }
+
+    async fn turns(&self, many: usize) {
+        for _ in 0..many {
+            self.control_plane().await;
+            self.agent.resync().await;
+        }
+    }
+
+    async fn patch(&self, path: &str, body: serde_json::Value) {
+        let response = reqwest::Client::new()
+            .patch(format!("{}{path}", self.address))
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        assert!(status.is_success(), "{status}: {:?}", response.text().await);
+    }
+
+    async fn asks_for(&self, volumes: &[&str]) {
+        let body = serde_json::json!({ "spec": { "volumes": volumes } });
+        self.patch(&format!("/api/v1/{WEB}"), body).await;
+    }
+
+    /// What the API answers to somebody who wants the volume for the other guest.
+    async fn attach_to_db(&self) -> (u16, serde_json::Value) {
+        let spec = serde_json::json!({ "volume": DATA, "instance": "projects/p1/instances/db" });
+        let body = serde_json::json!({ "id": "db-by-hand", "spec": spec });
+        self.post("/api/v1/projects/p1/attachments", body).await
+    }
+
+    async fn is_refused_to_db(&self) {
+        let (status, body) = self.attach_to_db().await;
+        assert_eq!(
+            body["error"]["code"], "FAILED_PRECONDITION",
+            "{status} {body}"
+        );
+        assert!(body.to_string().contains(WEB), "{body}");
+    }
+
+    fn has_data_open(&self, guest: &str) -> bool {
+        let places = self.vmm.open_places(guest);
+        places.iter().any(|place| place.contains("data"))
+    }
+}
+
+/// `web` runs with a volume, and `db` without one.
+async fn two_guests_and_a_volume() -> Cell {
+    let cell = Cell::start("node-a").await;
+    cell.add_node("node-a", 8, 16384).await;
+    let mut volume = Resource::new(
+        Meta::new(
+            ResourceName::parse(DATA).unwrap(),
+            Placement::new(REGION, CELL),
+        ),
+        VolumeSpec::default(),
+        VolumeStatus::default(),
+    );
+    volume.status.at = Some("/srv/velstra/pool/projects~p1~volumes~data.qcow2".into());
+    let test = Writer::controller("test");
+    cell.volumes().create(&volume, &test).await.unwrap();
+    create_instance(&cell, "web").await;
+    create_instance(&cell, "db").await;
+    cell.turns(6).await;
+    cell.asks_for(&[DATA]).await;
+    cell.turns(6).await;
+    assert!(cell.vmm.is_running(WEB) && cell.has_data_open(WEB));
+    cell
+}
+
+/// A volume is free only once its node has closed it, whether it was taken off the
+/// guest's list or the guest is deleted, and whether the node is silent or cannot.
+#[tokio::test]
+async fn a_volume_is_free_only_once_its_node_has_closed_it() {
+    for the_guest_goes in [false, true] {
+        let cell = two_guests_and_a_volume().await;
+        cell.is_refused_to_db().await;
+        match the_guest_goes {
+            true => assert!(cell.delete(&format!("/api/v1/{WEB}")).await.0 < 300),
+            false => cell.asks_for(&[]).await,
+        }
+        // The node says nothing for a while.
+        for _ in 0..4 {
+            cell.control_plane().await;
+            assert!(cell.has_data_open(WEB));
+            cell.is_refused_to_db().await;
+        }
+        // It is back, and cannot do it at first.
+        let (what, target) = match the_guest_goes {
+            true => (Fault::Delete, WEB),
+            false => (Fault::CloseVolume, DATA),
+        };
+        cell.vmm.fail(what, target, "not now");
+        for _ in 0..4 {
+            cell.turns(1).await;
+            if cell.has_data_open(WEB) {
+                cell.is_refused_to_db().await;
+            }
+        }
+        cell.vmm.heal(what, target);
+        cell.turns(6).await;
+        assert!(!cell.has_data_open(WEB));
+        assert!(cell.attachments().list().await.unwrap().is_empty());
+        let web = cell.instances.get(WEB).await.unwrap();
+        assert_eq!(web.is_none(), the_guest_goes);
+
+        let (status, body) = cell.attach_to_db().await;
+        assert!(status < 300, "{status} {body}");
+        cell.turns(4).await;
+        assert!(cell.has_data_open("projects/p1/instances/db"));
+    }
+}
+
+/// The volume is put back on the list while it is being detached. The detach is
+/// finished, and then the volume is attached anew. It is nobody else's in between.
+#[tokio::test]
+async fn a_volume_that_is_put_back_is_detached_first_and_then_attached_anew() {
+    let cell = two_guests_and_a_volume().await;
+    let first = cell.attachments().list().await.unwrap().remove(0);
+    cell.asks_for(&[]).await;
+    cell.control_plane().await;
+    cell.asks_for(&[DATA]).await;
+    for _ in 0..3 {
+        cell.control_plane().await;
+        let all = cell.attachments().list().await.unwrap();
+        assert!(all.len() == 1 && all[0].meta.uid == first.meta.uid);
+        assert!(all[0].meta.is_deleting());
+        cell.is_refused_to_db().await;
+    }
+    cell.turns(8).await;
+    let all = cell.attachments().list().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_ne!(all[0].meta.uid, first.meta.uid);
+    assert!(!all[0].meta.is_deleting() && all[0].status.attached);
+    assert!(cell.has_data_open(WEB));
+}
+
+/// The guest is deleted before its node has started it or opened anything for it.
+/// Nothing of it waits for ever.
+#[tokio::test]
+async fn a_guest_that_never_started_leaves_no_attachment_behind() {
+    for turns_of_the_node in 0..4 {
+        let cell = Cell::start("node-a").await;
+        cell.add_node("node-a", 8, 16384).await;
+        cell.vmm.fail(Fault::Start, WEB, "never");
+        create_instance(&cell, "web").await;
+        cell.control_plane().await;
+        for _ in 0..turns_of_the_node {
+            cell.agent.resync().await;
+        }
+        let web = cell.instance("web").await;
+        let spec = AttachmentSpec {
+            volume: DATA.into(),
+            instance: WEB.into(),
+            node: web.spec.node.clone().unwrap(),
+            ..Default::default()
+        };
+        let name = ResourceName::parse("projects/p1/attachments/web-data").unwrap();
+        let mut meta = Meta::new(name, Placement::new(REGION, CELL));
+        let label = velstra_cloud_model::resources::MINTED_FOR;
+        meta.labels.insert(label.into(), WEB.into());
+        let made = Resource::new(meta, spec, AttachmentStatus::default());
+        let test = Writer::controller("test");
+        cell.attachments().create(&made, &test).await.unwrap();
+        cell.control_plane().await;
+        assert!(cell.delete(&format!("/api/v1/{WEB}")).await.0 < 300);
+        cell.turns(6).await;
+        assert!(cell.instances.get(WEB).await.unwrap().is_none());
+        assert!(cell.attachments().list().await.unwrap().is_empty());
+    }
 }
