@@ -1162,10 +1162,11 @@ async fn an_agent_reads_its_objects_as_they_are_stored() {
     cell.put::<InstanceSpec, InstanceStatus>(
         "projects/a/instances/web",
         node.clone(),
-        on(json!({ "node": "node-a", "devices": ["0000:41:00.0"] })),
+        on(json!({ "node": "node-a", "devices": ["0000:41:00.0"], "vmm_pid": 4711 })),
     )
     .await;
     let place = "rbd:cell-pool-7/v-0001";
+    let tap = json!({ "node": "node-a", "tap_device": "vt0a1b2c3d" });
     cell.put::<AttachmentSpec, AttachmentStatus>(
         "projects/a/attachments/d",
         json!({ "node": "node-a", "at": place, "instance": "projects/a/instances/web",
@@ -1179,7 +1180,7 @@ async fn an_agent_reads_its_objects_as_they_are_stored() {
         on(json!({ "pool": "pool-a", "at": place })),
     )
     .await;
-    cell.put::<PortSpec, PortStatus>("projects/a/ports/web", node.clone(), on(node))
+    cell.put::<PortSpec, PortStatus>("projects/a/ports/web", node, on(tap))
         .await;
     cell.put::<BackupSpec, BackupStatus>(
         "projects/a/backups/x",

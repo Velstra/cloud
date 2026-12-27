@@ -24,6 +24,9 @@ const NODE: &str = "rack7-hv3";
 const PLACE: &str = "rbd:cell-pool-7/v-0001";
 /// Where a device is in the machine.
 const DEVICE: &str = "0000:41:00.0";
+/// The process of a guest, and the interface of a port, on the machine.
+const PID: u32 = 4_194_301;
+const TAP: &str = "vt0a1b2c3d";
 /// The other project.
 const OTHER: &str = "projects/p2";
 
@@ -181,7 +184,11 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
         "usage" => spec["project"] = json!("projects/p1"),
         "volumes" => status["at"] = json!(PLACE),
         "attachments" => spec["at"] = json!(PLACE),
-        "instances" => status["devices"] = json!([DEVICE]),
+        "instances" => {
+            status["devices"] = json!([DEVICE]);
+            status["vmm_pid"] = json!(PID);
+        }
+        "ports" => status["tap_device"] = json!(TAP),
         "backups" => {
             status["agent"] = json!(NODE);
             status["verify_error"] = json!(format!("{NODE}: /srv/x is not there"));
@@ -199,7 +206,17 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
 
 fn assert_own(document: &Value, at: &str) {
     let text = document.to_string();
-    for strange in [NODE, PLACE, DEVICE, OTHER, "nodes/", "ticket-4711"] {
+    let pid = PID.to_string();
+    for strange in [
+        NODE,
+        PLACE,
+        DEVICE,
+        &pid,
+        TAP,
+        OTHER,
+        "nodes/",
+        "ticket-4711",
+    ] {
         if let Some(found) = text.find(strange) {
             let from = text[..found].char_indices().rev().nth(120);
             let from = from.map_or(0, |(i, _)| i);
@@ -252,7 +269,11 @@ async fn nothing_a_project_reads_names_a_machine_or_another_project() {
             "images" => assert_eq!(whole["status"]["cached_on"], json!([NODE])),
             "volumes" => assert_eq!(whole["status"]["at"], PLACE),
             "attachments" => assert_eq!(whole["spec"]["at"], PLACE),
-            "instances" => assert_eq!(whole["status"]["devices"], json!([DEVICE])),
+            "instances" => {
+                assert_eq!(whole["status"]["devices"], json!([DEVICE]));
+                assert_eq!(whole["status"]["vmm_pid"], PID);
+            }
+            "ports" => assert_eq!(whole["status"]["tap_device"], TAP),
             _ => {}
         }
         let read = match read {

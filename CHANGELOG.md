@@ -266,14 +266,15 @@ is. A tag makes that revision a real one instead of `dirty`.
   `status` and `reason`, and the sentence says why in words that a project can use:
   `NoValidHost` says what the machines of the cell lack for the guest. An image has no
   `cachedOn` and `fetchingOn` for a project, a backup no `agent`, and `:explainRecovery`
-  no `node`. Where something is on a machine or in Ceph is not told either: `status.at` of
-  a volume, `spec.at` of an attachment, and `status.devices` of an instance, whose
-  `spec.devices` says which classes it asks for and how many of each. A refused delete
-  names the objects the caller may read and counts the others. Both consoles leave the
-  columns about machines out for a project. Operators and agents read everything as
-  before. *Upgrading:* a script that reads one of these with an account of a project needs
-  one of a cell operator; `reason` is what to branch on, not the sentence. A project that
-  sends `spec.at` of an attachment over REST gets a 403, whatever is in it; leave it out.
+  no `node`. Nor is a project told `status.at` of a volume, `spec.at` of an attachment,
+  `status.tapDevice` of a port, and `status.vmmPid` and `status.devices` of an instance,
+  whose `spec.devices` says which classes it asks for and how many of each. A refused
+  delete names the objects the caller may read and counts the others. Both consoles
+  leave the columns about machines out for a project. Operators and agents read
+  everything as before. *Upgrading:* a script that reads one of these with an account of
+  a project needs one of a cell operator; `reason` is what to branch on, not the
+  sentence. A project that sends `spec.at` of an attachment over REST gets a 403,
+  whatever is in it; leave it out.
 - A project reads and changes its attachments over gRPC as over REST. `node` and `at` are
   empty there. *Upgrading:* nothing to do.
 - **A field that names an object by its id takes nothing but an id.** That holds for

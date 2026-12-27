@@ -2836,8 +2836,8 @@ merged.
 * `spec.node` and `status.node` are **taken off** whatever a project reads, on
   the way out to anybody who is neither a cell operator nor a machine agent, and
   so are `status.cachedOn` and `status.fetchingOn` of an image and
-  `status.agent` of a backup. So is where something is on a machine or in
-  Ceph: `status.at` of a volume, `spec.at` of an attachment, and
+  `status.agent` of a backup. So are `status.at` of a volume, `spec.at` of an
+  attachment, `status.tapDevice` of a port, and `status.vmmPid` and
   `status.devices` of an instance, whose `spec.devices` says which classes it
   asks for and how many of each. That holds for a read, a list, a watch, and the
   object that a change or a delete answers with. Nothing stored changes;

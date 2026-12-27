@@ -246,7 +246,8 @@ const OF_THE_CELL: &[(&str, &str, &[&str])] = &[
     ("ceph-clusters", "status", &["client_keyring"]),
     ("images", "status", &["cached_on", "fetching_on"]),
     // Which classes a guest asks for, and how many of each, is in its `spec`.
-    ("instances", "status", &["devices"]),
+    ("instances", "status", &["devices", "vmm_pid"]),
+    ("ports", "status", &["tap_device"]),
     ("volumes", "status", &["at"]),
 ];
 
@@ -569,7 +570,7 @@ mod tests {
         filtering::CannotFilter,
         pci::{NotOfferable, Shortfall},
         reconcile::{Explanation, Rejected, unschedulable_condition},
-        resources::{AttachmentSpec, InstanceStatus, VolumeStatus},
+        resources::{AttachmentSpec, InstanceStatus, PortStatus, VolumeStatus},
     };
 
     use super::*;
@@ -709,6 +710,7 @@ mod tests {
     #[test]
     fn what_stays_with_the_cell_goes_by_the_names_of_the_model() {
         const KEPT: &str = "kept-by-the-cell";
+        const PID: u32 = 4_194_301;
         let kept = || KEPT.to_string();
         let of = |status: Value| json!({ "status": status });
         let ceph = CephClusterStatus {
@@ -721,6 +723,11 @@ mod tests {
         };
         let guest = InstanceStatus {
             devices: vec![kept()],
+            vmm_pid: Some(PID),
+            ..Default::default()
+        };
+        let port = PortStatus {
+            tap_device: Some(kept()),
             ..Default::default()
         };
         let backup = BackupStatus {
@@ -735,12 +742,15 @@ mod tests {
             ("ceph-clusters", of(json!(ceph))),
             ("volumes", of(json!(volume))),
             ("instances", of(json!(guest))),
+            ("ports", of(json!(port))),
             ("backups", of(json!(backup))),
             ("attachments", json!({ "spec": disk })),
         ] {
             assert!(document.to_string().contains(KEPT), "{kind}");
             to_a_project(kind, &mut document);
-            assert!(!document.to_string().contains(KEPT), "{kind}: {document}");
+            for kept in [KEPT, &PID.to_string()] {
+                assert!(!document.to_string().contains(kept), "{kind}: {document}");
+            }
         }
     }
 
