@@ -2450,7 +2450,7 @@ mod tests {
         }
     }
 
-    /// Recorded from QEMU 7.2 and 10.0, which say the same: a volume the guest boots
+    /// Named as QEMU 7.2 and 10.0 name them, which is the same: a volume the guest boots
     /// from, one with a name too long for a node name, and one that was attached.
     #[test]
     fn every_volume_has_a_disk_that_takes_limits_and_says_which_it_has() {
