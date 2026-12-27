@@ -607,6 +607,10 @@ pub trait Vmm: Send + Sync + 'static {
     /// that is cancelled resumes its own copy. Whoever asked finds out from
     /// `observe` which way it ended.
     async fn cancel_send(&self, instance: &str) -> Result<()>;
+
+    /// This guest runs here and nobody moves it any more: what was noted about
+    /// sending it away is over. If it fails from now on, it has failed here.
+    fn has_stayed(&self, _instance: &str) {}
 }
 
 /// A port as the datapath currently has it.

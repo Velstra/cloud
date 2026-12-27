@@ -91,7 +91,7 @@ At any moment at most one node may run a guest. During a live migration two hype
 
 - The source lets go of the guest only after the destination has reported that it runs there.
 - If the guest is gone from the source and the destination has not reported it, it is started nowhere. The instance is `Unknown` and names the node that has to answer.
-- A deleted migration stays until both nodes agree. Deleting it cancels the transfer if it is still possible; a guest that has already arrived stays on the destination.
+- A deleted migration stays until both nodes agree, or until the source has said that it sent nothing and only a hypervisor that does not answer is left on the destination. Deleting it cancels the transfer if it is still possible; a guest that has already arrived stays on the destination.
 
 Under QEMU a guest cannot be moved live while a volume is attached to it. `HostActions` on the instance names the volume, and the guest runs on where it is. Detach the volume, or delete that migration and create one with the mode `Reboot` as soon as it is gone; that works on a node that is being emptied as well. A volume the guest boots from is no obstacle.
 
@@ -108,6 +108,7 @@ velstra --project p1 get migrations m1 --json | jq '.status.conditions[] | selec
 | `HandingOver` | Nothing, if the source is up. It ends its copy next. |
 | `WaitingForDestination` | Bring the agent on the destination back. It answers from what runs there. A guest that was once recovered from the destination is moved back with `Reboot` only after that answer, and runs on the source until then. |
 | `Cancelling` | Bring the agent on the named node back. |
+| `DestinationError` | The message says what the destination could not do. If a hypervisor of the guest does not answer there, look at it on that node. Nothing ends it by itself, because a guest may be in it. End it with `systemctl kill --signal=KILL` and the name of its unit if it is only a leftover, and the migration goes on; or delete the migration. The guest stays on the source. |
 | `DestinationTooOld` | Upgrade the agent on the destination, then delete the migration and create it again. |
 | `WaitingForController` | Check that the controllers run. The guest was once recovered from the destination, and a controller has to note that nothing old is left there before it may return. |
 | `NotMoved` | The guest is on the source. Read `HostActions` on the instance for the reason, delete the migration and create a new one. |
@@ -168,7 +169,41 @@ Mount the same durable `VELSTRA_RELEASES_DIR` on all API and controller replicas
 
 ## If etcd reports database space exceeded
 
-Inspect the write rate and available disk space first. Take a verified snapshot, then plan compaction and per-member defragmentation for the affected cluster. Defragmentation blocks that member while it runs. Recheck health and disk use before clearing a space alarm. Use the deployment's TLS credentials for all `etcdctl` calls. A production quorum restore must use the intended membership and the same snapshot for each member.
+Inspect the write rate and available disk space first. Take a verified snapshot, then plan compaction and per-member defragmentation for the affected cluster. Defragment one member at a time, and only while all members are healthy and none is catching up. Defragmentation blocks that member while it runs. Recheck health and disk use before clearing a space alarm. Use the deployment's TLS credentials for all `etcdctl` calls. A production quorum restore must use the intended membership and the same snapshot for each member.
+
+## Move etcd to another release series
+
+A cell on NixOS runs on etcd 3.7, one on Debian on 3.5. Cloud works with 3.5, 3.6 and 3.7, and you only need this for a cell that has data in an older series. Go from one series to the next and leave none out, also with a single member. For the etcd of the NixOS module, see [the steps before an update](upgrading.md#before-you-update-a-nixos-control-plane).
+
+| Step | Every member first has at least |
+| --- | --- |
+| 3.5 to 3.6 | 3.5.32 |
+| 3.6 to 3.7 | 3.6.11 |
+
+Debian 13 ships etcd 3.5.16, which is too old for the first step. Stay on 3.5, or [install 3.5.37](install.md#several-control-planes-on-debian) before you go on.
+
+1. Check that all members are healthy, and save a snapshot from one of them. Keep it with the etcd release it came from: an older series may not start from it; 3.6 does not start from one of 3.7.
+2. Replace the etcd program on one member, the leader last. Keep its data directory and its settings, and restart it.
+3. Wait until all members are healthy again before you go to the next one. The API and the controllers keep running. Single requests can be refused while a member restarts, and with one member all of them are.
+4. After the last member, wait until `etcdcluster` names the new series on every member. Only then begin the next step.
+
+```sh
+etcdctl --endpoints="$ALL_MEMBERS" endpoint health
+etcdctl --endpoints="$ONE_MEMBER" snapshot save before-the-step.db
+curl "$ONE_MEMBER/version"
+```
+
+With mutual TLS, give `etcdctl` the credentials of the deployment, and `curl` the same files with `--cacert`, `--cert` and `--key`.
+
+While one member still runs the old series, you can put the old program back on the others. Once all of them run the new one, an older etcd refuses to start on their data. To go back then, announce it first, here from 3.7 to 3.6:
+
+```sh
+etcdctl --endpoints="$ALL_MEMBERS" downgrade validate 3.6
+etcdctl --endpoints="$ALL_MEMBERS" downgrade enable 3.6
+etcdctl --endpoints="$ALL_MEMBERS" endpoint status --write-out=table
+```
+
+Once `STORAGE VERSION` is 3.6 for all of them, put back the release you came from, member by member as above. Go back one series at a time, and begin the next one when `DOWNGRADE ENABLED` is `false` again. If an older etcd does not start because nobody announced it, put the newer one back: it goes on with the same data.
 
 ## Connect Ceph clients
 

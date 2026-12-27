@@ -86,6 +86,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   what is stored. That includes the volumes of a guest that arrives by live migration.
 - **Cancelling a live migration under Cloud Hypervisor stops the transfer,** and the guest
   runs on where it was.
+- **A receiver that waits for a guest is ended at once** when its migration is given up,
+  also under Cloud Hypervisor. One that ends by itself again and again is made anew after a
+  growing pause.
+- **A migration says when a hypervisor at its destination does not answer:** on which node,
+  and what to do. Such a hypervisor is not ended, because a guest may be in it, and the guest
+  stays where it is. The migration can be deleted.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,
@@ -131,9 +137,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
   for images that are `Ready`.
-- **The store of a cell on NixOS is etcd 3.5, whatever release NixOS brings.** It
-  moves to the next series in a step of its own. Debian nodes have the etcd of
-  their distribution, which is 3.5 as well.
+- **The store of a cell on NixOS is etcd 3.7, whatever release NixOS brings.** It
+  moves to the next series in a step of its own. *Upgrading:* a cell that already has
+  data in etcd 3.5 goes from 3.5 to 3.6 to 3.7, and never directly. Read
+  `docs/upgrading.md` before you update it. Debian nodes keep the etcd 3.5 of their
+  distribution; with several control planes, run 3.5.37 (`docs/install.md`).
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
@@ -468,6 +476,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
+- A Cloud Hypervisor guest that boots from a volume can be moved live. The node it went
+  to asked for a root disk of its own.
+- **A volume can be taken from a running Cloud Hypervisor guest.** It counts as open
+  until the guest has let it go and the file is closed, on every kind of pool.
 - **A guest that has its root disk starts without its image.** The node fetched
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has
@@ -525,16 +537,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   guests as failed ones of its own, and the destination of a migration asked the
   source's monitor for its receiver: the migration stayed at `PreparingReceiver`.
   The five sockets are now in `/run/velstra-guests`, readable by root alone, or
-  where `--sockets-dir` says. *Upgrading:* guests keep running. Those started
-  before the upgrade keep their sockets where they are, and stay manageable,
-  until they are next started. After going back to an earlier version, that
-  version does not find the sockets of guests started since, and restarts these
-  guests.
+  where `--sockets-dir` says.
 - **A Cloud Hypervisor guest is reached by its own machine only.** Its sockets
   and the address of a receiver are where QEMU's are, on the machine that runs
   it. A guest that arrived by migration can be moved on, and is stopped when it
-  is told to. *Upgrading:* guests keep running, and those started before keep
-  their sockets until they are next started.
+  is told to.
 - **A guest whose hypervisor does not answer is given three minutes.** Until then
   the node reports it as failed and leaves it running, because a busy hypervisor
   answers late. After that it is ended and the guest is started again, never two

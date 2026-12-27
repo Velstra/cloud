@@ -274,9 +274,26 @@ async fn watched(command: &mut Command, limits: &Limits) -> Result<()> {
     }
     let said = errors.await.unwrap_or_default();
     Err(HostError::failed(match said.trim() {
-        "" => format!("it stopped with {status}, over a limit on its memory or output"),
+        "" => ended_in_silence(status),
         said => said.to_string(),
     }))
+}
+
+/// Why a program ended that said nothing itself.
+///
+/// One that a limit ended cannot say so. Neither can one that never started:
+/// systemd has codes of its own for what it could not set up around it
+/// (systemd.exec(5), "Process Exit Codes").
+fn ended_in_silence(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code @ 200..=243) => format!(
+            "it was not started: systemd could not set up its confinement (status {code}); \
+             the journal of this node has the reason"
+        ),
+        _ => format!(
+            "it stopped with {status} and said nothing, as over a limit on its memory or output"
+        ),
+    }
 }
 
 /// How far it was when its output ended, or nothing if it stopped getting
@@ -440,6 +457,18 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    /// 226 is a namespace systemd could not make. No limit was reached.
+    #[test]
+    fn a_program_that_never_started_was_not_over_a_limit() {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = |code: i32| ended_in_silence(std::process::ExitStatus::from_raw(code << 8));
+        assert!(ended(226).contains("not started"), "{}", ended(226));
+        assert!(!ended(226).contains("limit"), "{}", ended(226));
+        for by_a_limit in [1, 255] {
+            assert!(ended(by_a_limit).contains("limit"), "{}", ended(by_a_limit));
+        }
+    }
 
     /// Room enough, and this long without getting further.
     fn within(stall: Duration) -> Limits {

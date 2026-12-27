@@ -9,13 +9,14 @@ use std::{
 };
 
 use velstra_cloud_model::{
+    handover::ReceiverPhase,
     migration::MigrationMode,
     resources::{ImageFormat, InstanceState},
 };
 use velstra_cloud_nodeagent::{
     Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, Transfer, VmRequest, Vmm,
     host::HostState,
-    hostfs::{unit_property, unit_slug},
+    hostfs::{systemd_run, unit_property, unit_slug},
 };
 
 /// What each is started with that it does not know, and what the guest's owner
@@ -111,6 +112,18 @@ impl Node {
         write_vmm(Path::new(&self.layout.binary), self.hypervisor, option);
     }
 
+    /// Away from here, to where nobody listens.
+    fn to_nobody(&self) -> Transfer {
+        Transfer {
+            instance: self.instance().to_string(),
+            url: format!("unix:{}", self.layout.run_dir.join("nobody").display()),
+            mode: MigrationMode::Live,
+            downtime_ms: 300,
+            timeout_s: 10,
+            connections: 1,
+        }
+    }
+
     fn instance(&self) -> &str {
         &self.request.instance
     }
@@ -118,6 +131,13 @@ impl Node {
     /// The guest or its receiver. The guests of other tests are on this machine too.
     fn is_in(&self, seen: &HostState) -> bool {
         seen.vms.contains_key(self.instance()) || seen.receivers.contains_key(self.instance())
+    }
+
+    /// Whether anything here could be taken for the guest itself.
+    fn has_a_guest(&self, seen: &HostState) -> bool {
+        seen.runs(self.instance())
+            || seen.arrived.contains(self.instance())
+            || seen.unanswered.contains(self.instance())
     }
 
     async fn property(&self, prefix: &str, property: &str) -> String {
@@ -172,9 +192,13 @@ impl Node {
         done.expect_err("a receiver that has failed").to_string()
     }
 
+    /// Why it did not start. On a busy machine that takes longer than a start is
+    /// watched, and then the next look at the machine says it.
     async fn start(&self) -> String {
-        let done = self.vmm.start(&self.request).await;
-        done.expect_err("a guest that has failed").to_string()
+        match self.vmm.start(&self.request).await {
+            Err(why) => why.to_string(),
+            Ok(()) => self.until(InstanceState::Failed).await,
+        }
     }
 }
 
@@ -325,12 +349,103 @@ async fn a_receiver_that_dies_while_it_waits_is_not_made_again_all_the_time() {
                 .await
                 .unwrap();
             node.kill_unit("velstra-in-").await;
+            let seen = node.vmm.observe().await.unwrap();
+            assert!(!node.has_a_guest(&seen), "{hypervisor}: {seen:?}");
             node.vmm.tear_down_receiver(node.instance()).await.unwrap();
+            let seen = node.vmm.observe().await.unwrap();
+            assert!(!node.is_in(&seen), "{hypervisor}: {seen:?}");
         }
         let why = node.receive().await;
         assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
         node.vmm.delete(node.instance()).await.unwrap();
         assert_forgotten(node.instance());
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// An agent that ends while it sets up a receiver leaves the note of it, or also a VMM
+/// that nobody told to listen. Neither is taken for the guest, and the next agent makes
+/// another receiver.
+#[tokio::test]
+async fn a_receiver_that_was_set_up_halfway_is_no_guest() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::new("cloud-hypervisor", "fails-10", &guest).await;
+    for has_vmm in [false, true] {
+        node.layout.make_sockets_dir(node.instance()).unwrap();
+        let place = |name| node.layout.socket(node.instance(), name);
+        let url = format!("unix:{}", place("migrate.sock").display());
+        std::fs::write(place("receiver.url"), &url).unwrap();
+        if has_vmm {
+            let api = place("incoming.sock");
+            let unit = format!("velstra-in-{}", unit_slug(node.instance()));
+            let args = ["--api-socket".into(), api.clone().into()];
+            let dir = node.layout.dir(node.instance());
+            systemd_run(&node.layout, &unit, &dir, &node.layout.binary, &args)
+                .await
+                .unwrap();
+            let started = Instant::now();
+            while !api.exists() {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let seen = node.vmm.observe().await.unwrap();
+        assert!(!node.has_a_guest(&seen), "{has_vmm}: {seen:?}");
+        assert!(!seen.vms.contains_key(node.instance()), "{has_vmm}");
+        let phase = seen.receivers.get(node.instance()).map(|r| r.phase);
+        // The note alone is nothing that runs here.
+        let wanted = has_vmm.then_some(ReceiverPhase::Failed);
+        assert_eq!(phase, wanted, "{has_vmm}");
+
+        node.vmm.tear_down_receiver(node.instance()).await.unwrap();
+        assert_forgotten(node.instance());
+        let made = node
+            .vmm
+            .prepare_receiver(&node.request, MigrationMode::Live)
+            .await;
+        // An agent that starts now has nothing but the machine to go by.
+        let next = CloudHypervisorVmm::new(node.layout.clone());
+        let seen = next.observe().await.unwrap();
+        let found = seen.receivers.get(node.instance()).unwrap();
+        assert_eq!(found.phase, ReceiverPhase::Waiting, "{has_vmm}");
+        assert_eq!(found.url, made.unwrap(), "{has_vmm}");
+        node.vmm.tear_down_receiver(node.instance()).await.unwrap();
+    }
+    node.vmm.delete(node.instance()).await.unwrap();
+    assert_forgotten(node.instance());
+}
+
+/// There is no guest in it that would have to shut down first.
+#[tokio::test]
+async fn a_receiver_that_waits_is_ended_at_once() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, ..) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-9", &guest).await;
+        for way in ["close", "kill", "delete"] {
+            node.vmm
+                .prepare_receiver(&node.request, MigrationMode::Live)
+                .await
+                .unwrap();
+            let asked = Instant::now();
+            let done = match way {
+                "close" => node.vmm.tear_down_receiver(node.instance()).await,
+                "kill" => node.vmm.kill(node.instance()).await,
+                _ => node.vmm.delete(node.instance()).await,
+            };
+            done.unwrap();
+            let took = asked.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "{hypervisor}, {way}: {took:?}"
+            );
+            assert_forgotten(node.instance());
+        }
         eprintln!("ok: {hypervisor}");
     }
 }
@@ -396,15 +511,7 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     let node = Node::new("cloud-hypervisor", "fails-5", &guest).await;
     node.vmm.start(&node.request).await.unwrap();
     node.until(InstanceState::Running).await;
-    let transfer = Transfer {
-        instance: node.instance().to_string(),
-        url: format!("unix:{}", node.layout.run_dir.join("nobody").display()),
-        mode: MigrationMode::Live,
-        downtime_ms: 300,
-        timeout_s: 10,
-        connections: 1,
-    };
-    node.vmm.send(&transfer).await.unwrap();
+    node.vmm.send(&node.to_nobody()).await.unwrap();
     node.until(InstanceState::Running).await;
     node.kill_it().await;
     let started = Instant::now();
@@ -415,6 +522,26 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     }
     // And stays so, for whoever looks again.
     assert!(!is_here().await);
+    node.vmm.delete(node.instance()).await.unwrap();
+    assert_forgotten(node.instance());
+}
+
+/// The same, but the transfer has come to nothing, and that is settled.
+#[tokio::test]
+async fn a_guest_that_fails_after_it_has_stayed_has_failed_here() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::new("cloud-hypervisor", "fails-8", &guest).await;
+    node.vmm.start(&node.request).await.unwrap();
+    node.until(InstanceState::Running).await;
+    node.vmm.send(&node.to_nobody()).await.unwrap();
+    node.until(InstanceState::Running).await;
+    node.vmm.has_stayed(node.instance());
+    node.kill_it().await;
+    let said = node.until(InstanceState::Failed).await;
+    assert!(said.contains(OTHER), "{said}");
     node.vmm.delete(node.instance()).await.unwrap();
     assert_forgotten(node.instance());
 }

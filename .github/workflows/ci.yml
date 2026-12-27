@@ -208,6 +208,19 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      # The one above is what NixOS runs a cell on. Debian nodes have the etcd of
+      # their distribution, and it is another series.
+      - name: The store against Debian's etcd
+        run: |
+          set -euo pipefail
+          version=v$(cat ci/etcd-debian.version)
+          bin=$(mktemp -d)
+          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
+            | tar -xz -C "$bin" --strip-components=1 "etcd-${version}-linux-amd64/etcd"
+          export PATH="$bin:$PATH"
+          etcd --version | grep -Fx "etcd Version: ${version#v}"
+          cargo test -p velstra-cloud-store --test etcd --locked
+
       # The firewall of a first-hop node, judged by packets between network
       # namespaces, and a guest's disk on a device that fails. As root, because
       # the runner's user may make neither; without it these tests skip in the
@@ -858,10 +871,15 @@ jobs:
         run: cargo test -p velstra-cloud-nodeagent --test fabric_datapath --locked -- --nocapture
 
   store-outage:
-    name: etcd member cut off under load
+    name: etcd member cut off under load (${{ matrix.etcd }})
     runs-on: ubuntu-24.04
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The two the `check` job tests the store against: NixOS and Debian.
+        etcd: [etcd.version, etcd-debian.version]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -870,11 +888,10 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # The version the `check` job tests the store against.
       - name: Fetch etcd
         run: |
           set -euo pipefail
-          version=v$(cat ci/etcd.version)
+          version=v$(cat "ci/${{ matrix.etcd }}")
           mkdir -p outage-bin
           curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
             | tar -xz -C outage-bin --strip-components=1 \

@@ -167,11 +167,9 @@ impl CloudHypervisorVmm {
     }
 
     /// The socket the guest's own VMM answers on. See [`crate::guest_sockets`]
-    /// for where that is, and for the guests an earlier agent started.
-    async fn socket(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, API, &self.unit(instance))
-            .await
+    /// for where that is.
+    fn socket(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, API)
     }
 
     /// The socket a local transfer arrives over. Local means one machine, and
@@ -207,10 +205,8 @@ impl CloudHypervisorVmm {
         [self.unit(instance), self.incoming_unit(instance)]
     }
 
-    async fn incoming_socket(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, INCOMING_API, &self.incoming_unit(instance))
-            .await
+    fn incoming_socket(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, INCOMING_API)
     }
 
     /// Whether a guest's directory is all this machine has of it. With shared
@@ -276,13 +272,29 @@ impl CloudHypervisorVmm {
         guest_units::are_over(self.layout.scope, &self.units(instance)).await
     }
 
+    /// End the VMM a guest was to arrive in, if it is still only that. It answers
+    /// nothing while it waits, so this comes before any question to the guest.
+    async fn end_receiver(&self, instance: &str) -> Result<()> {
+        // Looked at only where one was set up: a silent guest is not waited for.
+        if self.receiver_url(instance).is_some()
+            && matches!(self.incoming(instance).await, Incoming::Receiver(_))
+        {
+            self.end_empty_receiver(instance).await?;
+        }
+        Ok(())
+    }
+
+    /// The VMM before what waits for it, so that nothing lands in between.
+    async fn end_empty_receiver(&self, instance: &str) -> Result<()> {
+        guest_units::end_empty(self.layout.scope, self.incoming_unit(instance)).await?;
+        hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
+        Ok(())
+    }
+
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
-        let sockets = [
-            self.socket(instance).await,
-            self.incoming_socket(instance).await,
-        ];
+        let sockets = [self.socket(instance), self.incoming_socket(instance)];
         guest_units::end(self.layout.scope, &self.units(instance)).await?;
         for socket in &sockets {
             self.silences.heard(socket);
@@ -298,8 +310,9 @@ impl CloudHypervisorVmm {
     async fn make_way(&self, instance: &str) -> Result<bool> {
         let mut idle = Vec::new();
         let mut silent = Vec::new();
+        let mut is_receiver = false;
 
-        let (unit, socket) = (self.unit(instance), self.socket(instance).await);
+        let (unit, socket) = (self.unit(instance), self.socket(instance));
         if guest_units::is_over(self.layout.scope, &unit).await? {
             self.silences.heard(&socket);
         } else {
@@ -311,10 +324,7 @@ impl CloudHypervisorVmm {
             idle.push(unit);
         }
 
-        let (unit, socket) = (
-            self.incoming_unit(instance),
-            self.incoming_socket(instance).await,
-        );
+        let (unit, socket) = (self.incoming_unit(instance), self.incoming_socket(instance));
         match self.incoming(instance).await {
             Incoming::Absent => self.silences.heard(&socket),
             Incoming::Receiver(ReceiverPhase::Receiving) => {
@@ -322,7 +332,7 @@ impl CloudHypervisorVmm {
                     "{instance} is on its way in; it is not started from its disk now"
                 )));
             }
-            Incoming::Receiver(_) => idle.push(unit),
+            Incoming::Receiver(_) => is_receiver = true,
             Incoming::Guest => {
                 if matches!(self.ask(&socket).await, Answer::Guest(body) if is_held(&body)) {
                     return Ok(false);
@@ -335,6 +345,9 @@ impl CloudHypervisorVmm {
             }
         }
         self.silences.all_missed(&silent, self.layout.patience)?;
+        if is_receiver {
+            self.end_empty_receiver(instance).await?;
+        }
         guest_units::end(self.layout.scope, &idle).await?;
         for socket in &silent {
             self.silences.heard(socket);
@@ -347,9 +360,9 @@ impl CloudHypervisorVmm {
     /// The ordinary pair wins when both are present, which is the state during a
     /// transfer: the guest is still the outgoing one until it is not.
     async fn live(&self, instance: &str) -> (String, PathBuf) {
-        let socket = self.socket(instance).await;
+        let socket = self.socket(instance);
         if !socket.exists() {
-            let incoming = self.incoming_socket(instance).await;
+            let incoming = self.incoming_socket(instance);
             if incoming.exists() && self.has_arrived(&incoming).await {
                 return (self.incoming_unit(instance), incoming);
             }
@@ -453,7 +466,7 @@ impl CloudHypervisorVmm {
         let Incoming::Receiver(phase) = self.incoming(instance).await else {
             return None;
         };
-        let url = self.receiver_url(instance).await?;
+        let url = self.receiver_url(instance)?;
         Some(Receiver {
             // Cloud Hypervisor does not tell the receiving side how much has
             // arrived — there is no counter in `vm.info` and none in
@@ -474,11 +487,8 @@ impl CloudHypervisorVmm {
     }
 
     /// The URL of the receiver that was set up here, until its guest has run.
-    async fn receiver_url(&self, instance: &str) -> Option<String> {
-        let note = self
-            .incoming_socket(instance)
-            .await
-            .with_file_name(RECEIVER_URL);
+    fn receiver_url(&self, instance: &str) -> Option<String> {
+        let note = self.incoming_socket(instance).with_file_name(RECEIVER_URL);
         let url = std::fs::read_to_string(note).ok()?;
         let url = url.trim();
         (!url.is_empty()).then(|| url.to_string())
@@ -492,7 +502,7 @@ impl CloudHypervisorVmm {
     async fn incoming(&self, instance: &str) -> Incoming {
         let unit = self.incoming_unit(instance);
         let gone = guest_units::is_over(self.layout.scope, &unit).await.ok();
-        let url = self.receiver_url(instance).await;
+        let url = self.receiver_url(instance);
         if gone == Some(true) {
             return incoming_is(gone, url.is_some(), Default::default(), false, None);
         }
@@ -510,7 +520,7 @@ impl CloudHypervisorVmm {
         let answer = if sockets.connected || sockets.listening {
             None
         } else {
-            match self.ask(&self.incoming_socket(instance).await).await {
+            match self.ask(&self.incoming_socket(instance)).await {
                 Answer::Guest(body) => Some(vm_state(&body)),
                 Answer::Empty => Some(None),
                 Answer::Unclear | Answer::Silent => None,
@@ -718,7 +728,7 @@ impl Vmm for CloudHypervisorVmm {
                 // it, would be the second copy.
                 Incoming::Receiver(phase) => {
                     let receiver = Receiver {
-                        url: self.receiver_url(&instance).await.unwrap_or_default(),
+                        url: self.receiver_url(&instance).unwrap_or_default(),
                         phase,
                         received_mib: 0,
                     };
@@ -728,7 +738,7 @@ impl Vmm for CloudHypervisorVmm {
                 // The guest's own VMM from here on, and no receiver again: if it
                 // is slow to answer one day, that is not a guest arriving.
                 Incoming::Guest => {
-                    let socket = self.incoming_socket(&instance).await;
+                    let socket = self.incoming_socket(&instance);
                     let _ = std::fs::remove_file(socket.with_file_name(RECEIVER_URL));
                     host.arrived.insert(instance.clone());
                 }
@@ -780,9 +790,6 @@ impl Vmm for CloudHypervisorVmm {
                 Answer::Guest(_) => Some(false),
                 _ => guest_units::is_over(self.layout.scope, &unit).await.ok(),
             };
-            // One beside the disk may be another machine's, and only systemd can
-            // say that it is not.
-            let is_here = socket.starts_with(self.layout.sockets(&instance));
             // One that has ended is neither, whatever it said last.
             let has_ended = is_over == Some(true);
             let is_unclear = !has_ended && matches!(answer, Answer::Unclear);
@@ -831,18 +838,16 @@ impl Vmm for CloudHypervisorVmm {
                 // kept the source from ever saying it had let go.
                 //
                 // The stale file goes with it, so the next pass does not have to
-                // work this out again. Only from where this machine makes them:
-                // one beside the disk may be another machine's, and is not
-                // believed without a unit anyway. A guest that was moved into a
-                // new VMM on this machine goes on answering beside it.
+                // work this out again, and nothing else does: the guest may have
+                // arrived in another VMM on this machine, and goes on answering
+                // there.
                 _ if has_ended && why.is_none() => {
-                    if is_here {
-                        let _ = std::fs::remove_file(&socket);
+                    if was_sent {
+                        // Without the note it would be a guest that failed here.
+                        self.failures.seen(self.layout.scope, &unit).await;
+                        hostfs::forget_failure(self.layout.scope, &unit).await;
                     }
-                    continue;
-                }
-                _ if is_over.is_none() && !is_here => {
-                    host.unanswered.insert(instance);
+                    forget_ended(&socket);
                     continue;
                 }
                 Answer::Unclear if is_unclear && unit == self.incoming_unit(&instance) => {
@@ -1047,6 +1052,7 @@ impl Vmm for CloudHypervisorVmm {
         // `quit` ends the VMM process where `system_powerdown` only asks the
         // guest to. The unit goes with it; the disk and the directory stay,
         // because this is a stop and not a delete.
+        self.end_receiver(instance).await?;
         // `vm.shutdown` here is the hard one: Cloud Hypervisor's `vm.power-button`
         // is the ACPI press that `stop` already made and this guest ignored.
         let _ = self.api(instance, "PUT", "/api/v1/vm.shutdown", "").await;
@@ -1079,7 +1085,7 @@ impl Vmm for CloudHypervisorVmm {
             if pid.is_none() {
                 pid = hostfs::main_pid(self.layout.scope, &unit).await;
             }
-            let url = self.receiver_url(instance).await;
+            let url = self.receiver_url(instance);
             let port = url.as_deref().and_then(hostfs::port_of);
             // It answers nothing while it waits for a guest or takes one in, so
             // its own sockets are looked at first, as in `incoming`.
@@ -1091,7 +1097,7 @@ impl Vmm for CloudHypervisorVmm {
                 _ => false,
             };
             if !is_receiving {
-                let socket = self.incoming_socket(instance).await;
+                let socket = self.incoming_socket(instance);
                 if let Answer::Guest(body) = self.ask(&socket).await
                     && state_of(&body) == InstanceState::Running
                 {
@@ -1105,6 +1111,7 @@ impl Vmm for CloudHypervisorVmm {
     }
 
     async fn delete(&self, instance: &str) -> Result<()> {
+        self.end_receiver(instance).await?;
         // Either socket: a guest that arrived by migration answers on the
         // incoming one, and asking the absent one would skip the shutdown.
         if self.live(instance).await.1.exists() {
@@ -1140,9 +1147,8 @@ impl Vmm for CloudHypervisorVmm {
         // and had the same defect QEMU's did, for the same reason: a hypervisor
         // does not know whether a volume is a file, a logical volume or an RBD
         // image, and is not in a position to guess.
-        let _ = (instance, volume);
         old_errors::hear(at).await?;
-        let body = add_disk_body(at, read_only, limits)?.to_string();
+        let body = add_disk_body(volume, at, read_only, limits)?.to_string();
         let response = self
             .api(instance, "PUT", "/api/v1/vm.add-disk", &body)
             .await?;
@@ -1238,7 +1244,7 @@ impl Vmm for CloudHypervisorVmm {
             // running it would hold its name, and be taken for one that is busy.
             guest_units::end(self.layout.scope, &[waits]).await?;
             guest_units::end_empty(self.layout.scope, vmm).await?;
-            let socket = self.incoming_socket(&request.instance).await;
+            let socket = self.incoming_socket(&request.instance);
             self.silences.heard(&socket);
             self.forget_receiver(&request.instance);
             return Err(why);
@@ -1278,11 +1284,9 @@ impl Vmm for CloudHypervisorVmm {
             Incoming::Receiver(_) => self.failures.forget(&units),
             _ => {}
         }
-        // The VMM before what waits for it, so that nothing lands in between.
-        let socket = self.incoming_socket(instance).await;
-        guest_units::end(self.layout.scope, &[self.incoming_unit(instance)]).await?;
+        let socket = self.incoming_socket(instance);
+        self.end_empty_receiver(instance).await?;
         self.silences.heard(&socket);
-        hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
         self.forget_receiver(instance);
         Ok(())
     }
@@ -1327,18 +1331,39 @@ impl Vmm for CloudHypervisorVmm {
             _ => Ok(()),
         }
     }
+
+    fn has_stayed(&self, instance: &str) {
+        let _ = std::fs::remove_file(self.layout.socket(instance, SENT));
+    }
+}
+
+/// Clear away what one VMM left behind that has ended: its socket, and the note
+/// that belongs to it.
+fn forget_ended(socket: &Path) {
+    let note = match socket.ends_with(INCOMING_API) {
+        true => RECEIVER_URL,
+        false => SENT,
+    };
+    for left in [socket, &socket.with_file_name(note)] {
+        let _ = std::fs::remove_file(left);
+    }
 }
 
 /// What `vm.add-disk` is sent for a volume at `at`.
 ///
+/// The id is ours, because `vm.remove-device` takes nothing else. Without one
+/// Cloud Hypervisor makes up its own.
+///
 /// The format is always stated. Cloud Hypervisor refuses a disk without one
 /// since v54, and before that it read the disk to find out.
 fn add_disk_body(
+    volume: &str,
     at: &str,
     read_only: bool,
     limits: velstra_cloud_model::throttle::Limits,
 ) -> Result<serde_json::Value> {
     let mut disk = serde_json::json!({
+        "id": hostfs::slug(volume),
         "path": checked_path(Path::new(at))?,
         "readonly": read_only,
         // The API spells the same two formats with a capital, and answers 400
@@ -1514,11 +1539,10 @@ fn send_args(
         .set("timeout_strategy", "cancel")
         .set("connections", transfer.connections)
         .set("memory_mode", memory_mode);
-    if local {
-        // The flag the tool wants for a unix-socket transfer, and it has to be
-        // said: without it the URL is taken as a network destination.
-        settings = settings.set("local", "on");
-    }
+    // Not `local=on` over a unix socket. That hands the memory over as files,
+    // which only a guest with shared memory has. Without it the memory is
+    // copied, like between two machines.
+    //
     // TLS is only available over TCP, and over TCP it is not optional: what is
     // being sent is a guest's whole memory.
     if !local {
@@ -1738,12 +1762,6 @@ fn parse_response(raw: &[u8]) -> Result<String> {
     Ok(body.to_string())
 }
 
-/// The volumes a guest has open, out of `vm.info`.
-///
-/// Cloud Hypervisor reports its disks under `config.disks`, each with the path
-/// it was given. The volume is read back from that path rather than from an id,
-/// because this backend has no node-names: the path *is* the identity, and it is
-/// the one the pool published.
 /// Cloud Hypervisor's `rate_limiter_config`, from what the attachment says.
 ///
 /// A token bucket per second: `size` is the budget and `refill_time` the
@@ -1785,44 +1803,58 @@ fn rate_limiter(limits: velstra_cloud_model::throttle::Limits) -> Option<serde_j
 
 /// The disks of a guest that are not in its own directory, out of `vm.info`.
 ///
-/// Where each one is, and not what it was opened as: that is not in the answer.
+/// Each with the volume it was opened as, where its id names one.
 /// `None` where the answer does not say what the guest is made of.
 fn open_disks(body: &str, own: &Path) -> Option<Vec<OpenDisk>> {
     let info: serde_json::Value = serde_json::from_str(body).ok()?;
     let disks = info["config"].as_object()?.get("disks");
     let disks = disks.and_then(|d| d.as_array()).into_iter().flatten();
     let elsewhere = disks
-        .filter_map(|disk| disk["path"].as_str())
-        .filter(|path| !Path::new(path).starts_with(own))
-        .map(|path| OpenDisk {
-            volume: None,
+        .filter_map(|disk| Some((disk["path"].as_str()?, disk["id"].as_str())))
+        .filter(|(path, _)| !Path::new(path).starts_with(own))
+        .map(|(path, id)| OpenDisk {
+            volume: id.and_then(volume_of),
             place: path.to_string(),
         });
     Some(elsewhere.collect())
 }
 
-/// The volumes of a guest by the names of their files, out of the same answer.
+/// The volumes a guest has open, out of `vm.info`, each with where it is.
+///
+/// By the id each disk was given, which is the volume's name. A disk that has one
+/// of Cloud Hypervisor's own is known by its place: it is open just the same, and
+/// stays so until the guest stops, because it cannot be taken out by our id.
+///
+/// A disk leaves `config.disks` as soon as it is told to go, and `device_tree`
+/// once the guest has let it go and the file is closed. Until then it is open,
+/// and nobody else may have it.
 fn open_volumes(body: &str) -> Vec<(String, String)> {
     let Ok(info) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let Some(disks) = info
-        .get("config")
-        .and_then(|c| c.get("disks"))
-        .and_then(|d| d.as_array())
-    else {
-        return Vec::new();
-    };
-    disks
-        .iter()
-        .filter_map(|d| {
-            let path = d.get("path").and_then(|v| v.as_str())?;
-            let stem = std::path::Path::new(path).file_stem()?.to_str()?;
-            let volume = hostfs::unslug(stem);
-            let parsed = velstra_cloud_model::meta::ResourceName::parse(&volume).ok()?;
-            (parsed.collection() == "volumes").then(|| (volume, path.to_string()))
+    let disks = info["config"]["disks"].as_array().into_iter().flatten();
+    let configured: Vec<(String, String)> = disks
+        .filter_map(|disk| {
+            let place = disk["path"].as_str()?;
+            let by_id = disk["id"].as_str().and_then(volume_of);
+            let volume = by_id.or_else(|| crate::places::volume_at(place))?;
+            Some((volume, place.to_string()))
         })
-        .collect()
+        .collect();
+    let leaving = info["device_tree"]
+        .as_object()
+        .into_iter()
+        .flat_map(|tree| tree.keys())
+        .filter_map(|id| Some((volume_of(id)?, id.clone())))
+        .filter(|(volume, _)| configured.iter().all(|(name, _)| name != volume))
+        .collect::<Vec<_>>();
+    [configured, leaving].concat()
+}
+
+/// The volume a disk's id names. A guest's own disk has an id that names none.
+fn volume_of(id: &str) -> Option<String> {
+    let name = velstra_cloud_model::meta::ResourceName::parse(&hostfs::unslug(id)).ok()?;
+    (name.collection() == "volumes").then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -1849,6 +1881,74 @@ mod tests {
             local_roots: &[],
             fetching: Box::leak(Box::default()),
         }
+    }
+
+    /// Moved within one machine, a guest leaves one VMM and arrives in another
+    /// next to it.
+    #[test]
+    fn a_vmm_that_ended_takes_only_its_own_socket_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = |name: &str| dir.path().join(name);
+        for name in [API, SENT, INCOMING_API, RECEIVER_URL] {
+            std::fs::write(there(name), "").unwrap();
+        }
+        super::forget_ended(&there(API));
+        assert!(!there(API).exists() && !there(SENT).exists());
+        assert!(there(INCOMING_API).exists() && there(RECEIVER_URL).exists());
+        super::forget_ended(&there(INCOMING_API));
+        assert!(!there(INCOMING_API).exists() && !there(RECEIVER_URL).exists());
+    }
+
+    /// Whatever the pool calls it, the id says which volume it is. Where a disk
+    /// has an id that Cloud Hypervisor made up, or none, its place does. A guest's
+    /// own disk and its seed are neither.
+    #[test]
+    fn a_volume_is_known_by_its_id() {
+        let info = serde_json::json!({ "config": { "disks": [
+            { "id": "_disk0", "path": "/var/lib/velstra/instances/i1/disk.raw" },
+            { "id": "projects~p1~volumes~root.qcow2",
+              "path": "/dev/vg0/velstra+projects+p1+volumes+root.qcow2" },
+            { "id": "projects~p1~volumes~data",
+              "path": "/srv/pool/projects~p1~volumes~data.qcow2" },
+            { "path": "/srv/pool/projects~p1~volumes~other.qcow2" },
+            { "id": "_disk2", "path": "/dev/vg0/velstra+projects+p1+volumes+plugged" },
+            { "id": "_disk3", "path": "/var/lib/velstra/instances/i1/seed.img" },
+        ]}});
+        let open = super::open_volumes(&info.to_string());
+        let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "projects/p1/volumes/root.qcow2",
+                "projects/p1/volumes/data",
+                "projects/p1/volumes/other",
+                "projects/p1/volumes/plugged",
+            ]
+        );
+    }
+
+    /// What v54.2 answers after `vm.remove-device`, while the guest has not let
+    /// the disk go: the file is still open.
+    #[test]
+    fn a_volume_is_open_until_the_guest_has_let_it_go() {
+        let info = serde_json::json!({
+            "config": { "disks": [
+                { "id": "projects~p1~volumes~root", "path": "/dev/vg0/root" },
+            ]},
+            "device_tree": {
+                "_virtio-pci-projects~p1~volumes~root": {},
+                "projects~p1~volumes~root": {},
+                "_virtio-pci-projects~p1~volumes~data": {},
+                "projects~p1~volumes~data": {},
+                "_net1": {},
+            },
+        });
+        let open = super::open_volumes(&info.to_string());
+        let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["projects/p1/volumes/root", "projects/p1/volumes/data"]
+        );
     }
 
     /// A response is framed by its own length, not by the socket closing.
@@ -2027,14 +2127,18 @@ mod tests {
         let body = serde_json::json!({ "config": { "disks": [
             { "path": "/run/guests/projects~p1~instances~i1/root.raw" },
             { "path": "/run/guests/projects~p1~instances~i11/root.raw" },
-            { "path": "/dev/vg/velstra+projects+p1+volumes+a" },
+            { "id": "projects~p1~volumes~b", "path": "/dev/vg/velstra+projects+p1+volumes+a" },
             { "path": null, "vhost_user": true },
         ] } });
         let open = open_disks(&body.to_string(), own).unwrap();
-        assert!(open.iter().all(|disk| disk.volume.is_none()));
-        let places: Vec<&str> = open.iter().map(|disk| disk.place.as_str()).collect();
+        let disk = |volume: Option<&str>, place: &str| OpenDisk {
+            volume: volume.map(str::to_string),
+            place: place.to_string(),
+        };
         let others = "/run/guests/projects~p1~instances~i11/root.raw";
-        assert_eq!(places, [others, "/dev/vg/velstra+projects+p1+volumes+a"]);
+        let opened_as = Some("projects/p1/volumes/b");
+        let at = "/dev/vg/velstra+projects+p1+volumes+a";
+        assert_eq!(open, [disk(None, others), disk(opened_as, at)]);
         // One without a disk of another place, and answers that say nothing of any.
         assert_eq!(open_disks(r#"{"config":{}}"#, own), Some(Vec::new()));
         for silent in ["", "{}", r#"{"config":null}"#] {
@@ -2118,7 +2222,7 @@ mod tests {
         assert!(said > 0, "nothing was let through, so nothing was compared");
         for at in ["relative", "/a/../b", "/a\nb", "rbd:pool/image"] {
             assert!(
-                add_disk_body(at, false, Default::default()).is_err(),
+                add_disk_body("projects/p1/volumes/data", at, false, Default::default()).is_err(),
                 "{at:?}"
             );
         }
@@ -2513,7 +2617,9 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            !local.iter().any(|a| a.starts_with("tls_dir=")),
+            !local
+                .iter()
+                .any(|a| a.starts_with("tls_dir=") || a.starts_with("local=")),
             "{local:?}"
         );
         let local =
@@ -2672,10 +2778,12 @@ mod tests {
     #[test]
     fn a_plugged_disk_always_says_what_format_it_is() {
         let limits = velstra_cloud_model::throttle::Limits::default();
-        let device = add_disk_body("/dev/vg0/velstra-data", false, limits).unwrap();
+        let volume = "projects/p1/volumes/data";
+        let device = add_disk_body(volume, "/dev/vg0/velstra-data", false, limits).unwrap();
+        assert_eq!(device["id"], "projects~p1~volumes~data");
         assert_eq!(device["image_type"], "Raw");
         assert_eq!(device["readonly"], false);
-        let file = add_disk_body("/srv/pool/data.qcow2", true, limits).unwrap();
+        let file = add_disk_body(volume, "/srv/pool/data.qcow2", true, limits).unwrap();
         assert_eq!(file["image_type"], "Qcow2");
         assert_eq!(file["path"], "/srv/pool/data.qcow2");
     }

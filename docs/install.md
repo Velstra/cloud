@@ -30,6 +30,30 @@ In **Nodes**, verify that the host reports capacity. In **Pools**, verify that t
 
 A node with guests needs nftables. If the node is the gateway for its guests (`VELSTRA_LOCAL_NETWORK=1`), its `nft` has to know `icmpv6 taddr`. The one of Debian 13 does, and the one of Debian 12 does not. `setup` asks the installed one and writes nothing if it is missing or too old; the node agent asks when it starts and says so in its log.
 
+### Several control planes on Debian
+
+With several control planes, run etcd 3.5.37 from upstream beside the package, and let only the control planes reach ports 2379 and 2380. Install it on one control plane after the other, and wait until all members are healthy before the next:
+
+```sh
+version=v3.5.37
+curl -fsSLO "https://github.com/etcd-io/etcd/releases/download/$version/etcd-$version-linux-amd64.tar.gz"
+sha256sum --check --strict <<SUMS
+0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974  etcd-$version-linux-amd64.tar.gz
+SUMS
+tar -xzf "etcd-$version-linux-amd64.tar.gz"
+sudo install -m 0755 "etcd-$version-linux-amd64"/{etcd,etcdctl,etcdutl} /usr/local/bin/
+sudo mkdir -p /etc/systemd/system/etcd.service.d
+sudo tee /etc/systemd/system/etcd.service.d/release.conf >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/etcd $DAEMON_ARGS
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl restart etcd
+```
+
+The data and the settings stay where they are. From then on Debian does not update this etcd: follow [its releases](https://github.com/etcd-io/etcd/releases) yourself. To return to the package, remove `release.conf` and the three programs, reload systemd and restart etcd.
+
 ### Use Cloud Hypervisor on Debian
 
 QEMU is the default. A node with `VELSTRA_VMM=cloud-hypervisor` needs **v54.2 or later, but not v55.0,** at `/usr/bin/cloud-hypervisor`, and `ch-remote` from the same release next to it. The package does not bring either:

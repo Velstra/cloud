@@ -1006,13 +1006,13 @@
 
             with subtest("the store stays in the etcd series it has"):
                 # Written out, and not read from ci/etcd.version: whoever moves
-                # it has to look here. One minor release at a time, and there is
-                # no way back.
+                # it has to look here: a cell with data takes one minor release
+                # at a time (docs/operations.md).
                 store = json.loads(home.succeed(
                     "curl -fsS http://127.0.0.1:2379/version"
                 ))
                 for part in ["etcdserver", "etcdcluster"]:
-                    assert store[part].startswith("3.5."), store
+                    assert store[part].startswith("3.7."), store
 
             with subtest("the box registers as its own node"):
                 created = json.loads(home.succeed(

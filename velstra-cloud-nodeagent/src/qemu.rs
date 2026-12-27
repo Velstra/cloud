@@ -12,7 +12,7 @@
 //! It is the mirror image of Cloud Hypervisor's, which is what makes one trait
 //! fit both:
 //!
-//! 1. The destination starts the guest's QEMU with `-incoming tcp:0:PORT` (or
+//! 1. The destination starts the guest's QEMU with `-incoming tcp:ADDRESS:PORT` (or
 //!    `-incoming unix:/path` on one machine). That process *is* the guest's VMM
 //!    — it sits in the `inmigrate` run state until a guest arrives, which is
 //!    also how this node observes that a receiver is ready.
@@ -114,10 +114,8 @@ impl QemuVmm {
         &self.layout
     }
 
-    async fn monitor(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, MONITOR, &self.unit(instance))
-            .await
+    fn monitor(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, MONITOR)
     }
 
     fn migrate_socket(&self, instance: &str) -> PathBuf {
@@ -148,10 +146,8 @@ impl QemuVmm {
         [self.unit(instance), self.incoming_unit(instance)]
     }
 
-    async fn incoming_monitor(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
-            .await
+    fn incoming_monitor(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, INCOMING_MONITOR)
     }
 
     /// Only where this machine makes them: one in the guest's directory may be
@@ -234,9 +230,9 @@ impl QemuVmm {
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
     async fn live(&self, instance: &str) -> (String, PathBuf) {
-        let monitor = self.monitor(instance).await;
+        let monitor = self.monitor(instance);
         if !monitor.exists() {
-            let incoming = self.incoming_monitor(instance).await;
+            let incoming = self.incoming_monitor(instance);
             if incoming.exists() {
                 return (self.incoming_unit(instance), incoming);
             }
@@ -381,10 +377,7 @@ impl QemuVmm {
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
-        let sockets = [
-            self.monitor(instance).await,
-            self.incoming_monitor(instance).await,
-        ];
+        let sockets = [self.monitor(instance), self.incoming_monitor(instance)];
         guest_units::end(self.layout.scope, &self.units(instance)).await?;
         for socket in &sockets {
             self.silences.heard(socket);
@@ -404,10 +397,10 @@ impl QemuVmm {
     /// silent one may only be busy, and is given time.
     async fn make_way(&self, instance: &str) -> Result<bool> {
         let vmms = [
-            (self.unit(instance), self.monitor(instance).await),
+            (self.unit(instance), self.monitor(instance)),
             (
                 self.incoming_unit(instance),
-                self.incoming_monitor(instance).await,
+                self.incoming_monitor(instance),
             ),
         ];
         let mut idle = Vec::new();
@@ -462,7 +455,7 @@ impl QemuVmm {
         // outgoing one is still answering on its own monitor, and it is not the
         // one in `inmigrate`.
         if self
-            .run_state_at(&self.incoming_monitor(instance).await)
+            .run_state_at(&self.incoming_monitor(instance))
             .await
             .as_deref()
             != Some("inmigrate")
@@ -473,15 +466,11 @@ impl QemuVmm {
             &hostfs::unit_command(self.layout.scope, &self.incoming_unit(instance)).await?,
         )?;
         let progress = self
-            .qmp_at(
-                &self.incoming_monitor(instance).await,
-                "query-migrate",
-                json!({}),
-            )
+            .qmp_at(&self.incoming_monitor(instance), "query-migrate", json!({}))
             .await
             .ok();
         Some(Receiver {
-            url: self.published_url(&incoming)?,
+            url: incoming,
             // The destination's `query-migrate` carries the counters only once
             // pages start arriving, and often not at all; it reports what it
             // has and nothing when it has nothing.
@@ -557,21 +546,6 @@ impl QemuVmm {
             .await
             .ok()?;
         Some(disk_traffic_of(&answer))
-    }
-
-    /// What `-incoming` says, turned into what a source can send to.
-    ///
-    /// Rebuilt from the configured address rather than passed on: a receiver an
-    /// earlier version of this agent started says `tcp:0:4900`, "every address
-    /// of this machine", which is not a thing another node can be told to
-    /// connect to.
-    fn published_url(&self, incoming: &str) -> Option<String> {
-        if incoming.starts_with("unix:") {
-            return Some(incoming.to_string());
-        }
-        let port = hostfs::port_of(incoming)?;
-        let address = self.layout.migration_address.as_ref()?;
-        Some(hostfs::migration_url(address, port))
     }
 
     /// Whether a guest's directory is all this machine has of it: no VMM ever
@@ -1050,7 +1024,7 @@ impl Vmm for QemuVmm {
 
     async fn arrival(&self, instance: &str, poll: std::time::Duration) {
         loop {
-            let monitor = self.incoming_monitor(instance).await;
+            let monitor = self.incoming_monitor(instance);
             if monitor.exists() && self.run_state_at(&monitor).await.as_deref() == Some("running") {
                 return;
             }
@@ -1224,8 +1198,7 @@ impl Vmm for QemuVmm {
             let _ = std::fs::remove_file(&monitor);
             return Err(why);
         }
-        self.published_url(&incoming)
-            .ok_or_else(|| HostError::failed("this node has no migration address to publish"))
+        Ok(incoming)
     }
 
     /// **Untested:** needs systemd.
@@ -1237,7 +1210,7 @@ impl Vmm for QemuVmm {
         // still answering, and it is not the one that may be stopped.
         let unit = self.incoming_unit(instance);
         if !guest_units::is_over(self.layout.scope, &unit).await? {
-            let monitor = self.incoming_monitor(instance).await;
+            let monitor = self.incoming_monitor(instance);
             match self.run_state_at(&monitor).await.as_deref() {
                 Some("inmigrate") => {
                     let progress = self.qmp_at(&monitor, "query-migrate", json!({})).await.ok();
@@ -2240,7 +2213,7 @@ mod tests {
             its.run_dir = run_dir.clone();
             its.sockets_dir = Some(run_dir.join("s"));
             let vmm = QemuVmm::new(its);
-            let socket = vmm.monitor(GUEST).await;
+            let socket = vmm.monitor(GUEST);
             std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
             std::fs::create_dir_all(vmm.layout.dir(GUEST)).unwrap();
             let mut says = vec![
@@ -2836,30 +2809,6 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_publishes_an_address_a_peer_can_actually_reach() {
-        // `-incoming tcp:0:4900` means every address of this machine, which is
-        // not something another node can be told to connect to.
-        let vmm = QemuVmm::new(layout());
-        assert_eq!(
-            vmm.published_url("tcp:0:4900").as_deref(),
-            Some("tcp:10.0.0.2:4900")
-        );
-        // A local move needs no address and publishes the socket itself.
-        assert_eq!(
-            vmm.published_url("unix:/var/lib/velstra/instances/p~i1/migrate.sock")
-                .as_deref(),
-            Some("unix:/var/lib/velstra/instances/p~i1/migrate.sock")
-        );
-        // And a node that was never told how it is reached cannot publish a TCP
-        // receiver at all, rather than publishing one nobody can connect to.
-        let anonymous = QemuVmm::new(Layout {
-            migration_address: None,
-            ..layout()
-        });
-        assert_eq!(anonymous.published_url("tcp:0:4900"), None);
-    }
-
-    #[test]
     fn a_reply_is_told_apart_from_the_events_that_arrive_around_it() {
         assert_eq!(
             qmp_reply(r#"{"QMP":{"version":{"qemu":{"major":8}}}}"#).unwrap(),
@@ -2930,7 +2879,7 @@ mod tests {
         let vmm = QemuVmm::new(config);
         std::fs::create_dir_all(vmm.layout.dir("projects/p1/instances/i1")).unwrap();
         let listener =
-            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1").await).unwrap();
+            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1")).unwrap();
         let server = tokio::spawn(async move {
             let mut added = false;
             for _ in 0..3 {
@@ -3036,7 +2985,7 @@ mod tests {
         });
         let guest = "projects/p1/instances/i1";
         std::fs::create_dir_all(vmm.layout.dir(guest)).unwrap();
-        // Its own machine's agent is an earlier one, and this is its socket.
+        // What lies in the directory they share says nothing about this machine.
         std::fs::write(vmm.layout.dir(guest).join(MONITOR), b"").unwrap();
 
         let none = BTreeSet::new();
@@ -3070,7 +3019,6 @@ mod tests {
         std::fs::create_dir_all(&shared).unwrap();
         let mut others = Vec::new();
         for name in [INCOMING_MONITOR, MIGRATE] {
-            // Of an agent from before the sockets were made on the machine itself.
             others.push(shared.join(name));
             others.push(there.layout.socket(guest, name));
         }

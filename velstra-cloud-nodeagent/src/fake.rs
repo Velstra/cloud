@@ -110,6 +110,8 @@ struct Machine {
     /// Guests that arrive in the moment their receiver is closed, in a
     /// hypervisor that then says nothing.
     arriving_unheard: BTreeSet<String>,
+    /// Receivers that ended while they waited, and left something behind.
+    dead_receivers: BTreeSet<String>,
     /// Receivers whose setting up ended halfway: a process, and no URL.
     half_made: BTreeSet<String>,
     /// How often each guest was really booted here.
@@ -187,6 +189,8 @@ struct Machine {
     /// Transfers this machine has begun and not yet finished, and where each
     /// one is going.
     sending: BTreeMap<String, String>,
+    /// Guests that were sent, until it is known that they stayed.
+    noted_as_sent: BTreeSet<String>,
     /// Instances whose transfer is to stay in flight until a test says
     /// otherwise, so the agent can be asked what it does *during* a move.
     stalled: BTreeSet<String>,
@@ -655,6 +659,12 @@ impl FakeVmm {
         self.machine.lock().unwrap().sending.contains_key(instance)
     }
 
+    /// Whether it is still noted here that this guest was sent away.
+    pub fn is_noted_as_sent(&self, instance: &str) -> bool {
+        let machine = self.machine.lock().unwrap();
+        machine.noted_as_sent.contains(instance)
+    }
+
     /// Whether this guest's plug was pulled, as opposed to being asked politely.
     /// Both end with a guest that is not running, so the observation alone
     /// cannot tell a test which happened.
@@ -877,6 +887,29 @@ impl FakeVmm {
             .unwrap()
             .half_made
             .insert(instance.to_string());
+    }
+
+    /// The receiver of this guest ends while it waits, and leaves its monitor
+    /// behind: what is seen then is a VMM that has failed.
+    pub fn kill_receiver(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        let Some(receiver) = m.receivers.remove(instance) else {
+            return;
+        };
+        let left = VmObservation {
+            size: None,
+            console_tail: String::new(),
+            console_bytes: 0,
+            devices: Vec::new(),
+            state: InstanceState::Failed,
+            pid: None,
+            started_at: None,
+        };
+        m.vms.insert(instance.to_string(), left);
+        m.dead_receivers.insert(instance.to_string());
+        let network = m.network.clone();
+        drop(m);
+        network.hang_up(&receiver.url);
     }
 
     /// The guest arrives here in the moment its receiver is being closed: after
@@ -1486,6 +1519,9 @@ impl Vmm for FakeVmm {
             {
                 return Err(HostError::failed("a guest is on its way in"));
             }
+            if m.dead_receivers.remove(instance) {
+                m.vms.remove(instance);
+            }
             m.receivers
                 .remove(instance)
                 .map(|receiver| (m.network.clone(), receiver.url))
@@ -1524,6 +1560,7 @@ impl Vmm for FakeVmm {
             }
             m.sending
                 .insert(transfer.instance.clone(), transfer.url.clone());
+            m.noted_as_sent.insert(transfer.instance.clone());
             (
                 m.faults
                     .get(&(Fault::Send, transfer.instance.clone()))
@@ -1576,6 +1613,10 @@ impl Vmm for FakeVmm {
                     .sending
                     .remove(&transfer.instance);
             })
+    }
+
+    fn has_stayed(&self, instance: &str) {
+        self.machine.lock().unwrap().noted_as_sent.remove(instance);
     }
 
     async fn cancel_send(&self, instance: &str) -> Result<()> {
