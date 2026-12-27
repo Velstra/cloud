@@ -865,6 +865,31 @@ async fn a_guest_that_goes_down_for_a_cold_move_is_not_started_again() {
     assert_eq!(cell.source_vmm.boots(I1), boots);
 }
 
+/// An error in place of an answer says no more of its end than silence does, whether
+/// the guest was asked to stop already or not.
+#[tokio::test]
+async fn a_guest_is_not_handed_over_while_its_hypervisor_gives_no_clear_answer() {
+    for was_asked in [true, false] {
+        let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+        cell.destination_listens().await;
+        cell.source_vmm.deafen(I1);
+        if was_asked {
+            cell.source.resync().await;
+        }
+        cell.source_vmm.answers_unclearly(I1, true);
+        cell.source.resync().await;
+        assert!(!cell.source_vmm.was_killed(I1), "asked: {was_asked}");
+        let owner = read_instance(&cell.store, I1).await.status.node;
+        assert_eq!(owner.as_deref(), Some(SOURCE), "asked: {was_asked}");
+
+        cell.source_vmm.answers_unclearly(I1, false);
+        cell.source.resync().await;
+        cell.source_vmm.vanish(I1);
+        cell.source.resync().await;
+        assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    }
+}
+
 /// The same when its process has ended by the time the node looks, and only what
 /// it left behind is found.
 #[tokio::test]

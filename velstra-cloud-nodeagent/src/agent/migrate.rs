@@ -299,26 +299,39 @@ impl Agent {
             // would let the migration continue; treating it like a handover
             // would release ownership without ever transferring the guest.
             //
+            // The same for one whose hypervisor does not say whether it has a
+            // guest: that is no word of its end.
+            //
             // One that was asked to stop for this move has not failed. Its
             // hypervisor goes silent a moment before its process ends, and may
             // leave its socket behind.
+            let is_unsaid = !running_here && host.unanswered.contains(&name);
             let asked = self.handover_asked.lock().unwrap().get(&name).cloned();
             let asked = asked
                 .filter(|asked| asked.is_for(&migration.meta.uid) && !migration.meta.is_deleting());
-            if failed_here && let Some(asked) = &asked {
-                let is_time_up = asked.is_time_up(migration.spec.timeout_s, Timestamp::now().0);
-                if host.unanswered.contains(&name) && !is_time_up {
-                    moving.stalled.insert(name);
+            match asked {
+                Some(asked) if is_unsaid => {
+                    let now = Timestamp::now().0;
+                    if !asked.is_time_up(migration.spec.timeout_s, now) {
+                        moving.stalled.insert(name);
+                        continue;
+                    }
+                }
+                None if failed_here || is_unsaid => {
+                    let why = match failed_here {
+                        true => {
+                            "the source guest failed while migration was pending; it is being \
+                             restarted automatically"
+                        }
+                        false => {
+                            "the hypervisor of the source guest does not say whether it still has \
+                             it; the guest is moved once that is known"
+                        }
+                    };
+                    moving.trouble.insert(name, why.into());
                     continue;
                 }
-            }
-            if failed_here && asked.is_none() {
-                moving.trouble.insert(
-                    name,
-                    "the source guest failed while migration was pending; it is being restarted automatically"
-                        .into(),
-                );
-                continue;
+                _ => {}
             }
 
             // The destination would start it from the volume, without what is

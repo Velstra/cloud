@@ -90,6 +90,8 @@ struct Machine {
     arrived: BTreeSet<String>,
     /// Hypervisors that are there and answer nothing.
     silent: BTreeSet<String>,
+    /// Answer, and not whether they have a guest.
+    unclear: BTreeSet<String>,
     /// How long ending any of them takes.
     ending_takes: std::time::Duration,
     /// Guests that arrive in the moment their receiver is closed, in a
@@ -729,6 +731,15 @@ impl FakeVmm {
             .insert(instance.to_string());
     }
 
+    /// This guest's hypervisor answers with an error when it is asked for its guest.
+    pub fn answers_unclearly(&self, instance: &str, does: bool) {
+        let mut m = self.machine.lock().unwrap();
+        match does {
+            true => m.unclear.insert(instance.to_string()),
+            false => m.unclear.remove(instance),
+        };
+    }
+
     /// Whether the storage of this guest's root disk answers.
     pub fn disk_answers(&self, instance: &str, does: bool) {
         let mut m = self.machine.lock().unwrap();
@@ -970,6 +981,13 @@ impl Vmm for FakeVmm {
             if let Some(vm) = vms.get_mut(name) {
                 vm.state = InstanceState::Failed;
                 vm.pid = None;
+            }
+        }
+        for name in &m.unclear {
+            if let Some(vm) = vms.get_mut(name) {
+                vm.state = InstanceState::Stopped;
+                vm.pid = None;
+                unanswered.insert(name.clone());
             }
         }
         Ok(HostState {
