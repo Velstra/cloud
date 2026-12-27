@@ -3361,6 +3361,12 @@ A password, a session and a token belong to the one user they were made for. A u
 later under the same name has none of them. Roles go by name: do not give the name again
 before the delete has gone through.
 
+A role is meant for whoever has the name when the request arrives. If that user is deleted
+before the change is stored, the change is refused with `FAILED_PRECONDITION`, and nothing
+of it is stored. The same holds for a project in `sharedWith` of an image. While a delete is
+not finished, a list with its name in it is refused as well, also when the name was in it
+before. A name that nobody has can be given a role or an image in advance.
+
 ### Node agents, and the two ways they write
 
 A node agent runs one of two ways, and the difference is a real trust boundary

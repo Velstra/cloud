@@ -58,6 +58,7 @@ use crate::{
 mod addresses;
 mod consoles;
 mod fields;
+mod grants;
 mod half_done;
 mod image_servers;
 mod maintenance;
@@ -3271,9 +3272,10 @@ impl Api {
         // moment they slow down.
         self.may_write_now(who)?;
         let begun = std::sync::Mutex::new(begun);
+        let meant = grants::Meant::default();
         self.inner
             .turns
-            .judged(|| self.create_once(parent, kind, body, who, &begun))
+            .judged(|| self.create_once(parent, kind, body, who, &begun, &meant))
             .await
     }
 
@@ -3326,6 +3328,7 @@ impl Api {
         body: &Value,
         who: &Identity,
         begun: &std::sync::Mutex<Begun>,
+        meant: &grants::Meant,
     ) -> ApiResult<Created> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
@@ -3659,6 +3662,9 @@ impl Api {
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
         let turn = self.finish_with_the_name(&name).await;
         if let Some(turn) = turn.map_err(|e| taken(e, kind, &name))? {
+            admission = admission.and(turn);
+        }
+        if let Some(turn) = self.whom_it_lets_in(&spec, meant).await? {
             admission = admission.and(turn);
         }
         let created = collection
@@ -4819,9 +4825,10 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Changed> {
         self.may_write_now(who)?;
+        let meant = grants::Meant::default();
         self.inner
             .turns
-            .judged(|| self.patch_once(name, body, expect, who))
+            .judged(|| self.patch_once(name, body, expect, who, &meant))
             .await
     }
 
@@ -4832,6 +4839,7 @@ impl Api {
         body: &Value,
         expect: Option<Revision>,
         who: &Identity,
+        meant: &grants::Meant,
     ) -> ApiResult<Changed> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
@@ -5211,6 +5219,11 @@ impl Api {
         if name.collection() == "images" {
             patch.status = self.verified_again(name, &patch, who).await?;
         }
+        if let Some(spec) = &patch.spec
+            && let Some(turn) = self.whom_it_lets_in(spec, meant).await?
+        {
+            admission = admission.and(turn);
+        }
         let mut document = collection
             .patch_admitted(&name.to_string(), &patch, expect, admission)
             .await?;
@@ -5474,16 +5487,18 @@ impl Api {
             // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
+                let left = |error| half_done::account_left(error, &user);
+                let kept = self.keep_the_name(name).await.map_err(left)?;
                 self.offboard(&user).await?;
                 if let Some(kept) = &kept {
-                    self.release_the_name(name, kept).await;
+                    self.release_or_leave(name, kept).await;
                 }
                 return Err(e);
             }
             // There was no project, and no delete of one that has left something.
             Err(e) if e.code == Code::NotFound => {
                 if let Some(kept) = kept.as_ref().filter(|kept| !kept.was_there) {
-                    self.release_the_name(name, kept).await;
+                    self.release_or_leave(name, kept).await;
                 }
                 return Err(e);
             }
@@ -5496,26 +5511,32 @@ impl Api {
         // After the delete, not before: an object that could not be deleted —
         // because something still names it, or because the revision moved — must
         // not have had its credential destroyed on the way to finding out.
+        //
+        // The name is kept once more first. What was given to it while it was still
+        // somebody's is stored by now and taken away here, or comes too late.
         if let Some(user) = CellName::of("users", name) {
-            if let Err(e) = self.offboard(&user).await {
-                tracing::error!(
-                    user = user.id(),
-                    "deleted the user but could not remove everything of theirs: {e}"
-                );
-                left = Some(e);
-            } else if let Some(kept) = &kept {
-                self.release_the_name(name, kept).await;
+            let kept = self.keep_the_name(name).await;
+            let kept = kept.map_err(|e| half_done::account_left(e, &user));
+            match self.offboard(&user).await.and(kept) {
+                Err(e) => {
+                    tracing::error!(
+                        user = user.id(),
+                        "deleted the user but could not remove everything of theirs: {e}"
+                    );
+                    left = Some(e);
+                }
+                Ok(Some(kept)) => self.release_or_leave(name, &kept).await,
+                Ok(None) => {}
             }
         }
         // The images that others shared with a deleted project are shared with it no
         // more. Not an error here: the project is gone, and nobody gets its name
         // before this is done.
-        if name.collection() == "projects"
-            && deleted.gone
-            && let Some(kept) = &kept
-        {
-            match self.unshare_everywhere(name).await {
-                Ok(()) => self.release_the_name(name, kept).await,
+        if name.collection() == "projects" && deleted.gone {
+            let kept = self.keep_the_name(name).await;
+            match self.unshare_everywhere(name).await.and(kept) {
+                Ok(Some(kept)) => self.release_or_leave(name, &kept).await,
+                Ok(None) => {}
                 Err(e) => tracing::error!(%name, "an image is still shared with it: {e}"),
             }
         }
