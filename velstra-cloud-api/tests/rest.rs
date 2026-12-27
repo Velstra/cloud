@@ -2603,7 +2603,12 @@ async fn a_guest_that_is_being_moved_is_not_deleted() {
     migrate(&h).await;
     let guest = "projects/p1/instances/i1";
     let refused = h.send("DELETE", guest, None, &[]).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
     let said = refused.body.to_string();
     assert!(said.contains("projects/p1/migrations/m1"), "{said}");
     assert_eq!(h.get(guest).await.status, StatusCode::OK);
