@@ -124,13 +124,15 @@ impl Agent {
 
 async fn bring(datapath: &dyn crate::host::Datapath, wire: &Wire, from: &str) {
     for attempt in 1..=TRIES {
-        let Err(e) = datapath
+        let why = match datapath
             .take_over(&wire.port, &wire.spec, &wire.network, &[from])
             .await
-        else {
-            return;
+        {
+            Ok(true) => return,
+            Ok(false) => format!("it is not on {from}"),
+            Err(e) => e.to_string(),
         };
-        tracing::warn!(port = %wire.port, error = %e, attempt, "the port of a guest that arrived did not follow it");
+        tracing::warn!(port = %wire.port, error = %why, attempt, "the port of a guest that arrived did not follow it");
         tokio::time::sleep(BETWEEN_TRIES).await;
     }
 }

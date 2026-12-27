@@ -2542,8 +2542,8 @@ impl Agent {
                             .take_over(port, &p.spec, network, &fenced)
                             .await
                     {
-                        // It may have given it back before it was.
-                        tracing::debug!(%port, ?fenced, "nothing taken over: {why}");
+                        // Making it fails as well then, and says so.
+                        tracing::debug!(%port, ?fenced, "not taken over: {why}");
                     }
                     match self.datapath.program(port, &p.spec, network, &rules).await {
                         Ok(_) => return Ok(self.far_end(cell, port).await?),

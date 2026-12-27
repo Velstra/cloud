@@ -1380,10 +1380,11 @@ async fn a_port_moves_with_its_guest_and_keeps_its_rules() {
     assert_eq!(cell.ports().await, before, "moved before the guest arrived");
 
     let mut configs = every_config_of(&cell.fabric, "node-b").await;
-    cell.destination
+    let is_here = (cell.destination)
         .take_over(PORT, spec, network, &["node-a"])
         .await
         .expect("taking the port over");
+    assert!(is_here);
     comes_with_its_rules(&mut configs, &tap).await;
 
     let after = cell.ports().await;
@@ -1394,10 +1395,11 @@ async fn a_port_moves_with_its_guest_and_keeps_its_rules() {
     assert_eq!(after[0].rate_limit_mbit, Some(250));
 
     // Asked again, as after a restart of the agent.
-    cell.destination
+    let is_here = (cell.destination)
         .take_over(PORT, spec, network, &["node-a"])
         .await
         .expect("it is here already");
+    assert!(is_here);
     // The source lets go afterwards, and takes nothing with it.
     cell.source.unprogram(PORT).await.expect("letting go");
     assert_eq!(cell.ports().await, after);
@@ -1426,10 +1428,11 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
     };
     let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, spec, network, &["node-a"])
             .await
-            .is_err(),
+            .expect("asking the fabric"),
         "there is nothing to take over yet"
     );
     assert!(cell.ports().await.is_empty());
@@ -1443,26 +1446,29 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
         ..spec.clone()
     };
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, &another, network, &["node-a"])
             .await
-            .is_err()
+            .expect("asking the fabric")
     );
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, spec, network, &["node-c"])
             .await
-            .is_err(),
+            .expect("asking the fabric"),
         "taken from a node the guest did not come from"
     );
     // The address is this port's. Another one that asks for it is told so, also
     // when its guest came from the same node.
     let other = "projects/p1/ports/other";
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(other, spec, network, &["node-a"])
             .await
-            .is_err()
+            .expect("asking the fabric")
     );
     assert!(
         cell.destination
@@ -1534,10 +1540,11 @@ async fn a_port_is_taken_from_a_node_that_was_fenced() {
             .is_err(),
         "an address on two nodes"
     );
-    cell.destination
+    let is_here = (cell.destination)
         .take_over(PORT, spec, network, &["node-a"])
         .await
         .expect("taking it from the fenced node");
+    assert!(is_here);
     cell.destination
         .program(PORT, spec, network, rules)
         .await

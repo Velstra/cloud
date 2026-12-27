@@ -693,14 +693,17 @@ pub trait Datapath: Send + Sync + 'static {
     ///
     /// Only from `from`, the nodes the guest came from. A port that is on any
     /// other one is there for a reason this node does not know.
+    ///
+    /// Says whether the port is here now. If not, there is none on those nodes,
+    /// and asking again changes nothing by itself.
     async fn take_over(
         &self,
         _port: &str,
         _spec: &PortSpec,
         _network: &NetworkSpec,
         _from: &[&str],
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<bool> {
+        Ok(true)
     }
 
     async fn unprogram(&self, port: &str) -> Result<()>;

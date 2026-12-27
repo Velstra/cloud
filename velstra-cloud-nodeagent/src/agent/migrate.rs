@@ -624,11 +624,19 @@ impl Agent {
                          end before the guest is started again: {why}"
                     )
                 }),
-            SourceStep::Stay => {
-                tracing::info!(instance = %name, migration = %migration.meta.name, running = seen.running,
-                    "the guest did not leave; it stays on this node");
-                Ok(())
-            }
+            SourceStep::Stay => match self.take_the_ports_back(migration, current, cell).await {
+                Ok(()) => {
+                    tracing::info!(instance = %name, migration = %migration.meta.name, running = seen.running,
+                        "the guest did not leave; it stays on this node");
+                    Ok(())
+                }
+                Err(why) => {
+                    moving.transfer.remove(&name);
+                    Err(format!(
+                        "this guest stays here, and its network does not yet: {why}"
+                    ))
+                }
+            },
         };
         if let Err(why) = result {
             // Once per reason. It is on the instance for as long as it holds.
@@ -645,6 +653,38 @@ impl Agent {
         } else {
             self.said_about.lock().unwrap().remove(&name);
         }
+    }
+
+    /// The guest may have been on the destination for a moment, and its ports went
+    /// along. The destination gives back what it still has a wire for. After a
+    /// restart of the machine it has none, and nobody else would do it.
+    ///
+    /// Before `Stayed` is said: afterwards the migration may be gone, and with it
+    /// the name of the node they went to.
+    async fn take_the_ports_back(
+        &self,
+        migration: &Migration,
+        guest: &Instance,
+        cell: &super::CellView,
+    ) -> Result<(), String> {
+        if !handover::destination_is_out(migration) {
+            return Ok(());
+        }
+        for port in &guest.spec.ports {
+            if cell.unread_ports.contains_key(port) {
+                return Err(format!("{port} cannot be read"));
+            }
+            // One that is gone, or that gets no wire here, was not taken along.
+            let Some(stored) = cell.ports.get(port).filter(|p| cell.no_wire(p).is_none()) else {
+                continue;
+            };
+            let network = cell.network_for(stored)?;
+            self.datapath
+                .take_over(port, &stored.spec, network, &[migration.destination()])
+                .await
+                .map_err(|e| format!("{port}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Begin the transfer, unless one was begun a moment ago.
