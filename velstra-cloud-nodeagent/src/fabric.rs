@@ -45,7 +45,12 @@
 //! is expanded when it is small enough to expand and refused when it is not,
 //! because sixty-five thousand rules is not an encoding either.
 
-use std::{collections::BTreeMap, net::Ipv4Addr, process::Stdio, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    process::Stdio,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use tokio::process::Command;
@@ -196,6 +201,8 @@ pub struct FabricDatapath {
     /// lives here only because [`Datapath::agrees`] is asked the question
     /// outside the call that can go and ask.
     fabric_rules: std::sync::Mutex<BTreeMap<String, pb::SecurityGroupInfo>>,
+    /// The ports with a tap here that the fabric does not have on this host.
+    left_over: std::sync::Mutex<BTreeSet<String>>,
     /// What this node keeps free of guests. The agent looks at it anew with every pass.
     keeping: Arc<Keeping>,
 }
@@ -474,6 +481,7 @@ impl FabricDatapath {
             underlay,
             declared: std::sync::atomic::AtomicBool::new(false),
             fabric_rules: std::sync::Mutex::new(BTreeMap::new()),
+            left_over: std::sync::Mutex::default(),
             keeping: Arc::default(),
         }
     }
@@ -806,7 +814,15 @@ impl Datapath for FabricDatapath {
             .filter(|remote| remote.host == self.host)
             .map(|remote| (remote.tap.as_str(), remote))
             .collect();
-        carried.retain(|_, local| fabric_by_tap.contains_key(local.tap.as_str()));
+        let mut left_over = BTreeSet::new();
+        carried.retain(|port, local| {
+            let is_here = fabric_by_tap.contains_key(local.tap.as_str());
+            if !is_here {
+                left_over.insert(port.clone());
+            }
+            is_here
+        });
+        *self.left_over.lock().unwrap() = left_over;
         // A lost host route makes metadata and the fallback resolver fail even
         // while the overlay still reports the port as programmed. Mark the
         // port stale so the normal reconciliation restores the route.
@@ -1150,6 +1166,10 @@ impl Datapath for FabricDatapath {
             .await
             .map_err(|e| HostError::failed(format!("removing the rules for {port}: {e}")))?;
         Ok(())
+    }
+
+    fn left_over(&self) -> BTreeSet<String> {
+        self.left_over.lock().unwrap().clone()
     }
 }
 

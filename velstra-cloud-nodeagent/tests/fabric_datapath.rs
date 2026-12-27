@@ -1412,5 +1412,18 @@ async fn a_port_is_taken_from_a_node_that_was_fenced() {
     let ports = cell.ports().await;
     assert_eq!(ports.len(), 1, "{ports:?}");
     assert_eq!(ports[0].host, "node-b");
+
+    // What the lost node still has of it, once it is back. Both are this machine,
+    // so it is one tap, and it stays here for the one that has the port.
+    let left_over = |node: &FabricDatapath| node.left_over().into_iter().collect::<Vec<_>>();
+    assert!(!cell.source.observe().await.unwrap().contains_key(PORT));
+    assert_eq!(left_over(&cell.source), [PORT]);
+    assert!(cell.destination.observe().await.unwrap().contains_key(PORT));
+    assert!(left_over(&cell.destination).is_empty());
+    // Taking that away leaves the port with the node that has it.
+    cell.source.unprogram(PORT).await.expect("the wire goes");
+    assert_eq!(cell.ports().await[0].host, "node-b");
+    cell.source.observe().await.unwrap();
+    assert!(left_over(&cell.source).is_empty());
     let _ = cell.destination.unprogram(PORT).await;
 }

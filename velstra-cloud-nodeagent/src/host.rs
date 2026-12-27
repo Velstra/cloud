@@ -688,4 +688,15 @@ pub trait Datapath: Send + Sync + 'static {
     }
 
     async fn unprogram(&self, port: &str) -> Result<()>;
+
+    /// The ports that have a wire on this node and are on another one, or on none,
+    /// as the last [`Datapath::observe`] saw it. That one does not name them: a
+    /// guest here would need its port made first.
+    ///
+    /// A guest that arrives has one until it runs. What is left of a guest that
+    /// was started elsewhere while this node was away is in the way of the next
+    /// one with its address.
+    fn left_over(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
 }

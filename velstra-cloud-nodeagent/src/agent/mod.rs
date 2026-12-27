@@ -1885,7 +1885,11 @@ impl Agent {
         // another machine spoke for. Found live as a write ping-pong on one
         // port object. Once the guest stops concerning this node (the
         // migration record is gone), its tap does too.
-        for (port_name, _tap) in taps.clone() {
+        //
+        // The same for what the datapath does not count as a port of this node:
+        // the guest was started on another one while nobody heard this one.
+        let wired = taps.keys().cloned().chain(self.datapath.left_over());
+        for port_name in wired.collect::<Vec<_>>() {
             // Without the instance record we cannot identify its ports.
             // Preserve the wire as well until the inventory is reconciled.
             // One that names another project's network, or one without a number of

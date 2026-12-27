@@ -1570,5 +1570,10 @@ async fn a_port_leaves_its_node_after_a_confirmed_fencing_and_for_good() {
         assert_eq!(cell.fabric.rules_of(PORT), rules);
     }
     assert!(!cell.destination.vmm.is_running(GUEST));
+    assert!(
+        !cell.destination.datapath.is_programmed(PORT),
+        "its wire is in the way of the next guest with this address"
+    );
     assert!(cell.source.vmm.is_running(GUEST));
+    assert!(cell.source.datapath.is_programmed(PORT));
 }

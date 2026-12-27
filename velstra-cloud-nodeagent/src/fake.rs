@@ -1779,6 +1779,12 @@ impl Datapath for FakeDatapath {
         }
         Ok(())
     }
+
+    fn left_over(&self) -> BTreeSet<String> {
+        let f = self.fabric.lock().unwrap();
+        let elsewhere = f.taps.keys().filter(|port| !self.is_mine(port));
+        elsewhere.cloned().collect()
+    }
 }
 
 // ---- bgp -------------------------------------------------------------------
