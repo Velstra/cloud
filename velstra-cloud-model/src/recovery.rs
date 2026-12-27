@@ -9,9 +9,10 @@ use crate::{
     handover::{
         HANDED_OVER_LABEL, holds_back_recovery, may_be_open, may_hand_back, proven_dead, unsettled,
     },
-    meta::Timestamp,
+    meta::{ConditionStatus, Timestamp, condition},
     migration::Migration,
-    resources::{Instance, InstanceState, Node},
+    resources::{DesiredState, Instance, InstanceState, Node},
+    storage::DISKS_IN_PLACE,
     unread::{Told, Unread},
 };
 
@@ -46,6 +47,11 @@ pub fn may_recover(
         ..NodeView::of(node)
     };
     ha::may_recover(&guest(instance), &view, now, margin_s)?;
+    if starts_without_its_disk(instance) {
+        return Err(NotRecoverable::DiskOutOfPlace {
+            node: on.to_string(),
+        });
+    }
 
     let name = instance.meta.name.to_string();
     if let Some(unread) = migrations
@@ -73,6 +79,14 @@ pub fn may_recover(
         });
     }
     Ok(())
+}
+
+/// Whether it had a disk open at a place that is not its volume's, and would be started
+/// from the volume without anybody having decided that.
+fn starts_without_its_disk(instance: &Instance) -> bool {
+    let said = condition(&instance.status.conditions, DISKS_IN_PLACE);
+    said.is_some_and(|c| c.status == ConditionStatus::False)
+        && instance.spec.desired_state != DesiredState::Stopped
 }
 
 fn guest(instance: &Instance) -> GuestView {

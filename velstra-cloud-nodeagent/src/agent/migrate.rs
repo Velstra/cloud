@@ -307,6 +307,13 @@ impl Agent {
                 continue;
             }
 
+            // The destination would start it from the volume, without what is
+            // written at the other place.
+            if running_here && let Some(why) = cell.misplaced.keeps_here(&current) {
+                moving.trouble.insert(name, why);
+                continue;
+            }
+
             // While a cold move is open, a guest that is not running here is one
             // this node has stopped for it, and not one to start again. An open
             // migration is proof that the guest ran here: `may_migrate` refuses
@@ -492,7 +499,7 @@ impl Agent {
             return;
         }
         // A guest takes its open disks along, by their places.
-        let misplaced = cell.misplaced.of(&name);
+        let misplaced = cell.misplaced.keeps_here(current);
         if step == SourceStep::Announce
             && let Some(why) = misplaced
         {

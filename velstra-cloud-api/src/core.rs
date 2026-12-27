@@ -10353,6 +10353,7 @@ impl Api {
                     N::NotQuietLongEnough { .. } => "WaitingForFencing",
                     N::NodeDoesNotFence { .. } => "NodeDoesNotFence",
                     N::HoldsDevices { .. } => "HoldsDevices",
+                    N::DiskOutOfPlace { .. } => "DiskOutOfPlace",
                     N::NotRunning => "NotRunning",
                     N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",

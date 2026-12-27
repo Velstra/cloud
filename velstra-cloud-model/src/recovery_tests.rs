@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ha::{FENCED_HEARTBEAT_LABEL, OnNodeLoss},
     handover::ReceiverState,
-    meta::{Meta, Placement, ResourceName},
+    meta::{Condition, Meta, Placement, ResourceName},
     migration::{MigrationSpec, MigrationStatus},
     resources::{InstanceSpec, InstanceStatus, NodeSpec, NodeStatus, Resource},
 };
@@ -161,5 +161,24 @@ fn a_guest_that_was_lost_on_the_way_counts_as_running() {
     assert_eq!(judge(&guest), Err(NotRecoverable::NotRunning));
     let label = HANDED_OVER_LABEL.to_string();
     guest.meta.labels.insert(label, "node-a".into());
+    assert_eq!(judge(&guest), Ok(()));
+}
+
+/// Started from its volume it would be without what it wrote at the other place.
+#[test]
+fn a_guest_with_a_disk_out_of_place_waits_for_somebody_to_decide() {
+    let judge = |guest: &Instance| may_recover(guest, &node(), &Migrations::default(), LATER, 60);
+    let mut guest = instance();
+    for (status, waits) in [
+        (ConditionStatus::True, false),
+        (ConditionStatus::False, true),
+    ] {
+        let said = Condition::new(DISKS_IN_PLACE, status, "WrongPlace", "", 1);
+        guest.status.conditions = vec![said];
+        let verdict = judge(&guest);
+        let is_held = matches!(verdict, Err(NotRecoverable::DiskOutOfPlace { .. }));
+        assert_eq!(is_held, waits, "{verdict:?}");
+    }
+    guest.spec.desired_state = DesiredState::Stopped;
     assert_eq!(judge(&guest), Ok(()));
 }

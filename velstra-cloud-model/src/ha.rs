@@ -174,6 +174,14 @@ pub enum NotRecoverable {
     /// It holds hardware that only exists on that machine.
     #[error("it holds {devices}, which exist only on {node}")]
     HoldsDevices { node: String, devices: String },
+    /// Its node said so before it was lost. What the guest wrote may be in that
+    /// place and not in its volume.
+    #[error(
+        "it had a disk open on {node} at a place that is not its volume's own. Somebody has to \
+         look at what is there first. Its next start opens the volume's own place: it is \
+         recovered once its desired state is Stopped, and can be started then"
+    )]
+    DiskOutOfPlace { node: String },
     /// It is not running, so there is nothing to bring back.
     #[error("it is not running")]
     NotRunning,

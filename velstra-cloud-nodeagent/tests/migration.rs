@@ -1229,6 +1229,45 @@ async fn a_guest_with_a_disk_at_another_place_is_not_sent() {
     assert!(why.message.contains("projects/p1/volumes/data"), "{why:?}");
 }
 
+/// Nor is it stopped for a cold move, also not while its hypervisor says nothing.
+#[tokio::test]
+async fn a_guest_with_a_disk_at_another_place_is_not_stopped_for_a_move() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let volume = "projects/p1/volumes/data";
+    let wrong = OpenDisk {
+        volume: Some(volume.into()),
+        place: "/srv/pool/projects~p2~volumes~data.qcow2".into(),
+    };
+    cell.source_vmm.has_open(I1, wrong);
+    for is_silent in [false, true] {
+        cell.source_vmm.does_not_say_its_disks(I1, is_silent);
+        for _ in 0..3 {
+            cell.source.resync().await;
+            cell.destination.resync().await;
+        }
+        assert!(cell.source_vmm.is_running(I1), "silent: {is_silent}");
+        assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 0);
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+        let why = condition(&guest.status.conditions, "HostActions");
+        assert!(why.message.contains(volume), "{why:?}");
+    }
+
+    // Somebody has decided: it is stopped and started again, with its own disk.
+    cell.source_vmm.does_not_say_its_disks(I1, false);
+    cell.source_vmm.vanish(I1);
+    for agent in [
+        &cell.source,
+        &cell.source,
+        &cell.destination,
+        &cell.destination,
+    ] {
+        agent.resync().await;
+    }
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node, None, "the move goes on");
+}
+
 /// The node a guest moves to opens the disk it boots from, and judges the place
 /// like the node that starts one.
 #[tokio::test]
