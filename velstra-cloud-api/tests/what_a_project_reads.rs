@@ -1,0 +1,572 @@
+//! What a project reads names the project's own objects.
+//!
+//! No machine, no other project and no text of an operator, at any door and of any
+//! kind, and whatever is stored. The operators of the cell read all of it.
+
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+
+use futures::StreamExt;
+use serde_json::{Value, json};
+use velstra_cloud_api::{
+    Api, Code, Filter, Identity, StaticTokenVerifier, TokenVerifier, WatchEvent,
+};
+use velstra_cloud_model::{
+    meta::{Meta, Placement, ResourceName},
+    place::{KINDS, Place},
+};
+use velstra_cloud_store::{Expect, MemoryStore, Store};
+
+const OPERATOR: &str = "ops";
+const ADA: &str = "ada";
+/// The machine everything here is on.
+const NODE: &str = "rack7-hv3";
+/// The other project.
+const OTHER: &str = "projects/p2";
+
+fn who(subject: &str) -> Identity {
+    Identity::new(subject)
+}
+
+fn name(text: &str) -> ResourceName {
+    ResourceName::parse(text).unwrap()
+}
+
+struct Cell {
+    api: Api,
+    store: Arc<dyn Store>,
+}
+
+impl Cell {
+    /// A cell with two projects, of which the first is Ada's.
+    async fn new() -> Self {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single("t"));
+        let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+            .with_cell_admins(vec![OPERATOR.to_string()]);
+        for (id, admin) in [("p1", ADA), ("p2", "bob")] {
+            let project = json!({ "id": id, "spec": {
+                "quota": {}, "bindings": [{ "role": "admin", "members": [admin] }],
+            }});
+            let made = api.create("", "projects", &project, &who(OPERATOR)).await;
+            made.unwrap();
+        }
+        Self { api, store }
+    }
+
+    /// Store an object as it is, whatever the API would say of it.
+    async fn put(&self, object: &str, spec: Value, status: Value) {
+        let kind = name(object).collection().to_string();
+        let meta = Meta::new(name(object), Placement::new("eu-central", "cell-1"));
+        let document = json!({ "meta": meta, "spec": spec, "status": status });
+        let key = format!("/cell-1/{kind}/{object}");
+        let bytes = document.to_string().into_bytes();
+        self.store.put(&key, bytes, Expect::Any).await.unwrap();
+    }
+
+    async fn delete(&self, object: &str, subject: &str) -> String {
+        let asked = self.api.delete(&name(object), None, &who(subject)).await;
+        let refused = asked.map(|_| ()).expect_err("something names it");
+        assert_eq!(refused.code, Code::FailedPrecondition);
+        refused.to_string()
+    }
+}
+
+/// Every word in the sources that could be the reason of a condition, so that a new
+/// one is in here on the day it is written.
+fn every_reason() -> BTreeSet<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = BTreeSet::new();
+    for part in ["model", "controller", "nodeagent", "api"] {
+        read_reasons(&root.join(format!("velstra-cloud-{part}/src")), &mut found);
+    }
+    for known in ["NoValidHost", "ActionFailed", "Scheduled", "Served"] {
+        assert!(found.contains(known), "{known} is not found");
+    }
+    found
+}
+
+fn read_reasons(directory: &Path, into: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            read_reasons(&path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let is_reason = |word: &&str| {
+                word.starts_with(|c: char| c.is_ascii_uppercase())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric())
+            };
+            into.extend(text.split('"').filter(is_reason).map(str::to_string));
+        }
+    }
+}
+
+/// The kinds with a field for the machine they are on. A bare name in a sentence is
+/// known by it. Without such a field only a name that says of what kind it is can be
+/// told from any other word, unless the sentence is not handed on for its reason.
+const ON_A_MACHINE: &[&str] = &[
+    "attachments",
+    "backups",
+    "captures",
+    "console-sessions",
+    "images",
+    "instances",
+    "ports",
+];
+
+/// Sentences no project is to read, one for each way of naming what is not its own.
+fn strange_sentences(kind: &str) -> Vec<String> {
+    let mut all = vec![
+        format!("see nodes/{NODE}."),
+        format!("held by {OTHER}/instances/theirs, and by \"{OTHER}\""),
+    ];
+    if ON_A_MACHINE.contains(&kind) {
+        all.push(format!("{NODE}: out of service: ticket-4711"));
+        all.push(format!(
+            "answered on {NODE}. it is placed on {NODE} but waits"
+        ));
+    }
+    all
+}
+
+fn strange_conditions(of: &str) -> Vec<Value> {
+    let mut all = Vec::new();
+    for reason in every_reason() {
+        for status in ["True", "False", "Unknown"] {
+            for (n, message) in strange_sentences(of).into_iter().enumerate() {
+                all.push(json!({
+                    "kind": format!("{reason}{status}{n}"), "status": status,
+                    "reason": reason, "message": message,
+                    "observed_generation": 1, "last_transition": 1,
+                }));
+            }
+        }
+    }
+    all
+}
+
+fn digest() -> String {
+    format!("sha256:{}", "a".repeat(64))
+}
+
+fn stored(kind: &str, half: &str) -> Value {
+    let path = format!(
+        "{}/tests/stored/{kind}.{half}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// One object of this kind of Ada's project, or of the cell where it has no other
+/// place, that names in its status all it can.
+async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
+    let object = match place {
+        Place::Cell if kind == "projects" => "projects/p1".to_string(),
+        Place::Cell => format!("{kind}/x"),
+        Place::Project | Place::CellOrProject => format!("projects/p1/{kind}/x"),
+        Place::Volume => format!("projects/p1/volumes/v/{kind}/x"),
+    };
+    let (mut spec, mut status) = (stored(kind, "spec"), stored(kind, "status"));
+    spec["node"] = json!(NODE);
+    status["node"] = json!(NODE);
+    status["conditions"] = json!(strange_conditions(kind));
+    match kind {
+        "images" => spec["digest"] = json!(digest()),
+        "projects" => spec["bindings"] = json!([{ "role": "admin", "members": [ADA] }]),
+        "audit" => spec["target"] = json!("projects/p1/instances/x"),
+        "usage" => spec["project"] = json!("projects/p1"),
+        "backups" => {
+            status["agent"] = json!(NODE);
+            status["verify_error"] = json!(format!("{NODE}: /srv/x is not there"));
+        }
+        "operations" => {
+            spec["target"] = json!("projects/p1/instances/x");
+            status["done"] = json!(true);
+            status["error"] = json!(format!("NoValidHost: {NODE}: draining"));
+        }
+        _ => {}
+    }
+    cell.put(&object, spec, status).await;
+    object
+}
+
+fn assert_own(document: &Value, at: &str) {
+    let text = document.to_string();
+    for strange in [NODE, OTHER, "nodes/", "ticket-4711"] {
+        if let Some(found) = text.find(strange) {
+            let from = text[..found].char_indices().rev().nth(120);
+            let from = from.map_or(0, |(i, _)| i);
+            panic!(
+                "{at} names {strange}: ...{}",
+                &text[from..found + strange.len()]
+            );
+        }
+    }
+}
+
+/// The kinds a project does not read at all.
+const NOT_READ: &[&str] = &[
+    "backup-targets",
+    "bgp-peers",
+    "ceph-clusters",
+    "device-classes",
+    "enrollments",
+    "folders",
+    "image-sources",
+    "maintenance-windows",
+    "migrations",
+    "nodes",
+    "pools",
+    "releases",
+    "roles",
+    "rollouts",
+    "users",
+];
+
+#[tokio::test]
+async fn nothing_a_project_reads_names_a_machine_or_another_project() {
+    let (mut not_read, mut not_watched) = (Vec::new(), Vec::new());
+    for kind in KINDS {
+        let cell = Cell::new().await;
+        let object = put_one(&cell, kind.name, kind.place).await;
+        let kind = kind.name;
+        // The machine says itself which images it has.
+        if kind == "images" {
+            let mut status = stored("nodes", "status");
+            let digest = digest();
+            status["images"] = json!([velstra_cloud_model::images::stored_name(&digest)]);
+            cell.put(&format!("nodes/{NODE}"), stored("nodes", "spec"), status)
+                .await;
+        }
+        let read = cell.api.get(&name(&object), &who(ADA)).await;
+        let whole = cell.api.get(&name(&object), &who(OPERATOR)).await.unwrap();
+        assert!(whole.to_string().contains(NODE), "{kind}: the operator");
+        if kind == "images" {
+            assert_eq!(whole["status"]["cached_on"], json!([NODE]));
+        }
+        let read = match read {
+            Err(refused) => {
+                assert_eq!(refused.code, Code::PermissionDenied, "{kind}: {refused}");
+                not_read.push(kind);
+                continue;
+            }
+            Ok(read) => read,
+        };
+        assert_own(&read, &format!("a read of {kind}"));
+        // Status and reason stay: they are the project's to know.
+        let said = read["status"]["conditions"].as_array().unwrap();
+        for before in strange_conditions(kind) {
+            let after = said.iter().find(|c| c["kind"] == before["kind"]);
+            let after = after.unwrap_or_else(|| panic!("{kind}: {} is gone", before["kind"]));
+            assert_eq!(after["status"], before["status"], "{kind}");
+            assert_eq!(after["reason"], before["reason"], "{kind}");
+        }
+        for parent in ["", "projects/p1"] {
+            let listed = cell
+                .api
+                .list_for(parent, kind, &Filter::none(), &who(ADA))
+                .await;
+            let Ok(listed) = listed else { continue };
+            for item in &listed.items {
+                assert_own(item, &format!("a list of {kind} in {parent:?}"));
+            }
+        }
+        if !is_watched(&cell, kind, &object).await {
+            not_watched.push(kind);
+        }
+    }
+    assert_eq!(not_read, NOT_READ);
+    assert_eq!(not_watched, ["audit"]);
+}
+
+/// Whether a watch says anything of a change to this object. What it says is judged.
+async fn is_watched(cell: &Cell, kind: &str, object: &str) -> bool {
+    let asked = cell
+        .api
+        .watch_for("", kind, None, Filter::none(), &who(ADA))
+        .await;
+    let Ok(events) = asked else {
+        panic!("{kind} can be read and not watched")
+    };
+    let mut events = Box::pin(events);
+    // Written again, so that there is an event of it.
+    let key = format!("/cell-1/{kind}/{object}");
+    let entry = cell.store.get(&key).await.unwrap().unwrap();
+    let written = cell.store.put(&key, entry.value, Expect::Any).await;
+    written.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), events.next()).await;
+    let Ok(Some(WatchEvent::Put(document))) = event else {
+        return false;
+    };
+    assert_own(&document, &format!("a watch of {kind}"));
+    true
+}
+
+/// An instance of Ada's that a machine of the cell has.
+async fn a_guest(cell: &Cell, finalizers: Value) -> &'static str {
+    let guest = "projects/p1/instances/web";
+    let (mut spec, mut status) = (stored("instances", "spec"), stored("instances", "status"));
+    spec["node"] = json!(NODE);
+    spec["vcpus"] = json!(1);
+    spec["memory_mib"] = json!(512);
+    status["node"] = json!(NODE);
+    status["conditions"] = json!(strange_conditions("instances"));
+    cell.put(guest, spec, status).await;
+    let key = format!("/cell-1/instances/{guest}");
+    let entry = cell.store.get(&key).await.unwrap().unwrap();
+    let mut document: Value = serde_json::from_slice(&entry.value).unwrap();
+    document["meta"]["finalizers"] = finalizers;
+    let bytes = document.to_string().into_bytes();
+    cell.store.put(&key, bytes, Expect::Any).await.unwrap();
+    guest
+}
+
+#[tokio::test]
+async fn the_answer_to_a_change_is_what_a_read_says() {
+    let cell = Cell::new().await;
+    let guest = name(a_guest(&cell, json!(["test"])).await);
+    let body = json!({ "meta": { "labels": { "tier": "front" } } });
+    let changed = cell.api.patch(&guest, &body, None, &who(ADA)).await;
+    assert_own(&changed.unwrap().resource, "a change");
+    let whole = cell.api.patch(&guest, &body, None, &who(OPERATOR)).await;
+    assert_eq!(whole.unwrap().resource["status"]["node"], NODE);
+
+    let deleted = cell.api.delete(&guest, None, &who(ADA)).await.unwrap();
+    assert!(!deleted.gone, "something still holds it");
+    assert_own(&deleted.resource, "a delete");
+}
+
+/// What a project reads of a condition, and that the operators read what is stored.
+async fn told(cell: &Cell, kind: &str, reason: &str, message: &str) -> String {
+    let object = name(&format!("projects/p1/{kind}/x"));
+    let mut status = stored(kind, "status");
+    status["conditions"] = json!([{
+        "kind": "Told", "status": "False", "reason": reason, "message": message,
+        "observed_generation": 1, "last_transition": 1,
+    }]);
+    cell.put(&object.to_string(), stored(kind, "spec"), status)
+        .await;
+    let mut said = Vec::new();
+    for subject in [OPERATOR, ADA] {
+        let read = cell.api.get(&object, &who(subject)).await.unwrap();
+        let conditions = read["status"]["conditions"].as_array().unwrap();
+        let one = conditions.iter().find(|c| c["kind"] == "Told").unwrap();
+        said.push(one["message"].as_str().unwrap().to_string());
+    }
+    assert_eq!(said[0], message, "the operators read all of it");
+    said.pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_project_still_reads_why() {
+    let cell = Cell::new().await;
+    for (kind, reason, message, said) in [
+        (
+            "instances",
+            "NoValidHost",
+            "hv-1: draining; hv-2: 0 vcpus free, 4 wanted",
+            "no machine of this cell takes the guest now: out of service; not enough \
+             processors free",
+        ),
+        (
+            "instances",
+            "ActionFailed",
+            "reaching the fabric at https://10.0.0.7:50051: connection refused",
+            "its machine could not do what is asked; the operators of this cell can read why",
+        ),
+        (
+            "instances",
+            "ActionFailed",
+            "there is no device class gpu",
+            "there is no such device class",
+        ),
+        (
+            "load-balancers",
+            "Served",
+            "answered on hv-1, hv-2. projects/p1/ports/a is left out",
+            "answered. projects/p1/ports/a is left out",
+        ),
+        (
+            "floatingips",
+            "PortNotReady",
+            "projects/p1/ports/a is placed on hv-1 but the fabric has no port for it yet",
+            "projects/p1/ports/a is placed but the fabric has no port for it yet",
+        ),
+        (
+            "volumes",
+            "PoolFailed",
+            "lvcreate on hv-1: no space",
+            "the operators of this cell can read why",
+        ),
+        (
+            "volumes",
+            "WillNotShrink",
+            "it is 4 GiB and was asked to be 2 GiB",
+            "it is 4 GiB and was asked to be 2 GiB",
+        ),
+    ] {
+        assert_eq!(told(&cell, kind, reason, message).await, said);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_operation_says_what_its_target_says() {
+    let cell = Cell::new().await;
+    let target = "projects/p1/instances/x";
+    let mut status = stored("instances", "status");
+    status["observed_generation"] = json!(1);
+    status["conditions"] = json!([{
+        "kind": "Ready", "status": "False", "reason": "NoValidHost",
+        "message": format!("{NODE}: not ready"),
+        "observed_generation": 1, "last_transition": 1,
+    }]);
+    cell.put(target, stored("instances", "spec"), status).await;
+    let mut spec = stored("operations", "spec");
+    spec["target"] = json!(target);
+    spec["target_generation"] = json!(1);
+    spec["verb"] = json!("create");
+    let operation = "projects/p1/operations/o";
+    cell.put(operation, spec, stored("operations", "status"))
+        .await;
+    let read = async |subject| {
+        let read = cell.api.get(&name(operation), &who(subject)).await;
+        read.unwrap()["status"]["error"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        read(OPERATOR).await,
+        format!("NoValidHost: {NODE}: not ready")
+    );
+    assert_eq!(
+        read(ADA).await,
+        "NoValidHost: no machine of this cell takes the guest now: out of service"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_delete_names_what_the_caller_may_read_and_counts_the_rest() {
+    let cell = Cell::new().await;
+    let network = "projects/p1/networks/n";
+    cell.put(
+        network,
+        stored("networks", "spec"),
+        stored("networks", "status"),
+    )
+    .await;
+    let port_on_it = async |port: &str| {
+        let mut spec = stored("ports", "spec");
+        spec["network"] = json!(network);
+        cell.put(port, spec, stored("ports", "status")).await;
+    };
+    let theirs = ["projects/p2/ports/a", "projects/p2/ports/b"];
+
+    port_on_it(theirs[0]).await;
+    let why = cell.delete(network, ADA).await;
+    assert!(
+        why.contains("named by 1 object that you may not read."),
+        "{why}"
+    );
+    assert!(!why.contains("p2"), "{why}");
+
+    port_on_it(theirs[1]).await;
+    port_on_it("projects/p1/ports/mine").await;
+    let why = cell.delete(network, ADA).await;
+    let said = "named by projects/p1/ports/mine, and by 2 objects that you may not read.";
+    assert!(why.contains(said), "{why}");
+    assert!(!why.contains("p2"), "{why}");
+
+    // One that nobody can read is counted and named by the same rule.
+    let key = "/cell-1/ports/projects/p2/ports/c";
+    let torn = json!({ "meta": { "name": "projects/p2/ports/c" }, "spec": { "network": network } });
+    let bytes = torn.to_string().into_bytes();
+    cell.store.put(key, bytes, Expect::Any).await.unwrap();
+    let why = cell.delete(network, ADA).await;
+    assert!(why.contains("by 3 objects that you may not read"), "{why}");
+    let why = cell.delete(network, OPERATOR).await;
+    for port in theirs {
+        assert!(why.contains(port), "the operator reads all: {why}");
+    }
+    assert!(why.contains("ports/c (which cannot be read)"), "{why}");
+
+    // However many there are, what is not to be read does not take the place of
+    // what is.
+    for n in 0..6 {
+        port_on_it(&format!("projects/p1/ports/more-{n}")).await;
+    }
+    let why = cell.delete(network, ADA).await;
+    let said = " and 2 more, and by 3 objects that you may not read";
+    assert!(why.contains(said), "{why}");
+}
+
+#[tokio::test]
+async fn a_port_of_a_guest_elsewhere_is_refused_without_its_name() {
+    let cell = Cell::new().await;
+    let port = "projects/p1/ports/a";
+    cell.put(port, stored("ports", "spec"), stored("ports", "status"))
+        .await;
+    let mut spec = stored("instances", "spec");
+    spec["ports"] = json!([port]);
+    let theirs = "projects/p2/instances/theirs";
+    cell.put(theirs, spec, stored("instances", "status")).await;
+    let body = json!({ "id": "web", "spec": {
+        "vcpus": 1, "memory_mib": 512, "ports": [port],
+    }});
+    let asked = cell
+        .api
+        .create("projects/p1", "instances", &body, &who(ADA))
+        .await;
+    let why = asked.map(|_| ()).unwrap_err().to_string();
+    assert!(why.contains("is already another guest's"), "{why}");
+    assert!(!why.contains("p2"), "{why}");
+}
+
+#[tokio::test]
+async fn why_a_guest_is_not_brought_back_is_said_without_the_machine() {
+    let cell = Cell::new().await;
+    let guest = name(a_guest(&cell, json!([])).await);
+    let (mut spec, status) = (stored("nodes", "spec"), stored("nodes", "status"));
+    let mut told = Vec::new();
+    for (policy, fence_after_s) in [("leave", 0), ("restart", 0), ("restart", 60)] {
+        spec["fence_after_s"] = json!(fence_after_s);
+        cell.put(&format!("nodes/{NODE}"), spec.clone(), status.clone())
+            .await;
+        let key = format!("/cell-1/instances/{guest}");
+        let entry = cell.store.get(&key).await.unwrap().unwrap();
+        let mut document: Value = serde_json::from_slice(&entry.value).unwrap();
+        document["spec"]["on_node_loss"] = json!(policy);
+        document["status"]["state"] = json!("Running");
+        let bytes = document.to_string().into_bytes();
+        cell.store.put(&key, bytes, Expect::Any).await.unwrap();
+
+        let whole = cell.api.explain_recovery(&guest, &who(OPERATOR)).await;
+        let whole = whole.unwrap();
+        assert_eq!(whole["node"], NODE);
+        let said = cell.api.explain_recovery(&guest, &who(ADA)).await.unwrap();
+        assert_own(&said, "why it is not brought back");
+        assert_eq!(said["why"], whole["why"]);
+        assert_ne!(said["detail"], "");
+        told.push(said["why"].as_str().unwrap().to_string());
+    }
+    let reasons = ["PolicyIsLeave", "NodeDoesNotFence", "FenceNotConfirmed"];
+    assert_eq!(told, reasons);
+}
+
+#[tokio::test]
+async fn a_machine_without_a_console_is_not_named() {
+    let cell = Cell::new().await;
+    let (spec, status) = (stored("nodes", "spec"), stored("nodes", "status"));
+    cell.put(&format!("nodes/{NODE}"), spec, status).await;
+    let session = "projects/p1/console-sessions/x";
+    let (mut spec, status) = (
+        stored("console-sessions", "spec"),
+        stored("console-sessions", "status"),
+    );
+    spec["node"] = json!(NODE);
+    cell.put(session, spec, status).await;
+    let asked = cell.api.console_endpoint_for(&name(session)).await;
+    let why = asked.unwrap_err().to_string();
+    assert!(why.contains("serves no console"), "{why}");
+    assert!(!why.contains(NODE), "{why}");
+}

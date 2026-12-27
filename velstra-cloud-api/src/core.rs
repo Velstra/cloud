@@ -69,6 +69,7 @@ mod ranges;
 mod references;
 mod segments;
 mod shares;
+mod told;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
@@ -1218,16 +1219,14 @@ impl Api {
 
     /// Take the cell's machine names off an answer that is leaving for a tenant.
     ///
-    /// Hosts are not part of a project's view — a tenant cannot list them, and a
-    /// migration is refused to them whole — yet `status.node` on every instance
-    /// and attachment named the machine anyway, so the console dutifully showed
-    /// a customer which hypervisor runs their guest. What a tenant needs from
-    /// those fields is nothing: placement is the cell's business, and where the
-    /// guest is running is not something they can act on.
+    /// Hosts are not part of a project's view: a tenant cannot list them, and a
+    /// migration is refused to them whole. Placement is the cell's business, and
+    /// where a guest is running is not something its owner can act on.
     ///
-    /// Removed rather than blanked (`skip_serializing_if` keeps an absent field
-    /// absent), on the way *out* only: agents and operators read the same
-    /// objects unredacted, and nothing stored changes.
+    /// On the way *out* only, and at every door: a read, a list, a watch, and the
+    /// object that a change or a delete answers with. Agents and operators read the
+    /// same objects unredacted, and nothing stored changes. What goes is in
+    /// [`told`].
     fn redact_for(&self, who: &Identity, kind: &str, document: &mut Value) {
         if self.may_see_machines(who) {
             return;
@@ -1238,53 +1237,9 @@ impl Api {
         if kind == "ceph-clusters"
             && let Some(status) = document.get_mut("status").and_then(Value::as_object_mut)
         {
-            status.remove("clientKeyring");
+            status.remove("client_keyring");
         }
-        // `captures` is the sixth door: the API itself writes the guest's
-        // machine onto `spec.node` (it is the assignee — only the machine with
-        // the disk can copy it), and the agent claims `status.node`. Both
-        // right, both the cell's, and both were served to the tenant who asked
-        // for the template.
-        if !matches!(
-            kind,
-            "instances" | "attachments" | "console-sessions" | "ports" | "captures"
-        ) {
-            return;
-        }
-        for half in ["spec", "status"] {
-            if let Some(part) = document.get_mut(half).and_then(Value::as_object_mut) {
-                part.remove("node");
-            }
-        }
-        // The fifth door, found live in a tenant's own list after the other
-        // four were shut: a port carries the machine's name twice — the two
-        // `node` fields above, and again in the words of the computed Ready
-        // condition ("carried by horst"). The fields go the same way as an
-        // instance's; the sentence is rewritten without the name, keeping the
-        // status and reason a tenant legitimately reads.
-        if kind == "ports" {
-            if let Some(conditions) = document
-                .pointer_mut("/status/conditions")
-                .and_then(Value::as_array_mut)
-            {
-                for c in conditions.iter_mut() {
-                    if c.get("kind").and_then(Value::as_str) != Some("Ready") {
-                        continue;
-                    }
-                    let message = match c.get("reason").and_then(Value::as_str) {
-                        Some("Programmed") => "programmed and carried",
-                        Some("NotProgrammed") => "the guest that uses it is not up yet",
-                        // The node's own networks, and what it reaches where.
-                        Some("AddressRangeOnNode") => ranges::ON_NODE,
-                        Some("AddressRangeReserved") => ranges::RESERVED,
-                        Some("AddressRangeInUse") => ranges::IN_USE,
-                        Some("NodeNetworksUnknown") => ranges::UNKNOWN,
-                        _ => continue,
-                    };
-                    c["message"] = json!(message);
-                }
-            }
-        }
+        told::to_a_project(kind, document);
     }
 
     /// Everything in a collection under `parent`, plus the revision the list is
@@ -2260,10 +2215,11 @@ impl Api {
                     return Err(ApiError::new(
                         Code::FailedPrecondition,
                         format!(
-                            "{port} is already {theirs}'s. A port is one guest's NIC — two \
+                            "{port} is already {}'s. A port is one guest's NIC — two \
                              guests holding it would share a MAC on one wire, and this node \
                              would answer DHCP for neither, so both would come up with no \
-                             address at all. Give this guest its own port."
+                             address at all. Give this guest its own port.",
+                            told::name_or(&theirs, name, "another guest")
                         ),
                     )
                     .at("spec.ports"));
@@ -5249,6 +5205,7 @@ impl Api {
         } else {
             None
         };
+        self.redact_for(who, name.collection(), &mut document);
         Ok(Changed {
             resource: document,
             operation,
@@ -5448,10 +5405,10 @@ impl Api {
         let Holders { known, possible } = self.holders(name, unread).await?;
         // Force helps where nothing that can be read stands in the way.
         let force_would_do = unread && known.is_empty();
-        let mut held_by = known;
+        let mut held_by: Vec<told::Holder> = known.into_iter().map(told::Holder::read).collect();
         if !forced {
             let unreadable = possible.iter();
-            held_by.extend(unreadable.map(|name| format!("{name} (which cannot be read)")));
+            held_by.extend(unreadable.map(|name| told::Holder::unread(name)));
         }
         if !held_by.is_empty() {
             let way_out = match force_would_do {
@@ -5461,22 +5418,12 @@ impl Api {
                 }
                 false => "",
             };
+            let by = self.named_to(who, &held_by).await?;
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
-                    "{name} is still named by {}{}. Delete those first, or change what they \
-                     point at.{way_out}",
-                    held_by
-                        .iter()
-                        .take(5)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if held_by.len() > 5 {
-                        format!(" and {} more", held_by.len() - 5)
-                    } else {
-                        String::new()
-                    }
+                    "{name} is still named by {by}. Delete those first, or change what they \
+                     point at.{way_out}"
                 ),
             ));
         }
@@ -5587,6 +5534,7 @@ impl Api {
                 .ok()
                 .and_then(|op| op["meta"]["name"].as_str().map(str::to_string));
         }
+        self.redact_for(who, name.collection(), &mut deleted.resource);
         Ok(deleted)
     }
 
@@ -7725,12 +7673,10 @@ impl Api {
         if node.status.console_endpoint.is_empty() {
             return Err(ApiError::new(
                 Code::FailedPrecondition,
-                format!(
-                    "{} runs this guest and serves no console to other machines. It does once \
-                     VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and VELSTRA_CONSOLE_TLS_KEY \
-                     are set there; if they are, its agent's journal says why it could not.",
-                    session.spec.node
-                ),
+                "the machine that runs this guest serves no console to other machines. It does \
+                 once an operator has set VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and \
+                 VELSTRA_CONSOLE_TLS_KEY there; if they are set, its agent's journal says why it \
+                 could not.",
             )
             .at("status.consoleEndpoint"));
         }
@@ -8526,8 +8472,9 @@ impl Api {
                 return Err(ApiError::new(
                     Code::FailedPrecondition,
                     format!(
-                        "`{asked}` is attached by {by}, and a root disk is opened read-write for \
-                         as long as the guest runs. Detach it first, or boot from another volume."
+                        "`{asked}` is attached by {}, and a root disk is opened read-write for \
+                         as long as the guest runs. Detach it first, or boot from another volume.",
+                        told::name_or(by, instance, "something else")
                     ),
                 )
                 .at("spec.bootVolume"));
@@ -8555,8 +8502,9 @@ impl Api {
                 return Err(ApiError::new(
                     Code::FailedPrecondition,
                     format!(
-                        "{by} already boots from `{asked}`. Two machines with the same root disk \
-                         open is the way to lose what is on it."
+                        "{} already boots from `{asked}`. Two machines with the same root disk \
+                         open is the way to lose what is on it.",
+                        told::name_or(by, instance, "another guest")
                     ),
                 )
                 .at("spec.bootVolume"));
@@ -10378,7 +10326,7 @@ impl Api {
             Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
-        Ok(match verdict {
+        let mut answer = match verdict {
             Ok(()) => json!({
                 "node": node_name,
                 "recoverable": true,
@@ -10401,32 +10349,21 @@ impl Api {
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",
                     N::MigrationUnreadable { .. } => "MigrationUnreadable",
                 };
-                let detail = match why.migration() {
-                    Some(migration) if !self.may_see_migration(who, migration).await? => {
-                        why.without_the_migration()
-                    }
-                    _ => why.to_string(),
-                };
                 json!({
                     "node": node_name,
                     "recoverable": false,
                     "why": token,
-                    "detail": detail,
+                    "detail": match self.is_operator(who) {
+                        true => why.to_string(),
+                        false => told::not_recoverable(&why),
+                    },
                 })
             }
-        })
-    }
-
-    /// Whether this caller may read the migration of that name.
-    async fn may_see_migration(&self, who: &Identity, migration: &str) -> ApiResult<bool> {
-        let Ok(name) = ResourceName::parse(migration) else {
-            return Ok(self.is_operator(who));
         };
-        match self.judge(who, Verb::Read, &name, "migrations").await {
-            Ok(()) => Ok(true),
-            Err(error) if error.code == Code::PermissionDenied => Ok(false),
-            Err(error) => Err(error),
+        if !self.is_operator(who) {
+            answer.as_object_mut().unwrap().remove("node");
         }
+        Ok(answer)
     }
 
     /// Where this guest could go, with a verdict for **every** node.

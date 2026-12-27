@@ -1740,7 +1740,7 @@ disagree with the world they describe:
   aggregate is not a fact anybody owns: a list on the image would need every node
   in the cell writing into one field, which is the shared mutable list the
   one-writer rule exists to forbid. Each node says what it holds; the API adds
-  them up.
+  them up, for operators only (see *Public address pools, and who sees machines*).
 - **`instance.status.pendingChanges`** — what a running guest has been asked for
   and will only get at its next start, from `spec` against `status.runningSize`.
   Absent, not empty, when there is nothing pending. Resizing a running machine
@@ -2833,16 +2833,25 @@ merged.
 
 **Machines are invisible to a tenant, through every window at once:**
 
-* `spec.node` and `status.node` are **taken off** instances, attachments,
-  console sessions, ports and captures on the way out to anybody who is
-  neither a cell operator nor a machine agent. Nothing stored changes; operators and agents
-  read the same objects whole. A port's computed `Ready` condition is
-  rewritten without the machine's name too ("programmed and carried") — the
-  words were the fifth place the name appeared, found live in a tenant's own
-  list after the other four were shut. Captures were the sixth: the API
-  itself writes the guest's machine onto `spec.node` (the machine with the
-  disk is the only one that can copy it) and served it back to the tenant
-  who asked for the template.
+* `spec.node` and `status.node` are **taken off** whatever a project reads, on
+  the way out to anybody who is neither a cell operator nor a machine agent, and
+  so are `status.cachedOn` and `status.fetchingOn` of an image and
+  `status.agent` of a backup. That holds for a read, a list, a watch, and the
+  object that a change or a delete answers with. Nothing stored changes;
+  operators and agents read the same objects whole.
+* **A condition keeps its `status` and `reason`, and its sentence says why
+  without the machine.** `NoValidHost` says what the machines of the cell lack
+  for this guest, each reason once: `no machine of this cell takes the guest
+  now: out of service; not enough memory free`. `ActionFailed` says what the
+  guest is missing where that is the project's to change. What only an operator
+  can act on reads `the operators of this cell can read why`. The `error` of an
+  operation and the `verifyError` of a backup follow the same rule.
+* **No sentence names another project.** An object that names one of a project's
+  own objects from outside is not named either: a refused delete lists what the
+  caller may read and counts the rest, `… is still named by projects/p1/ports/a,
+  and by 2 objects that you may not read`.
+* `:explainRecovery` answers a project with `recoverable`, `why` and a `detail`
+  without the machine, and leaves `node` out.
 * **Migrations are the operator's entirely** — create, read and list. A
   migration names the machines a guest moves between, and its record is
   meaningless with them removed. The guest's own object tells a tenant

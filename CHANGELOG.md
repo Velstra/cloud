@@ -262,6 +262,14 @@ is. A tag makes that revision a real one instead of `dirty`.
 - For a device, a port or an interface that is taken, a guest that waits says
   that it is taken, and not by whom. Operators find that in the status of the node or in
   the log of its agent. *Upgrading:* nothing to do.
+- **What a project reads names its own objects, and no machine.** Conditions keep their
+  `status` and `reason`, and the sentence says why in words that a project can use:
+  `NoValidHost` says what the machines of the cell lack for the guest. An image has no
+  `cachedOn` and `fetchingOn` for a project, a backup no `agent`, and `:explainRecovery`
+  no `node`. A refused delete names the objects the caller may read and counts the
+  others. Operators and agents read everything as before. *Upgrading:* a script that
+  reads one of these with an account of a project needs one of a cell operator; `reason`
+  is what to branch on, not the sentence.
 - **A field that names an object by its id takes nothing but an id.** That holds for
   `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
   cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
