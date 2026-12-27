@@ -177,6 +177,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- etcd and the API can be named with an IPv6 address over TLS, as in
+  `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - All stores and all Fabric controllers that a setting names count as addresses that the
   machine connects to. One whose name does not resolve any more counts for where it was.
   While one never has since the controller started, no image is read from a public
