@@ -844,3 +844,44 @@ async fn the_labels_of_the_cell_are_not_confirmed() {
     assert_eq!(whole["meta"]["labels"]["tier"], "back");
     assert_eq!(whole["meta"]["labels"][HANDED_OVER_LABEL], NODE);
 }
+
+/// Nor by a list or a watch that asks for what one machine has: the answer is the same
+/// for the machine a guest is on, for another one and for none.
+#[tokio::test]
+async fn a_project_does_not_ask_for_what_one_machine_has() {
+    let cell = Cell::new().await;
+    a_guest(&cell, json!([])).await;
+    let mut answers = BTreeSet::new();
+    for node in [NODE, "hv-9", ""] {
+        let narrowed = Filter::for_node(node);
+        for parent in ["", "projects/p1"] {
+            let list = async |subject| {
+                let who = who(subject);
+                cell.api
+                    .list_for(parent, "instances", &narrowed, &who)
+                    .await
+            };
+            let refused = list(ADA).await.map(|_| ()).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument, "{node:?}");
+            answers.insert(refused.to_string());
+            let found = list(OPERATOR).await.unwrap().items.len();
+            assert_eq!(found, usize::from(node == NODE), "{node:?}");
+
+            let ada = who(ADA);
+            let watched = cell
+                .api
+                .watch_for(parent, "instances", None, narrowed.clone(), &ada)
+                .await;
+            let refused = watched.map(|_| ()).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument, "{node:?}");
+            answers.insert(refused.to_string());
+        }
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+
+    // Its pool is a volume's own, and a project may ask by it.
+    let by_pool = Filter::for_pool("nvme");
+    let ada = who(ADA);
+    let asked = cell.api.list_for("projects/p1", "volumes", &by_pool, &ada);
+    assert!(asked.await.is_ok());
+}

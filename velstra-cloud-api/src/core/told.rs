@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use velstra_cloud_model::{
-    authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell, meta::ResourceName,
-    reconcile::kind_of,
+    assignment::Assignee, authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell,
+    meta::ResourceName, reconcile::kind_of,
 };
 
 use super::{Api, Filter, governing_project, joined, ranges};
@@ -575,12 +575,18 @@ impl Api {
         }
     }
 
-    /// The same for a list or a watch that is narrowed by one.
+    /// The same for a list or a watch that is narrowed by one, or by a machine.
     pub(super) fn refuse_to_narrow_by_what_is_not_told(
         &self,
         filter: &Filter,
         who: &Identity,
     ) -> ApiResult<()> {
+        if matches!(filter.assignee, Some(Assignee::Node(_))) && !self.may_see_machines(who) {
+            return Err(ApiError::invalid(
+                "node is for the operators of this cell, and narrows nothing for a project",
+            )
+            .at("node"));
+        }
         let mut terms = filter.labels.iter().map(|term| &term.key);
         match terms.find(|label| is_kept_by_the_cell(label)) {
             Some(label) if !self.may_see_machines(who) => Err(ApiError::invalid(format!(

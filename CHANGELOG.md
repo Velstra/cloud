@@ -290,6 +290,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   whatever is in it; leave it out.
 - The labels `velstra.io/fenced-from` and `velstra.io/handed-over` name machines, and a
   project neither reads them nor narrows a list by them. *Upgrading:* nothing to do.
+- `?node=` on a list or a watch, and `node` over gRPC, are for node agents and operators.
+  A project gets `INVALID_ARGUMENT`. *Upgrading:* a script that narrows by it with an
+  account of a project leaves it out.
 - A project reads and changes its attachments over gRPC as over REST. `node` and `at` are
   empty there. It may name all of `spec` or `*` in `update_mask`, for every kind.
   *Upgrading:* nothing to do.
