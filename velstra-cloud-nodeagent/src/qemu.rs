@@ -12,7 +12,7 @@
 //! It is the mirror image of Cloud Hypervisor's, which is what makes one trait
 //! fit both:
 //!
-//! 1. The destination starts the guest's QEMU with `-incoming tcp:0:PORT` (or
+//! 1. The destination starts the guest's QEMU with `-incoming tcp:ADDRESS:PORT` (or
 //!    `-incoming unix:/path` on one machine). That process *is* the guest's VMM
 //!    — it sits in the `inmigrate` run state until a guest arrives, which is
 //!    also how this node observes that a receiver is ready.
@@ -39,14 +39,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use velstra_cloud_model::{
     handover::ReceiverPhase,
+    hypervisor::{GuestHypervisor, board_version, to_start_with},
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
+    throttle::Limits,
 };
 
 use crate::{
     cephadm::CephAdmin,
     disk_image,
     guest_cgroups::GuestCgroups,
+    guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{
@@ -56,10 +59,17 @@ use crate::{
     image_fetch::{self, ImageSource},
     old_errors,
     options::{Options, checked_path, checked_transfer_url},
+    qemu_release::QemuRelease,
 };
+
+const MIB: u64 = 1024 * 1024;
 
 /// A guest's unit, and the unit of one that arrived by migration.
 const UNIT_PREFIXES: [&str; 2] = ["velstra-vm-", "velstra-in-"];
+
+/// How long to wait for a receiver that was just started to answer. Its address
+/// is given out next.
+const RECEIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct QemuVmm {
     layout: Layout,
@@ -72,18 +82,23 @@ pub struct QemuVmm {
     /// per spell, which a value rebuilt every pass would defeat by making
     /// every pass the first one.
     cephadm: CephAdmin,
+    release: QemuRelease,
     silences: Silences,
+    failures: Failures,
 }
 
 impl QemuVmm {
     /// `layout.binary` is the QEMU to run — `qemu-system-x86_64` on a normal
     /// node — and `layout.firmware` is what it boots.
     pub fn new(layout: Layout) -> Self {
+        let release = QemuRelease::new(&layout.binary);
         Self {
             cgroups: GuestCgroups::new(layout.scope, &layout.slice),
             layout,
             cephadm: CephAdmin::default(),
+            release,
             silences: Silences::default(),
+            failures: Failures::default(),
         }
     }
 
@@ -102,10 +117,8 @@ impl QemuVmm {
         &self.layout
     }
 
-    async fn monitor(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, MONITOR, &self.unit(instance))
-            .await
+    fn monitor(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, MONITOR)
     }
 
     fn migrate_socket(&self, instance: &str) -> PathBuf {
@@ -136,10 +149,8 @@ impl QemuVmm {
         [self.unit(instance), self.incoming_unit(instance)]
     }
 
-    async fn incoming_monitor(&self, instance: &str) -> PathBuf {
-        self.layout
-            .socket_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
-            .await
+    fn incoming_monitor(&self, instance: &str) -> PathBuf {
+        self.layout.socket(instance, INCOMING_MONITOR)
     }
 
     /// Only where this machine makes them: one in the guest's directory may be
@@ -222,9 +233,9 @@ impl QemuVmm {
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
     async fn live(&self, instance: &str) -> (String, PathBuf) {
-        let monitor = self.monitor(instance).await;
+        let monitor = self.monitor(instance);
         if !monitor.exists() {
-            let incoming = self.incoming_monitor(instance).await;
+            let incoming = self.incoming_monitor(instance);
             if incoming.exists() {
                 return (self.incoming_unit(instance), incoming);
             }
@@ -301,8 +312,27 @@ impl QemuVmm {
     /// **Untested:** needs a live QEMU. Whether a transfer this node started is
     /// still running — the thing that stops a pass from issuing a second
     /// `migrate` on top of the first.
+    /// What a running guest was started with, asked of its own process.
+    async fn running_hypervisor(&self, instance: &str) -> Option<GuestHypervisor> {
+        let version = self.qmp(instance, "query-version", json!({})).await.ok()?;
+        let board = json!({ "path": "/machine", "property": "type" });
+        let board = self.qmp(instance, "qom-get", board).await.ok()?;
+        guest_hypervisor(&version, &board)
+    }
+
     async fn migration_state(&self, instance: &str) -> Option<Value> {
         self.qmp(instance, "query-migrate", json!({})).await.ok()
+    }
+
+    /// The request with a machine type this QEMU has. For a start only: a guest
+    /// that arrives already runs with one.
+    async fn with_machine(&self, request: &VmRequest) -> VmRequest {
+        let known = self.release.read().await.unwrap_or_default();
+        let given = request.machine_type.as_deref();
+        VmRequest {
+            machine_type: to_start_with(given, &known),
+            ..request.clone()
+        }
     }
 
     async fn ensure_outgoing_tls(&self, instance: &str) -> Result<()> {
@@ -350,14 +380,12 @@ impl QemuVmm {
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
-        let sockets = [
-            self.monitor(instance).await,
-            self.incoming_monitor(instance).await,
-        ];
+        let sockets = [self.monitor(instance), self.incoming_monitor(instance)];
         guest_units::end(self.layout.scope, &self.units(instance)).await?;
         for socket in &sockets {
             self.silences.heard(socket);
         }
+        self.failures.forget(&self.units(instance));
         Ok(())
     }
 
@@ -372,10 +400,10 @@ impl QemuVmm {
     /// silent one may only be busy, and is given time.
     async fn make_way(&self, instance: &str) -> Result<bool> {
         let vmms = [
-            (self.unit(instance), self.monitor(instance).await),
+            (self.unit(instance), self.monitor(instance)),
             (
                 self.incoming_unit(instance),
-                self.incoming_monitor(instance).await,
+                self.incoming_monitor(instance),
             ),
         ];
         let mut idle = Vec::new();
@@ -396,14 +424,27 @@ impl QemuVmm {
             }
             idle.push(unit);
         }
-        for monitor in &silent {
-            self.silences.missed(monitor, self.layout.patience)?;
-        }
+        self.silences.all_missed(&silent, self.layout.patience)?;
         guest_units::end(self.layout.scope, &idle).await?;
         for monitor in &silent {
             self.silences.heard(monitor);
         }
         Ok(true)
+    }
+
+    /// Wait until a VMM that was just started answers. An error with the reason
+    /// when it failed; one that takes long is not over, and is asked again by the
+    /// next pass.
+    async fn come_up(&self, unit: &str, monitor: &Path, within: std::time::Duration) -> Result<()> {
+        let up = async {
+            while self.run_state_at(monitor).await.is_none()
+                && !self.failures.is_over(self.layout.scope, unit).await?
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(within, up).await.unwrap_or(Ok(()))
     }
 
     /// What is listening here for that guest, if anything.
@@ -417,7 +458,7 @@ impl QemuVmm {
         // outgoing one is still answering on its own monitor, and it is not the
         // one in `inmigrate`.
         if self
-            .run_state_at(&self.incoming_monitor(instance).await)
+            .run_state_at(&self.incoming_monitor(instance))
             .await
             .as_deref()
             != Some("inmigrate")
@@ -428,15 +469,11 @@ impl QemuVmm {
             &hostfs::unit_command(self.layout.scope, &self.incoming_unit(instance)).await?,
         )?;
         let progress = self
-            .qmp_at(
-                &self.incoming_monitor(instance).await,
-                "query-migrate",
-                json!({}),
-            )
+            .qmp_at(&self.incoming_monitor(instance), "query-migrate", json!({}))
             .await
             .ok();
         Some(Receiver {
-            url: self.published_url(&incoming)?,
+            url: incoming,
             // The destination's `query-migrate` carries the counters only once
             // pages start arriving, and often not at all; it reports what it
             // has and nothing when it has nothing.
@@ -512,21 +549,6 @@ impl QemuVmm {
             .await
             .ok()?;
         Some(disk_traffic_of(&answer))
-    }
-
-    /// What `-incoming` says, turned into what a source can send to.
-    ///
-    /// Rebuilt from the configured address rather than passed on: a receiver an
-    /// earlier version of this agent started says `tcp:0:4900`, "every address
-    /// of this machine", which is not a thing another node can be told to
-    /// connect to.
-    fn published_url(&self, incoming: &str) -> Option<String> {
-        if incoming.starts_with("unix:") {
-            return Some(incoming.to_string());
-        }
-        let port = hostfs::port_of(incoming)?;
-        let address = self.layout.migration_address.as_ref()?;
-        Some(hostfs::migration_url(address, port))
     }
 
     /// Whether a guest's directory is all this machine has of it: no VMM ever
@@ -651,19 +673,23 @@ impl Vmm for QemuVmm {
                 // was told `Stopped`, the console was empty, and the reason
                 // existed only in the unit's journal. Found live, from a CPU
                 // baseline this platform advised.
-                let ordinary_active =
-                    hostfs::unit_is_active(self.layout.scope, &self.unit(&instance)).await;
-                let incoming_active =
-                    hostfs::unit_is_active(self.layout.scope, &self.incoming_unit(&instance)).await;
-                let failure = if ordinary_active || incoming_active {
+                let pid = match hostfs::main_pid(self.layout.scope, &self.unit(&instance)).await {
+                    Some(pid) => Some(pid),
+                    None => {
+                        hostfs::main_pid(self.layout.scope, &self.incoming_unit(&instance)).await
+                    }
+                };
+                let failure = if pid.is_some() {
                     Some(
                         "the guest process is active but its QMP monitor socket is missing; it will be restarted automatically"
                             .to_string(),
                     )
                 } else {
-                    hostfs::unit_failure(self.layout.scope, &self.unit(&instance)).await
+                    self.failures
+                        .seen(self.layout.scope, &self.unit(&instance))
+                        .await
                 };
-                if ordinary_active || incoming_active {
+                if pid.is_some() {
                     host.unanswered.insert(instance.clone());
                 }
                 let mut devices = Vec::new();
@@ -685,7 +711,7 @@ impl Vmm for QemuVmm {
                             console_tail: why,
                             console_bytes: 0,
                             state: InstanceState::Failed,
-                            pid: None,
+                            pid,
                             started_at,
                             devices,
                         },
@@ -695,12 +721,14 @@ impl Vmm for QemuVmm {
             }
             let (console_tail, console_bytes) = (look.console_tail, look.console_bytes);
             let Some(state) = self.run_state(&instance).await else {
-                // The socket is there and nobody is behind it: the VMM died and
-                // left it, or it runs and does not answer. A failure, not a stop —
-                // the two want different things done about them.
+                // The socket is there and nobody answers: the VMM died and left
+                // it, or it runs and is busy. A failure, not a stop — the two want
+                // different things done about them.
                 //
                 // One that may be alive is nothing anybody may give a guest up
                 // for, nor release a volume of.
+                let (unit, _) = self.live(&instance).await;
+                let why = self.failures.seen(self.layout.scope, &unit).await;
                 let mut devices = Vec::new();
                 if !self.has_ended(&instance).await {
                     host.unanswered.insert(instance.clone());
@@ -716,10 +744,10 @@ impl Vmm for QemuVmm {
                         size: None,
                         // Especially here. A VMM that died and left its socket
                         // behind is the case this whole capture exists for.
-                        console_tail,
+                        console_tail: with_reason(console_tail, why),
                         console_bytes,
                         state: InstanceState::Failed,
-                        pid: None,
+                        pid: hostfs::main_pid(self.layout.scope, &unit).await,
                         started_at,
                         // A dead VMM holds nothing: whatever it had is back
                         // with the host. One that only does not answer has it
@@ -772,6 +800,7 @@ impl Vmm for QemuVmm {
             }
             let devices = devices.unwrap_or_default();
             host.volumes.extend(volumes_in(&devices));
+            host.limits.extend(devices.iter().filter_map(limits_in));
             let own = self.layout.dir(&instance);
             let open: Vec<OpenDisk> = devices.iter().filter_map(|d| open_disk(d, &own)).collect();
             if !open.is_empty() {
@@ -849,6 +878,14 @@ impl Vmm for QemuVmm {
         }
         self.note_the_rest(units, &mut host).await;
 
+        host.hypervisor = self.release.read().await;
+        for (instance, vm) in &host.vms {
+            if vm.state == InstanceState::Running
+                && let Some(process) = self.running_hypervisor(instance).await
+            {
+                host.hypervisors.insert(instance.clone(), process);
+            }
+        }
         Ok(host)
     }
 
@@ -917,6 +954,10 @@ impl Vmm for QemuVmm {
         if !self.make_way(&request.instance).await? {
             return Ok(());
         }
+        let unit = self.unit(&request.instance);
+        self.failures.may_start(self.layout.scope, &unit).await?;
+        // The one it arrived in, if it did and failed there.
+        hostfs::forget_failure(self.layout.scope, &self.incoming_unit(&request.instance)).await;
         // A socket left by a dead VMM would stop the new one binding, and one
         // left by an arrival would be asked in its place.
         self.layout.forget_sockets(&request.instance);
@@ -928,12 +969,19 @@ impl Vmm for QemuVmm {
         old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
             &self.layout,
-            &self.unit(&request.instance),
+            &unit,
             &dir,
             &self.layout.binary,
-            &qemu_args(&self.layout, request, &monitor, None)?,
+            &qemu_args(
+                &self.layout,
+                &self.with_machine(request).await,
+                &monitor,
+                None,
+            )?,
         )
-        .await
+        .await?;
+        self.come_up(&unit, &monitor, guest_units::FAILS_WITHIN)
+            .await
     }
 
     /// **Untested:** ACPI power button, the graceful stop. A guest that ignores
@@ -980,7 +1028,7 @@ impl Vmm for QemuVmm {
 
     async fn arrival(&self, instance: &str, poll: std::time::Duration) {
         loop {
-            let monitor = self.incoming_monitor(instance).await;
+            let monitor = self.incoming_monitor(instance);
             if monitor.exists() && self.run_state_at(&monitor).await.as_deref() == Some("running") {
                 return;
             }
@@ -1010,46 +1058,61 @@ impl Vmm for QemuVmm {
         volume: &str,
         at: &str,
         read_only: bool,
-        limits: velstra_cloud_model::throttle::Limits,
+        limits: Limits,
     ) -> Result<String> {
         // Not `slug`: QEMU refuses `~` in a node-name. See `hostfs::qmp_id`.
         let id = crate::hostfs::qmp_id(volume);
         let node = block_node_name(volume);
         self.layout.ceph.probe(at, &self.layout.binary).await?;
         old_errors::hear(at).await?;
+        // The guest may have it since the machine was last looked at: it boots from it.
+        let devices = self.block_devices(instance).await.unwrap_or_default();
+        if disk_of(&devices, volume).is_some() {
+            self.limit_volume(instance, volume, limits).await?;
+            return Ok(id);
+        }
+        // Left open by a try that ended halfway.
+        self.remove_volume_block_node(instance, volume).await?;
         self.qmp(
             instance,
             "blockdev-add",
             volume_blockdev(&self.layout.ceph, at, &node, read_only)?,
         )
         .await?;
-        self.qmp(
-            instance,
-            "device_add",
-            json!({ "driver": "virtio-blk-pci", "drive": node, "id": id }),
-        )
-        .await?;
-        // The ceiling, if there is one. `block_set_io_throttle` rather than
-        // arguments on the blockdev, because it is the same call for a disk
-        // being opened now and one already open — so a changed ceiling has one
-        // path to take rather than two.
-        //
-        // Every field must be sent: QMP's own default for an omitted member is
-        // zero, which is "unlimited", so a partial message would quietly clear
-        // whatever it did not mention.
+        let device = json!({ "driver": "virtio-blk-pci", "drive": node, "id": id });
+        if let Err(e) = self.qmp(instance, "device_add", device).await {
+            // Without its device the volume is open for nothing, and the next try
+            // would find its name taken.
+            if let Err(left) = self.remove_volume_block_node(instance, volume).await {
+                tracing::warn!(%left, %volume, "a volume that was not attached is still open");
+            }
+            return Err(e);
+        }
+        // The ceiling, if there is one. The same call as for a disk that is
+        // open already, so a changed ceiling has one path to take rather than
+        // two.
         if !limits.is_unlimited() {
-            self.qmp(
-                instance,
-                "block_set_io_throttle",
-                throttle_args(&id, limits),
-            )
-            .await?;
+            self.limit_volume(instance, volume, limits).await?;
         }
         // The name the guest's kernel gives it depends on the guest; what this
         // node can honestly report is the device it plugged in. The same string
         // comes back from `query-block`, which is what makes the next pass see
         // the disk as attached rather than plug it in again.
         Ok(id)
+    }
+
+    async fn limit_volume(&self, instance: &str, volume: &str, limits: Limits) -> Result<()> {
+        let devices = self.block_devices(instance).await.unwrap_or_default();
+        let disk = disk_of(&devices, volume).ok_or_else(|| {
+            HostError::failed(format!("QEMU names no disk of {instance} for {volume}"))
+        })?;
+        self.qmp(
+            instance,
+            "block_set_io_throttle",
+            throttle_args(disk, limits),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Unplug the device and wait until the block node releases its image.
@@ -1087,7 +1150,9 @@ impl Vmm for QemuVmm {
         if let Some(receiver) = self.observe_receiver(&request.instance).await {
             return Ok(receiver.url);
         }
-        if hostfs::unit_is_active(self.layout.scope, &self.incoming_unit(&request.instance)).await {
+        let unit = self.incoming_unit(&request.instance);
+        self.failures.may_start(self.layout.scope, &unit).await?;
+        if hostfs::unit_is_active(self.layout.scope, &unit).await {
             return Err(HostError::failed(format!(
                 "the receiver for {} is active but its monitor is not answering",
                 request.instance
@@ -1138,14 +1203,21 @@ impl Vmm for QemuVmm {
         old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
             &self.layout,
-            &self.incoming_unit(&request.instance),
+            &unit,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
         )
         .await?;
-        self.published_url(&incoming)
-            .ok_or_else(|| HostError::failed("this node has no migration address to publish"))
+        if let Err(why) = self.come_up(&unit, &monitor, RECEIVER_TIMEOUT).await {
+            // The reason is known, and nobody comes back for this unit when the
+            // migration is given up.
+            hostfs::forget_failure(self.layout.scope, &unit).await;
+            // One that is left reads as a guest that arrived and died.
+            let _ = std::fs::remove_file(&monitor);
+            return Err(why);
+        }
+        Ok(incoming)
     }
 
     /// **Untested:** needs systemd.
@@ -1157,7 +1229,7 @@ impl Vmm for QemuVmm {
         // still answering, and it is not the one that may be stopped.
         let unit = self.incoming_unit(instance);
         if !guest_units::is_over(self.layout.scope, &unit).await? {
-            let monitor = self.incoming_monitor(instance).await;
+            let monitor = self.incoming_monitor(instance);
             match self.run_state_at(&monitor).await.as_deref() {
                 Some("inmigrate") => {
                     let progress = self.qmp_at(&monitor, "query-migrate", json!({})).await.ok();
@@ -1179,6 +1251,7 @@ impl Vmm for QemuVmm {
             if !guest_units::is_over(self.layout.scope, &unit).await? {
                 return Err(HostError::failed(format!("{unit} did not stop")));
             }
+            self.failures.forget(&[unit]);
             let _ = std::fs::remove_file(&monitor);
         }
         self.forget_receiver_sockets(instance);
@@ -1466,6 +1539,30 @@ fn volumes_in(devices: &[Value]) -> Vec<(String, String)> {
     devices.iter().filter_map(volume_from_block).collect()
 }
 
+/// What QEMU calls the disk this volume is, which is the name it takes limits
+/// for. That is the part of a device that has the disk, and not the device:
+/// "does not have a block device backend".
+fn disk_of<'a>(devices: &'a [Value], volume: &str) -> Option<&'a str> {
+    let is_it = |block: &&Value| volume_from_block(block).is_some_and(|(name, _)| name == volume);
+    devices.iter().find(is_it)?["qdev"].as_str()
+}
+
+/// What a volume may take, out of `query-block`.
+///
+/// Rounded up where it is no whole number of mebibytes: this agent did not set it
+/// then, and a limit that is not the wanted one must not look like it.
+fn limits_in(block: &Value) -> Option<(String, Limits)> {
+    let (volume, _) = volume_from_block(block)?;
+    let said = |key: &str| block["inserted"][key].as_u64();
+    let whole = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    let limits = Limits {
+        iops: whole(said("iops")?),
+        read_mibps: whole(said("bps_rd")?.div_ceil(MIB)),
+        write_mibps: whole(said("bps_wr")?.div_ceil(MIB)),
+    };
+    Some((volume, limits))
+}
+
 /// A disk a guest has open beside those in its `own` directory, and where QEMU
 /// reads it. A volume the guest boots from has no name in the answer, one that was
 /// attached has. Nothing for a disk whose place cannot be made out.
@@ -1553,6 +1650,30 @@ fn boot_drive(request: &VmRequest, layout: &Layout) -> Result<OsString> {
     drive.set("node-name", node).done()
 }
 
+/// Without a machine type it is this QEMU's own newest, which the guest then
+/// reports like any other.
+fn machine_arg(request: &VmRequest) -> Result<String> {
+    match request.machine_type.as_deref() {
+        Some(machine_type) if board_version(machine_type).is_none() => Err(HostError::failed(
+            format!("{machine_type} is not a machine type guests are started with"),
+        )),
+        Some(machine_type) => Ok(format!("{machine_type},accel=kvm")),
+        None => Ok("accel=kvm".to_string()),
+    }
+}
+
+/// Out of the answers to `query-version` and to `qom-get` of the board's type,
+/// which is the machine type with `-machine` behind it.
+fn guest_hypervisor(version: &Value, board: &Value) -> Option<GuestHypervisor> {
+    let number = |key: &str| version.get("qemu")?.get(key)?.as_u64();
+    let (major, minor, micro) = (number("major")?, number("minor")?, number("micro")?);
+    let machine_type = board.as_str()?.strip_suffix("-machine")?;
+    Some(GuestHypervisor {
+        version: format!("{major}.{minor}.{micro}"),
+        machine_type: machine_type.to_string(),
+    })
+}
+
 fn qemu_args(
     layout: &Layout,
     request: &VmRequest,
@@ -1561,7 +1682,7 @@ fn qemu_args(
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = vec![
         "-machine".into(),
-        "accel=kvm".into(),
+        machine_arg(request)?.into(),
         // Never omitted. QEMU's x86_64 default is `qemu64`, an Opteron-G1-era
         // model without SSSE3, SSE4.1, SSE4.2 or POPCNT — below x86-64-v2,
         // which RHEL 9, CentOS Stream 9 and a growing list of distributions
@@ -1915,8 +2036,11 @@ fn transferred_mib(answer: &Value) -> u64 {
 /// Mebibytes become bytes per second, because that is the unit QEMU takes and
 /// the platform's is the one a person reads. Zero stays zero, which QEMU also
 /// reads as unlimited — so the two vocabularies agree without a special case.
-fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> serde_json::Value {
-    let mib = |n: u32| u64::from(n) * 1024 * 1024;
+///
+/// Every field is sent: one that is missing means unlimited, so a partial message
+/// would clear what it does not mention.
+fn throttle_args(id: &str, limits: Limits) -> serde_json::Value {
+    let mib = |n: u32| u64::from(n) * MIB;
     json!({
         "id": id,
         "bps": 0,
@@ -2004,6 +2128,7 @@ mod tests {
                 },
             ],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
@@ -2020,6 +2145,43 @@ mod tests {
             .split(',')
             .map(|part| part.split('=').next().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_guest_is_started_with_the_machine_type_it_was_given() {
+        let machine = |machine_type: Option<&str>| {
+            let request = VmRequest {
+                machine_type: machine_type.map(str::to_string),
+                ..request()
+            };
+            super::qemu_args(&layout(), &request, Path::new("/q"), None)
+                .map(|args| words(&args)[1].clone())
+        };
+        assert_eq!(
+            machine(Some("pc-i440fx-10.0")).unwrap(),
+            "pc-i440fx-10.0,accel=kvm"
+        );
+        assert_eq!(machine(None).unwrap(), "accel=kvm");
+        for other in ["q35", "pc-i440fx-10.0,kernel-irqchip=off", ""] {
+            assert!(machine(Some(other)).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_running_guest_says_its_release_and_its_machine_type() {
+        let version = json!({
+            "qemu": { "major": 10, "minor": 0, "micro": 13 },
+            "package": "Debian 1:10.0.13+ds-0+deb13u1",
+        });
+        let of = |board: Value| guest_hypervisor(&version, &board);
+        let told = of(json!("pc-i440fx-10.0-machine")).unwrap();
+        assert_eq!(told.version, "10.0.13");
+        assert_eq!(told.machine_type, "pc-i440fx-10.0");
+        assert_eq!(of(json!(null)), None);
+        assert_eq!(
+            guest_hypervisor(&json!({}), &json!("pc-i440fx-10.0-machine")),
+            None
+        );
     }
 
     #[test]
@@ -2097,7 +2259,7 @@ mod tests {
             its.run_dir = run_dir.clone();
             its.sockets_dir = Some(run_dir.join("s"));
             let vmm = QemuVmm::new(its);
-            let socket = vmm.monitor(GUEST).await;
+            let socket = vmm.monitor(GUEST);
             std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
             std::fs::create_dir_all(vmm.layout.dir(GUEST)).unwrap();
             let mut says = vec![
@@ -2259,6 +2421,71 @@ mod tests {
             assert_eq!(sent["file"]["driver"], storage, "{at}");
             assert_eq!(sent["read-only"], true);
         }
+    }
+
+    /// Named as QEMU 7.2 and 10.0 name them, which is the same: a volume the guest boots
+    /// from, one with a name too long for a node name, and one that was attached.
+    #[test]
+    fn every_volume_has_a_disk_that_takes_limits_and_says_which_it_has() {
+        let block = |device: &str, qdev: &str, node: &str, iops: u64, read: u64| {
+            json!({ "device": device, "qdev": format!("/machine/{qdev}/virtio-backend"),
+                "inserted": { "node-name": node, "bps": 0, "bps_rd": read, "bps_wr": 0,
+                    "iops": iops, "iops_rd": 0, "iops_wr": 0 } })
+        };
+        let devices = [
+            block("virtio0", "peripheral-anon/device[0]", "#block112", 5, 0),
+            block(
+                "virtio1",
+                "peripheral-anon/device[1]",
+                "projects_p1_volumes_boot",
+                0,
+                0,
+            ),
+            block(
+                "projects_p1_volumes_long",
+                "peripheral-anon/device[2]",
+                "vabc",
+                72,
+                MIB,
+            ),
+            block(
+                "",
+                "peripheral/projects_p1_volumes_data",
+                "vdef",
+                73,
+                MIB + 1,
+            ),
+        ];
+        let disk = |volume| disk_of(&devices, volume);
+        let anon = |n| format!("/machine/peripheral-anon/device[{n}]/virtio-backend");
+        assert_eq!(disk("projects/p1/volumes/boot"), Some(anon(1).as_str()));
+        assert_eq!(disk("projects/p1/volumes/long"), Some(anon(2).as_str()));
+        assert_eq!(
+            disk("projects/p1/volumes/data"),
+            Some("/machine/peripheral/projects_p1_volumes_data/virtio-backend")
+        );
+        assert_eq!(disk("projects/p1/volumes/other"), None);
+
+        let limits = |iops, read_mibps| Limits {
+            iops,
+            read_mibps,
+            write_mibps: 0,
+        };
+        let said: Vec<_> = devices.iter().filter_map(limits_in).collect();
+        let wanted = [
+            ("projects/p1/volumes/boot", limits(0, 0)),
+            ("projects/p1/volumes/long", limits(72, 1)),
+            // Not one MiB per second, so not what was asked for.
+            ("projects/p1/volumes/data", limits(73, 2)),
+        ];
+        assert_eq!(said, wanted.map(|(volume, it)| (volume.to_string(), it)));
+
+        let sent = throttle_args("disk", limits(77, 3));
+        assert_eq!((&sent["id"], &sent["iops"]), (&json!("disk"), &json!(77)));
+        assert_eq!(
+            (&sent["bps_rd"], &sent["bps_wr"]),
+            (&json!(3 * MIB), &json!(0))
+        );
     }
 
     /// QEMU keeps drive ids and node names in one namespace and refuses to
@@ -2693,30 +2920,6 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_publishes_an_address_a_peer_can_actually_reach() {
-        // `-incoming tcp:0:4900` means every address of this machine, which is
-        // not something another node can be told to connect to.
-        let vmm = QemuVmm::new(layout());
-        assert_eq!(
-            vmm.published_url("tcp:0:4900").as_deref(),
-            Some("tcp:10.0.0.2:4900")
-        );
-        // A local move needs no address and publishes the socket itself.
-        assert_eq!(
-            vmm.published_url("unix:/var/lib/velstra/instances/p~i1/migrate.sock")
-                .as_deref(),
-            Some("unix:/var/lib/velstra/instances/p~i1/migrate.sock")
-        );
-        // And a node that was never told how it is reached cannot publish a TCP
-        // receiver at all, rather than publishing one nobody can connect to.
-        let anonymous = QemuVmm::new(Layout {
-            migration_address: None,
-            ..layout()
-        });
-        assert_eq!(anonymous.published_url("tcp:0:4900"), None);
-    }
-
-    #[test]
     fn a_reply_is_told_apart_from_the_events_that_arrive_around_it() {
         assert_eq!(
             qmp_reply(r#"{"QMP":{"version":{"qemu":{"major":8}}}}"#).unwrap(),
@@ -2787,7 +2990,7 @@ mod tests {
         let vmm = QemuVmm::new(config);
         std::fs::create_dir_all(vmm.layout.dir("projects/p1/instances/i1")).unwrap();
         let listener =
-            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1").await).unwrap();
+            tokio::net::UnixListener::bind(vmm.monitor("projects/p1/instances/i1")).unwrap();
         let server = tokio::spawn(async move {
             let mut added = false;
             for _ in 0..3 {
@@ -2893,7 +3096,7 @@ mod tests {
         });
         let guest = "projects/p1/instances/i1";
         std::fs::create_dir_all(vmm.layout.dir(guest)).unwrap();
-        // Its own machine's agent is an earlier one, and this is its socket.
+        // What lies in the directory they share says nothing about this machine.
         std::fs::write(vmm.layout.dir(guest).join(MONITOR), b"").unwrap();
 
         let none = BTreeSet::new();
@@ -2927,7 +3130,6 @@ mod tests {
         std::fs::create_dir_all(&shared).unwrap();
         let mut others = Vec::new();
         for name in [INCOMING_MONITOR, MIGRATE] {
-            // Of an agent from before the sockets were made on the machine itself.
             others.push(shared.join(name));
             others.push(there.layout.socket(guest, name));
         }

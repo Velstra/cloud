@@ -627,8 +627,11 @@ here changes behaviour until an operator sets a ceiling.
 
 The settled number is mirrored onto the **attachment** (`spec.limits`), which
 is the object the node holds — a node is told about neither volumes nor pools.
-It is programmed when the disk is opened, so a changed ceiling reaches a
-running guest at its next attach rather than immediately.
+Under QEMU the node compares it with what the disk of a running guest has and sets
+it again where that differs, so a changed ceiling reaches the guest without a new
+attach. That holds for a volume a guest boots from too. Cloud Hypervisor takes the
+limits only when a volume is attached: a changed ceiling reaches its guests at the
+next attach, and a volume they boot from has no limits.
 
 ### Snapshot schedules
 

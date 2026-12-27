@@ -13,6 +13,9 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ## [Unreleased]
 
+**Coming from 0.1.0, stop and start every guest once.** Images are verified again by
+themselves. LVM volumes and backups of 0.1.0 are not taken over.
+
 ### Changed
 
 - **A guest runs on at most one node, also while it is moved live.** Each node acts on
@@ -83,6 +86,12 @@ is. A tag makes that revision a real one instead of `dirty`.
   what is stored. That includes the volumes of a guest that arrives by live migration.
 - **Cancelling a live migration under Cloud Hypervisor stops the transfer,** and the guest
   runs on where it was.
+- **A receiver that waits for a guest is ended at once** when its migration is given up,
+  also under Cloud Hypervisor. One that ends by itself again and again is made anew after a
+  growing pause.
+- **A migration says when a hypervisor at its destination does not answer:** on which node,
+  and what to do. Such a hypervisor is not ended, because a guest may be in it, and the guest
+  stays where it is. The migration can be deleted.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,
@@ -128,6 +137,11 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
   for images that are `Ready`.
+- **The store of a cell on NixOS is etcd 3.7, whatever release NixOS brings.** It
+  moves to the next series in a step of its own. *Upgrading:* a cell that already has
+  data in etcd 3.5 goes from 3.5 to 3.6 to 3.7, and never directly. Read
+  `docs/upgrading.md` before you update it. Debian nodes keep the etcd 3.5 of their
+  distribution; with several control planes, run 3.5.37 (`docs/install.md`).
 - **A new hypervisor does not serve guest consoles in plaintext.** When its API
   is on another machine, `setup` and the installer now write
   `VELSTRA_CONSOLE_LISTEN=127.0.0.1:8447`. Its consoles open from the API once
@@ -147,6 +161,13 @@ is. A tag makes that revision a real one instead of `dirty`.
 - The deploy scripts for control planes take IPv6 addresses as well, and refuse a DNS
   name as a member's `address` right away: etcd listens only on addresses, so such a
   member never started.
+- **The NixOS images and modules are based on NixOS 26.11**, with QEMU 11.1.2. Debian
+  nodes keep the QEMU of their distribution. Cloud Hypervisor stays at v54.2.
+- **A live move is refused when the other hypervisor cannot take the guest over.** A
+  QEMU guest needs a node that has its machine type. A Cloud Hypervisor guest goes to
+  the same release or at most two releases ahead, never back. The reason names both
+  sides. *Upgrading:* a guest that was started by an earlier node agent has to be
+  stopped and started once before it can be moved live.
 - **New and grown volumes on LVM without a thin pool are zeroed.** That is done
   before a guest can see the space, and the volume says `Preparing` or `Growing`
   with a percentage meanwhile. A disk that can zero by itself is done quickly;
@@ -154,8 +175,7 @@ is. A tag makes that revision a real one instead of `dirty`.
   Other volumes of the pool go on. A pool agent turns zeroing on in a thin pool
   that has it off. Volumes that exist are left as they are. *Upgrading:* the
   machine of an LVM pool needs `blkdiscard` (`util-linux`).
-- A backup records its format in `status.format`. An older one is what the pool
-  that made it writes.
+- A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
   a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
@@ -163,6 +183,10 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **A QEMU guest keeps its machine type.** The scheduler gives a new guest the newest
+  one that every node has, in `spec.machineType`. It stays over restarts and
+  upgrades, and an operator can raise it. `status.hypervisor` says on a node which
+  release and machine types it has, and on a guest what it runs with.
 - **The scripts for control planes limit who reaches etcd.** `first-member.sh` and
   `reconcile.sh` let only the control planes of the inventory reach ports 2379 and
   2380, with an nftables table of their own that etcd loads before it starts.
@@ -278,6 +302,18 @@ is. A tag makes that revision a real one instead of `dirty`.
   A volume that is put back on the list meanwhile is detached first and then attached anew.
   If the node is lost, the attachment goes with the guest to another node, or goes once the
   guest is gone and the node is confirmed off (`velstra.io/fenced-heartbeat`).
+- **A volume has the limits of its attachment for as long as it is open (QEMU).** The
+  node compares what QEMU says a disk may take with the limits of the volume and the
+  ceiling of its pool, and sets them again where they differ. That holds for an attached
+  volume and for one a guest boots from, for limits that were changed, and after a
+  restart of the agent or the guest. Limits QEMU refuses are named in `HostActions` of
+  the attachment. Cloud Hypervisor takes limits only when a volume is attached.
+  *Upgrading:* volumes that are open get their limits on the first pass of the new agent,
+  while the guest runs. A guest whose volume or pool has a limit can become slower then.
+  Check `spec.limits` of the volumes and `spec.volumeCeiling` of the pools before you
+  upgrade a node.
+- A volume that a running QEMU guest could not get is closed again, and attaching it
+  works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - **A guest gets the devices it asks for in `spec.devices`.** The agent of its node
@@ -468,15 +504,17 @@ is. A tag makes that revision a real one instead of `dirty`.
   network has more than one subnet, and `Mirrored` says so while it stays.
 - Hardware added to a guest, and a size by hand, need the project's leave also
   when the guest is there already.
+- A Cloud Hypervisor guest that boots from a volume can be moved live. The node it went
+  to asked for a root disk of its own.
+- **A volume can be taken from a running Cloud Hypervisor guest.** It counts as open
+  until the guest has let it go and the file is closed, on every kind of pool.
 - **A guest that has its root disk starts without its image.** The node fetched
   the image again when its cached copy was gone, and the guest stayed down until
   that worked. An image is only needed to make a root disk. A guest that has
   none yet still waits for it, and says so in `HostActions`.
 - **A volume on LVM may have a `-` in its name or its project's.** It was made
   and then never found again, so it stayed `Provisioning`. A logical volume is
-  now named with `+` for each `/`, which reads back for every name. *Upgrading:*
-  volumes that are in use keep the name they have. What the earlier version made
-  for a name with a `-` is not used; the volume names it and says what to do.
+  now named with `+` for each `/`, which reads back for every name.
 - **A pool in an LVM thin pool makes volumes.** `lvcreate` refused an option that
   only a new thin pool takes. The node image brings LVM's tools for its pool
   agent.
@@ -527,21 +565,25 @@ is. A tag makes that revision a real one instead of `dirty`.
   guests as failed ones of its own, and the destination of a migration asked the
   source's monitor for its receiver: the migration stayed at `PreparingReceiver`.
   The five sockets are now in `/run/velstra-guests`, readable by root alone, or
-  where `--sockets-dir` says. *Upgrading:* guests keep running. Those started
-  before the upgrade keep their sockets where they are, and stay manageable,
-  until they are next started. After going back to an earlier version, that
-  version does not find the sockets of guests started since, and restarts these
-  guests.
+  where `--sockets-dir` says.
 - **A Cloud Hypervisor guest is reached by its own machine only.** Its sockets
   and the address of a receiver are where QEMU's are, on the machine that runs
   it. A guest that arrived by migration can be moved on, and is stopped when it
-  is told to. *Upgrading:* guests keep running, and those started before keep
-  their sockets until they are next started.
+  is told to.
 - **A guest whose hypervisor does not answer is given three minutes.** Until then
   the node reports it as failed and leaves it running, because a busy hypervisor
   answers late. After that it is ended and the guest is started again, never two
   at once. A guest that is deleted or stopped has ended before the node goes on,
   also when it arrived by migration.
+- **A guest whose hypervisor fails says why.** The instance is `Failed` and gives
+  the cause in plain words, on QEMU and on Cloud Hypervisor, also when the
+  hypervisor ended before anything could speak to it: the CPU model, a disk,
+  memory, a device, or that the operator sees the details. Those are in the log
+  of the node agent: the hypervisor's own words, with the instance's name. A
+  migration says the same of a receiver. The next attempt is made at once, and
+  when it fails again 10 seconds later, then after twice as long each time, up to
+  5 minutes. Stopping the guest and starting it again does not wait. On the node,
+  `systemctl --failed` lists such a guest until it is started, stopped or deleted.
 - **A volume has its full size before it has its name,** in a directory pool and in
   Ceph. An agent that ends while it makes one starts it anew.
 - **Creates and changes sent in parallel are no longer refused for each other's
@@ -813,33 +855,19 @@ is. A tag makes that revision a real one instead of `dirty`.
   format changes is not `Ready` from that write on, and neither a node nor a
   pool fetches it before it was verified again.
 
-  Upgrading: images that were already verified keep their condition, and are
-  checked again before a disk is made from them.
-  `velstra-cloud-poolagent --check-images /var/lib/velstra/images`, started with
-  the agent's own `--api` or `--store`, holds the cached ones against their
-  records, names those that would be refused, and changes nothing. The likeliest
-  finding is a qcow2 that is recorded as raw, the default: correct
-  `spec.format`, and the image is verified again. An image already in a Ceph
-  pool is imported once more when it is next used, so the pool agent's machine
-  needs its bytes again: a cached copy, or a source that still answers. The old
-  copy is set aside while volumes still need it. A backup from before
-  `status.format` whose pool is gone needs `--unrecorded-backups` to say what it
-  is.
   `--import-image` takes `--format`, and assumes raw. Volumes on LVM and Ceph
   are always opened as raw, whatever they are called.
 - **The options of both hypervisors are written in one place.** Names, paths
   and addresses are quoted for QEMU. Cloud Hypervisor is given only what needs
   no quoting. A guest's files have absolute paths without `..`, and a guest is
   sent to `tcp:<host>:<port>` or to a local socket.
-- **Cloud Hypervisor v54.2 is shipped and is the minimum.** The node image and
-  the NixOS module have it. The node agent starts no guest with an older release
+- **Cloud Hypervisor v54.2 is shipped and is the minimum.** v55.0 is not
+  supported; a release after it is. The node image and the NixOS module have
+  v54.2. The node agent starts no guest with an older release, with v55.0,
   or one that does not name its version, and says so as `GuestsCanStart=False`;
   guests that are already running are left alone. New guests are placed on other
   nodes, and none is moved to this one.
-  **What to do on a 0.1.0 node with `VELSTRA_VMM=cloud-hypervisor`:** update,
-  then stop and start every guest on it once. A running guest keeps the old
-  hypervisor until then, and a reboot from inside the guest does not change
-  that. On Debian the hypervisor is not part of the package: install v54.2 at
+  On Debian the hypervisor is not part of the package: install v54.2 at
   `/usr/bin/cloud-hypervisor` first (`docs/install.md`), because the package
   refuses to upgrade a machine whose guests it could not start afterwards.
 - **What a guest gets from its node is a short list.** An address, the metadata

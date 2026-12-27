@@ -45,6 +45,7 @@ use super::{
 use crate::{
     clock::Moment,
     host::{HostState, Transfer},
+    hostfs::unit_slug,
     progress,
 };
 
@@ -54,6 +55,18 @@ use crate::{
 const MAX_SENDS: u32 = 5;
 /// Longer than any migration lasts after its last attempt.
 const FORGET_SENDS_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Why no receiver is opened here, for the operator who has to look at this machine.
+fn does_not_answer(migration: &Migration) -> String {
+    let (from, to) = (migration.source(), migration.destination());
+    format!(
+        "a hypervisor of this guest is on {to} and does not answer, so the guest cannot be \
+         received there. It is not ended, because a guest may be in it. The guest stays on {from}. \
+         Look at it on {to} with `systemctl status 'velstra-*-{}.service'`. Once it has ended, \
+         this migration goes on; or delete this migration",
+        unit_slug(migration.guest())
+    )
+}
 
 /// What this node did as the source of a migration, for the instance pass to
 /// finish saying.
@@ -474,6 +487,7 @@ impl Agent {
             moving.released.insert(name);
         }
         self.forget_settled_transfers(migrations, &cell.instances, host, &mut moving);
+        self.forget_sends(cell, host);
         moving
     }
 
@@ -881,6 +895,19 @@ impl Agent {
         }
     }
 
+    /// Tell the hypervisor which guests are not being moved any more. As long as
+    /// a migration of one is open, or may be, it can still turn out to have left.
+    fn forget_sends(&self, cell: &super::CellView, host: &HostState) {
+        let is_moved = |guest: &str| {
+            let mut open = cell.migrations.iter().filter(|m| handover::is_open(m));
+            open.any(|m| m.guest() == guest) || cell.untouchable(guest).is_some()
+        };
+        let here = host.vms.keys().filter(|guest| host.runs(guest));
+        for guest in here.filter(|guest| !host.sending.contains(*guest) && !is_moved(guest)) {
+            self.vmm.has_stayed(guest);
+        }
+    }
+
     async fn copy_local_root(&self, migration: &Migration) -> Result<bool, String> {
         let uid = &migration.meta.uid;
         let finished = {
@@ -1268,10 +1295,17 @@ impl Agent {
                     && instance
                         .as_ref()
                         .is_some_and(|i| handover::is_marked_at_the_destination(migration, i)));
+            let mut outcome = outcome;
             if transfer {
                 let here = self.destination_view(&fresh, &name).await;
                 next.status.receiver_state =
                     handover::receiver_state(migration, instance.as_ref(), here, Timestamp::now());
+                let is_silent = here.receiver.is_some() && receiver.is_none();
+                if let Some(instance) = instance.as_ref().filter(|_| is_silent && outcome.is_ok())
+                    && handover::nothing_was_sent(migration, instance)
+                {
+                    outcome = Err(does_not_answer(migration));
+                }
             }
             // Zero when nothing is listening any more, because that is what
             // this machine can see. Keeping the last number would be a memory,
@@ -1374,6 +1408,18 @@ impl Agent {
         Ok(true)
     }
 
+    /// A receiver that died is taken down and not killed: how often it failed is
+    /// remembered then, and the next one waits for that.
+    async fn clear_the_name(&self, name: &str) -> Result<(), String> {
+        let taken_down = self.vmm.tear_down_receiver(name).await;
+        taken_down.map_err(|e| e.to_string())?;
+        let left = self.vmm.observe().await.map_err(|e| e.to_string())?;
+        if left.vms.contains_key(name) {
+            self.vmm.kill(name).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Everything that has to be true here before a guest can arrive.
     ///
     /// A receiver on its own is not enough. The guest resumes into its own root
@@ -1401,9 +1447,9 @@ impl Agent {
         };
         if host.vms.contains_key(name) {
             // Not running, or this node would not have been asked to listen:
-            // what a receiver that died has left. It belongs to no guest, and
-            // the new one needs its name.
-            self.vmm.kill(name).await.map_err(|e| e.to_string())?;
+            // what a receiver that died has left, or a guest from earlier. The
+            // new one needs its name.
+            self.clear_the_name(name).await?;
         }
         if let Some(stranger) = stranger_in(instance) {
             return Err(stranger.to_string().into());
@@ -1515,6 +1561,14 @@ impl Agent {
                 baseline: self.declared_baseline().await?,
                 devices,
                 boot_disk,
+                // The one it runs with, which need not be the one it is meant
+                // to have at its next start.
+                machine_type: instance
+                    .status
+                    .hypervisor
+                    .as_ref()
+                    .map(|h| h.machine_type.clone())
+                    .filter(|t| !t.is_empty()),
             },
             cloud_init,
         )?;

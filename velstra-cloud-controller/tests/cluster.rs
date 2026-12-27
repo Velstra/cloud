@@ -171,6 +171,7 @@ fn node(id: &str) -> Node {
             last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
             shared_state: false,
             vmm: "qemu".into(),
+            hypervisor: None,
             fetching: Vec::new(),
             pci_devices: Vec::new(),
             cpu: None,
@@ -194,6 +195,7 @@ fn unplaced(id: &str) -> Instance {
         meta(&format!("projects/p1/instances/{id}")),
         InstanceSpec {
             start_order: 0,
+            machine_type: None,
             start_delay_s: 0,
             on_node_loss: Default::default(),
             console: false,

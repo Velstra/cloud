@@ -157,6 +157,11 @@ pub struct HostState {
     /// slots, package, or the NixOS module. Read off the filesystem and the
     /// partition table, never from a label; see `installed`.
     pub installed: velstra_cloud_model::installed::Installed,
+    /// The hypervisor on this machine, as a guest started now would get it.
+    pub hypervisor: Option<velstra_cloud_model::hypervisor::NodeHypervisor>,
+    /// The hypervisor process each running guest is in, keyed like `vms`. One
+    /// that could not be asked is missing.
+    pub hypervisors: BTreeMap<String, velstra_cloud_model::hypervisor::GuestHypervisor>,
     /// This machine's processor, and whether its VMM can present another.
     ///
     /// `None` only before the first pass. Read centrally — see
@@ -169,6 +174,9 @@ pub struct HostState {
     /// Volume name to the device the guest sees, for the volumes this node
     /// currently holds open.
     pub volumes: BTreeMap<String, String>,
+    /// What each open volume may take, as its hypervisor says. One that is in
+    /// `volumes` and not here has a hypervisor that does not say.
+    pub limits: BTreeMap<String, velstra_cloud_model::throttle::Limits>,
     /// The disks each guest has open beside the one this agent keeps for it, and
     /// where they are. As the hypervisor says it, whatever they were opened for.
     pub open_disks: BTreeMap<String, Vec<OpenDisk>>,
@@ -279,6 +287,10 @@ pub struct VmRequest {
     /// this same request, so both ends of a transfer describe the same machine
     /// without either side reading configuration the other cannot see.
     pub cpu_baseline: Option<velstra_cloud_model::cpu::CpuLevel>,
+    /// The QEMU machine type this guest is meant to have. A start takes this
+    /// node's newest where it does not have that one; a receiver has to have it,
+    /// because the guest that arrives runs with it already.
+    pub machine_type: Option<String>,
     /// PCI addresses to pass into the guest, chosen by the agent from what its
     /// node has free.
     ///
@@ -540,6 +552,19 @@ pub trait Vmm: Send + Sync + 'static {
         limits: velstra_cloud_model::throttle::Limits,
     ) -> Result<String>;
 
+    /// Give a volume that is open these limits. Asked for only where
+    /// [`HostState::limits`] says that it has others.
+    async fn limit_volume(
+        &self,
+        _instance: &str,
+        volume: &str,
+        _limits: velstra_cloud_model::throttle::Limits,
+    ) -> Result<()> {
+        Err(HostError::failed(format!(
+            "this hypervisor sets the limits of {volume} only when it is attached"
+        )))
+    }
+
     async fn close_volume(&self, instance: &str, volume: &str) -> Result<()>;
 
     /// Finish backend cleanup after the guest device has disappeared. QEMU can
@@ -598,6 +623,10 @@ pub trait Vmm: Send + Sync + 'static {
     /// that is cancelled resumes its own copy. Whoever asked finds out from
     /// `observe` which way it ended.
     async fn cancel_send(&self, instance: &str) -> Result<()>;
+
+    /// This guest runs here and nobody moves it any more: what was noted about
+    /// sending it away is over. If it fails from now on, it has failed here.
+    fn has_stayed(&self, _instance: &str) {}
 }
 
 /// A port as the datapath currently has it.

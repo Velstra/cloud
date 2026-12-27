@@ -335,6 +335,7 @@ mod tests {
             status: NodeStatus {
                 shared_state: false,
                 vmm: "qemu".into(),
+                hypervisor: None,
                 fetching: Vec::new(),
                 ceph,
                 // Reporting now: these tests are about what a cluster's status

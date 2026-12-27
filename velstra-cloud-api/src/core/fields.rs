@@ -38,6 +38,8 @@ type Fields = &'static [(&'static str, Writer)];
 
 const WHICH_MACHINE: &str = "which machine runs a guest is the cell's decision — a tenant does not \
      see hosts and cannot pin to one";
+const WHICH_BOARD: &str = "the machine type of a guest decides which nodes it can be moved to, so it \
+     is the cell's decision";
 const FROM_THE_VOLUME: &str = "where a disk is and what it may take follows from its volume and the \
      pool that holds it, and is kept here by the platform";
 const ITS_POOL: &str = "a copy is in the pool that made it, and the platform writes down which";
@@ -132,6 +134,7 @@ const FIELDS: &[(&str, Fields)] = &[
         ("console", Project),
         // Hardware is given to a project by its policy.
         ("devices", Project),
+        ("machine_type", Cell(WHICH_BOARD)),
         ("node", Hidden(WHICH_MACHINE)),
     ]),
     ("load-balancers", &[

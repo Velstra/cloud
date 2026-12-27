@@ -383,6 +383,7 @@ mod tests {
                 ),
                 InstanceSpec {
                     start_order: 0,
+                    machine_type: None,
                     start_delay_s: 0,
                     on_node_loss: Default::default(),
                     console: false,
@@ -394,6 +395,7 @@ mod tests {
                 },
                 InstanceStatus {
                     running_size: None,
+                    hypervisor: None,
                     console_tail: String::new(),
                     console_bytes: 0,
                     devices: Vec::new(),

@@ -575,6 +575,7 @@ async fn seed(store: Arc<dyn Store>) {
             meta("projects/p1/instances/web-1"),
             InstanceSpec {
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,
@@ -602,6 +603,7 @@ async fn seed(store: Arc<dyn Store>) {
             meta("projects/p1/instances/too-big"),
             InstanceSpec {
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,

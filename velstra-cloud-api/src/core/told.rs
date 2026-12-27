@@ -253,6 +253,26 @@ const NOT_DONE: Phrases = &[
         "already belongs to another port",
         "its port has no network yet",
     ),
+    (
+        "does not know the guest's CPU model",
+        "its machine cannot present the processor the guest asks for",
+    ),
+    (
+        "a disk of the guest could not be opened",
+        "a disk of the guest could not be opened on its machine",
+    ),
+    (
+        "does not have enough memory for the guest",
+        "its machine has not enough memory left",
+    ),
+    (
+        "a device the guest needs is not available",
+        "a device the guest needs is not available on its machine",
+    ),
+    (
+        "the hypervisor ended; the operator sees",
+        "the guest ended as soon as it was started; the operators of this cell can read why",
+    ),
 ];
 
 /// The fields that are the cell's: a machine, a place on one or in Ceph, or what opens
@@ -319,6 +339,12 @@ fn take_what_is_the_cells(kind: &str, document: &mut Value) -> Vec<String> {
                 _ => {}
             }
         }
+    }
+    // A guest sees its own hardware, so the machine type stays. Which release the cell
+    // runs is for those who upgrade it.
+    let process = document.pointer_mut("/status/hypervisor");
+    if let Some(process) = process.and_then(Value::as_object_mut) {
+        process.remove("version");
     }
     taken.retain(|one| !one.is_empty());
     taken

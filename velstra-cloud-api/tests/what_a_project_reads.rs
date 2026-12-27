@@ -408,6 +408,23 @@ async fn told(cell: &Cell, kind: &str, reason: &str, message: &str) -> String {
     said.pop().unwrap()
 }
 
+/// It decides where the guest can be moved, and which release the cell has does not
+/// concern the project.
+#[tokio::test]
+async fn a_project_reads_its_machine_type_and_no_release() {
+    let cell = Cell::new().await;
+    let mut status = stored("instances", "status");
+    status["hypervisor"] = json!({ "version": "11.1.2", "machine_type": "pc-i440fx-11.1" });
+    let guest = "projects/p1/instances/x";
+    cell.put(guest, stored("instances", "spec"), status).await;
+    for (subject, version) in [(OPERATOR, json!("11.1.2")), (ADA, Value::Null)] {
+        let read = cell.api.get(&name(guest), &who(subject)).await.unwrap();
+        let said = &read["status"]["hypervisor"];
+        assert_eq!(said["machine_type"], "pc-i440fx-11.1", "{subject}");
+        assert_eq!(said["version"], version, "{subject}");
+    }
+}
+
 #[tokio::test]
 async fn a_project_still_reads_why() {
     let cell = Cell::new().await;
@@ -430,6 +447,13 @@ async fn a_project_still_reads_why() {
             "ActionFailed",
             "there is no device class gpu",
             "there is no such device class",
+        ),
+        (
+            "instances",
+            "ActionFailed",
+            "a disk of the guest could not be opened on this node (failed 3 times in a row; the \
+             next attempt is 20 s after the last)",
+            "a disk of the guest could not be opened on its machine",
         ),
         (
             "load-balancers",

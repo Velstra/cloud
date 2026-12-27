@@ -474,6 +474,7 @@ pub(super) struct Resolved {
     pub baseline: Option<velstra_cloud_model::cpu::CpuLevel>,
     pub devices: Vec<String>,
     pub boot_disk: Option<String>,
+    pub machine_type: Option<String>,
 }
 
 pub struct Agent {
@@ -2559,6 +2560,7 @@ impl Agent {
                         baseline: self.declared_baseline().await?,
                         devices,
                         boot_disk,
+                        machine_type: instance.spec.machine_type.clone(),
                     },
                     cloud_init,
                 ) {
@@ -2624,6 +2626,7 @@ impl Agent {
             // now. A guest already running is unaffected: it keeps the CPU it
             // booted with, and adopts this one the next time it starts.
             cpu_baseline: resolved.baseline,
+            machine_type: resolved.machine_type,
             devices: resolved.devices,
             cloud_init,
         })
@@ -3005,6 +3008,24 @@ impl Agent {
                     break;
                 }
             };
+        }
+
+        // An open volume with other limits than its own is not finished, however it
+        // came to have them.
+        if outcome.is_ok()
+            && !stored.meta.is_deleting()
+            && let Some(limits) = host.limits.get(&volume)
+            && *limits != stored.spec.limits
+        {
+            let guest = &stored.spec.instance;
+            match self
+                .vmm
+                .limit_volume(guest, &volume, stored.spec.limits)
+                .await
+            {
+                Ok(()) => pass.actions += 1,
+                Err(e) => outcome = Err(e.to_string()),
+            }
         }
 
         // A disappearing QEMU device does not prove that its block node has

@@ -15,7 +15,7 @@ use velstra_cloud_wire::hypervisor::{Version, check_cloud_hypervisor};
 
 /// What tells one binary from the one that replaced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     path: PathBuf,
     device: u64,
     inode: u64,
@@ -40,8 +40,17 @@ impl ReleaseGate {
 
     /// Why no guest may be started with this binary, or `None` if one may.
     pub async fn refusal(&self) -> Option<String> {
+        self.verdict().await.err()
+    }
+
+    /// The release that guests are started with, when there is one.
+    pub async fn accepted(&self) -> Option<Version> {
+        self.verdict().await.ok()
+    }
+
+    async fn verdict(&self) -> Verdict {
         let Some(stamp) = stamp(&self.binary) else {
-            return Some(format!(
+            return Err(format!(
                 "{} is not on this machine; Cloud Hypervisor {} or later is needed",
                 self.binary,
                 velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_MINIMUM
@@ -50,7 +59,7 @@ impl ReleaseGate {
         if let Some((seen, verdict)) = self.known.lock().expect("never poisoned").as_ref()
             && *seen == stamp
         {
-            return verdict.as_ref().err().cloned();
+            return verdict.clone();
         }
         let path = stamp.path.display().to_string();
         let verdict = tokio::task::spawn_blocking(move || check_cloud_hypervisor(&path))
@@ -60,13 +69,12 @@ impl ReleaseGate {
             Ok(version) => tracing::info!(binary = %self.binary, %version, "hypervisor accepted"),
             Err(why) => tracing::error!(%why, "hypervisor refused; no guest is started with it"),
         }
-        let refusal = verdict.as_ref().err().cloned();
-        *self.known.lock().expect("never poisoned") = Some((stamp, verdict));
-        refusal
+        *self.known.lock().expect("never poisoned") = Some((stamp, verdict.clone()));
+        verdict
     }
 }
 
-fn stamp(binary: &str) -> Option<Stamp> {
+pub(crate) fn stamp(binary: &str) -> Option<Stamp> {
     let path = resolve(binary)?;
     let meta = std::fs::metadata(&path).ok()?;
     Some(Stamp {
