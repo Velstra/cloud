@@ -1207,7 +1207,15 @@ fn vmm_args(
         // The MAC is stated so that the guest's NIC is the one the platform
         // recorded: DHCP, the metadata service and the fabric all key off it,
         // and a VMM-invented address is an identity nothing else has heard of.
-        let mut net = Options::cloud_hypervisor().set("tap", &nic.tap);
+        //
+        // Offloads off, as for QEMU: fabric redirects a frame before the host
+        // has completed its checksum or split it. Written out, because the
+        // default is not the same in every release.
+        let mut net = Options::cloud_hypervisor()
+            .set("tap", &nic.tap)
+            .set("offload_tso", "off")
+            .set("offload_ufo", "off")
+            .set("offload_csum", "off");
         if let Some(mac) = &nic.mac {
             net = net.set("mac", mac);
         }
@@ -2194,7 +2202,14 @@ mod tests {
         // The MAC travels with the tap: a guest whose NIC comes up with an
         // address the platform never recorded is one DHCP cannot recognise and
         // the metadata service cannot describe.
-        assert_eq!(nets, vec!["tap=vt-a,mac=52:54:00:00:00:0a", "tap=vt-b"]);
+        let off = "offload_tso=off,offload_ufo=off,offload_csum=off";
+        assert_eq!(
+            nets,
+            [
+                &format!("tap=vt-a,{off},mac=52:54:00:00:00:0a"),
+                &format!("tap=vt-b,{off}"),
+            ]
+        );
         assert!(args.contains(&"boot=4".to_string()));
         assert!(args.contains(&"size=8192M".to_string()));
     }
