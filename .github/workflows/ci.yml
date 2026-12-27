@@ -206,12 +206,13 @@ jobs:
         run: cargo test --workspace --locked
 
       # The firewall of a first-hop node, judged by packets between network
-      # namespaces. As root, because the runner's user may not make one; without
-      # it these tests skip in the step above.
-      - name: a guest's rules, with real nftables
+      # namespaces, and a guest's disk on a device that fails. As root, because
+      # the runner's user may make neither; without it these tests skip in the
+      # step above.
+      - name: a guest's rules and its disk, with the real kernel
         run: |
-          sudo apt-get install -y nftables
-          for suite in local_filter guest_isolation node_networks balancer_members; do
+          sudo apt-get install -y nftables dmsetup
+          for suite in local_filter guest_isolation node_networks balancer_members old_writes; do
             # cargo also names the package's own programs, which the test needs.
             bin=$(cargo test -p velstra-cloud-nodeagent --test "$suite" --locked \
               --no-run --message-format=json | jq -r --arg suite "$suite" \
@@ -221,7 +222,7 @@ jobs:
               echo "::error::no single test binary for $suite: $bin"
               exit 1
             fi
-            sudo env VELSTRA_NETNS_REQUIRED=1 "$bin"
+            sudo env VELSTRA_NETNS_REQUIRED=1 VELSTRA_BLOCK_REQUIRED=1 "$bin"
           done
 
   console:

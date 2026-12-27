@@ -6,17 +6,21 @@
 //! that has just failed and fails every write from then on, and its guest makes
 //! its filesystem read-only. So it is heard here, before a VMM opens the disk.
 
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, os::unix::fs::FileExt, path::Path, time::Duration};
 
+use rustix::fs::{Advice, fadvise};
 use tracing::warn;
 
 use crate::{
-    file_calls::on_file,
+    file_calls::on_file_within,
     host::{HostError, Result},
 };
 
+/// A disk that has just been made may have all of its image still to write.
+const SETTLES_WITHIN: Duration = Duration::from_secs(300);
+
 /// Hear what is left of an earlier guest about the disk at `place`. An error if
-/// the disk cannot be synced now.
+/// the disk cannot be synced or read now.
 ///
 /// Only once no VMM of that guest is left on this machine: what one writes after
 /// this is not known yet.
@@ -25,14 +29,18 @@ pub async fn hear(place: &str) -> Result<()> {
     if !place.starts_with('/') {
         return Ok(());
     }
-    let old = on_file(Path::new(place), |disk| {
+    let old = on_file_within(Path::new(place), SETTLES_WITHIN, |disk| {
         let file = match File::open(disk) {
             Ok(file) => file,
             // The VMM says that better.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(cannot(disk, &e)),
+            Err(e) => return Err(cannot("opened", disk, &e)),
         };
-        left_over(|| file.sync_all()).map_err(|e| cannot(disk, &e))
+        // First what this machine still has to write: after a guest that was
+        // ended here those are its last writes.
+        let old = left_over(|| file.sync_all()).map_err(|e| cannot("synced", disk, &e))?;
+        read_anew(&file).map_err(|e| cannot("read", disk, &e))?;
+        Ok(old)
     })
     .await?;
     if let Some(old) = old {
@@ -43,9 +51,18 @@ pub async fn hear(place: &str) -> Result<()> {
     Ok(())
 }
 
-fn cannot(disk: &Path, why: &io::Error) -> HostError {
+/// Let go of what this machine has in memory of a file, and ask the storage for
+/// its beginning. A page whose write failed stays in memory as if it had been
+/// written, and would be read by the next guest until it is needed for something
+/// else.
+fn read_anew(file: &File) -> io::Result<()> {
+    fadvise(file, 0, None, Advice::DontNeed)?;
+    file.read_at(&mut [0; 4096], 0).map(|_| ())
+}
+
+fn cannot(be: &str, disk: &Path, why: &io::Error) -> HostError {
     HostError::failed(format!(
-        "{} cannot be synced, so no guest is given it: {why}",
+        "{} cannot be {be}, so no guest is given it: {why}",
         disk.display()
     ))
 }

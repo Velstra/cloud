@@ -97,7 +97,7 @@ pub mod lvm_pool;
 pub mod metadata;
 pub mod mtu;
 pub mod nftfilter;
-mod old_errors;
+pub mod old_errors;
 pub mod options;
 mod pages;
 pub mod pcidev;
