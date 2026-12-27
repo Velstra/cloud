@@ -170,6 +170,9 @@ const NOT_PLACED: Phrases = &[
 const MOVES: &str = "it is being moved to another machine, and nothing is done until it is clear \
                      where it runs";
 
+const VOLUMES_FOLLOW: &str = "the machine it moves to does not have its volumes ready yet, and it \
+                              runs on where it is";
+
 /// Why the machine of an object did not do what is asked of it.
 const NOT_DONE: Phrases = &[
     ("there is no device class ", "there is no such device class"),
@@ -210,10 +213,22 @@ const NOT_DONE: Phrases = &[
         "a disk of the guest cannot be used on its machine at the moment",
     ),
     (
-        " cannot be moved live with this guest ",
-        "a volume that is attached to it keeps it from being moved while it runs, and it runs \
-         on where it is. Detach the volume to let it move",
+        " migration with the mode Reboot",
+        "a volume that is attached to it cannot go along while it runs, and it runs on where it \
+         is. Detach the volume, or move the guest with the mode Reboot",
     ),
+    (
+        " is being detached from this guest",
+        "a volume is being detached from it, and it is not moved before that is done",
+    ),
+    (
+        " is read-only was changed while it was attached",
+        "whether a volume is read-only was changed while it was attached. Detach the volume and \
+         attach it again",
+    ),
+    (" since its attachment was changed", VOLUMES_FOLLOW),
+    ("the receiver on ", VOLUMES_FOLLOW),
+    (" would not be the same device on ", VOLUMES_FOLLOW),
     ("of memory left", "its machine has not enough memory left"),
     (
         "nothing has attached it yet",
@@ -961,6 +976,73 @@ mod tests {
             "no machine of this cell takes the guest now: out of service; \
              not enough processors free"
         );
+    }
+
+    /// Why a guest waits with its volumes, in the words the agents use.
+    #[test]
+    fn a_guest_that_waits_with_its_volumes_says_so_without_the_machine() {
+        use velstra_cloud_model::{
+            carried::{Held, may_send, to_open},
+            meta::{Meta, Placement, Timestamp},
+            resources::{Attachment, AttachmentStatus, Instance},
+        };
+        const DATA: &str = "projects/p1/volumes/data";
+        let meta = |name: &str| {
+            let name = ResourceName::parse(name).unwrap();
+            Meta::new(name, Placement::new("eu", "cell-1"))
+        };
+        let web = "projects/p1/instances/web";
+        let guest = Instance::new(meta(web), Default::default(), Default::default());
+        let spec = AttachmentSpec {
+            volume: DATA.into(),
+            instance: web.into(),
+            node: NODE.into(),
+            ..Default::default()
+        };
+        let status = AttachmentStatus {
+            attached: true,
+            node: Some(NODE.into()),
+            ..Default::default()
+        };
+        let data = Attachment::new(meta("projects/p1/attachments/data"), spec, status);
+        let to_open = |change: fn(&mut Attachment)| {
+            let mut data = data.clone();
+            data.status.observed_generation = data.meta.generation;
+            change(&mut data);
+            to_open(&guest, NODE, &[data], false).unwrap_err()
+        };
+        let said_of = |written: String| {
+            told(&velstra_cloud_model::Condition::new(
+                "HostActions",
+                velstra_cloud_model::ConditionStatus::False,
+                "ActionFailed",
+                &written,
+                1,
+            ))
+        };
+        let held = [(DATA.to_string(), Held::default())].into();
+        let send = |there| may_send(&guest, &held, &[], there, NODE, false).unwrap_err();
+        for (written, expected) in [
+            (send(None), "cannot go along"),
+            (send(Some(&Default::default())), "ready yet"),
+            (to_open(|_| ()), "cannot go along"),
+            (to_open(|a| a.status.observed_generation += 1), "ready yet"),
+            (
+                to_open(|a| a.meta.deleted_at = Some(Timestamp::now())),
+                "being detached",
+            ),
+            (
+                to_open(|a| {
+                    let read_only = velstra_cloud_model::carried::READ_ONLY;
+                    a.status.device_options = [(read_only.into(), "true".into())].into();
+                }),
+                "attach it again",
+            ),
+        ] {
+            let said = said_of(written.clone());
+            assert!(said.contains(expected), "{written}: {said}");
+            assert!(!said.contains(NODE), "{written}: {said}");
+        }
     }
 
     /// A phrase that nobody writes any more is a sentence nobody is told any more.
