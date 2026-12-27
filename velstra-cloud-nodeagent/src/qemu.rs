@@ -1905,10 +1905,13 @@ fn transferred_mib(answer: &Value) -> u64 {
 /// Mebibytes become bytes per second, because that is the unit QEMU takes and
 /// the platform's is the one a person reads. Zero stays zero, which QEMU also
 /// reads as unlimited — so the two vocabularies agree without a special case.
+///
+/// Named by the part of the device that has the disk. QEMU refuses the device
+/// itself: "does not have a block device backend".
 fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> serde_json::Value {
     let mib = |n: u32| u64::from(n) * 1024 * 1024;
     json!({
-        "id": id,
+        "id": format!("/machine/peripheral/{id}/virtio-backend"),
         "bps": 0,
         "bps_rd": mib(limits.read_mibps),
         "bps_wr": mib(limits.write_mibps),
@@ -2249,6 +2252,23 @@ mod tests {
             assert_eq!(sent["file"]["driver"], storage, "{at}");
             assert_eq!(sent["read-only"], true);
         }
+    }
+
+    /// QEMU takes limits for the part of the device that has the disk.
+    #[test]
+    fn a_volume_is_limited_by_the_name_qemu_has_for_its_disk() {
+        let limits = velstra_cloud_model::throttle::Limits {
+            iops: 77,
+            read_mibps: 1,
+            write_mibps: 0,
+        };
+        let sent = throttle_args("projects_p1_volumes_data", limits);
+        assert_eq!(
+            sent["id"],
+            "/machine/peripheral/projects_p1_volumes_data/virtio-backend"
+        );
+        assert_eq!(sent["bps_rd"], 1024 * 1024);
+        assert_eq!(sent["iops"], 77);
     }
 
     /// QEMU keeps drive ids and node names in one namespace and refuses to
