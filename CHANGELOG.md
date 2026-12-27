@@ -15,6 +15,60 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Changed
 
+- **A guest runs on at most one node, also while it is moved live.** Each node acts on
+  what the other one has reported. While it is open where the guest is, it is started
+  nowhere. A live migration stays until both nodes agree, also one that is deleted, and
+  `Moved` says which node it waits for. See *A live migration that does not end* in
+  `docs/operations.md`. *Upgrading:* finish or delete live migrations first, drain no
+  node until the upgrade is complete, and upgrade all node agents before the API and the
+  controllers. After it, compare on every node the guests that run there with the
+  instances; the same section says how.
+- **A migration is not changed after it was created.** Delete it and create a new one. One
+  migration of a guest is open at a time, in whatever project it is stored. One that
+  cannot be read holds back only the guest it is of or, if it does not say which, those
+  of its project.
+- **Post-copy migration is refused.** The mode stays known, and a console does not offer
+  it.
+- **Under QEMU a guest with an attached volume is moved with `Reboot`.** That takes the
+  volume along. A live migration of it waits, and names the volume.
+- **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
+  seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
+  is.
+- **A guest whose live migration fails in its last step is started again** from its disk
+  on the node it was on.
+- **The label `velstra.io/fenced-heartbeat` means that the machine is off, and nothing
+  else.** Every place that asks for it names the node and says what is confirmed. See
+  *Recover after host loss* in `docs/operations.md`. *Upgrading:* set it only for a machine
+  that is switched off or without power, not for one that cannot be reached.
+- **A recovered guest takes its ports and volumes along,** also on a cell with Fabric, once
+  the lost node is confirmed off. That node takes neither back when it returns, and no
+  open migration gives the guest back to it. The guest can be moved back later.
+- **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by
+  the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
+  `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered
+  once its `spec.desiredState` is `Stopped`.
+- **A node that is not heard from ends the guests that can run on another node:** those
+  with `onNodeLoss: restart` and those that are being moved. A guest with `leave` runs on.
+  The guests are killed at `spec.fenceAfterS` after the last heartbeat, whatever the node is
+  waiting for and also after a restart of its agent. `status.onNodeLoss` says what a node
+  goes by. *Upgrading:* this needs cgroup v2 and Linux 5.14 or later. On other machines the
+  agent ends guests only in its ordinary pass.
+- **A node that was away reads whose its guests are before it starts any.** The condition
+  `GuestsKnown` says when it cannot tell, and the critical alert `node-ownership-unknown`
+  names the guests. A guest that is in doubt for longer than `spec.fenceAfterS` is stopped if
+  it can be running elsewhere.
+- **A node that gets nothing done is not ready, and says with what.** After five minutes
+  `Ready` is `False` with the reason `PassIsStuck`, and it is given no new guests. It goes on
+  being heard, and its guests run on.
+- **A node says when it could not end a guest at its deadline,** in the condition
+  `GuestsCanBeEnded`.
+- **A hypervisor that does not answer is a state of its own.** Nothing is ended, given up or
+  started because of it before its time is over. A disk that does not answer holds up only
+  its own guest.
+- **Cancelling a live migration under Cloud Hypervisor stops the transfer.** That needs
+  Cloud Hypervisor v54. With an older one the migration stays until the transfer has ended.
+- **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
+  one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,
   lines in the audit and console sessions belong to one account, and `subjectUid`
   says which. When an account or a project is deleted, nobody gets its name before

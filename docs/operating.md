@@ -48,13 +48,13 @@ Create a **Maintenance window** for a particular node, start time and duration. 
 
 ## When a host disappears
 
-A missed heartbeat is insufficient evidence that a guest stopped. Check the recovery report and the independent fencing state before authorizing a restart elsewhere.
+A missed heartbeat is insufficient evidence that a guest stopped. Check the recovery report, and switch the machine off before you authorize a restart elsewhere.
 
 ```sh
 velstra --project p1 explain instances web-1 recovery
 ```
 
-[Recovery, external fencing and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
+[Recovery after host loss and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
 
 ## When a node cannot read the cell
 
@@ -189,7 +189,9 @@ velstra get nodes hv1 --json | jq '.status.conditions[] | select(.kind == "Disks
 
 The message names the guest, the volume and the place. The guest has the same
 condition without the place, and its attachment is `Ready=False` with the reason
-`WrongPlace`. The guest is not sent to another node until this is settled. Find out
+`WrongPlace`. The guest is not sent to another node until this is settled, with `Reboot`
+neither. If its node is lost, it is not recovered before its `spec.desiredState` is
+`Stopped`, and `:explainRecovery` says `DiskOutOfPlace`. Find out
 whose data is at the place, then stop the guest or detach the volume. The next start
 opens the volume's own place or nothing. Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are

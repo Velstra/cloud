@@ -158,6 +158,19 @@ one unless their project carries `spec.policy.customSizes` — granted by the
 cell operator, the same recorded act as `policy.floatingIps`. A cell with no
 flavors has no menu to hold anybody to, and behaves as before.
 
+### Labels only the cell writes
+
+`velstra.io/fenced-from` and `velstra.io/handed-over` on an instance, and
+`velstra.io/source-fenced` and `velstra.io/destination-fenced` on a migration,
+say which node may run a guest. Setting, changing or removing one is refused
+with `INVALID_ARGUMENT` at `meta.labels`. One that is sent back exactly as it is
+stored is accepted, so reading an object and writing all of it back works.
+
+`velstra.io/fenced-from` names every node the guest was taken from after that node
+was fenced, separated by commas, the last one at the end. A name goes when the
+guest returns to that node: before a live migration sends anything there, and once
+the node has reported that nothing of the old copy is left.
+
 ### Narrowing a list by label
 
 Every object carries `meta.labels`. A list can be narrowed by them:
@@ -2284,9 +2297,16 @@ POST /api/v1/projects/p1/migrations → 202
 { "id": "m1", "spec": { "instance": "projects/p1/instances/i1", "toNode": "node-b" } }
 ```
 
-`mode` (`Live`, `PostCopy`, `Reboot`), `downtimeMs`, `timeoutS` and
+`mode` (`Live`, `Reboot`), `downtimeMs`, `timeoutS` and
 `connections` may be given; omitted, they are the model's defaults — live
 pre-copy, a 300 ms final pause, an hour, one stream — never zeroes.
+
+`PostCopy` is a known mode and is refused. There the guest runs on the
+destination while part of its memory is still only on the source, and both nodes
+have to stay up until the end.
+
+One migration of a guest at a time. A new one is refused while another is open,
+and one that is being deleted is open until it is gone.
 
 **`Reboot` is not a transfer.** No receiver is opened and nothing crosses a
 wire: the source stops the guest, lets go by the same handover every mode uses,
@@ -2331,7 +2351,10 @@ asked:
 |---|---|---|
 | `PreparingReceiver` | `Unknown` | the destination is not listening yet |
 | `Transferring` | `Unknown` | memory is moving; `status.transferredMib` says how much |
-| `HandingOver` | `Unknown` | the source has let go, the destination has not claimed it yet |
+| `HandingOver` | `Unknown` | the guest runs on the destination and the source is giving it up, or has and the destination has not claimed it yet |
+| `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |
+| `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer |
+| `NotMoved` | `False` | the transfer ended without moving the guest; it is on the source |
 | `Arrived` | `True` | it is running on the destination |
 | `Timeout` | `False` | it did not finish within `spec.timeoutS`, and it says where the guest is now |
 | `NoSuchInstance` | `False` | the instance it names does not exist |
@@ -2345,8 +2368,11 @@ rather than expect it on an object it wrote.
 `Timeout` is a report, not a repair: nothing is moved back, because nothing was
 moved. The deadline that actually stops a transfer is `spec.timeoutS`, handed to
 the hypervisor with the send. Abandoning a migration is a `DELETE`, which tells
-the source to stop sending and the destination to tear its receiver down; the
-guest stays where it is.
+the source to stop sending and the destination to tear its receiver down. The
+object stays until both have reported, because only then is it certain where the
+guest is: usually on the source, and on the destination if it had arrived by
+then. See [Operations](operations.md#a-live-migration-that-does-not-end) for one
+that stays longer.
 
 ## Watching
 
@@ -2450,7 +2476,7 @@ GET /api/v1/projects/p1/instances/i1:explainMigration
 greys out what cannot work *before* the click, and a destination missing from
 the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
-(`AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
+(`PostCopyNotAvailable`, `AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
 `DestinationLacksImage`, `DestinationCannotFilter`, `SubnetOverlapsOnNode`,
 `SubnetOverlapsNodeNetwork`) and
@@ -2466,13 +2492,14 @@ the memory. It goes on by itself once there is enough. A `Reboot` move is checke
 when it is created and not again.
 
 **`?mode=`** picks which move is being asked about — `Live` (the default, and
-what a console's picker opens on), `PostCopy` or `Reboot` — and the answer echoes
+what a console's picker opens on) or `Reboot` — and the answer echoes
 it back, because it is only true of one of them. The modes refuse different
 things: a cold move crosses processors and carries a guest holding hardware,
 where a live one can do neither. This used to answer for `Live` and nothing else,
 so a fleet of unlike machines was told its guests could not move at all when
-every one of them could, with a restart. A `mode` that is not one of the three is
-refused rather than read as `Live`.
+every one of them could, with a restart. Asked for `PostCopy`, every node refuses
+with `PostCopyNotAvailable`. Any other `mode` is refused rather than read as
+`Live`.
 
 And so is the state of the cell's processors — the one question that is about
 the fleet rather than about any member of it, which is why it hangs off the
@@ -2644,10 +2671,13 @@ unreachable and still running every guest it holds, and starting those guests
 elsewhere then produces two of each writing to one volume — an outage turned
 into a restore from backup.
 
-Recovery requires independent fencing: the host must be powered off or isolated
-from shared storage before an operator records its current `status.lastHeartbeat`
-in the node label `velstra.io/fenced-heartbeat`. A later heartbeat invalidates
-that confirmation. The agent attempts to kill its guests after `spec.fenceAfterS`,
+Recovery requires that the machine is off: an operator switches it off and then
+records its current `status.lastHeartbeat` in the node label
+`velstra.io/fenced-heartbeat`. Whoever sets it confirms that the machine is
+switched off or its power is cut, and not only that it is unreachable; if it
+still runs, a guest can run twice and damage its disk. A later heartbeat
+invalidates that confirmation. The agent attempts to kill the guests that can be started
+elsewhere after `spec.fenceAfterS`,
 but an agent crash can leave guests running, so silence alone is never proof.
 The control plane also waits for the configured deadline plus its safety margin.
 See `operations.md` for the fencing and reconciliation procedure.
@@ -2665,14 +2695,17 @@ this platform is built to prevent:
 ```
 GET /api/v1/projects/p1/instances/i1:explainRecovery
 { "node": "nodes/node-b", "recoverable": false, "why": "WaitingForFencing",
-  "detail": "nodes/node-b was last heard from 30s ago; recovery requires at least 120s of silence and external fencing confirmation" }
+  "detail": "nodes/node-b was last heard from 30s ago; recovery requires at least 120s of silence and a confirmation that the machine is off" }
 ```
 
 `why` is a stable token — `PolicyIsLeave`, `WaitingForFencing`,
-`NodeDoesNotFence`, `FenceNotConfirmed`, `HoldsDevices`, `NotRunning`, `NotPlaced` — because the
-reasons are four different afternoons for whoever reads them. Recovery itself
-is one write: the controller clears `spec.node`, and the scheduler then places
-the guest exactly as it would any unplaced one.
+`NodeDoesNotFence`, `FenceNotConfirmed`, `HoldsDevices`, `DiskOutOfPlace`, `NotRunning`,
+`NotPlaced`, `MayRunAtTheDestination`, `MigrationNotSettled`,
+`MigrationUnreadable` — because the reasons are different afternoons for whoever reads
+them. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
+policy its node had read and goes by when it loses contact. Recovery itself is
+one write: the controller clears `spec.node`, and the scheduler then places the
+guest exactly as it would any unplaced one.
 
 ### Keeping guests apart, and keeping them together
 
@@ -3165,6 +3198,9 @@ GET /api/v1/nodes/node-b:explainMaintenance
   "draining": false,
   "unreadableWindows": [],
   "willMove": [ { "instance": "projects/p1/instances/web-1", "to": "node-a" } ],
+  "moving": [ { "instance": "projects/p1/instances/web-2", "to": "node-a",
+                "migration": "projects/p1/migrations/m1",
+                "state": "Transferring", "detail": "512 MiB copied to node-a" } ],
   "cannotMove": [ { "instance": "projects/p1/instances/gpu-1",
                     "why": [ { "node": "node-a", "detail": "…holds a passed-through device…" } ] } ] }
 ```
@@ -3172,6 +3208,9 @@ GET /api/v1/nodes/node-b:explainMaintenance
 `unreadableWindows` names the windows that may be this node's and cannot be read. One
 that names the node closes it to new guests, but no guest is moved for it, and its
 `drain` is `null`.
+
+`moving` are the guests whose migration has begun, with its `Moved` condition. A drain
+waits for each of them, and `detail` says what one waits for that does not go on.
 
 `cannotMove` is the half that decides whether tonight goes well: a guest that
 cannot move is stopped when the machine is, and every node's verdict is on the
