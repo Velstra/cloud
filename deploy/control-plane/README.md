@@ -7,6 +7,8 @@ Prepare at least three members, an odd voting set, valid mTLS certificates,
 verified SSH host keys and an existing healthy coordinator. On a new cell,
 `first-member.sh` makes that coordinator out of the etcd the package installed.
 Joining etcd data directories must be empty; the reconciler never erases them.
+Both scripts limit the etcd ports to the control planes of the inventory
+([who may reach etcd](../../docs/control-plane-membership.md#who-may-reach-etcd)).
 
 From the repository root:
 

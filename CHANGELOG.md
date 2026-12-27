@@ -69,6 +69,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- The deploy scripts for control planes take IPv6 addresses as well, and refuse a DNS
+  name as a member's `address` right away: etcd listens only on addresses, so such a
+  member never started.
 - **New and grown volumes on LVM without a thin pool are zeroed.** That is done
   before a guest can see the space, and the volume says `Preparing` or `Growing`
   with a percentage meanwhile. A disk that can zero by itself is done quickly;
@@ -85,6 +88,12 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Added
 
+- **The scripts for control planes limit who reaches etcd.** `first-member.sh` and
+  `reconcile.sh` let only the control planes of the inventory reach ports 2379 and
+  2380, with an nftables table of their own that etcd loads before it starts.
+  *Upgrading:* the next run of `reconcile.sh` sets it on a cell that exists. If another
+  machine uses etcd, for example to monitor it, name its address in `etcd.allowFrom`
+  first (`docs/control-plane-membership.md`).
 - **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
   for every node agent. A subnet that overlaps one is refused, and no node sets up a new
   network or gives a new guest an address there. Empty by default.
@@ -177,6 +186,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- etcd and the API can be named with an IPv6 address over TLS, as in
+  `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
 - All stores and all Fabric controllers that a setting names count as addresses that the
   machine connects to. One whose name does not resolve any more counts for where it was.
   While one never has since the controller started, no image is read from a public
