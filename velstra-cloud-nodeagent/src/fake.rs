@@ -110,6 +110,8 @@ struct Machine {
     /// Guests that arrive in the moment their receiver is closed, in a
     /// hypervisor that then says nothing.
     arriving_unheard: BTreeSet<String>,
+    /// Receivers that ended while they waited, and left something behind.
+    dead_receivers: BTreeSet<String>,
     /// Receivers whose setting up ended halfway: a process, and no URL.
     half_made: BTreeSet<String>,
     /// How often each guest was really booted here.
@@ -887,6 +889,29 @@ impl FakeVmm {
             .insert(instance.to_string());
     }
 
+    /// The receiver of this guest ends while it waits, and leaves its monitor
+    /// behind: what is seen then is a VMM that has failed.
+    pub fn kill_receiver(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        let Some(receiver) = m.receivers.remove(instance) else {
+            return;
+        };
+        let left = VmObservation {
+            size: None,
+            console_tail: String::new(),
+            console_bytes: 0,
+            devices: Vec::new(),
+            state: InstanceState::Failed,
+            pid: None,
+            started_at: None,
+        };
+        m.vms.insert(instance.to_string(), left);
+        m.dead_receivers.insert(instance.to_string());
+        let network = m.network.clone();
+        drop(m);
+        network.hang_up(&receiver.url);
+    }
+
     /// The guest arrives here in the moment its receiver is being closed: after
     /// anybody has looked, and in a hypervisor that does not answer yet.
     pub fn arrive_while_it_is_closed(&self, instance: &str) {
@@ -1493,6 +1518,9 @@ impl Vmm for FakeVmm {
                 .is_some_and(|r| r.phase == ReceiverPhase::Receiving)
             {
                 return Err(HostError::failed("a guest is on its way in"));
+            }
+            if m.dead_receivers.remove(instance) {
+                m.vms.remove(instance);
             }
             m.receivers
                 .remove(instance)

@@ -86,6 +86,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   what is stored. That includes the volumes of a guest that arrives by live migration.
 - **Cancelling a live migration under Cloud Hypervisor stops the transfer,** and the guest
   runs on where it was.
+- **A receiver that waits for a guest is ended at once** when its migration is given up,
+  also under Cloud Hypervisor. One that ends by itself again and again is made anew after a
+  growing pause.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,

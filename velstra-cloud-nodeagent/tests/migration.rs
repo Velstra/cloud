@@ -1240,6 +1240,31 @@ async fn a_guest_that_arrives_while_its_receiver_is_closed_is_not_ended() {
     );
 }
 
+/// Killing it would forget how often it has failed, and the next one would be made
+/// on every pass.
+#[tokio::test]
+async fn a_receiver_that_died_is_taken_down_and_not_killed() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    cell.destination_vmm.kill_receiver(I1);
+    cell.destination.resync().await;
+    assert!(!cell.destination_vmm.was_killed(I1));
+    assert!(cell.destination_vmm.is_receiving(I1));
+    let migration = read_migration(&cell.store, M1).await;
+    assert!(migration.status.receiver_ready);
+}
+
+/// A guest that failed here earlier has left something in the name the new one needs.
+#[tokio::test]
+async fn what_an_earlier_guest_left_makes_way_for_a_receiver() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.start_detached(I1);
+    cell.destination_vmm.crash(I1);
+    cell.destination_listens().await;
+    assert!(cell.destination_vmm.was_killed(I1));
+    assert!(cell.destination_vmm.is_receiving(I1));
+}
+
 /// The two nodes' clocks are apart. What is still on the wire gets its time to
 /// load by the clock of the node it loads on.
 #[tokio::test]

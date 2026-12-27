@@ -338,11 +338,45 @@ async fn a_receiver_that_dies_while_it_waits_is_not_made_again_all_the_time() {
                 .unwrap();
             node.kill_unit("velstra-in-").await;
             node.vmm.tear_down_receiver(node.instance()).await.unwrap();
+            let seen = node.vmm.observe().await.unwrap();
+            assert!(!node.is_in(&seen), "{hypervisor}: {seen:?}");
         }
         let why = node.receive().await;
         assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
         node.vmm.delete(node.instance()).await.unwrap();
         assert_forgotten(node.instance());
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// There is no guest in it that would have to shut down first.
+#[tokio::test]
+async fn a_receiver_that_waits_is_ended_at_once() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, ..) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-9", &guest).await;
+        for way in ["close", "kill", "delete"] {
+            node.vmm
+                .prepare_receiver(&node.request, MigrationMode::Live)
+                .await
+                .unwrap();
+            let asked = Instant::now();
+            let done = match way {
+                "close" => node.vmm.tear_down_receiver(node.instance()).await,
+                "kill" => node.vmm.kill(node.instance()).await,
+                _ => node.vmm.delete(node.instance()).await,
+            };
+            done.unwrap();
+            let took = asked.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "{hypervisor}, {way}: {took:?}"
+            );
+            assert_forgotten(node.instance());
+        }
         eprintln!("ok: {hypervisor}");
     }
 }

@@ -272,6 +272,25 @@ impl CloudHypervisorVmm {
         guest_units::are_over(self.layout.scope, &self.units(instance)).await
     }
 
+    /// End the VMM a guest was to arrive in, if it is still only that. It answers
+    /// nothing while it waits, so this comes before any question to the guest.
+    async fn end_receiver(&self, instance: &str) -> Result<()> {
+        // Looked at only where one was set up: a silent guest is not waited for.
+        if self.receiver_url(instance).is_some()
+            && matches!(self.incoming(instance).await, Incoming::Receiver(_))
+        {
+            self.end_empty_receiver(instance).await?;
+        }
+        Ok(())
+    }
+
+    /// The VMM before what waits for it, so that nothing lands in between.
+    async fn end_empty_receiver(&self, instance: &str) -> Result<()> {
+        guest_units::end_empty(self.layout.scope, self.incoming_unit(instance)).await?;
+        hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
+        Ok(())
+    }
+
     /// End the guest wherever it runs. What was noted of a VMM ends with it: the
     /// next one listens in the same place.
     async fn end(&self, instance: &str) -> Result<()> {
@@ -291,6 +310,7 @@ impl CloudHypervisorVmm {
     async fn make_way(&self, instance: &str) -> Result<bool> {
         let mut idle = Vec::new();
         let mut silent = Vec::new();
+        let mut is_receiver = false;
 
         let (unit, socket) = (self.unit(instance), self.socket(instance));
         if guest_units::is_over(self.layout.scope, &unit).await? {
@@ -312,7 +332,7 @@ impl CloudHypervisorVmm {
                     "{instance} is on its way in; it is not started from its disk now"
                 )));
             }
-            Incoming::Receiver(_) => idle.push(unit),
+            Incoming::Receiver(_) => is_receiver = true,
             Incoming::Guest => {
                 if matches!(self.ask(&socket).await, Answer::Guest(body) if is_held(&body)) {
                     return Ok(false);
@@ -325,6 +345,9 @@ impl CloudHypervisorVmm {
             }
         }
         self.silences.all_missed(&silent, self.layout.patience)?;
+        if is_receiver {
+            self.end_empty_receiver(instance).await?;
+        }
         guest_units::end(self.layout.scope, &idle).await?;
         for socket in &silent {
             self.silences.heard(socket);
@@ -1029,6 +1052,7 @@ impl Vmm for CloudHypervisorVmm {
         // `quit` ends the VMM process where `system_powerdown` only asks the
         // guest to. The unit goes with it; the disk and the directory stay,
         // because this is a stop and not a delete.
+        self.end_receiver(instance).await?;
         // `vm.shutdown` here is the hard one: Cloud Hypervisor's `vm.power-button`
         // is the ACPI press that `stop` already made and this guest ignored.
         let _ = self.api(instance, "PUT", "/api/v1/vm.shutdown", "").await;
@@ -1087,6 +1111,7 @@ impl Vmm for CloudHypervisorVmm {
     }
 
     async fn delete(&self, instance: &str) -> Result<()> {
+        self.end_receiver(instance).await?;
         // Either socket: a guest that arrived by migration answers on the
         // incoming one, and asking the absent one would skip the shutdown.
         if self.live(instance).await.1.exists() {
@@ -1259,11 +1284,9 @@ impl Vmm for CloudHypervisorVmm {
             Incoming::Receiver(_) => self.failures.forget(&units),
             _ => {}
         }
-        // The VMM before what waits for it, so that nothing lands in between.
         let socket = self.incoming_socket(instance);
-        guest_units::end(self.layout.scope, &[self.incoming_unit(instance)]).await?;
+        self.end_empty_receiver(instance).await?;
         self.silences.heard(&socket);
-        hostfs::stop_unit(self.layout.scope, &self.receive_unit(instance)).await;
         self.forget_receiver(instance);
         Ok(())
     }

@@ -1388,6 +1388,18 @@ impl Agent {
         Ok(true)
     }
 
+    /// A receiver that died is taken down and not killed: how often it failed is
+    /// remembered then, and the next one waits for that.
+    async fn clear_the_name(&self, name: &str) -> Result<(), String> {
+        let taken_down = self.vmm.tear_down_receiver(name).await;
+        taken_down.map_err(|e| e.to_string())?;
+        let left = self.vmm.observe().await.map_err(|e| e.to_string())?;
+        if left.vms.contains_key(name) {
+            self.vmm.kill(name).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Everything that has to be true here before a guest can arrive.
     ///
     /// A receiver on its own is not enough. The guest resumes into its own root
@@ -1415,9 +1427,9 @@ impl Agent {
         };
         if host.vms.contains_key(name) {
             // Not running, or this node would not have been asked to listen:
-            // what a receiver that died has left. It belongs to no guest, and
-            // the new one needs its name.
-            self.vmm.kill(name).await.map_err(|e| e.to_string())?;
+            // what a receiver that died has left, or a guest from earlier. The
+            // new one needs its name.
+            self.clear_the_name(name).await?;
         }
         if let Some(stranger) = stranger_in(instance) {
             return Err(stranger.to_string().into());
