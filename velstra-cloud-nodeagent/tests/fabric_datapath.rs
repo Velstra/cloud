@@ -1218,6 +1218,59 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
     assert!(config.srv6_floods.is_empty());
 }
 
+/// The configs a node is served from now on, as an agent sees them.
+async fn every_config_of(
+    fabric: &Fabric,
+    node: &str,
+) -> tokio::sync::mpsc::UnboundedReceiver<pb::NodeConfig> {
+    let mut stream = fabric
+        .control()
+        .await
+        .expect("the agent-facing channel")
+        .watch_config(pb::NodeRequest {
+            node_id: node.into(),
+        })
+        .await
+        .expect("watching this node's config")
+        .into_inner();
+    let (tell, configs) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(Some(config)) = stream.message().await {
+            if tell.send(config).is_err() {
+                return;
+            }
+        }
+    });
+    configs
+}
+
+/// Wait for a config with this tap. Its rules come with it.
+async fn comes_with_its_rules(
+    configs: &mut tokio::sync::mpsc::UnboundedReceiver<pb::NodeConfig>,
+    tap: &str,
+) {
+    let mut seen = 0;
+    while let Ok(Some(config)) =
+        tokio::time::timeout(Duration::from_millis(1500), configs.recv()).await
+    {
+        let Some(interface) = config.interfaces.iter().find(|i| i.name == tap) else {
+            continue;
+        };
+        seen += 1;
+        let policy = config
+            .policies
+            .iter()
+            .find(|p| p.id == interface.policy)
+            .expect("an interface without a policy");
+        assert!(
+            policy.egress_default_drop && policy.port_rules.iter().any(|r| r.port == 443),
+            "config {}: {policy:?}",
+            config.version
+        );
+    }
+    assert!(seen > 0, "this node was never served the port");
+}
+
 /// Two nodes of one cell, and a port with a rule and a ceiling.
 struct TwoNodes {
     fabric: Fabric,
@@ -1306,6 +1359,66 @@ impl TwoNodes {
     }
 }
 
+/// A guest runs on its new node before anybody has written that down. Its port
+/// comes with it then, as it is, and the source has not let go of anything.
+#[tokio::test]
+async fn a_port_moves_with_its_guest_and_keeps_its_rules() {
+    let Some(cell) = TwoNodes::new(20931, "vm", "10.20.0.17").await else {
+        return;
+    };
+    let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
+    let tap = cell
+        .source
+        .program(PORT, spec, network, rules)
+        .await
+        .expect("programming the port on the source");
+    let before = cell.ports().await;
+    cell.destination
+        .prepare_incoming(PORT, spec, network, rules)
+        .await
+        .expect("a wire for the receiver");
+    assert_eq!(cell.ports().await, before, "moved before the guest arrived");
+
+    let mut configs = every_config_of(&cell.fabric, "node-b").await;
+    let is_here = (cell.destination)
+        .take_over(PORT, spec, network, &["node-a"])
+        .await
+        .expect("taking the port over");
+    assert!(is_here);
+    comes_with_its_rules(&mut configs, &tap).await;
+
+    let after = cell.ports().await;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0].host, "node-b");
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].mac, before[0].mac);
+    assert_eq!(after[0].rate_limit_mbit, Some(250));
+
+    // Asked again, as after a restart of the agent.
+    let is_here = (cell.destination)
+        .take_over(PORT, spec, network, &["node-a"])
+        .await
+        .expect("it is here already");
+    assert!(is_here);
+    // The source lets go afterwards, and takes nothing with it.
+    cell.source.unprogram(PORT).await.expect("letting go");
+    assert_eq!(cell.ports().await, after);
+    let served = cell.fabric.served_with("node-b", &tap).await;
+    let policy = served
+        .interfaces
+        .iter()
+        .find(|i| i.name == tap)
+        .unwrap()
+        .policy;
+    assert!(
+        served
+            .policies
+            .iter()
+            .any(|p| p.id == policy && p.egress_default_drop)
+    );
+    let _ = cell.destination.unprogram(PORT).await;
+}
+
 /// Only the port that is meant. A tap's name is short, and two ports can come to
 /// the same one.
 #[tokio::test]
@@ -1315,10 +1428,11 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
     };
     let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, spec, network, &["node-a"])
             .await
-            .is_err(),
+            .expect("asking the fabric"),
         "there is nothing to take over yet"
     );
     assert!(cell.ports().await.is_empty());
@@ -1332,26 +1446,29 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
         ..spec.clone()
     };
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, &another, network, &["node-a"])
             .await
-            .is_err()
+            .expect("asking the fabric")
     );
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(PORT, spec, network, &["node-c"])
             .await
-            .is_err(),
+            .expect("asking the fabric"),
         "taken from a node the guest did not come from"
     );
     // The address is this port's. Another one that asks for it is told so, also
     // when its guest came from the same node.
     let other = "projects/p1/ports/other";
     assert!(
-        cell.destination
+        !cell
+            .destination
             .take_over(other, spec, network, &["node-a"])
             .await
-            .is_err()
+            .expect("asking the fabric")
     );
     assert!(
         cell.destination
@@ -1382,6 +1499,28 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
     let _ = cell.source.unprogram(PORT).await;
 }
 
+#[tokio::test]
+async fn a_port_is_created_together_with_its_security_groups() {
+    let Some(cell) = TwoNodes::new(20971, "vo", "10.20.0.37").await else {
+        return;
+    };
+    // The host has to be there before its config can be watched.
+    cell.source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming the port");
+    cell.source.unprogram(PORT).await.expect("and taking it");
+
+    let mut configs = every_config_of(&cell.fabric, "node-a").await;
+    let tap = cell
+        .source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming it again");
+    comes_with_its_rules(&mut configs, &tap).await;
+    let _ = cell.source.unprogram(PORT).await;
+}
+
 /// A node that lost its power gives nothing back. The guest is started on
 /// another one, and its address with it.
 #[tokio::test]
@@ -1401,10 +1540,11 @@ async fn a_port_is_taken_from_a_node_that_was_fenced() {
             .is_err(),
         "an address on two nodes"
     );
-    cell.destination
+    let is_here = (cell.destination)
         .take_over(PORT, spec, network, &["node-a"])
         .await
         .expect("taking it from the fenced node");
+    assert!(is_here);
     cell.destination
         .program(PORT, spec, network, rules)
         .await

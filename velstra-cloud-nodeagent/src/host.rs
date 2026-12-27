@@ -507,6 +507,16 @@ pub trait Vmm: Send + Sync + 'static {
     /// whatever supervises the process and never concluded from a socket.
     async fn holds_process(&self, instance: &str) -> Result<bool>;
 
+    /// Returns once a guest that is being sent to this machine runs here.
+    ///
+    /// It looks every `poll`, many times a second, so an implementation asks that
+    /// guest's hypervisor and nothing else. No answer is a no: it looks again.
+    async fn arrival(&self, instance: &str, poll: std::time::Duration) {
+        while !self.observe().await.is_ok_and(|host| host.runs(instance)) {
+            tokio::time::sleep(poll).await;
+        }
+    }
+
     /// Open a volume for a guest and return the device the guest sees.
     /// Plug a volume into a running guest.
     ///
@@ -717,14 +727,17 @@ pub trait Datapath: Send + Sync + 'static {
     ///
     /// Only from `from`, the nodes the guest came from. A port that is on any
     /// other one is there for a reason this node does not know.
+    ///
+    /// Says whether the port is here now. If not, there is none on those nodes,
+    /// and asking again changes nothing by itself.
     async fn take_over(
         &self,
         _port: &str,
         _spec: &PortSpec,
         _network: &NetworkSpec,
         _from: &[&str],
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<bool> {
+        Ok(true)
     }
 
     async fn unprogram(&self, port: &str) -> Result<()>;
