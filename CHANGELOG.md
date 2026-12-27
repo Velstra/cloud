@@ -68,8 +68,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A guest gets a disk only once its node can sync it.** A write of an earlier guest that
   failed on that node is logged there and does not reach the next guest, which begins with
   what is stored. That includes the volumes of a guest that arrives by live migration.
-- **Cancelling a live migration under Cloud Hypervisor stops the transfer.** That needs
-  Cloud Hypervisor v54. With an older one the migration stays until the transfer has ended.
+- **Cancelling a live migration under Cloud Hypervisor stops the transfer,** and the guest
+  runs on where it was.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,
