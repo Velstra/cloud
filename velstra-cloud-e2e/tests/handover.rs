@@ -1786,6 +1786,9 @@ async fn a_guest_has_its_network_when_it_arrives_and_not_when_that_is_written_do
         assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
         assert!(cell.step < 100, "{}", cell.said.join("\n"));
     }
+    // What is attached follows a turn later.
+    cell.come_to_rest().await;
+    assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
     cell.check_the_end(false).await;
 }
 
