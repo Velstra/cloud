@@ -39,6 +39,12 @@
 //! nothing at all — no writes on the ordinary pass, which is every pass in
 //! every cell where nothing is broken.
 
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
@@ -47,11 +53,14 @@ use velstra_cloud_model::{
     meta::Timestamp,
     migration::{MigrationSpec, MigrationStatus},
     recovery::{self, Migrations},
-    resources::{Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
+    resources::{Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus},
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler};
+use crate::{
+    Result,
+    runner::{Changed, Reconciler, Related, Wake},
+};
 
 const WHO: &str = "recovery";
 
@@ -60,7 +69,10 @@ pub struct RecoveryController {
     nodes: TypedStore<NodeSpec, NodeStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
     margin_s: u32,
-    now: std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// How long a guest still waits whose node is confirmed to be off, from its
+    /// last pass until the loop asks for it.
+    waits: Mutex<BTreeMap<String, Duration>>,
+    now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
 impl RecoveryController {
@@ -74,13 +86,14 @@ impl RecoveryController {
             nodes,
             migrations,
             margin_s: ha::RECOVERY_MARGIN_S,
-            now: std::sync::Arc::new(Timestamp::now),
+            waits: Mutex::default(),
+            now: Arc::new(Timestamp::now),
         }
     }
 
     /// Drive this controller from a clock the caller owns.
     pub fn with_clock(mut self, now: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
-        self.now = std::sync::Arc::new(now);
+        self.now = Arc::new(now);
         self
     }
 
@@ -107,6 +120,30 @@ impl Reconciler for RecoveryController {
 
     fn name(&self) -> &'static str {
         "recovery"
+    }
+
+    fn related(&self) -> Vec<Related> {
+        let nodes = |changed: Changed<'_>| match changed.value.map(serde_json::from_slice::<Node>) {
+            // Nodes report every few seconds. Of one that is off there are no
+            // reports, and which guests it had is in the guests.
+            Some(Ok(node)) if !recovery::needs_migrations(&node) => Wake::These(Vec::new()),
+            _ => Wake::All,
+        };
+        vec![
+            Related {
+                prefix: self.nodes.prefix(),
+                wake: Arc::new(nodes),
+            },
+            // One that is open can hold its guest back.
+            Related::of::<MigrationSpec, MigrationStatus>(self.migrations.prefix(), |migration| {
+                vec![migration.guest().to_string()]
+            }),
+        ]
+    }
+
+    fn requeue_after(&self, object: Option<&Instance>) -> Option<Duration> {
+        let name = object?.meta.name.to_string();
+        self.waits.lock().unwrap().remove(&name)
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Instance>) -> Result<()> {
@@ -154,7 +191,17 @@ impl Reconciler for RecoveryController {
             }
             // Nothing, and nothing written. Why is answerable at
             // `:explainRecovery`, which runs this same function on demand.
-            Err(_) => Ok(()),
+            Err(why) => {
+                // Nothing else will happen that could wake it. Of a node that is
+                // not confirmed to be off, the confirmation will.
+                if let Some(rest) = why
+                    .remaining()
+                    .filter(|_| recovery::needs_migrations(&node))
+                {
+                    self.waits.lock().unwrap().insert(name.to_string(), rest);
+                }
+                Ok(())
+            }
             Ok(()) => {
                 info!(
                     instance = %name,
@@ -186,9 +233,12 @@ impl Reconciler for RecoveryController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
     };
 
     use velstra_cloud_model::{
@@ -208,6 +258,7 @@ mod tests {
     const S: u64 = 1000;
 
     struct Fixture {
+        store: Arc<dyn Store>,
         instances: TypedStore<InstanceSpec, InstanceStatus>,
         controller: RecoveryController,
         now: Arc<AtomicU64>,
@@ -299,6 +350,7 @@ mod tests {
         .with_clock(move || Timestamp(reading.load(Ordering::Relaxed)));
 
         Fixture {
+            store,
             instances,
             controller,
             now,
@@ -639,5 +691,107 @@ mod tests {
             before.meta.revision, after.meta.revision,
             "a pass over an unplaced guest wrote something"
         );
+    }
+
+    /// The controller as it runs, which looks at everything once and then not
+    /// again for an hour.
+    struct Running {
+        guest: TypedStore<InstanceSpec, InstanceStatus>,
+        nodes: TypedStore<NodeSpec, NodeStatus>,
+        heard: u64,
+        _stop: tokio::sync::watch::Sender<bool>,
+    }
+
+    /// The node may be quiet for two seconds, and nobody has confirmed anything.
+    async fn running() -> Running {
+        let f = fixture(2, OnNodeLoss::Restart).await;
+        f.confirm(None).await;
+        let nodes = f.controller.nodes.clone();
+        let controller = f.controller.with_margin(0).with_clock(Timestamp::now);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        tokio::spawn(crate::runner::run(
+            Arc::new(controller),
+            f.instances.clone(),
+            f.store,
+            crate::runner::LoopConfig {
+                resync: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            crate::metrics::Metrics::new(),
+            stopped,
+        ));
+        Running {
+            guest: f.instances,
+            nodes,
+            heard: f.heard,
+            _stop: stop,
+        }
+    }
+
+    impl Running {
+        async fn confirm(&self) {
+            let mut n = self.nodes.get(NODE).await.unwrap().unwrap();
+            let heard = self.heard.to_string();
+            n.meta
+                .labels
+                .insert(ha::FENCED_HEARTBEAT_LABEL.into(), heard);
+            let test = Writer::controller("test");
+            self.nodes.update(&n, &test).await.unwrap();
+        }
+
+        /// How long after the last heartbeat the guest was taken off its node.
+        async fn unplaced_after(&self) -> Option<Duration> {
+            for _ in 0..500 {
+                let guest = self.guest.get(GUEST).await.unwrap().unwrap();
+                if guest.spec.node.is_none() {
+                    let now = Timestamp::now().0;
+                    return Some(Duration::from_millis(now - self.heard));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_is_acted_on_when_it_is_given() {
+        let cell = running().await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let guest = cell.guest.get(GUEST).await.unwrap().unwrap();
+        assert!(guest.spec.node.is_some());
+        cell.confirm().await;
+        assert!(cell.unplaced_after().await.is_some());
+    }
+
+    /// The rest of the time is waited for, and not the next look at everything.
+    #[tokio::test]
+    async fn a_confirmation_that_comes_early_counts_when_the_time_is_over() {
+        let cell = running().await;
+        cell.confirm().await;
+        let after = cell.unplaced_after().await.expect("it is unplaced");
+        assert!(after >= Duration::from_secs(2), "{after:?}");
+    }
+
+    /// Nodes report all the time, and only one that is off is a reason to look.
+    #[tokio::test]
+    async fn a_report_of_a_node_wakes_nobody() {
+        let f = fixture(60, OnNodeLoss::Restart).await;
+        let prefix = f.controller.nodes.prefix();
+        let related = f.controller.related();
+        let nodes = related.iter().find(|r| r.prefix == prefix);
+        let nodes = nodes.expect("nodes are watched");
+        let wakes = async || {
+            let node = f.controller.nodes.get(NODE).await.unwrap().unwrap();
+            let bytes = serde_json::to_vec(&node).unwrap();
+            (nodes.wake)(crate::runner::Changed {
+                name: NODE,
+                value: Some(&bytes),
+            })
+        };
+        assert_eq!(wakes().await, Wake::All);
+        f.confirm(Some("1")).await;
+        assert_eq!(wakes().await, Wake::These(vec![]));
+        f.confirm(None).await;
+        assert_eq!(wakes().await, Wake::These(vec![]));
     }
 }

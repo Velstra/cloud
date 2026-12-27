@@ -197,6 +197,39 @@ impl QemuVmm {
         guest_units::are_over(self.layout.scope, &units).await
     }
 
+    /// The PCI devices its VMMs were started with, of both units as long as they are
+    /// not over. `None` when nobody can say.
+    async fn passed_to(&self, instance: &str) -> Option<Vec<String>> {
+        let mut held = Vec::new();
+        for unit in [self.unit(instance), self.incoming_unit(instance)] {
+            let is_over = guest_units::is_over(self.layout.scope, &unit).await;
+            if !is_over.unwrap_or(false) {
+                let command = hostfs::unit_command(self.layout.scope, &unit).await?;
+                held.extend(passed_devices(&command));
+            }
+        }
+        Some(held)
+    }
+
+    /// The devices of units that are not running and not over either, with no directory
+    /// beside them: a VMM that is still stopping holds what it had.
+    async fn note_the_rest(&self, units: Option<BTreeSet<String>>, host: &mut HostState) {
+        host.may_run_others = units.is_none();
+        for unit in units.into_iter().flatten() {
+            let slugged = UNIT_PREFIXES.iter().find_map(|p| unit.strip_prefix(p));
+            let Some(instance) = slugged.map(hostfs::from_unit_slug) else {
+                continue;
+            };
+            if host.vms.contains_key(&instance) || host.silent_on_disks.contains(&instance) {
+                continue;
+            }
+            let devices = noted(host, &instance, self.passed_to(&instance).await);
+            if !devices.is_empty() {
+                host.also_held.insert(instance, devices);
+            }
+        }
+    }
+
     /// Which of the two VMMs is this guest's, right now. The ordinary pair wins
     /// when both are there, which is the state during a transfer: the guest is
     /// still the outgoing one until it is not.
@@ -634,7 +667,7 @@ impl Vmm for QemuVmm {
         // device is *not* known here and is deliberately left blank: a device
         // passed to a guest is bound to `vfio-pci` exactly like a free one, so
         // sysfs cannot tell them apart. The agent overlays that from the
-        // instances it holds — see `Agent::mark_held_devices`.
+        // instances it holds — see `agent::hardware`.
         host.pci_devices = crate::pcidev::observe(&Default::default());
         host.installed = crate::installed::observe();
 
@@ -682,8 +715,13 @@ impl Vmm for QemuVmm {
                 if pid.is_some() {
                     host.unanswered.insert(instance.clone());
                 }
+                let mut devices = Vec::new();
                 if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance.clone());
+                    devices = noted(&mut host, &instance, self.passed_to(&instance).await);
+                }
+                if failure.is_none() && !devices.is_empty() {
+                    host.also_held.insert(instance.clone(), devices.clone());
                 }
                 if let Some(why) = failure {
                     host.vms.insert(
@@ -698,7 +736,7 @@ impl Vmm for QemuVmm {
                             state: InstanceState::Failed,
                             pid,
                             started_at,
-                            devices: Vec::new(),
+                            devices,
                         },
                     );
                 }
@@ -714,9 +752,11 @@ impl Vmm for QemuVmm {
                 // for, nor release a volume of.
                 let (unit, _) = self.live(&instance).await;
                 let why = self.failures.seen(self.layout.scope, &unit).await;
+                let mut devices = Vec::new();
                 if !self.has_ended(&instance).await {
                     host.unanswered.insert(instance.clone());
                     host.silent_on_disks.insert(instance.clone());
+                    devices = noted(&mut host, &instance, self.passed_to(&instance).await);
                 }
                 host.vms.insert(
                     instance,
@@ -733,10 +773,9 @@ impl Vmm for QemuVmm {
                         pid: hostfs::main_pid(self.layout.scope, &unit).await,
                         started_at,
                         // A dead VMM holds nothing: whatever it had is back
-                        // with the host, and reporting otherwise would keep a
-                        // device out of everyone's reach until somebody
-                        // noticed.
-                        devices: Vec::new(),
+                        // with the host. One that only does not answer has it
+                        // still.
+                        devices,
                     },
                 );
                 continue;
@@ -790,14 +829,24 @@ impl Vmm for QemuVmm {
                 host.open_disks.insert(instance.clone(), open);
             }
 
-            if self.live(&instance).await.0 == self.incoming_unit(&instance) {
+            let (unit, _) = self.live(&instance).await;
+            // Read back off the running VMM's own command line, the same way a
+            // receiver's URL is. The agent therefore remembers nothing: a
+            // restarted agent recovers which guest holds which device from the
+            // machine, which is the rule this whole crate is built on.
+            let started_with = hostfs::unit_command(self.layout.scope, &unit).await;
+            let passed = started_with.as_deref().map(passed_devices);
+            let devices = noted(&mut host, &instance, passed);
+            let command = if unit == self.incoming_unit(&instance) {
                 host.arrived.insert(instance.clone());
-            }
-            let command = hostfs::unit_command(self.layout.scope, &self.unit(&instance))
-                .await
-                .unwrap_or_default();
+                hostfs::unit_command(self.layout.scope, &self.unit(&instance)).await
+            } else {
+                started_with
+            };
             // Unreported when its storage does not answer.
-            let size = look.disk_gib.and_then(|gib| running_size(&command, gib));
+            let size = look
+                .disk_gib
+                .and_then(|gib| running_size(&command.unwrap_or_default(), gib));
             host.vms.insert(
                 instance.clone(),
                 VmObservation {
@@ -807,12 +856,7 @@ impl Vmm for QemuVmm {
                     state: state_of(&state),
                     pid: hostfs::main_pid(self.layout.scope, &self.unit(&instance)).await,
                     started_at,
-                    // Read back off the running VMM's own command line, the
-                    // same way a receiver's URL is. The agent therefore
-                    // remembers nothing: a restarted agent recovers which
-                    // guest holds which device from the machine, which is the
-                    // rule this whole crate is built on.
-                    devices: passed_devices(&command),
+                    devices,
                 },
             );
         }
@@ -839,6 +883,7 @@ impl Vmm for QemuVmm {
                 // Nobody has asked it anything.
                 host.unanswered.insert(instance.clone());
                 host.silent_on_disks.insert(instance.clone());
+                let devices = noted(&mut host, &instance, self.passed_to(&instance).await);
                 host.vms.insert(
                     instance.clone(),
                     VmObservation {
@@ -848,11 +893,12 @@ impl Vmm for QemuVmm {
                         state: InstanceState::Running,
                         pid: hostfs::main_pid(self.layout.scope, &unit).await,
                         started_at: None,
-                        devices: Vec::new(),
+                        devices,
                     },
                 );
             }
         }
+        self.note_the_rest(units, &mut host).await;
 
         host.hypervisor = self.release.read().await;
         for (instance, vm) in &host.vms {
@@ -1359,6 +1405,14 @@ fn running_size(
         vcpus: after("-smp")?.split(',').next()?.parse().ok()?,
         memory_mib: after("-m")?.parse().ok()?,
         root_disk_gib: disk_gib,
+    })
+}
+
+/// What this guest holds, or a note that nobody can say.
+fn noted(host: &mut HostState, instance: &str, passed: Option<Vec<String>>) -> Vec<String> {
+    passed.unwrap_or_else(|| {
+        host.silent_on_devices.insert(instance.to_string());
+        Vec::new()
     })
 }
 
@@ -2194,6 +2248,74 @@ mod tests {
             assert_eq!(host.silent_on_disks.contains(GUEST), !answers);
             server.abort();
             std::fs::remove_dir_all(run_dir).unwrap();
+        }
+    }
+
+    /// Something that runs in this unit of the user's own systemd with the words of a
+    /// guest that was given a device, until the test is over.
+    struct Unit(String);
+
+    impl Unit {
+        fn run(unit: &str, address: &str) -> Option<Self> {
+            let device = format!("vfio-pci,host={address}");
+            let script = ["sh", "-c", "sleep 60", "sh", "-device", &device];
+            let started = std::process::Command::new("systemd-run")
+                .args(["--user", "--quiet", "--collect", "--unit", unit])
+                .args(script)
+                .status();
+            started
+                .is_ok_and(|s| s.success())
+                .then(|| Self(unit.into()))
+        }
+    }
+
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+
+    /// A VMM shows its guest a while after its unit has begun, and one that hangs shows
+    /// it no more. Both hold what they were started with.
+    #[tokio::test]
+    async fn a_vmm_that_says_nothing_holds_its_devices_until_its_unit_is_over() {
+        const ADDRESS: &str = "0000:41:00.0";
+        for (nth, leaves) in ["nothing", "directory", "socket"].into_iter().enumerate() {
+            for prefix in UNIT_PREFIXES {
+                let root = tempfile::tempdir().unwrap();
+                let vmm = QemuVmm::new(Layout {
+                    run_dir: root.path().join("disks"),
+                    image_dir: root.path().join("images"),
+                    incoming_dir: root.path().join("images/incoming"),
+                    sockets_dir: Some(root.path().join("s")),
+                    scope: hostfs::Scope::User,
+                    ..layout()
+                });
+                let guest = format!("projects/p1/instances/held-{}-{nth}", std::process::id());
+                let unit = format!("{prefix}{}", hostfs::unit_slug(&guest));
+                let Some(running) = Unit::run(&unit, ADDRESS) else {
+                    eprintln!("skipped: needs a systemd of the user");
+                    return;
+                };
+                if leaves != "nothing" {
+                    std::fs::create_dir_all(vmm.layout.dir(&guest)).unwrap();
+                }
+                if leaves == "socket" {
+                    let socket = vmm.layout.socket(&guest, MONITOR);
+                    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+                    std::fs::write(socket, b"").unwrap();
+                }
+                let host = vmm.observe().await.unwrap();
+                assert_eq!(host.devices_of(&guest), [ADDRESS], "{prefix}, {leaves}");
+                assert!(!host.is_silent_on_devices(&guest), "{prefix}, {leaves}");
+
+                drop(running);
+                let host = vmm.observe().await.unwrap();
+                assert!(host.devices_of(&guest).is_empty(), "{prefix}, {leaves}");
+                assert!(!host.is_silent_on_devices(&guest), "{prefix}, {leaves}");
+            }
         }
     }
 

@@ -70,6 +70,7 @@ mod ceph;
 mod deadline;
 mod firewall;
 mod guarding;
+mod hardware;
 mod known;
 mod members;
 mod migrate;
@@ -536,6 +537,8 @@ pub struct Agent {
     turned_away: std::sync::Mutex<BTreeMap<String, String>>,
     /// What this machine is said to be instead of looking. For tests.
     pretended: Option<crate::localnet::Itself>,
+    /// The PCI devices it gave to guests that have not ended since. See [`hardware`].
+    given: hardware::Given,
     guests: GuestRegistry,
     /// How this node runs Ceph's own tools. A field so a test can point it at
     /// something that is not `cephadm`, and so the pass does not construct one
@@ -673,6 +676,7 @@ impl Agent {
             host_networks: std::sync::Mutex::new(Vec::new()),
             turned_away: std::sync::Mutex::new(BTreeMap::new()),
             pretended: None,
+            given: hardware::Given::default(),
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
             warned_about_ceph_reads: AtomicBool::new(false),
@@ -977,38 +981,6 @@ impl Agent {
                 next_tick.as_mut().reset(tokio::time::Instant::now() + tick);
             }
         }
-    }
-
-    /// Which devices this guest is to be given.
-    ///
-    /// **Already-held devices win.** A guest that is running was assigned
-    /// these when it started, and re-choosing on every pass would hand it a
-    /// different GPU the moment another one freed up — a restart for a reason
-    /// nobody could see. This is the same rule the CPU follows and for the
-    /// same reason: what a running guest holds is a fact recorded once.
-    ///
-    /// For a guest that holds none, the choice is made from what this node has
-    /// free right now, and a shortfall is returned as a sentence rather than
-    /// as an empty list — a guest silently started without the accelerator it
-    /// asked for is worse than one that does not start.
-    async fn devices_for(
-        &self,
-        instance: &Instance,
-        host: &crate::host::HostState,
-    ) -> Result<Vec<String>, String> {
-        if instance.spec.devices.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !instance.status.devices.is_empty() {
-            return Ok(instance.status.devices.clone());
-        }
-        let classes = self
-            .cell
-            .device_classes()
-            .await
-            .map_err(|e| format!("could not read this cell's device classes: {e}"))?;
-        velstra_cloud_model::pci::assign(&instance.spec.devices, &classes, &host.pci_devices)
-            .map_err(|why| why.to_string())
     }
 
     /// Where this guest's root disk is, when it boots from a volume.
@@ -1566,7 +1538,7 @@ impl Agent {
         self.clean_up_after_the_deadline(pass).await;
         self.look_at_what_it_needs().await;
 
-        let mut host = match self.vmm.observe().await {
+        let mut host = match self.look().await {
             Ok(host) => host,
             Err(e) => {
                 // Without a picture of the machine there is nothing honest to
@@ -1669,7 +1641,7 @@ impl Agent {
         let host = if moving.released.is_empty() {
             host
         } else {
-            match self.vmm.observe().await {
+            match self.look().await {
                 Ok(host) => host,
                 Err(e) => {
                     tracing::error!(error = %e, "could not re-read this machine after a handover");
@@ -1680,7 +1652,7 @@ impl Agent {
         };
 
         let mut host = host;
-        room::mark_held_devices(&mut host, cell, &self.config.node);
+        self.mark_held_devices(&mut host, cell);
 
         // Before a single guest is acted on. A port programmed on an earlier
         // pass — after a restart, say — has a tap and no bridge until somebody
@@ -2044,7 +2016,7 @@ impl Agent {
         }
         // Before the node status is written, because the status is where this
         // node's Ceph report goes and the pass fills it in.
-        room::mark_held_devices(&mut host, cell, &self.config.node);
+        self.mark_held_devices(&mut host, cell);
         progress::step("looking after Ceph");
         self.ceph_pass(&mut host, pass).await;
         self.node_pass(&held, cell, &host, pass).await;
@@ -2267,10 +2239,7 @@ impl Agent {
 
             let mut undone = None;
             for action in &work {
-                match self
-                    .perform_instance(action, stored, &taps, cell, &host)
-                    .await
-                {
+                match self.perform_instance(action, stored, &taps, cell).await {
                     Ok(()) => {
                         pass.actions += 1;
                         // The button was pressed; note when, so the next pass
@@ -2304,7 +2273,7 @@ impl Agent {
                 }
             }
 
-            host = match self.vmm.observe().await {
+            host = match self.look().await {
                 Ok(host) => host,
                 Err(e) => {
                     outcome = Err(e.to_string());
@@ -2451,9 +2420,6 @@ impl Agent {
         instance: &Instance,
         taps: &BTreeMap<String, String>,
         cell: &CellView,
-        // This machine as it was observed at the top of the pass. Needed to
-        // choose PCI devices, which is a question about the hardware here.
-        host: &crate::host::HostState,
     ) -> Result<(), Undone> {
         let ports = &cell.ports;
         may_be_given(action, instance)?;
@@ -2555,7 +2521,7 @@ impl Agent {
                     return Err(why.to_string().into());
                 }
                 self.all_filtered(cell, &instance.spec.ports, taps)?;
-                let devices = match self.devices_for(instance, host).await {
+                let devices = match self.devices_for(instance, cell).await {
                     Ok(devices) => devices,
                     // Said on the instance rather than logged: an operator
                     // asking why their guest will not start should not have to
@@ -3025,7 +2991,7 @@ impl Agent {
                 outcome = Err(why);
                 break;
             }
-            host = match self.vmm.observe().await {
+            host = match self.look().await {
                 Ok(host) => host,
                 Err(e) => {
                     outcome = Err(e.to_string());

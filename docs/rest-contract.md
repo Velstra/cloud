@@ -166,6 +166,10 @@ say which node may run a guest. Setting, changing or removing one is refused
 with `INVALID_ARGUMENT` at `meta.labels`. One that is sent back exactly as it is
 stored is accepted, so reading an object and writing all of it back works.
 
+They name machines, so a project does not read them. For a project, a change that
+mentions one is refused whatever it says, and so is a list or a watch that is
+narrowed by one.
+
 `velstra.io/fenced-from` names every node the guest was taken from after that node
 was fenced, separated by commas, the last one at the end. A name goes when the
 guest returns to that node: before a live migration sends anything there, and once
@@ -1093,6 +1097,9 @@ POST /api/v1/projects/p1/instances
 { "spec": { "devices": ["gpu-a100"], ... } }
 ```
 
+Each entry is the id of a class, the last part of its name. Anything else is a 400
+at `spec.devices[…]`, as for every field that names an object by its id.
+
 An address (`0000:41:00.0`) belongs to one machine, so an instance naming one
 could only ever be scheduled there. Two entries of the same class mean two
 different devices. A device is offered only when **everything in its IOMMU
@@ -1737,7 +1744,7 @@ disagree with the world they describe:
   aggregate is not a fact anybody owns: a list on the image would need every node
   in the cell writing into one field, which is the shared mutable list the
   one-writer rule exists to forbid. Each node says what it holds; the API adds
-  them up.
+  them up, for operators only (see *Public address pools, and who sees machines*).
 - **`instance.status.pendingChanges`** — what a running guest has been asked for
   and will only get at its next start, from `spec` against `status.runningSize`.
   Absent, not empty, when there is nothing pending. Resizing a running machine
@@ -2830,16 +2837,28 @@ merged.
 
 **Machines are invisible to a tenant, through every window at once:**
 
-* `spec.node` and `status.node` are **taken off** instances, attachments,
-  console sessions, ports and captures on the way out to anybody who is
-  neither a cell operator nor a machine agent. Nothing stored changes; operators and agents
-  read the same objects whole. A port's computed `Ready` condition is
-  rewritten without the machine's name too ("programmed and carried") — the
-  words were the fifth place the name appeared, found live in a tenant's own
-  list after the other four were shut. Captures were the sixth: the API
-  itself writes the guest's machine onto `spec.node` (the machine with the
-  disk is the only one that can copy it) and served it back to the tenant
-  who asked for the template.
+* `spec.node` and `status.node` are **taken off** whatever a project reads, on
+  the way out to anybody who is neither a cell operator nor a machine agent, and
+  so are `status.cachedOn` and `status.fetchingOn` of an image and
+  `status.agent` of a backup. So are `status.at` of a volume, `spec.at` of an
+  attachment, `status.tapDevice` of a port, and `status.vmmPid` and
+  `status.devices` of an instance, whose `spec.devices` says which classes it
+  asks for and how many of each. That holds for a read, a list, a watch, and the
+  object that a change or a delete answers with. Nothing stored changes;
+  operators and agents read the same objects whole.
+* **A condition keeps its `status` and `reason`, and its sentence says why
+  without the machine.** `NoValidHost` says what the machines of the cell lack
+  for this guest, each reason once: `no machine of this cell takes the guest
+  now: out of service; not enough memory free`. `ActionFailed` says what the
+  guest is missing where that is the project's to change. What only an operator
+  can act on reads `the operators of this cell can read why`. The `error` of an
+  operation and the `verifyError` of a backup follow the same rule.
+* **No sentence names another project.** An object that names one of a project's
+  own objects from outside is not named either: a refused delete lists what the
+  caller may read and counts the rest, `… is still named by projects/p1/ports/a,
+  and by 2 objects that you may not read`.
+* `:explainRecovery` answers a project with `recoverable`, `why` and a `detail`
+  without the machine, and leaves `node` out.
 * **Migrations are the operator's entirely** — create, read and list. A
   migration names the machines a guest moves between, and its record is
   meaningless with them removed. The guest's own object tells a tenant
@@ -3358,6 +3377,14 @@ A password, a session and a token belong to the one user they were made for. A u
 later under the same name has none of them. Roles go by name: do not give the name again
 before the delete has gone through.
 
+A role is meant for whoever has the name when the request arrives. If that user is deleted
+before the change is stored, the change is refused with `FAILED_PRECONDITION`, and nothing
+of it is stored. The same holds for a project in `sharedWith` of an image. While a delete is
+not finished, a list with its name in it is refused as well, also when the name was in it
+before. A name that nobody has can be given a role or an image in advance.
+So an old list that is sent once the delete has gone through counts as such a grant: read
+the object again before you change its list, and send its revision as `If-Match`.
+
 ### Node agents, and the two ways they write
 
 A node agent runs one of two ways, and the difference is a real trust boundary
@@ -3400,6 +3427,7 @@ node*, and the API enforces what it may do:
 | `security-groups` | those its ports are in, and those that a rule of these admits |
 | `load-balancers`, `floatingips` | those in front of its ports, and the balancers on their subnets |
 | `images` | those of its guests |
+| `device-classes` | those that the guests assigned to it ask for in `spec.devices` |
 | `backup-targets` | those its captures go to, and those an image of its guests lies on |
 | `nodes` | itself, and of the others the roles, `spec.gateway`, `status.consoleEndpoint` and `status.reachedAt` |
 | `ceph-clusters` | all |

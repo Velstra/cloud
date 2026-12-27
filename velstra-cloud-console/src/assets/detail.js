@@ -572,20 +572,9 @@ function specTable(coll, r) {
 /// implementation detail to them.
 const runsTheCell = () => !!(session.who && session.who.cellAdmin);
 
-/// Reported fields that are about how the platform is built rather than about
-/// the customer's machine.
-///
-/// The VMM's process id is the case: the pid of a process on a host the tenant
-/// cannot log into, on a machine the API does not even tell them the name of,
-/// sitting in the middle of the facts about their own guest. It is genuinely
-/// useful to whoever operates the cell, so it is not removed — it is one level
-/// down for everybody else.
-const HOST_SIDE = new Set(["vmmPid", "vmm_pid"]);
-
 function statusTable(r) {
   const table = el("table.kv");
   const body = el("tbody");
-  const deep = el("tbody");   // host-side detail, for an account that is not the cell's
   for (const [k, v] of Object.entries(statusOf(r))) {
     if (k === "conditions" || k === "observedGeneration" || k === "observed_generation") continue;
     // A millisecond timestamp reads as one wherever the name says "when":
@@ -593,19 +582,16 @@ function statusTable(r) {
     // a thirteen-digit number until "login" was on this list.
     const isTime = /(at|heartbeat|transition|login|seen|expires|since|until)$/i.test(k)
       && typeof v === "number" && v > 1e12;
-    (HOST_SIDE.has(k) && !runsTheCell() ? deep : body).appendChild(el("tr",
+    body.appendChild(el("tr",
       el("td", label(k)),
       el("td", isTime ? el("span", { title: stamp(v) }, ago(v)) : valueNode(v), isTime ? null : alsoIn(k, v))));
   }
-  if (!body.childElementCount && !deep.childElementCount) {
+  if (!body.childElementCount) {
     body.appendChild(el("tr", el("td", { colspan: "2" },
       el("span.faint", "Nothing has been reported about this object yet."))));
   }
   table.appendChild(body);
-  if (!deep.childElementCount) return table;
-  const n = deep.childElementCount;
-  return el("div.specfold", table,
-    folded("hostside", "Host-side detail (" + n + ")", "Fewer details", el("table.kv", deep)));
+  return table;
 }
 
 /// Conditions the API computes on every read instead of storing them. See

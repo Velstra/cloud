@@ -2227,6 +2227,40 @@ await test("a viewer is drawn no New, Edit or Delete; an operator gets Edit alon
   equal(seen.editor, { create: true, edit: true, del: true }, "an editor's buttons are wrong");
 });
 
+await test("a board shows a column about machines to a cell operator alone", async () => {
+  await page.evaluate(`document.getElementById("cancelform")?.click(); closeSheet();`);
+  const seen = await page.evaluate(`(async () => {
+    const was = session.who;
+    const out = {};
+    for (const cellAdmin of [true, false]) {
+      session.who = { ...was, cellAdmin, projects: { [session.project]: "editor" } };
+      await show("images");
+      await new Promise((r) => setTimeout(r, 400));
+      out[cellAdmin] = [...document.querySelectorAll("#boardhead th")]
+        .map((th) => th.textContent.trim())
+        .filter((label) => /^(Arriving|Cached on|Digest)/.test(label)).length;
+    }
+    session.who = was;
+    await show("instances");
+    return out;
+  })()`);
+  equal(seen, { true: 3, false: 1 }, "the columns do not go by who is asking");
+});
+
+await test("the attachment form says that a guest has no node to an operator alone", async () => {
+  const seen = await page.evaluate(`(() => {
+    const was = session.who;
+    const guest = { meta: { name: "projects/p1/instances/web" }, spec: {}, status: {} };
+    const out = [true, false].map((cellAdmin) => {
+      session.who = { ...was, cellAdmin };
+      return DERIVE.attachments.instance.missing(guest).includes("has not been placed");
+    });
+    session.who = was;
+    return out;
+  })()`);
+  equal(seen, [true, false], "a missing node is read as an unplaced guest");
+});
+
 await test("additive custom grants draw only their exact collection actions", async () => {
   await page.evaluate(`document.getElementById("cancelform")?.click(); closeSheet();`);
   const seen = await page.evaluate(`(async () => {

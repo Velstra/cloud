@@ -46,6 +46,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A recovered guest takes its ports and volumes along,** also on a cell with Fabric, once
   the lost node is confirmed off. That node takes neither back when it returns, and no
   open migration gives the guest back to it. The guest can be moved back later.
+- **Recovery begins when the machine is confirmed off,** or when its quiet time is over if
+  it was confirmed before that.
 - **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by
   the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
   `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered
@@ -71,17 +73,18 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A guest gets a disk only once its node can sync it.** A write of an earlier guest that
   failed on that node is logged there and does not reach the next guest, which begins with
   what is stored. That includes the volumes of a guest that arrives by live migration.
-- **Cancelling a live migration under Cloud Hypervisor stops the transfer.** That needs
-  Cloud Hypervisor v54. With an older one the migration stays until the transfer has ended.
+- **Cancelling a live migration under Cloud Hypervisor stops the transfer,** and the guest
+  runs on where it was.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
   one that does not go on waits for.
 - **A name that is given again starts with nothing.** Answers to an idempotency key,
   lines in the audit and console sessions belong to one account, and `subjectUid`
   says which. When an account or a project is deleted, nobody gets its name before
   its roles, its ways in and the images shared with it are taken away; if something
-  is left, the create says what. *Upgrading:* a create that was sent before the
-  upgrade and is repeated after it with the same key is made a second time, unless it
-  names its object. Look once through `sharedWith` of your images for projects that no
+  is left, the create says what. A role or a share that arrives while its account or
+  project is being deleted goes with it or is refused. *Upgrading:* a create that was
+  sent before the upgrade and is repeated after it with the same key is made a second
+  time, unless it names its object. Look once through `sharedWith` of your images for projects that no
   longer exist, and take them out; by itself that happens for projects deleted from now
   on. A name in `--cell-admin` and in `projects` of a pool still stands for whoever has
   it.
@@ -111,7 +114,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   arrive and a second more for each MiB. *Upgrading:* nothing to do.
 - **An image comes from a source that sends at least 256 KiB a second.** The
   controller, nodes and pools end a download that stays below that for a minute,
-  say so, and try again later. *Upgrading:* on a slower line, put the images on a
+  say so, and try again later. The first byte has to come within a minute,
+  redirects included. *Upgrading:* on a slower line, put the images on a
   server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
 - **Nodes and pools use an image only once the controller has verified it.** A
   guest that names one before then waits, and says so. *Upgrading:* nothing to do
@@ -172,7 +176,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   first (`docs/control-plane-membership.md`).
 - **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
   for every node agent. A subnet that overlaps one is refused, and no node sets up a new
-  network or gives a new guest an address there. Empty by default.
+  network or gives a new guest an address there. Empty by default. In the
+  NixOS modules it is `reservedNetworks`, and ranges in `node.env` count beside it.
 - **A script for the first etcd member with mutual TLS.**
   `deploy/control-plane/first-member.sh INVENTORY` converts the single etcd that
   the Debian package installs into the member `reconcile.sh` grows a cluster
@@ -264,6 +269,39 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 - etcd and the API can be named with an IPv6 address over TLS, as in
   `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
+- **A guest gets the devices it asks for in `spec.devices`.** The agent of its node
+  reads the device classes of its own guests, from the API or the store, and gives
+  each guest a device that no other guest on the machine holds. A device is free again
+  when the hypervisor of its guest has ended, and not while that does not answer. A
+  machine that runs Cloud Hypervisor gives guests no devices: such a guest does not
+  start there and says so. We have not tried a real device yet. *Upgrading:* upgrade
+  the control planes before the nodes. A guest whose device class could not be read
+  starts by itself then.
+- For a device, a port or an interface that is taken, a guest that waits says
+  that it is taken, and not by whom. Operators find that in the status of the node or in
+  the log of its agent. *Upgrading:* nothing to do.
+- **What a project reads names its own objects, and no machine.** Conditions keep their
+  `status` and `reason`, and the sentence says why in words that a project can use:
+  `NoValidHost` says what the machines of the cell lack for the guest. An image has no
+  `cachedOn` and `fetchingOn` for a project, a backup no `agent`, and `:explainRecovery`
+  no `node`. Nor is a project told `status.at` of a volume, `spec.at` of an attachment,
+  `status.tapDevice` of a port, and `status.vmmPid` and `status.devices` of an instance,
+  whose `spec.devices` says which classes it asks for and how many of each. A refused
+  delete names the objects the caller may read and counts the others. Both consoles
+  leave the columns about machines out for a project. Operators and agents read
+  everything as before. *Upgrading:* a script that reads one of these with an account of
+  a project needs one of a cell operator; `reason` is what to branch on, not the
+  sentence. A project that sends `spec.at` of an attachment over REST gets a 403,
+  whatever is in it; leave it out.
+- The labels `velstra.io/fenced-from` and `velstra.io/handed-over` name machines, and a
+  project neither reads them nor narrows a list by them. *Upgrading:* nothing to do.
+- A project reads and changes its attachments over gRPC as over REST. `node` and `at` are
+  empty there. It may name all of `spec` or `*` in `update_mask`, for every kind.
+  *Upgrading:* nothing to do.
+- **A field that names an object by its id takes nothing but an id.** That holds for
+  `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
+  cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
+  `spec.devices` has `device-classes/gpu` does not start; write `gpu`.
 - All stores and all Fabric controllers that a setting names count as addresses that the
   machine connects to. One whose name does not resolve any more counts for where it was.
   While one never has since the controller started, no image is read from a public

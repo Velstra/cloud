@@ -141,6 +141,63 @@ async fn is_up(prefix: &str) -> bool {
     unit_is_active(scope(), &format!("{prefix}{}", unit_slug(GUEST))).await
 }
 
+/// The transfer to `url`, on this machine.
+fn to(url: String) -> Transfer {
+    Transfer {
+        instance: GUEST.to_string(),
+        url,
+        mode: MigrationMode::Live,
+        connections: 1,
+        downtime_ms: 300,
+        timeout_s: 30,
+    }
+}
+
+/// Asked of the VMM: with both ends on one machine the agent sees the receiver.
+/// It refuses this for as long as a transfer has its guest.
+fn is_sending(layout: &Layout) -> bool {
+    let asked = std::process::Command::new("ch-remote")
+        .arg("--api-socket")
+        .arg(layout.sockets(GUEST).join("api.sock"))
+        .arg("counters")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&asked.stderr).contains("currently migrating")
+}
+
+/// The receiver stands still, so that the transfer lasts until it is cancelled.
+/// Afterwards the guest runs where it was, and nothing is left of the other end.
+async fn cancel_a_move(ours: &CloudHypervisorVmm, layout: &Layout, request: &VmRequest) {
+    let url = ours.prepare_receiver(request, MigrationMode::Live).await;
+    signal("velstra-in-", "STOP");
+    ours.send(&to(url.unwrap())).await.unwrap();
+    let started = Instant::now();
+    while !is_sending(layout) {
+        assert!(started.elapsed() < Duration::from_secs(10), "never sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    ours.cancel_send(GUEST).await.unwrap();
+    signal("velstra-in-", "CONT");
+    let started = Instant::now();
+    while is_sending(layout) {
+        // Well before the transfer would have ended by itself.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(is_up("velstra-vm-").await);
+    ours.tear_down_receiver(GUEST).await.unwrap();
+    assert!(!is_up("velstra-in-").await);
+    for left in ["incoming.sock", "receiver.url", "migrate.sock"] {
+        assert!(!layout.sockets(GUEST).join(left).exists(), "{left}");
+    }
+    until(ours, "not moved", Some(InstanceState::Running)).await;
+    assert!(ours.observe().await.unwrap().receivers.is_empty());
+    // Nothing is under way any more, and that is no error.
+    ours.cancel_send(GUEST).await.unwrap();
+    until(ours, "cancelled twice", Some(InstanceState::Running)).await;
+}
+
 /// To another VMM on this machine, and from then on it answers elsewhere.
 async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, request: &VmRequest) {
     let url = ours
@@ -150,16 +207,7 @@ async fn move_here(ours: &CloudHypervisorVmm, another: &CloudHypervisorVmm, requ
     let waits = ours.observe().await.unwrap().receivers;
     assert_eq!(waits.get(GUEST).map(|receiver| &receiver.url), Some(&url));
     assert!(another.observe().await.unwrap().receivers.is_empty());
-    ours.send(&Transfer {
-        instance: GUEST.to_string(),
-        url,
-        mode: MigrationMode::Live,
-        connections: 1,
-        downtime_ms: 300,
-        timeout_s: 30,
-    })
-    .await
-    .unwrap();
+    ours.send(&to(url)).await.unwrap();
     let started = Instant::now();
     while is_up("velstra-vm-").await && started.elapsed() < Duration::from_secs(20) {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -254,6 +302,7 @@ async fn a_guest_is_reached_by_its_own_machine_and_by_no_other() {
     until(&another, "seen from another machine", None).await;
     until(&ours, "after the other machine looked", running).await;
 
+    cancel_a_move(&ours, &layout, &request).await;
     move_here(&ours, &another, &request).await;
     is_no_receiver(&ours, &layout).await;
     start_again(&ours, &request).await;

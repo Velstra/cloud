@@ -192,7 +192,7 @@ impl Agent {
         // place, so this and every guest's recorded CPU cannot disagree.
         next.status.cpu = host.cpu.clone();
         // The hardware this machine has, with this node's guests already
-        // marked on it by `Agent::mark_held_devices`.
+        // marked on it by `hardware`.
         next.status.pci_devices = host.pci_devices.clone();
         next.status.installed = host.installed.clone();
         // What this machine is wanted to run, when that is not what it runs:

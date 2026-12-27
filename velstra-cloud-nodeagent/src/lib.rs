@@ -117,7 +117,7 @@ pub mod update;
 pub use agent::{Agent, AgentConfig, Deadline, Pass};
 pub use cell::{CellReader, StoreCell};
 pub use cloud_hypervisor::CloudHypervisorVmm;
-pub use fake::{FakeDatapath, FakeNetwork, FakeVmm, Fault};
+pub use fake::{DevicesShown, FakeDatapath, FakeNetwork, FakeVmm, Fault};
 pub use guests::{GuestRegistry, GuestView, Interface};
 pub use host::{
     Datapath, HostError, HostState, Nic, OpenDisk, Receiver, Result as HostResult, Transfer,

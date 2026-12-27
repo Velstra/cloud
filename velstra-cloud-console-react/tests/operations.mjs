@@ -453,6 +453,11 @@ try {
   assert.equal(await volumeWriter.evaluate(`document.querySelector('form').innerText.includes('Pool')`), false, 'tenant volume form uses automatic pool placement');
   await volumeWriter.goto(url + '#/c/volumes');
   await wait(volumeWriter, `document.body.innerText.includes('data-1')`);
+  // Where an image is, is told to a cell operator only: no column, rather than a 0.
+  const headings = `[...document.querySelectorAll('th, [role="columnheader"]')].map(x=>x.innerText.trim())`;
+  await volumeWriter.goto(url + '#/c/images');
+  await wait(volumeWriter, `${headings}.some(x=>x.startsWith('Digest'))`);
+  assert.equal(await volumeWriter.evaluate(`${headings}.some(x=>/^(Arriving|Cached on)/.test(x))`), false, 'a project is shown no column about machines');
   await volumeWriter.goto(url + '#/c/users');
   await wait(volumeWriter, `document.body.innerText.includes('Users')`);
   assert.equal(await volumeWriter.evaluate(`document.body.innerText.includes('data-1')`), false, 'previous volume rows never appear on a denied users page');

@@ -167,6 +167,7 @@ pub fn reads(who: &Assignee, kind: &str) -> bool {
                 | "load-balancers"
                 | "floatingips"
                 | "images"
+                | "device-classes"
                 | "backup-targets"
                 | "bgp-peers"
                 | "ceph-clusters"
@@ -250,7 +251,7 @@ mod tests {
                 assert!(reads || !reports, "{who:?}: {}", kind.name);
             }
         }
-        for kind in ["users", "roles", "projects", "audit", "device-classes"] {
+        for kind in ["users", "roles", "projects", "audit"] {
             assert!(!reads(&node, kind) && !reads(&pool, kind), "{kind}");
         }
         for (kind, of_a_node, of_a_pool) in [
@@ -258,6 +259,7 @@ mod tests {
             ("pools", false, true),
             ("networks", true, false),
             ("nodes", true, false),
+            ("device-classes", true, false),
             ("images", true, true),
         ] {
             assert_eq!(reads(&node, kind), of_a_node, "{kind}");

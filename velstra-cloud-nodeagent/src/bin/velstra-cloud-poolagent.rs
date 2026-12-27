@@ -95,6 +95,14 @@ struct Args {
     /// from there. The API and the node agents have the same list.
     #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
     reserved_network: Vec<String>,
+    /// The same from the NixOS module, which counts beside the ones above.
+    #[arg(
+        long,
+        env = "VELSTRA_MODULE_RESERVED_NETWORKS",
+        value_delimiter = ',',
+        hide = true
+    )]
+    module_reserved_network: Vec<String>,
 
     /// How much stays free on the disk that images are fetched to, in GiB.
     #[arg(long, env = "VELSTRA_IMAGE_RESERVE_GIB", default_value_t = 5)]
@@ -417,9 +425,9 @@ fn kept_off(args: &Args) -> Result<keeping::Told, String> {
             .collect(),
         resolv_confs: vec![PathBuf::from("/etc/resolv.conf")],
         ceph_confs: vec![ceph],
-        reserved: velstra_cloud_model::network::networks(
-            "--reserved-network",
+        reserved: velstra_cloud_model::network::reserved_networks(
             &args.reserved_network,
+            &args.module_reserved_network,
         )?,
     })
 }
@@ -438,6 +446,19 @@ fn ceph_config(args: &Args) -> CephConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_image_comes_from_a_range_of_the_module_or_of_this_machine() {
+        let ranges = [
+            ["--reserved-network", "10.20.0.0/16"],
+            ["--module-reserved-network", "fd00:20::/32"],
+        ];
+        let named = ["agent", "--pool", "a"].into_iter();
+        let args = Args::parse_from(named.chain(ranges.into_iter().flatten()));
+        let reserved = kept_off(&args).unwrap().reserved;
+        let reserved: Vec<String> = reserved.iter().map(|range| range.to_string()).collect();
+        assert_eq!(reserved, ["10.20.0.0/16", "fd00:20::/32"]);
+    }
 
     #[test]
     fn no_image_comes_from_what_its_machine_is_told_of() {

@@ -365,7 +365,7 @@ impl Agent {
 
             // Read the machine again: the guest may have stopped by now. "Still
             // here" means still running, not that a VMM is left.
-            let still_here = match self.vmm.observe().await {
+            let still_here = match self.look().await {
                 Ok(fresh) => fresh
                     .vms
                     .get(&name)
@@ -1053,7 +1053,7 @@ impl Agent {
         // The instance loop has been starting and stopping guests since this
         // pass began, so the picture it started with is out of date. One fresh
         // read for the whole destination half.
-        let mut host = match self.vmm.observe().await {
+        let mut host = match self.look().await {
             Ok(host) => host,
             Err(e) => {
                 tracing::error!(error = %e, "could not re-read this machine before receiving");
@@ -1169,7 +1169,7 @@ impl Agent {
             // the pass where a receiver was started and died again before this
             // line: the URL would be published for something that is not there,
             // and the source would send into nothing.
-            let fresh = match self.vmm.observe().await {
+            let fresh = match self.look().await {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     tracing::error!(error = %e, "could not re-read this machine after preparing to receive");
