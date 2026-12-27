@@ -135,7 +135,7 @@ cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
   --test lvm_volumes --test guests_that_do_not_answer --test guests_that_fail_at_once \
   --test cloud_hypervisor_sockets -- --nocapture
 cargo test -p velstra-cloud-e2e --locked \
-  --test cloud_hypervisor_gives_a_volume_back -- --nocapture
+  --test a_hypervisor_gives_a_volume_back -- --nocapture
 ```
 
 `guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a
@@ -144,7 +144,7 @@ and LVM, and QEMU on Ceph. A line that begins with `skipped` is not one. Once fo
 each QEMU a release supports; `PATH` decides which. Remove the volume group, the
 loop device and the two pools afterwards.
 
-`cloud_hypervisor_gives_a_volume_back` prints two `ok:` lines: a volume goes to the next
+`a_hypervisor_gives_a_volume_back` prints two `ok:` lines for each hypervisor: a volume goes to the next
 guest only when the first one's hypervisor has closed it, taken off the list or deleted.
 
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is

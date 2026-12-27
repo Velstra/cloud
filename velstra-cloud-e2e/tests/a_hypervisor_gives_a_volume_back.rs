@@ -1,11 +1,11 @@
-//! One volume and two guests on a real Cloud Hypervisor, with the controllers that give
-//! the volume to one of them and the agent that opens and closes it.
+//! One volume and two guests on each real hypervisor, with the controllers that give the
+//! volume to one of them and the agent that opens and closes it.
 //!
 //! Who has it open is read from the processes, not from what anybody says about them.
 //!
-//! Needs root, systemd, `/dev/kvm`, `cloud-hypervisor` and `qemu-img`, and a guest in
-//! `VELSTRA_TEST_GUEST` as in `guests_use_every_pool.rs` of the node agent. It says so
-//! when it is skipped.
+//! Needs root, systemd, `/dev/kvm`, `/dev/vhost-vsock`, `qemu-img` and the hypervisors,
+//! and a guest in `VELSTRA_TEST_GUEST` as in `guests_use_every_pool.rs` of the node
+//! agent. It says so when it is skipped, or one of the hypervisors is.
 
 use std::{
     io::{Read, Write},
@@ -27,7 +27,7 @@ use velstra_cloud_model::{
     },
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, Boot, CloudHypervisorVmm, FakeDatapath, Layout, Scope,
+    Agent, AgentConfig, Boot, CloudHypervisorVmm, FakeDatapath, Layout, QemuVmm, Scope, Vmm,
     hostfs::{slug, unit_slug},
 };
 use velstra_cloud_store::{MemoryStore, Store, TypedStore};
@@ -37,19 +37,22 @@ const CELL: &str = "cell-1";
 const WEB: &str = "projects/p1/instances/chweb1";
 const DB: &str = "projects/p1/instances/chdb1";
 const DATA: &str = "projects/p1/volumes/data";
-const PATIENCE: Duration = Duration::from_secs(60);
+const CLOUD_HYPERVISOR: &str = "cloud-hypervisor";
+const QEMU: &str = "qemu-system-x86_64";
+/// A guest of a guest can take minutes.
+const PATIENCE: Duration = Duration::from_secs(180);
+
+fn on_path(program: &str) -> bool {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+}
 
 fn can_start(guest: &Path) -> bool {
-    let on_path = |program: &str| {
-        let paths = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
-    };
     std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
         && Path::new("/dev/kvm").exists()
         && guest.join("vmlinuz").exists()
-        && ["cloud-hypervisor", "qemu-img", "systemd-run"]
-            .into_iter()
-            .all(on_path)
+        && Path::new("/dev/vhost-vsock").exists()
+        && ["qemu-img", "systemd-run"].into_iter().all(on_path)
 }
 
 /// Whatever this test started ends with it.
@@ -91,14 +94,14 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(root: &Path, guest: &Path) -> Self {
+    fn new(kind: &str, root: &Path, guest: &Path) -> Self {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let layout = Layout {
             run_dir: root.join("run"),
             sockets_dir: Some(root.join("s")),
             image_dir: root.join("images"),
             incoming_dir: root.join("images/incoming"),
-            binary: "cloud-hypervisor".into(),
+            binary: kind.into(),
             boot: Boot::Kernel {
                 kernel: guest.join("vmlinuz"),
                 cmdline: "console=ttyS0 quiet".into(),
@@ -110,7 +113,10 @@ impl Cell {
         };
         let mut config = AgentConfig::new("node-a", REGION, CELL);
         config.resend_after = Duration::ZERO;
-        let vmm = Arc::new(CloudHypervisorVmm::new(layout.clone()));
+        let vmm: Arc<dyn Vmm> = match kind {
+            CLOUD_HYPERVISOR => Arc::new(CloudHypervisorVmm::new(layout.clone())),
+            _ => Arc::new(QemuVmm::new(layout.clone())),
+        };
         let agent = Agent::new(store.clone(), config, vmm, Arc::new(FakeDatapath::new()));
         Self {
             instances: TypedStore::new(store.clone(), CELL, "instances"),
@@ -239,18 +245,38 @@ impl Cell {
 
     /// Stop the guest's processor, or let it go on. The agent has no such call.
     fn stand_still(&self, guest: &str, still: bool) {
-        let call = if still { "pause" } else { "resume" };
-        let mut stream = UnixStream::connect(self.layout.socket(guest, "api.sock")).unwrap();
-        let asked = format!(
-            "PUT /api/v1/vm.{call} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
-        );
+        let api = self.layout.socket(guest, "api.sock");
+        let (socket, asked, wanted) = match api.exists() {
+            true => {
+                let call = if still { "pause" } else { "resume" };
+                let asked = format!(
+                    "PUT /api/v1/vm.{call} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                );
+                (api, asked, "HTTP/1.1 20")
+            }
+            false => {
+                let call = if still { "stop" } else { "cont" };
+                let hello = r#"{"execute":"qmp_capabilities"}"#;
+                let asked = format!("{hello}\n{{\"execute\":\"{call}\",\"id\":\"said\"}}\n");
+                (
+                    self.layout.socket(guest, "qmp.sock"),
+                    asked,
+                    r#""id": "said""#,
+                )
+            }
+        };
+        let mut stream = UnixStream::connect(socket).unwrap();
         stream.write_all(asked.as_bytes()).unwrap();
         let wait = Some(Duration::from_secs(5));
         stream.set_read_timeout(wait).unwrap();
-        let mut answer = [0; 512];
-        let read = stream.read(&mut answer).unwrap();
-        let answer = String::from_utf8_lossy(&answer[..read]);
-        assert!(answer.starts_with("HTTP/1.1 20"), "{call}: {answer}");
+        let mut answer = String::new();
+        while !answer.contains(wanted) {
+            let mut part = [0; 1024];
+            let read = stream.read(&mut part).unwrap_or(0);
+            assert!(read > 0, "{asked}: {answer}");
+            answer += &String::from_utf8_lossy(&part[..read]);
+        }
+        assert!(!answer.contains("\"error\""), "{answer}");
     }
 }
 
@@ -258,13 +284,22 @@ impl Cell {
 async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
     let guest = PathBuf::from(std::env::var("VELSTRA_TEST_GUEST").unwrap_or_default());
     if !can_start(&guest) {
-        eprintln!("skipped: no root, no Cloud Hypervisor, no KVM or no VELSTRA_TEST_GUEST");
+        eprintln!("skipped: no root, no KVM, no vsock, no qemu-img or no VELSTRA_TEST_GUEST");
         return;
     }
+    for kind in [CLOUD_HYPERVISOR, QEMU] {
+        match on_path(kind) {
+            true => one_case(kind, &guest).await,
+            false => eprintln!("skipped {kind}: not on this machine"),
+        }
+    }
+}
+
+async fn one_case(kind: &str, guest: &Path) {
     let dir = tempfile::tempdir().unwrap();
     Ends::kill();
     let _ends = Ends;
-    let cell = Cell::new(dir.path(), &guest);
+    let cell = Cell::new(kind, dir.path(), guest);
     cell.volume(DATA).await;
     cell.guest(WEB, "projects/p1/volumes/root-web", &[DATA])
         .await;
@@ -294,7 +329,7 @@ async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
     }
     cell.stand_still(WEB, false);
     cell.turns_until_open_at(DB).await;
-    eprintln!("ok: taken off the list");
+    eprintln!("ok: {kind}, taken off the list");
 
     // Back to the first one, because the second one is deleted while it runs.
     cell.change(WEB, |g| g.spec.volumes = vec![DATA.into()])
@@ -306,5 +341,5 @@ async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
     })
     .await;
     cell.turns_until_open_at(WEB).await;
-    eprintln!("ok: the guest was deleted");
+    eprintln!("ok: {kind}, the guest was deleted");
 }
