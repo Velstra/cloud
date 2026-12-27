@@ -6,7 +6,7 @@
 # BIN_DIR holds velstra-cloud-api, -controller and -nodeagent. The machines are
 # privileged containers with systemd: three control planes, two that join and
 # leave again, and one that is not in the inventory. With 6 the inventory has
-# IPv6 addresses. Takes about eight minutes.
+# IPv6 addresses. Takes about twenty minutes.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -102,6 +102,10 @@ etcdctl() { # COMMAND... : on cp1, asking cp1
 member_names() { etcdctl member list -w json | jq -r '[.members[].name] | sort | join(" ")'; }
 members_are() { local now; now=$(member_names); [ "$now" = "$*" ] || { echo "members are: $now"; return 1; }; }
 all_healthy() { etcdctl endpoint health --cluster; }
+etcd_processes() { # MACHINE...
+  local machine
+  for machine in "$@"; do echo "$machine $(on "$machine" systemctl show -p MainPID --value etcd)"; done
+}
 soon() { local _; for _ in $(seq 40); do "$@" && return; sleep 1; done; return 1; }
 
 inventory() { # FILE MACHINE...
@@ -216,6 +220,46 @@ for f in 4 6; do
   check "ping goes through on IPv$f" on "$outsider" ping -c 1 -W 3 "$(address cp1 $f)"
   check "and UDP, to the same port numbers too" udp_reaches "$outsider" cp1 2379 $f
 done
+
+echo "== which members are restarted =="
+all=$(etcd_processes cp1 cp2 cp3)
+check "a run that changes nothing goes through" reconcile three
+check "and restarts none" test "$all" = "$(etcd_processes cp1 cp2 cp3)"
+
+others=$(etcd_processes cp1 cp3) && one=$(etcd_processes cp2)
+(cd "$work/pki" && certify cp2)
+check "a run with a new certificate for cp2 goes through" reconcile three
+check "and restarts cp2" not test "$one" = "$(etcd_processes cp2)"
+check "and no other" test "$others" = "$(etcd_processes cp1 cp3)"
+
+one=$(etcd_processes cp2)
+on cp2 sh -c 'echo ETCD_LOG_LEVEL=debug >>/etc/default/etcd; systemctl restart etcd'
+soon all_healthy >/dev/null 2>&1 || true
+check "a run after somebody has changed the settings of cp2 goes through" reconcile three
+check "and its etcd runs without the change" not on cp2 sh -c "tr '\\0' '\\n' </proc/\$(systemctl show -p MainPID --value etcd)/environ | grep LOG_LEVEL"
+check "and no other was restarted" test "$others" = "$(etcd_processes cp1 cp3)"
+
+others=$(etcd_processes cp1 cp2) && one=$(etcd_processes cp3)
+(cd "$work/pki" && certify cp3)
+# shellcheck disable=SC2016
+instead_of cp3 /usr/bin/systemctl 'case "$*" in "restart etcd") touch /run/held; sleep 8; exit 1 ;; esac; exec /usr/bin/systemctl.real "$@"'
+bash "$deploy/reconcile.sh" "$work/three" >/dev/null 2>&1 &
+killed=$!
+check "a run is killed when it has written the files of cp3" soon on cp3 test -e /run/held
+kill -9 "$killed"
+wait "$killed" 2>/dev/null || true
+sleep 9
+as_before cp3 /usr/bin/systemctl
+check "and before it has restarted its etcd" test "$one" = "$(etcd_processes cp3)"
+check "the next run goes through" reconcile three
+check "and restarts cp3" not test "$one" = "$(etcd_processes cp3)"
+check "and no other" test "$others" = "$(etcd_processes cp1 cp2)"
+
+one=$(etcd_processes cp3)
+on cp3 systemctl kill -s STOP etcd
+check "a run with a member that does not answer goes through" reconcile three
+check "and restarts that one" not test "$one" = "$(etcd_processes cp3)"
+check "and no other" test "$others" = "$(etcd_processes cp1 cp2)"
 
 python3 "$here/writer.py" "$work/pki/ca.pem" "$work/pki/token" "$work/stop" \
   "$(address cp1)" "$(address cp2)" "$(address cp3)" >"$work/writes" 2>&1 &

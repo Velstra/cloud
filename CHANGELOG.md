@@ -69,6 +69,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- `reconcile.sh` restarts etcd only on the members whose settings, certificate or CA
+  changed since their etcd started, and on one that does not answer. A run that changes
+  nothing restarts none. *Upgrading:* the first run restarts every member once.
 - The deploy scripts for control planes take IPv6 addresses as well, and refuse a DNS
   name as a member's `address` right away: etcd listens only on addresses, so such a
   member never started.

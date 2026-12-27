@@ -158,6 +158,8 @@ ETCD_AUTO_COMPACTION_RETENTION=1h
 ETCD_QUOTA_BACKEND_BYTES=8589934592
 EOF_SETTINGS
   [[ "$etcd_scheme" == https ]] || return 0
+  # Not for etcd, which reads the files. It says which ones a process began with.
+  echo "VELSTRA_ETCD_IDENTITY=$(cat "$etcd_ca" "$(field "$name" etcdCertificate)" | sha256sum | cut -d' ' -f1)"
   cat <<'EOF_SETTINGS'
 ETCD_CERT_FILE=/etc/velstra/etcd/cert.pem
 ETCD_KEY_FILE=/etc/velstra/etcd/key.pem
@@ -170,12 +172,42 @@ ETCD_PEER_CLIENT_CERT_AUTH=true
 EOF_SETTINGS
 }
 
-# start_etcd NODE SETTINGS_FILE: apply them and wait until it answers.
+# etcd_runs_with NODE SETTINGS_FILE: the process that runs there was started with
+# exactly these, and it answers. The process is asked and not the files, which are
+# newer than it is when a run was killed between writing and restarting. The initial
+# cluster does not count: only the first start of a member reads it.
+etcd_runs_with() {
+  remote_stdin "$1" "${root}bash -s -- '$(base64 -w0 <"$2")'" <<'EOF_RUNS' || return
+set -euo pipefail
+pid=$(systemctl show -p MainPID --value etcd)
+[[ "${pid:-0}" != 0 ]]
+relevant() { { grep -E '^(ETCD_|VELSTRA_ETCD_|DAEMON_ARGS=)' || true; } | { grep -v '^ETCD_INITIAL_CLUSTER=' || true; } | sort; }
+running=$(tr '\0' '\n' <"/proc/$pid/environ" | relevant)
+# What the unit sets itself, and over it the settings, as systemd does it.
+wanted=$({ systemctl show -p Environment --value etcd | tr ' ' '\n'; base64 -d <<<"$1"; } |
+  awk -F= 'NF { value[$1] = $0 } END { for (name in value) print value[name] }' | relevant)
+[[ "$running" == "$wanted" ]]
+EOF_RUNS
+  etcd_answers "$1" 3
+}
+
+# etcd_answers NODE TRIES
+etcd_answers() {
+  remote "$1" "for i in \$(seq 1 $2); do $etcdctl etcdctl --command-timeout=1s --endpoints='$etcd_scheme://$(url_host "$1"):2379' endpoint status >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
+}
+
+# start_etcd NODE SETTINGS_FILE: apply them and wait until it answers. One that runs
+# with them already is left alone: while a member restarts, requests may fail.
 start_etcd() {
-  local host
-  host=$(url_host "$1")
   put "$1" "$2" /etc/default/etcd root 0644 || return
-  remote "$1" "${root}systemctl enable etcd; timeout 45s ${root}systemctl restart etcd; for i in \$(seq 1 30); do $etcdctl etcdctl --command-timeout=1s --endpoints='$etcd_scheme://$host:2379' endpoint status >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
+  if etcd_runs_with "$1" "$2"; then
+    remote "$1" "${root}systemctl enable --quiet etcd"
+    echo "etcd on $1 runs with these settings already"
+    return
+  fi
+  echo "restarting etcd on $1"
+  remote "$1" "${root}systemctl enable etcd; timeout 45s ${root}systemctl restart etcd" || return
+  etcd_answers "$1" 30
 }
 
 # snapshot_store NODE ENDPOINT NAME [ETCDCTL]: into the node's store-backups.
