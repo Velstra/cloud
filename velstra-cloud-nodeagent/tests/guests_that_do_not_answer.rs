@@ -204,17 +204,22 @@ async fn a_silent_guest_can_be_killed_at_once() {
     };
     for hypervisor in HYPERVISORS {
         for arrived in [false, true] {
-            let node = Node::with(hypervisor, "quiet-4", &guest).await;
+            let node = Node::with(hypervisor, "quiet-7", &guest).await;
             let mut prefix = "velstra-vm-";
             if arrived {
                 node.has_it_arrive().await;
                 prefix = "velstra-in-";
             }
             node.systemctl(&["kill", "--signal=STOP"], prefix);
-            assert_eq!(node.vmm.guests_alive(), [node.instance()]);
+            // The guests of the other tests are in the same slice.
+            let is_alive = || {
+                let alive = node.vmm.guests_alive();
+                alive.iter().any(|guest| guest == node.instance())
+            };
+            assert!(is_alive(), "{hypervisor}");
             let started = Instant::now();
             node.vmm.pull_the_plug(node.instance()).unwrap();
-            while !node.vmm.guests_alive().is_empty() {
+            while is_alive() {
                 assert!(started.elapsed() < Duration::from_secs(5), "{hypervisor}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
