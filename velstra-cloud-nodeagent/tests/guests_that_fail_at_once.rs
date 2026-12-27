@@ -147,14 +147,18 @@ impl Node {
 
     /// Until systemd says so as well: before that it only does not answer.
     async fn kill_it(&self) {
+        self.kill_unit("velstra-vm-").await;
+    }
+
+    async fn kill_unit(&self, prefix: &str) {
         let killed = std::process::Command::new("systemctl")
             .args(["kill", "--signal=KILL"])
-            .arg(format!("velstra-vm-{}.service", unit_slug(self.instance())))
+            .arg(format!("{prefix}{}.service", unit_slug(self.instance())))
             .status()
             .unwrap();
         assert!(killed.success());
         let started = Instant::now();
-        while self.property("velstra-vm-", "ActiveState").await != "failed" {
+        while self.property(prefix, "ActiveState").await != "failed" {
             assert!(started.elapsed() < Duration::from_secs(10));
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -264,7 +268,8 @@ async fn a_guest_that_failed_holds_no_volume() {
         let holds = async || {
             node.until(InstanceState::Failed).await;
             let seen = node.vmm.observe().await.unwrap();
-            seen.silent_on_disks.contains(node.instance())
+            let its_disks_are_unsaid = seen.silent_on_disks.contains(node.instance());
+            its_disks_are_unsaid || seen.unanswered.contains(node.instance())
         };
         node.vmm.start(&node.request).await.unwrap();
         node.until(InstanceState::Running).await;
@@ -300,6 +305,32 @@ async fn a_receiver_that_cannot_start_says_why() {
         let why = node.receive().await;
         assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
         node.vmm.delete(node.instance()).await.unwrap();
+        eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// It listened, and ended before a guest came. The next one waits as after any
+/// other failure, also when this one was cleared away first.
+#[tokio::test]
+async fn a_receiver_that_dies_while_it_waits_is_not_made_again_all_the_time() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for (hypervisor, ..) in HYPERVISORS {
+        let node = Node::new(hypervisor, "fails-7", &guest).await;
+        for _ in 0..2 {
+            node.vmm
+                .prepare_receiver(&node.request, MigrationMode::Live)
+                .await
+                .unwrap();
+            node.kill_unit("velstra-in-").await;
+            node.vmm.tear_down_receiver(node.instance()).await.unwrap();
+        }
+        let why = node.receive().await;
+        assert!(why.contains("2 times in a row"), "{hypervisor}: {why}");
+        node.vmm.delete(node.instance()).await.unwrap();
+        assert_forgotten(node.instance());
         eprintln!("ok: {hypervisor}");
     }
 }

@@ -213,7 +213,15 @@ pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
     ("attachments", &["at", "read_only", "limits"]),
     (
         "audit",
-        &["kind", "subject", "target", "verb", "detail", "at"],
+        &[
+            "kind",
+            "subject",
+            "subject_uid",
+            "target",
+            "verb",
+            "detail",
+            "at",
+        ],
     ),
     ("backup-schedules", &["every_hours", "keep"]),
     (
@@ -241,6 +249,7 @@ pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
         "console-sessions",
         &[
             "subject",
+            "subject_uid",
             "ticket_sha256",
             "expires_at",
             "read_only",

@@ -18,6 +18,104 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Changed
 
+- **A guest runs on at most one node, also while it is moved live.** Each node acts on
+  what the other one has reported. While it is open where the guest is, it is started
+  nowhere. A live migration stays until both nodes agree, also one that is deleted, and
+  `Moved` says which node it waits for. See *A live migration that does not end* in
+  `docs/operations.md`. *Upgrading:* finish or delete live migrations first, drain no
+  node until the upgrade is complete, and upgrade all node agents before the API and the
+  controllers. After it, compare on every node the guests that run there with the
+  instances; the same section says how.
+- **A migration is not changed after it was created.** Delete it and create a new one. One
+  migration of a guest is open at a time, in whatever project it is stored. One that
+  cannot be read holds back only the guest it is of or, if it does not say which, those
+  of its project.
+- **Post-copy migration is refused.** The mode stays known, and a console does not offer
+  it.
+- **Under QEMU a guest with an attached volume is moved with `Reboot`.** That takes the
+  volume along. A live migration of it waits, and names the volume.
+- **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
+  seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
+  is.
+- **A guest whose live migration fails in its last step is started again** from its disk
+  on the node it was on.
+- **The label `velstra.io/fenced-heartbeat` means that the machine is off, and nothing
+  else.** Every place that asks for it names the node and says what is confirmed. See
+  *Recover after host loss* in `docs/operations.md`. *Upgrading:* set it only for a machine
+  that is switched off or without power, not for one that cannot be reached.
+- **A recovered guest takes its ports and volumes along,** also on a cell with Fabric, once
+  the lost node is confirmed off. That node takes neither back when it returns, and no
+  open migration gives the guest back to it. The guest can be moved back later.
+- **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by
+  the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
+  `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered
+  once its `spec.desiredState` is `Stopped`.
+- **A node that is not heard from ends the guests that can run on another node:** those
+  with `onNodeLoss: restart` and those that are being moved. A guest with `leave` runs on.
+  The guests are killed at `spec.fenceAfterS` after the last heartbeat, whatever the node is
+  waiting for and also after a restart of its agent. `status.onNodeLoss` says what a node
+  goes by. *Upgrading:* this needs cgroup v2 and Linux 5.14 or later. On other machines the
+  agent ends guests only in its ordinary pass.
+- **A node that was away reads whose its guests are before it starts any.** The condition
+  `GuestsKnown` says when it cannot tell, and the critical alert `node-ownership-unknown`
+  names the guests. A guest that is in doubt for longer than `spec.fenceAfterS` is stopped if
+  it can be running elsewhere.
+- **A node that gets nothing done is not ready, and says with what.** After five minutes
+  `Ready` is `False` with the reason `PassIsStuck`, and it is given no new guests. It goes on
+  being heard, and its guests run on.
+- **A node says when it could not end a guest at its deadline,** in the condition
+  `GuestsCanBeEnded`.
+- **A hypervisor that does not answer is a state of its own.** Nothing is ended, given up or
+  started because of it before its time is over. A disk that does not answer holds up only
+  its own guest.
+- **A guest gets a disk only once its node can sync it.** A write of an earlier guest that
+  failed on that node is logged there and does not reach the next guest, which begins with
+  what is stored. That includes the volumes of a guest that arrives by live migration.
+- **Cancelling a live migration under Cloud Hypervisor stops the transfer.** That needs
+  Cloud Hypervisor v54. With an older one the migration stays until the transfer has ended.
+- **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
+  one that does not go on waits for.
+- **A name that is given again starts with nothing.** Answers to an idempotency key,
+  lines in the audit and console sessions belong to one account, and `subjectUid`
+  says which. When an account or a project is deleted, nobody gets its name before
+  its roles, its ways in and the images shared with it are taken away; if something
+  is left, the create says what. *Upgrading:* a create that was sent before the
+  upgrade and is repeated after it with the same key is made a second time, unless it
+  names its object. Look once through `sharedWith` of your images for projects that no
+  longer exist, and take them out; by itself that happens for projects deleted from now
+  on. A name in `--cell-admin` and in `projects` of a pool still stands for whoever has
+  it.
+- **Images are fetched from public addresses, or from servers you allow.** That
+  holds for the controller, the nodes and the pools, and for redirects.
+  `VELSTRA_IMAGE_SERVERS` names the servers inside your network. The cell takes
+  images of up to 100 GiB (`VELSTRA_LARGEST_IMAGE_GIB`), and nodes and pools keep
+  5 GiB free beside them (`VELSTRA_IMAGE_RESERVE_GIB`). See *Say where images may
+  come from* in `docs/operating.md`. *Upgrading:* if images are on a server
+  without a public address, set `VELSTRA_IMAGE_SERVERS` first, on every control
+  plane, node and pool; with the NixOS modules it is `imageServers` of each. Proxy
+  settings of a machine are not used for images.
+- **No image comes from an address of the cell.** That is a node, the machine that
+  fetches, what it connects to itself, and every range in
+  `VELSTRA_RESERVED_NETWORKS`. The API refuses an image whose URL names an address
+  that images are not fetched from. *Upgrading:* if a machine of the cell serves
+  images at a public address, name it in `VELSTRA_IMAGE_SERVERS`.
+- **Every image names in `sourceUrl` where its bytes are.** A capture writes that
+  down by itself. *Upgrading:* an image that names a guest only is not `Ready` any
+  more. Give it the `sourceUrl` of the file with its bytes, which the guests made
+  from it need for a move or a new root disk, or capture the guest again for new ones.
+- **The controller verifies several images at once.** Two of one project and eight
+  of the cell, so a slow server holds up its own project first. An image whose turn
+  has not come, or that is being read, says `Verifying`. *Upgrading:* nothing to do.
+- **Nodes and pools fetch images beside their other work.** A slow server holds up
+  only what needs its image, which says `FetchingImage`. An image has 30 minutes to
+  arrive and a second more for each MiB. *Upgrading:* nothing to do.
+- **An image comes from a source that sends at least 256 KiB a second.** The
+  controller, nodes and pools end a download that stays below that for a minute,
+  say so, and try again later. *Upgrading:* on a slower line, put the images on a
+  server inside your network and name it in `VELSTRA_IMAGE_SERVERS`.
+- **Nodes and pools use an image only once the controller has verified it.** A
+  guest that names one before then waits, and says so. *Upgrading:* nothing to do
+  for images that are `Ready`.
 - **The store of a cell on NixOS is etcd 3.5, whatever release NixOS brings.** It
   moves to the next series in a step of its own. Debian nodes have the etcd of
   their distribution, which is 3.5 as well.
@@ -34,6 +132,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   writes a member's private key straight to its place instead of by way of
   `/tmp`. *Upgrading:* nothing to do. The script now needs `lib.sh` beside it, so
   copy the whole `deploy/control-plane` directory.
+- `reconcile.sh` restarts etcd only on the members whose settings, certificate or CA
+  changed since their etcd started, and on one that does not answer. A run that changes
+  nothing restarts none. *Upgrading:* the first run restarts every member once.
+- The deploy scripts for control planes take IPv6 addresses as well, and refuse a DNS
+  name as a member's `address` right away: etcd listens only on addresses, so such a
+  member never started.
 - **The NixOS images and modules are based on NixOS 26.11**, with QEMU 11.1.2. Debian
   nodes keep the QEMU of their distribution. Cloud Hypervisor stays at v54.2.
 - **A live move is refused when the other hypervisor cannot take the guest over.** A
@@ -60,6 +164,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   one that every node has, in `spec.machineType`. It stays over restarts and
   upgrades, and an operator can raise it. `status.hypervisor` says on a node which
   release and machine types it has, and on a guest what it runs with.
+- **The scripts for control planes limit who reaches etcd.** `first-member.sh` and
+  `reconcile.sh` let only the control planes of the inventory reach ports 2379 and
+  2380, with an nftables table of their own that etcd loads before it starts.
+  *Upgrading:* the next run of `reconcile.sh` sets it on a cell that exists. If another
+  machine uses etcd, for example to monitor it, name its address in `etcd.allowFrom`
+  first (`docs/control-plane-membership.md`).
 - **Ranges no guest may have.** `VELSTRA_RESERVED_NETWORKS` names them, for the API and
   for every node agent. A subnet that overlaps one is refused, and no node sets up a new
   network or gives a new guest an address there. Empty by default.
@@ -152,9 +262,17 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- etcd and the API can be named with an IPv6 address over TLS, as in
+  `https://[fd00::11]:2379`. The services and the node agent did not connect to one.
+- All stores and all Fabric controllers that a setting names count as addresses that the
+  machine connects to. One whose name does not resolve any more counts for where it was.
+  While one never has since the controller started, no image is read from a public
+  address, and the controller's log says which name it is. *Upgrading:* take servers out
+  of `VELSTRA_STORE`, `VELSTRA_FABRIC` and `VELSTRA_FABRIC_CONTROL` that no longer exist.
 - **A volume is released when the hypervisor says that the guest has let it go.** While
-  it does not answer, the volume stays with its node, the attachment says so in
-  `HostActions`, and the node asks again. A guest that has ended has nothing open.
+  it does not answer, or answers with an error, the volume stays with its node, the
+  attachment says so in `HostActions`, and the node asks again. A guest that has ended
+  has nothing open.
 - **A backup schedule counts and expires its own copies only.** They are those of its
   volume that carry its uid in the new `spec.scheduleUid`, and not those with its name.
   *Upgrading:* copies made before carry no uid. The youngest still says when the next one

@@ -294,6 +294,7 @@
   "nodes/node-a:explainMaintenance": {
     "cannotMove": [],
     "draining": "bool",
+    "moving": [],
     "next": "null",
     "node": "string",
     "open": "null",
@@ -303,6 +304,7 @@
   "nodes/node-b:explainMaintenance": {
     "cannotMove": [],
     "draining": "bool",
+    "moving": [],
     "next": "null",
     "node": "string",
     "open": {

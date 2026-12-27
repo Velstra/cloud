@@ -9,7 +9,6 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use velstra_cloud_api::{StaticTokenVerifier, TokenVerifier};
-use velstra_cloud_store::Store;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -70,6 +69,11 @@ struct Args {
     /// cell: its node agent looks for itself before it sets a network up.
     #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
     reserved_network: Vec<String>,
+    /// Servers that images may be fetched from without being at a public address, as
+    /// the controller, the nodes and the pools have them. An image whose URL names
+    /// another address is refused.
+    #[arg(long, env = "VELSTRA_IMAGE_SERVERS", value_delimiter = ',')]
+    image_server: Vec<String>,
     /// Whose certificates to believe when a node serves its guest console over
     /// TLS.
     ///
@@ -245,18 +249,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let store: Arc<dyn Store> = if args.store == "memory" {
-        tracing::warn!(
-            "using the in-memory store: objects created here are visible to no \
-             other process, and go when this one does"
-        );
-        Arc::new(velstra_cloud_store::MemoryStore::new())
-    } else {
-        let endpoints: Vec<&str> = args.store.split(',').map(str::trim).collect();
-        let store = velstra_cloud_store::EtcdStore::connect(&endpoints).await?;
-        tracing::info!(endpoints = %args.store, "state store connected");
-        Arc::new(store)
-    };
+    let store = velstra_cloud_store::open(&args.store).await?;
     // Kept for the cross-cell router below, which watches the projects to learn
     // which cell owns what. Cloned rather than re-connected: two connections to
     // one etcd for one process is one too many.
@@ -326,10 +319,13 @@ async fn main() -> anyhow::Result<()> {
     let reserved =
         velstra_cloud_model::network::networks("--reserved-network", &args.reserved_network)
             .map_err(anyhow::Error::msg)?;
+    let image_servers = velstra_cloud_fetch::internal_servers(&args.image_server)
+        .map_err(|e| anyhow::anyhow!("--image-server: {e}"))?;
     let mut api = velstra_cloud_api::Api::new(store, &args.region, &args.cell, verifier)
         .with_cell_admins(args.cell_admin.clone())
         .with_image_signing_keys(signing_keys)
-        .with_reserved_networks(reserved);
+        .with_reserved_networks(reserved)
+        .with_image_servers(image_servers);
     // What to tell a joining machine. Read once: the certificate is the one
     // this process serves, so a token minted an hour from now carries the same
     // bytes a joiner will be shown on the wire.

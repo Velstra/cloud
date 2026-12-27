@@ -329,6 +329,15 @@
         ];
       };
 
+      # Where `publishZeroImage` serves its image. No check VM has a public address,
+      # so every machine that reads an image is told that this server is allowed.
+      # TEST-NET-3 (RFC 5737) is nobody's network and routes nowhere.
+      testImageServer = "203.0.113.10";
+
+      # The disk, in MiB, of a check VM that fetches an image. Nodes and pools keep
+      # 5 GiB free beside their images, which is more than a check VM usually has.
+      diskWithImages = 8192;
+
       # A VM node running the full control plane with a static operator token —
       # the shared base of the register and guest checks.
       controlPlaneNode = {
@@ -341,6 +350,7 @@
             opstoken ops
           '';
           cellAdmins = [ "ops" ];
+          imageServers = [ testImageServer ];
         };
         networking.firewall.allowedTCPPorts = [ 8443 ];
         # The test scripts talk to the API with curl; a minimal test VM does
@@ -352,11 +362,9 @@
       #
       # Instance admission refuses an image until the image verifier has read its
       # bytes and matched them to the digest (`Ready=True/Verified`), and the
-      # verifier reads only http(s) from a public address — never `file://`, and
-      # never loopback or a private network. A check VM has no public address,
-      # so the bytes are served from TEST-NET-3 (RFC 5737), which is public as far
-      # as the verifier is concerned and routes nowhere, on a dummy link inside
-      # the VM. Returns the image's slug.
+      # verifier reads only http(s) from a public address or from a server in
+      # `imageServers`. The bytes are served at `testImageServer`, on a dummy link
+      # inside the VM. Returns the image's slug.
       publishZeroImage = ''
         def publish_zero_image(machine, project, auth, ct, api):
             digest = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
@@ -367,22 +375,22 @@
             )
             machine.succeed(
                 "ip link add image-src type dummy && "
-                "ip addr add 203.0.113.10/32 dev image-src && "
+                "ip addr add ${testImageServer}/32 dev image-src && "
                 "ip link set image-src up"
             )
             machine.succeed(
                 "systemd-run --unit=image-src -p WorkingDirectory=/srv/images"
-                " ${pkgs.python3}/bin/python3 -m http.server 80 --bind 203.0.113.10"
+                " ${pkgs.python3}/bin/python3 -m http.server 80 --bind ${testImageServer}"
             )
             machine.wait_until_succeeds(
-                "curl -fsS --noproxy '*' -o /dev/null http://203.0.113.10/guest.raw"
+                "curl -fsS --noproxy '*' -o /dev/null http://${testImageServer}/guest.raw"
             )
             machine.succeed(
                 f"curl -fsS -X POST {auth} {ct}"
                 f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
                 f"\"digest\": \"sha256:{digest}\", \"format\": \"Raw\","
                 f" \"sizeBytes\": 8388608,"
-                f" \"sourceUrl\": \"http://203.0.113.10/guest.raw\"}}}}'"
+                f" \"sourceUrl\": \"http://${testImageServer}/guest.raw\"}}}}'"
                 f" {api}/projects/{project}/images"
             )
             machine.wait_until_succeeds(
@@ -870,6 +878,20 @@
                     timeout=120,
                 )
 
+            with subtest("nobody else reaches the store"):
+                cell.succeed("curl -fsS http://127.0.0.1:2379/version")
+                address = "$(ip -4 -o addr show dev eth1 | awk '{ sub(\"/.*\", \"\", $4); print $4; exit }')"
+                for port in [2379, 2380]:
+                    # etcd is on loopback. Something on the other address, so
+                    # that it is the firewall that answers here.
+                    cell.succeed(
+                        f"systemd-run --unit=on-{port} ${pkgs.python3}/bin/python3"
+                        f" -m http.server {port} --bind {address}"
+                    )
+                    cell.wait_until_succeeds(f"curl -fsS http://{address}:{port}/")
+                    node.fail(f"curl -sS --max-time 5 http://cell:{port}/")
+                    cell.succeed(f"systemctl stop on-{port}")
+
             with subtest("guest metadata crosses the host firewall only from a guest interface"):
                 node.succeed("nft list table inet nixos-fw")
                 # A host firewall reload must preserve agent-owned tables.
@@ -938,10 +960,12 @@
             velstra.cloud.node = {
               enable = true;
               package = velstra-cloud;
+              imageServers = [ testImageServer ];
             };
             velstra.cloud.pool = {
               enable = true;
               package = velstra-cloud;
+              imageServers = [ testImageServer ];
               id = "local";
               # The cell's own etcd — the one the control plane on this very
               # machine brought up. `memory` would give the pool agent a store
@@ -955,7 +979,7 @@
             # would not be the thing this claims to be.
             virtualisation = {
               memorySize = 2048;
-              diskSize = 4096;
+              diskSize = diskWithImages;
             };
           };
           testScript = ''
@@ -1037,6 +1061,13 @@
                 )
                 # The bytes, not the object.
                 home.succeed("ls /var/lib/velstra/pool | grep -q qcow2")
+
+            with subtest("every service that reads images knows the servers it may ask"):
+                for unit in ["api", "controller", "nodeagent", "poolagent"]:
+                    home.succeed(
+                        f"systemctl show -p Environment velstra-cloud-{unit}"
+                        " | grep -qF VELSTRA_IMAGE_SERVERS=${testImageServer}"
+                    )
 
             with subtest("a guest is placed on the only node there is"):
                 slug = publish_zero_image(home, "home", auth, ct, api)
@@ -1138,6 +1169,10 @@
                   exec sleep infinity
                 '';
               };
+              networking.hosts = {
+                "10.9.0.1" = [ "fab-a" ];
+                "10.9.0.2" = [ "fab-b" ];
+              };
             };
           testScript = ''
             node.wait_for_unit("multi-user.target")
@@ -1238,6 +1273,25 @@
                 assert "--datapath fabric" in body, body
                 assert "fabric-vtep" in body, body
                 assert "fabric-underlay" in body, body
+
+            with subtest("no guest gets an address of any fabric controller"):
+                # The node agent says in its log what it keeps free, before it asks the
+                # cell anything, and here no cell answers. One of the three controllers
+                # has a name that nobody knows.
+                node.succeed(
+                    f"printf '{seed}VELSTRA_FABRIC=http://fab-a:50052,http://fab-c:50052,http://fab-b:50052\n"
+                    "VELSTRA_FABRIC_CONTROL=http://10.9.0.3:50051\n"
+                    "VELSTRA_FABRIC_VTEP=10.0.0.7\nVELSTRA_FABRIC_UNDERLAY=eth1\n'"
+                    " > /var/lib/velstra/node.env"
+                )
+                node.succeed("echo none > /var/lib/velstra/node-token")
+                node.succeed("systemctl restart velstra-cloud-nodeagent.service")
+                for address in ["10.9.0.1", "10.9.0.2", "10.9.0.3"]:
+                    node.wait_until_succeeds(
+                        "journalctl -u velstra-cloud-nodeagent --no-pager -o cat"
+                        f" | grep 'kept free of guests' | grep -F '{address}'",
+                        timeout=60,
+                    )
 
             with subtest("the data plane is ordered before the ports are asked for"):
                 # A port programmed against a data plane that is not loaded yet
@@ -1680,6 +1734,7 @@
             velstra.cloud.node = {
               enable = true;
               package = velstra-cloud;
+              imageServers = [ testImageServer ];
             };
             # So an assertion can name a field instead of grepping for a word
             # that appears in three of them.
@@ -1687,6 +1742,7 @@
             virtualisation = {
               memorySize = 4096;
               cores = 2;
+              diskSize = diskWithImages;
               # Expose the host CPU's virtualisation extension to this VM so
               # the guest-of-a-guest can be KVM, matching the agent's backend.
               qemu.options = [
@@ -1871,6 +1927,7 @@
             velstra.cloud.node = {
               enable = true;
               package = velstra-cloud;
+              imageServers = [ testImageServer ];
             };
             # A window closing is not a write, so nothing announces it: the
             # scheduler notices on its next pass. Five seconds rather than the
@@ -1880,6 +1937,7 @@
             virtualisation = {
               memorySize = 2048;
               cores = 2;
+              diskSize = diskWithImages;
             };
           };
           testScript = ''

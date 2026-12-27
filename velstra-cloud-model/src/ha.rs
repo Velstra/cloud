@@ -11,11 +11,12 @@
 //!
 //! The agent attempts to stop its guests on loss of contact, but its own
 //! process may be dead. Silence therefore never proves a successful fence.
-//! Recovery additionally requires an operator to fence the machine externally
-//! and set `velstra.io/fenced-heartbeat` to its last reported heartbeat in
-//! milliseconds. The confirmation expires as soon as another heartbeat lands.
-//! Keep the machine powered off or isolated until its old workloads are
-//! reconciled. The deadline and margin remain minimum waiting periods.
+//! Recovery additionally requires an operator to switch the machine off and to
+//! set `velstra.io/fenced-heartbeat` to its last reported heartbeat in
+//! milliseconds. That label has one meaning: the machine is off. That a node ends
+//! its guests by itself is a second barrier, for the case that this is wrong, and
+//! never a reason to set it. The confirmation expires as soon as another
+//! heartbeat lands. The deadline and margin remain minimum waiting periods.
 //!
 //! ## Why this is not the scheduler re-placing things
 //!
@@ -27,7 +28,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::Timestamp;
+use crate::{
+    meta::{ConditionStatus, Timestamp, condition},
+    resources::{Instance, Node},
+};
 
 /// How long a node may fail to report before it stops its own guests.
 ///
@@ -36,13 +40,81 @@ use crate::meta::Timestamp;
 /// refusal names it.
 pub const DEFAULT_FENCE_AFTER_S: u32 = 60;
 
+/// On an instance: the nodes it was taken from because they were fenced,
+/// separated by commas.
+///
+/// A dead node cannot let go of a guest, and nobody else may write its status.
+/// So the record of who holds the guest would go on naming a machine that is
+/// down, and the node the guest was given to could never claim it. This label
+/// says that the entry does not count any more. It is written in the same
+/// update that takes the guest away from the node.
+///
+/// It also says that whatever such a node still runs of the guest is an old
+/// copy, to be ended. So a name has to go before the guest may come back to that
+/// node: see [`crate::handover::is_free_of_the_old_copy`].
+pub const FENCED_FROM_LABEL: &str = "velstra.io/fenced-from";
+
+/// Whether this node's hold on an object ended with its fencing.
+///
+/// Never while the object is still assigned to it: a node that comes back and
+/// is given the guest again holds it like any other.
+pub fn taken_from(
+    labels: &std::collections::BTreeMap<String, String>,
+    assigned: Option<&str>,
+    owner: &str,
+) -> bool {
+    assigned != Some(owner) && fenced_from(labels).any(|node| node == owner)
+}
+
+/// The nodes named by [`FENCED_FROM_LABEL`], in the order they were lost.
+pub fn fenced_from(
+    labels: &std::collections::BTreeMap<String, String>,
+) -> impl Iterator<Item = &str> {
+    labels
+        .get(FENCED_FROM_LABEL)
+        .into_iter()
+        .flat_map(|nodes| nodes.split(','))
+        .filter(|node| !node.is_empty())
+}
+
+/// Add a node to [`FENCED_FROM_LABEL`], as the last one lost.
+pub fn mark_fenced_from(labels: &mut std::collections::BTreeMap<String, String>, node: &str) {
+    let others = fenced_from(labels).filter(|n| *n != node);
+    let nodes: Vec<&str> = others.chain([node]).collect();
+    let nodes = nodes.join(",");
+    labels.insert(FENCED_FROM_LABEL.to_string(), nodes);
+}
+
+/// Take a node out of [`FENCED_FROM_LABEL`], and the label away with the last.
+pub fn unmark_fenced_from(labels: &mut std::collections::BTreeMap<String, String>, node: &str) {
+    let left: Vec<&str> = fenced_from(labels).filter(|n| *n != node).collect();
+    if left.is_empty() {
+        labels.remove(FENCED_FROM_LABEL);
+    } else {
+        let left = left.join(",");
+        labels.insert(FENCED_FROM_LABEL.to_string(), left);
+    }
+}
+
 /// How much longer than the node's own deadline the control plane waits.
 ///
 /// Additional time for delayed reports and reconciliation. Elapsed time is
-/// not proof that guests stopped; independent fencing confirmation is required.
+/// not proof that guests stopped; somebody has to confirm that the machine is off.
 pub const RECOVERY_MARGIN_S: u32 = 60;
 
+/// On a node: the last heartbeat of a machine that is off. An operator's word,
+/// which the cell cannot check.
 pub const FENCED_HEARTBEAT_LABEL: &str = "velstra.io/fenced-heartbeat";
+
+/// What somebody asserts who puts [`FENCED_HEARTBEAT_LABEL`] on `node`. Said
+/// wherever they are asked to, in the same words.
+pub fn what_a_confirmation_says(node: &str) -> String {
+    format!(
+        "By setting {FENCED_HEARTBEAT_LABEL} on {node} to its last heartbeat you confirm that \
+         {node} is switched off or its power is cut, and not only that it is unreachable; if it \
+         still runs, a guest can run twice and damage its disk"
+    )
+}
 
 /// Only a cell operator can edit node metadata. A fresh report invalidates
 /// the confirmation; a timestamp from a previous outage cannot authorize this one.
@@ -86,7 +158,7 @@ pub enum NotRecoverable {
     PolicyIsLeave,
     /// The minimum quiet period has not elapsed.
     #[error(
-        "{node} was last heard from {quiet_s}s ago; recovery requires at least {need_s}s of silence and external fencing confirmation"
+        "{node} was last heard from {quiet_s}s ago; recovery requires at least {need_s}s of silence and a confirmation that the machine is off"
     )]
     NotQuietLongEnough {
         node: String,
@@ -95,20 +167,68 @@ pub enum NotRecoverable {
     },
     /// Recovery was not enabled by configuring a fencing deadline.
     #[error(
-        "{node} has no fencing deadline configured; enable one and confirm independent fencing \
-         before recovery, or move this guest by hand after fencing the machine"
+        "{node} has no fencing deadline configured; set one and confirm that the machine is off \
+         before recovery, or move this guest by hand once it is"
     )]
     NodeDoesNotFence { node: String },
     /// It holds hardware that only exists on that machine.
     #[error("it holds {devices}, which exist only on {node}")]
     HoldsDevices { node: String, devices: String },
+    /// Its node said so before it was lost. What the guest wrote may be in that
+    /// place and not in its volume.
+    #[error(
+        "it had a disk open on {node} at a place that is not its volume's own. Somebody has to \
+         look at what is there first. Its next start opens the volume's own place: it is \
+         recovered once its desired state is Stopped, and can be started then"
+    )]
+    DiskOutOfPlace { node: String },
     /// It is not running, so there is nothing to bring back.
     #[error("it is not running")]
     NotRunning,
     #[error(
-        "{node} has no external fencing confirmation for its last heartbeat; fence the host and set velstra.io/fenced-heartbeat before recovery"
+        "nobody has confirmed that {node} is off since its last heartbeat. {}",
+        what_a_confirmation_says(node)
     )]
     FenceNotConfirmed { node: String },
+    /// Being moved when its node was lost, and the other node may have it.
+    #[error(
+        "{migration} was moving it to {destination}, and {destination} has not said that it \
+         does not run there; it is recovered once it has, or once it is confirmed to be off"
+    )]
+    MayRunAtTheDestination {
+        migration: String,
+        destination: String,
+    },
+    /// Being moved to the node that was lost.
+    #[error("{migration} was moving it to {node} and does not count {node} as lost yet")]
+    MigrationNotSettled { migration: String, node: String },
+    #[error(
+        "{migration} cannot be read, and the guest may already run where it was being moved to"
+    )]
+    MigrationUnreadable { migration: String },
+}
+
+impl NotRecoverable {
+    /// The migration it is about, if it is about one.
+    pub fn migration(&self) -> Option<&str> {
+        match self {
+            Self::MayRunAtTheDestination { migration, .. }
+            | Self::MigrationNotSettled { migration, .. }
+            | Self::MigrationUnreadable { migration } => Some(migration),
+            _ => None,
+        }
+    }
+
+    /// The same for somebody who may read the guest and not that migration, whose
+    /// name and nodes are the cell's.
+    pub fn without_the_migration(&self) -> String {
+        match self.migration() {
+            Some(_) => "it was being moved when its node was lost, and where it is has to be \
+                        settled first. A cell operator can see what that waits for"
+                .to_string(),
+            None => self.to_string(),
+        }
+    }
 }
 
 /// One node, as this decision sees it.
@@ -127,6 +247,19 @@ pub struct NodeView {
     pub fenced_heartbeat: Option<Timestamp>,
 }
 
+impl NodeView {
+    pub fn of(node: &Node) -> Self {
+        Self {
+            name: node.meta.name.to_string(),
+            last_heartbeat: node.status.last_heartbeat,
+            fence_after_s: node.spec.fence_after_s,
+            ready: condition(&node.status.conditions, "Ready")
+                .is_some_and(|c| c.status == ConditionStatus::True),
+            fenced_heartbeat: confirmed_heartbeat(&node.meta.labels),
+        }
+    }
+}
+
 /// One guest, as this decision sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestView {
@@ -137,6 +270,22 @@ pub struct GuestView {
     /// PCI addresses it holds, which exist only on the machine it is on.
     pub devices: Vec<String>,
     pub deleting: bool,
+}
+
+/// What the node of this guest does with it when it loses contact, as far as it
+/// has said so. `None` if it has not.
+///
+/// Not what the spec says: that can have been changed since the node last read
+/// it. Recovery does not ask for it, because the machine is off by then. It is
+/// what somebody can see before they rely on a node that ends its guests by
+/// itself. So a node says that it leaves a guest running before it does, and that
+/// it stops one only once it has kept that for itself.
+pub fn policy_on_the_node(instance: &Instance) -> Option<OnNodeLoss> {
+    if instance.status.node != instance.spec.node {
+        // It has not taken it yet, and stops what it knows nothing about.
+        return Some(OnNodeLoss::Restart);
+    }
+    instance.status.on_node_loss
 }
 
 /// Whether this guest may be brought back somewhere else.
@@ -200,20 +349,123 @@ pub fn is_fenced(node: &NodeView, now: Timestamp, margin_s: u32) -> bool {
 
 /// Whether *this* agent should stop the guests it holds.
 ///
-/// Run on the node, against its own clock and its own last successful report.
+/// Run on the node, by how long ago its own last successful report was. The node
+/// counts that by a clock nobody sets, and so says how long and not since when.
 /// It asks nothing of anybody: a node that cannot reach the control plane
 /// cannot be told to fence, which is exactly the situation this is for.
 ///
 /// The deadline is the node's own, without the margin — the margin belongs to
 /// the control plane, which must wait *longer* than this so that by the time it
 /// acts, this has already happened.
-pub fn should_self_fence(fence_after_s: u32, last_report: Timestamp, now: Timestamp) -> bool {
-    fence_after_s > 0 && now.0.saturating_sub(last_report.0) >= u64::from(fence_after_s) * 1000
+pub fn should_self_fence(fence_after_s: u32, quiet_ms: u64) -> bool {
+    fence_after_s > 0 && quiet_ms >= u64::from(fence_after_s) * 1000
+}
+
+/// How often a node looks whether its deadline is over, besides at the deadline
+/// itself. Also how long a guest can run that appears later than that.
+pub const DEADLINE_CHECK_MS: u64 = 500;
+
+/// How long an agent that was started after its node's deadline had passed gets
+/// to be heard.
+pub const START_GRACE_MS: u64 = 15_000;
+
+/// Whether an agent that has just been started may try to be heard once more
+/// before it stops its guests, although the deadline is over.
+///
+/// It was away for longer than the deadline, and one write that is refused is
+/// not an outage. This is only so for as long as nobody may have acted: the
+/// control plane waits [`RECOVERY_MARGIN_S`] longer than the deadline, and half
+/// of that stays for the difference between two clocks and for stopping.
+pub fn may_try_again(fence_after_s: u32, quiet_ms: u64, started_ms_ago: u64) -> bool {
+    let until = u64::from(fence_after_s) * 1000 + u64::from(RECOVERY_MARGIN_S) * 1000 / 2;
+    // One that was heard since it was started has had that moment.
+    started_ms_ago < quiet_ms && quiet_ms < until && started_ms_ago < START_GRACE_MS
+}
+
+/// The condition a node puts on itself while it does not know whether its
+/// guests are still its own, and the reason it gives.
+///
+/// Its `last_transition` is the moment the doubt began. It is stored, and not
+/// only kept by the agent, because the heartbeat written beside it wipes out
+/// the silence that caused it: an agent that is restarted once more would find
+/// a node that was heard from a moment ago.
+pub const GUESTS_KNOWN: &str = "GuestsKnown";
+pub const OWNERSHIP_UNKNOWN: &str = "OwnershipUnknown";
+
+/// The condition of a node that cannot end its guests at the deadline, because it
+/// does not find where they run.
+pub const GUESTS_CAN_BE_ENDED: &str = "GuestsCanBeEnded";
+
+/// Whether a node that was not heard from for this long may have lost guests to
+/// another node.
+///
+/// Counted without the margin, so that it is true well before the control plane
+/// may act. A node without a deadline is never recovered from by the control
+/// plane, and an operator who fences it can still give its guests away; the
+/// default stands in.
+pub fn silence_may_have_cost_guests(fence_after_s: u32, quiet_ms: u64) -> bool {
+    let deadline_s = match fence_after_s {
+        0 => DEFAULT_FENCE_AFTER_S,
+        set => set,
+    };
+    quiet_ms >= u64::from(deadline_s) * 1000
+}
+
+/// Whether a heartbeat is from the future by more than two clocks that are kept
+/// in step can differ. Then it says nothing about how long the silence was.
+pub fn is_from_a_wrong_clock(heard: Timestamp, now: Timestamp) -> bool {
+    heard.0 > now.0.saturating_add(u64::from(RECOVERY_MARGIN_S) * 1000)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_agent_gets_a_moment_to_be_heard_and_only_while_nobody_may_act() {
+        let again = |started_s, now_s| may_try_again(60, now_s * S, (now_s - started_s) * S);
+        assert!(again(70, 70));
+        assert!(again(70, 84));
+        assert!(!again(70, 85), "the moment is over");
+        assert!(again(89, 89));
+        assert!(!again(89, 90), "too close to what the control plane may do");
+        assert!(!again(600, 600));
+        assert!(!again(0, 61), "it has been trying all the time");
+        assert!(!may_try_again(5, 5 * S, 5 * S), "it was heard");
+    }
+
+    /// Everything between the deadline and the end of the last guest, at its
+    /// longest: an agent that is started again just before its last moment to be
+    /// heard, and only then looks and kills.
+    #[test]
+    fn the_last_guest_has_ended_well_before_the_margin_has() {
+        // `RestartSec` of the agent's unit.
+        const RESTART_MS: u64 = 5_000;
+        // A killed process gives back the memory of its guest before it is gone.
+        const KILLED_MS: u64 = 10_000;
+        // Two clocks that are kept in step differ by far less.
+        const CLOCKS_MS: u64 = 10_000;
+
+        let margin_ms = u64::from(RECOVERY_MARGIN_S) * S;
+        let last_try_ms = (0..=margin_ms)
+            .rev()
+            .find(|late| may_try_again(60, 60 * S + late, 0))
+            .unwrap();
+        let worst_ms = last_try_ms + RESTART_MS + DEADLINE_CHECK_MS + KILLED_MS;
+        assert!(worst_ms + CLOCKS_MS <= margin_ms, "{worst_ms} ms");
+    }
+
+    #[test]
+    fn a_long_silence_or_a_wrong_clock_may_have_cost_guests() {
+        let lost =
+            |fence_after_s, after_s| silence_may_have_cost_guests(fence_after_s, after_s * S);
+        assert!(!lost(30, 29));
+        assert!(lost(30, 30));
+        assert!(!lost(0, 59), "no deadline is not a deadline of nothing");
+        assert!(lost(0, 60));
+        assert!(is_from_a_wrong_clock(now_after(61), Timestamp(HEARD)));
+        assert!(!is_from_a_wrong_clock(now_after(60), Timestamp(HEARD)));
+    }
 
     const S: u64 = 1000;
 
@@ -255,14 +507,14 @@ mod tests {
 
         // The node has stopped its guests by 60s. The control plane has not
         // acted yet, and that gap is the margin.
-        assert!(should_self_fence(60, n.last_heartbeat, now_after(60)));
+        assert!(should_self_fence(60, 60 * S));
         assert!(matches!(
             may_recover(&guest(), &n, now_after(60), 60),
             Err(NotRecoverable::NotQuietLongEnough { .. })
         ));
 
         // At 120s both agree.
-        assert!(should_self_fence(60, n.last_heartbeat, now_after(120)));
+        assert!(should_self_fence(60, 120 * S));
         assert_eq!(may_recover(&guest(), &n, now_after(120), 60), Ok(()));
     }
 
@@ -310,6 +562,22 @@ mod tests {
                 may_recover(&guest(), &n, now_after(600), 60),
                 Err(NotRecoverable::FenceNotConfirmed { .. })
             ));
+        }
+    }
+
+    /// Whoever is asked for it reads which machine it is about and what they
+    /// answer for.
+    #[test]
+    fn asking_for_the_confirmation_says_what_it_asserts() {
+        let node = "nodes/node-b".to_string();
+        let said = NotRecoverable::FenceNotConfirmed { node }.to_string();
+        for part in [
+            "nodes/node-b is switched off or its power is cut",
+            "not only that it is unreachable",
+            "run twice and damage its disk",
+            FENCED_HEARTBEAT_LABEL,
+        ] {
+            assert!(said.contains(part), "{said}");
         }
     }
 
@@ -363,11 +631,11 @@ mod tests {
     /// An agent that has just reported does not fence itself.
     #[test]
     fn an_agent_that_is_being_heard_keeps_its_guests() {
-        assert!(!should_self_fence(60, Timestamp(HEARD), now_after(0)));
-        assert!(!should_self_fence(60, Timestamp(HEARD), now_after(59)));
-        assert!(should_self_fence(60, Timestamp(HEARD), now_after(60)));
+        assert!(!should_self_fence(60, 0));
+        assert!(!should_self_fence(60, 59 * S));
+        assert!(should_self_fence(60, 60 * S));
         // Fencing off means never.
-        assert!(!should_self_fence(0, Timestamp(HEARD), now_after(99_999)));
+        assert!(!should_self_fence(0, 99_999 * S));
     }
 
     /// The refusal says how long is left, because "not yet" without a number
@@ -382,5 +650,27 @@ mod tests {
         };
         assert_eq!(quiet_s, 30);
         assert_eq!(need_s, 120);
+    }
+
+    #[test]
+    fn a_guest_can_have_been_taken_from_several_nodes() {
+        let mut labels = std::collections::BTreeMap::new();
+        let named = |labels: &_| fenced_from(labels).map(String::from).collect::<Vec<_>>();
+        assert!(named(&labels).is_empty());
+        for node in ["a", "b", "a"] {
+            mark_fenced_from(&mut labels, node);
+        }
+        assert_eq!(named(&labels), ["b", "a"], "the last one lost is last");
+        assert!(taken_from(&labels, Some("c"), "a"));
+        assert!(taken_from(&labels, None, "b"));
+        assert!(
+            !taken_from(&labels, Some("b"), "b"),
+            "it was given it again"
+        );
+        assert!(!taken_from(&labels, Some("c"), "c"));
+        unmark_fenced_from(&mut labels, "b");
+        assert_eq!(named(&labels), ["a"]);
+        unmark_fenced_from(&mut labels, "a");
+        assert!(labels.is_empty(), "and nothing is left of it");
     }
 }

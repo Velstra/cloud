@@ -93,6 +93,8 @@ pub struct Share {
     numbers: Contested,
     /// Whether it takes part in the cell's Ceph cluster.
     pub is_in_ceph: bool,
+    /// Whether a list has what is attached to a guest that moves.
+    lists_moves: bool,
 }
 
 impl Share {
@@ -115,6 +117,16 @@ impl Share {
             announces: None,
             numbers: Contested::default(),
             is_in_ceph: false,
+            lists_moves: false,
+        }
+    }
+
+    /// The same, where a list also has what is attached to a guest that moves from
+    /// or to this node, and not only what is this node's own.
+    pub fn listing_moves(self) -> Self {
+        Self {
+            lists_moves: true,
+            ..self
         }
     }
 
@@ -424,6 +436,10 @@ impl Share {
     pub fn extent_in_list(&self, kind: &str, object: &Value) -> Extent {
         match is_assigned_to(kind, &self.who) {
             true if concerns_assignee(object, &self.who) => Extent::Whole,
+            true if self.lists_moves => match self.extent(kind, object) {
+                Extent::Whole => Extent::Whole,
+                _ => Extent::Nothing,
+            },
             true => Extent::Nothing,
             // Another pool is asked for by name, by who restores a backup of it.
             false if kind == "pools" && self.extent(kind, object) == Extent::Short => {
@@ -512,12 +528,19 @@ impl Share {
             || self.sources.iter().any(|source| lies_under(source, path))
     }
 
+    fn may_be_of_a_move(&self, unread: &Unread) -> bool {
+        self.guests
+            .iter()
+            .any(|guest| unread.may_be("spec/instance", guest))
+    }
+
     /// Whether this agent is told that an object is there which nobody could read.
     ///
     /// It is, unless the object still says that it is none of this agent's.
     pub fn may_be_told(&self, kind: &str, unread: &Unread) -> bool {
         if is_assigned_to(kind, &self.who) {
-            return may_concern_assignee(unread, &self.who);
+            return may_concern_assignee(unread, &self.who)
+                || self.lists_moves && self.may_be_of_a_move(unread);
         }
         let name = unread.name.as_str();
         match (kind, &self.who) {

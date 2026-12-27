@@ -1,12 +1,19 @@
-//! What goes with a deleted account: its ways in, and its roles.
+//! What goes with a deleted account or project, before anybody gets its name.
+//!
+//! An account takes its ways in and its roles along, and a project the images that
+//! were shared with it. The delete does that, and may be cut off in the middle. So the
+//! name is written down first, and a create that finds it there finishes the work or
+//! is refused. What a name is granted before anybody has it stays, unless somebody
+//! deletes the user of that name: that takes the roles away also when there is none.
 
 use serde_json::{Value, json};
 use velstra_cloud_model::{
     authz::Binding,
-    meta::ResourceName,
+    meta::{ResourceName, Revision},
     place::CellName,
     unread::{Told, Unread},
 };
+use velstra_cloud_store::{Admission, Expect, key_for};
 
 use super::{Api, half_done};
 use crate::{
@@ -14,8 +21,23 @@ use crate::{
     error::{ApiError, ApiResult, Code},
 };
 
-/// How often one project is read again because somebody changed it in between.
+/// Where the names of deleted accounts and projects are until everything they were
+/// given is taken away.
+pub(crate) const KEPT_NAMES: &str = "kept-names";
+
+/// How often one object is read again because somebody changed it in between.
 const OVERTAKEN: usize = 5;
+
+/// That a name is kept, as whoever holds this has read or written it.
+pub(super) struct Kept {
+    revision: Revision,
+    /// Before that: something of an earlier delete may be left.
+    pub was_there: bool,
+}
+
+fn has_a_kept_name(name: &ResourceName) -> bool {
+    matches!(name.collection(), "users" | "projects") && name.parent().is_none()
+}
 
 /// These bindings without `subject`, or `None` when none of them names it.
 ///
@@ -43,6 +65,27 @@ fn without(bindings: &Value, subject: &str) -> Option<Vec<Value>> {
     });
     let left = left.collect();
     is_named.then_some(left)
+}
+
+/// These projects without `project`, or `None` when it is not among them.
+fn shared_without(shared_with: &Value, project: &ResourceName) -> Option<Vec<Value>> {
+    let shared_with = shared_with.as_array()?;
+    let is_it = |entry: &&Value| {
+        let entry = entry.as_str().unwrap_or_default();
+        entry.strip_prefix("projects/").unwrap_or(entry) == project.id()
+    };
+    let left = shared_with.iter().filter(|entry| !is_it(entry));
+    let left: Vec<Value> = left.cloned().collect();
+    (left.len() < shared_with.len()).then_some(left)
+}
+
+/// Whether an image nobody can read may still be shared with it.
+fn may_be_shared(unread: &Unread, project: &ResourceName) -> bool {
+    match unread.part::<Value>("spec/shared_with") {
+        Told::Is(shared_with) => shared_without(&shared_with, project).is_some(),
+        Told::Nothing => false,
+        Told::Unknown => true,
+    }
 }
 
 /// Whether a project or a folder nobody can read may still name it.
@@ -92,11 +135,11 @@ impl Api {
                 }
             };
             for object in &objects {
-                if without(&object.spec["bindings"], subject).is_none() {
-                    continue;
-                }
                 let name = &object.meta.name;
-                if let Err(error) = self.unbind(name, subject).await {
+                let without = |spec: &Value| {
+                    without(&spec["bindings"], subject).map(|left| json!({ "bindings": left }))
+                };
+                if let Err(error) = self.take_out(name, &object.spec, without).await {
                     tracing::error!(%name, subject, %error, "could not unbind a deleted account");
                     left = Some(error);
                 }
@@ -107,18 +150,46 @@ impl Api {
         left.map_or(Ok(unreadable), Err)
     }
 
-    async fn unbind(&self, name: &ResourceName, subject: &str) -> ApiResult<()> {
+    /// Share no image with this project any more.
+    pub(super) async fn unshare_everywhere(&self, project: &ResourceName) -> ApiResult<()> {
+        let (images, unread) = self.every_readable::<Value, Value>("images").await?;
+        for image in &images {
+            let without = |spec: &Value| {
+                let left = shared_without(&spec["shared_with"], project)?;
+                Some(json!({ "shared_with": left }))
+            };
+            self.take_out(&image.meta.name, &image.spec, without)
+                .await?;
+        }
+        let left = unread.into_iter().filter(|u| may_be_shared(u, project));
+        let left: Vec<String> = left.map(|u| u.name).collect();
+        match left.is_empty() {
+            true => Ok(()),
+            false => Err(half_done::still_shared(&left, project)),
+        }
+    }
+
+    /// Change an object by what `without` makes of its spec, unless that is nothing.
+    async fn take_out(
+        &self,
+        name: &ResourceName,
+        read: &Value,
+        without: impl Fn(&Value) -> Option<Value>,
+    ) -> ApiResult<()> {
+        if without(read).is_none() {
+            return Ok(());
+        }
         let collection = self.collection(name.collection())?;
         for _ in 0..OVERTAKEN {
             let object = match self.typed::<Value, Value>(name).await {
                 Err(error) if error.code == Code::NotFound => return Ok(()),
                 object => object?,
             };
-            let Some(bindings) = without(&object.spec["bindings"], subject) else {
+            let Some(spec) = without(&object.spec) else {
                 return Ok(());
             };
             let patch = Patch {
-                spec: Some(json!({ "bindings": bindings })),
+                spec: Some(spec),
                 labels: None,
                 status: None,
             };
@@ -127,7 +198,7 @@ impl Api {
                 .await
             {
                 Ok(_) => {
-                    tracing::info!(%name, subject, "unbound a deleted account");
+                    tracing::info!(%name, "took a deleted name out");
                     return Ok(());
                 }
                 Err(error) if error.code == Code::Aborted => {}
@@ -135,6 +206,79 @@ impl Api {
             }
         }
         Err(ApiError::internal(format!("{name} is being changed")))
+    }
+
+    fn kept_at(&self, name: &ResourceName) -> String {
+        key_for(&self.inner.placement.cell, KEPT_NAMES, &name.to_string())
+    }
+
+    /// Whose turn it is with the names. A create of an account or a project commits
+    /// against it, and a delete moves it before anything goes. So a create that has
+    /// looked before the delete looks again.
+    async fn turn_of_the_names(&self) -> ApiResult<Admission> {
+        let key = key_for(&self.inner.placement.cell, "admission", "names");
+        Ok(Admission::read_key(self.inner.store.as_ref(), key).await?)
+    }
+
+    /// Before the delete, so that it holds however the delete ends. While the object is
+    /// there it says nothing. `None` for what is no account and no project.
+    pub(super) async fn keep_the_name(&self, name: &ResourceName) -> ApiResult<Option<Kept>> {
+        if !has_a_kept_name(name) {
+            return Ok(None);
+        }
+        let keep = || async {
+            let turn = self.turn_of_the_names().await?;
+            let (store, at) = (&self.inner.store, self.kept_at(name));
+            let was_there = store.get(&at).await?.is_some();
+            let put = store.put_admitted(&at, b"{}".to_vec(), Expect::Any, &turn);
+            let revision = put.await?;
+            Ok(Kept {
+                revision,
+                was_there,
+            })
+        };
+        self.inner.turns.judged(keep).await.map(Some)
+    }
+
+    /// Everything is taken away. If this fails, the next create does it once more, and
+    /// it fails when another delete of that name has kept it since.
+    pub(super) async fn release_the_name(&self, name: &ResourceName, kept: &Kept) {
+        let expect = Expect::Revision(kept.revision);
+        if let Err(error) = self.inner.store.delete(&self.kept_at(name), expect).await {
+            tracing::warn!(%name, %error, "the name stays kept");
+        }
+    }
+
+    /// Before a create: do what a delete under this name has left, if there is any. The
+    /// answer is what the create has to commit against.
+    pub(super) async fn finish_with_the_name(
+        &self,
+        name: &ResourceName,
+    ) -> ApiResult<Option<Admission>> {
+        if !has_a_kept_name(name) {
+            return Ok(None);
+        }
+        let turn = self.turn_of_the_names().await?;
+        let Some(kept) = self.inner.store.get(&self.kept_at(name)).await? else {
+            return Ok(Some(turn));
+        };
+        // Refused here and not by the store: it may be on its way out, and be gone when
+        // the create is there.
+        let collection = self.collection(name.collection())?;
+        if collection.get(&name.to_string()).await?.is_some() {
+            return Err(ApiError::new(Code::AlreadyExists, "it exists"));
+        }
+        let done = match CellName::of("users", name) {
+            Some(user) => self.offboard(&user).await,
+            None => self.unshare_everywhere(name).await,
+        };
+        done.map_err(|error| half_done::name_is_kept(error, name))?;
+        let kept = Kept {
+            revision: kept.revision,
+            was_there: true,
+        };
+        self.release_the_name(name, &kept).await;
+        Ok(Some(turn))
     }
 }
 

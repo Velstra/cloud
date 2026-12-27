@@ -776,6 +776,69 @@ async fn a_mask_naming_nothing_is_refused_by_name() {
     );
 }
 
+/// The same rule as over REST, with and without a mask.
+#[tokio::test]
+async fn a_migration_cannot_be_changed_over_grpc_either() {
+    use velstra_cloud_model::{
+        Resource, Writer,
+        meta::{Meta, Placement, ResourceName},
+        migration::{MigrationSpec, MigrationStatus},
+    };
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single(TOKEN));
+    let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+        .with_cell_admins(vec!["dev".into()]);
+    let grpc = Service::new(api);
+    let migrations: velstra_cloud_store::TypedStore<MigrationSpec, MigrationStatus> =
+        velstra_cloud_store::TypedStore::new(store, "cell-1", "migrations");
+    let name = "projects/p1/migrations/m1";
+    let asked_for = MigrationSpec {
+        instance: "projects/p1/instances/i1".into(),
+        from_node: "node-a".into(),
+        to_node: "node-b".into(),
+        ..Default::default()
+    };
+    migrations
+        .create(
+            &Resource::new(
+                Meta::new(
+                    ResourceName::parse(name).unwrap(),
+                    Placement::new("eu-central", "cell-1"),
+                ),
+                asked_for.clone(),
+                MigrationStatus::default(),
+            ),
+            &Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+
+    for mask in [None, Some(vec!["spec.to_node".to_string()])] {
+        let mut changed = grpc
+            .get_migration(signed(GetRequest { name: name.into() }))
+            .await
+            .unwrap()
+            .into_inner();
+        changed.spec.as_mut().unwrap().to_node = "node-c".into();
+        changed.status = None;
+        let refused = grpc
+            .update_migration(signed(v1::UpdateMigrationRequest {
+                migration: Some(changed),
+                revision: String::new(),
+                update_mask: mask
+                    .clone()
+                    .map(|paths| velstra_cloud_proto::prost_types::FieldMask { paths }),
+            }))
+            .await
+            .expect_err("a changed migration was accepted");
+        assert!(
+            refused.message().contains("delete it and create a new one"),
+            "{mask:?}: {refused:?}"
+        );
+        assert_eq!(migrations.get(name).await.unwrap().unwrap().spec, asked_for);
+    }
+}
+
 /// What a field may name is one rule, however the object comes in.
 #[tokio::test]
 async fn both_transports_refuse_a_name_of_another_project() {

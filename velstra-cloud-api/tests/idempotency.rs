@@ -345,7 +345,7 @@ async fn a_create_that_died_holding_a_key_lets_the_retry_have_it() {
     let key = velstra_cloud_store::key_for(
         "cell-1",
         IDEMPOTENCY_KIND,
-        &record_id(OPS, "projects/p1", "volumes", "k-dead"),
+        &record_id((OPS, ""), "projects/p1", "volumes", "k-dead"),
     );
     store
         .put(
@@ -419,7 +419,7 @@ async fn a_create_still_in_flight_is_not_taken_over() {
     let key = velstra_cloud_store::key_for(
         "cell-1",
         IDEMPOTENCY_KIND,
-        &record_id(OPS, "projects/p1", "volumes", "k-live"),
+        &record_id((OPS, ""), "projects/p1", "volumes", "k-live"),
     );
     store
         .put(

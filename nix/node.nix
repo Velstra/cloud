@@ -25,9 +25,10 @@
 }:
 let
   cfg = config.velstra.cloud.node;
+  addresses = import ./addresses.nix { inherit lib; };
 in
 {
-  options.velstra.cloud.node = {
+  options.velstra.cloud.node = addresses.options // {
     enable = lib.mkEnableOption "the Velstra Cloud compute-node services";
 
     package = lib.mkOption {
@@ -525,6 +526,8 @@ in
         ];
         RequiresMountsFor = [ cfg.stateDir ];
       };
+      # `node.env` is read after this, and wins.
+      environment = addresses.environment cfg;
       # `systemd-run`/`systemctl` (guest units), `ip` (taps), `qemu-img`
       # (disks), `lsblk`/`df` (inventory) — all resolved by name.
       path = [

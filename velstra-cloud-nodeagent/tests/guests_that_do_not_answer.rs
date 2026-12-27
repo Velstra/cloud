@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velstra_cloud_model::resources::{ImageFormat, InstanceState};
 use velstra_cloud_nodeagent::{
     Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
@@ -160,9 +161,8 @@ impl Node {
             let _ = std::fs::remove_file(self.layout.socket(self.instance(), socket));
         }
         systemd_run(
-            Scope::System,
+            &self.layout,
             &self.unit("velstra-in-"),
-            &self.layout.slice,
             &self.layout.dir(self.instance()),
             &self.layout.binary,
             &args,
@@ -192,6 +192,35 @@ async fn a_deleted_guest_has_ended_however_it_came_here() {
         assert!(!left, "{hypervisor}: deleted, and it still runs");
         assert!(!node.layout.dir(node.instance()).exists());
         eprintln!("ok: {hypervisor}");
+    }
+}
+
+/// What a node does at its fencing deadline. It asks nobody.
+#[tokio::test]
+async fn a_silent_guest_can_be_killed_at_once() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    for hypervisor in HYPERVISORS {
+        for arrived in [false, true] {
+            let node = Node::with(hypervisor, "quiet-4", &guest).await;
+            let mut prefix = "velstra-vm-";
+            if arrived {
+                node.has_it_arrive().await;
+                prefix = "velstra-in-";
+            }
+            node.systemctl(&["kill", "--signal=STOP"], prefix);
+            assert_eq!(node.vmm.guests_alive(), [node.instance()]);
+            let started = Instant::now();
+            node.vmm.pull_the_plug(node.instance()).unwrap();
+            while !node.vmm.guests_alive().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5), "{hypervisor}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            node.vmm.delete(node.instance()).await.unwrap();
+            eprintln!("ok: {hypervisor}, arrived: {arrived}");
+        }
     }
 }
 
@@ -261,7 +290,8 @@ async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
         std::fs::rename(&aside, &socket).unwrap();
         assert!(!is_silent().await, "{hypervisor}: it answers again");
 
-        node.systemctl(&["kill", "--signal=KILL"], unit);
+        // Only the VMM: systemd fails if the rest of the unit is gone by its turn.
+        node.systemctl(&["kill", "--signal=KILL", "--kill-whom=main"], unit);
         let started = Instant::now();
         while node.is_up(unit).await {
             assert!(started.elapsed() < PATIENCE, "{hypervisor}: still up");
@@ -271,6 +301,84 @@ async fn a_vmm_is_silent_on_its_disks_only_while_it_runs() {
         node.vmm.delete(node.instance()).await.unwrap();
         eprintln!("ok: {hypervisor}");
     }
+}
+
+/// Its hypervisor has sent everything and the guest did not arrive. QEMU keeps it
+/// standing still then; once it is known to have stayed it is started again.
+#[tokio::test]
+async fn a_guest_that_was_sent_and_did_not_arrive_is_started_again() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::with("qemu-system-x86_64", "sent-1", &guest).await;
+    let unit = "velstra-vm-";
+    let before = node.pid(unit).await;
+    let socket = node.layout.socket(node.instance(), "qmp.sock");
+    let (read, mut write) = tokio::net::UnixStream::connect(&socket)
+        .await
+        .unwrap()
+        .into_split();
+    let mut lines = BufReader::new(read).lines();
+    for command in [
+        r#"{"execute":"qmp_capabilities"}"#,
+        r#"{"execute":"migrate","arguments":{"uri":"exec:cat >/dev/null"}}"#,
+    ] {
+        write.write_all(command.as_bytes()).await.unwrap();
+        while !lines.next_line().await.unwrap().unwrap().contains("return") {}
+    }
+    drop((lines, write));
+    node.until(InstanceState::Stopped).await;
+    assert_eq!(node.pid(unit).await, before);
+
+    node.vmm.start(&node.request).await.unwrap();
+    node.until(InstanceState::Running).await;
+    assert_ne!(node.pid(unit).await, before);
+    node.vmm.delete(node.instance()).await.unwrap();
+    eprintln!("ok");
+}
+
+/// A VMM that answers every question with this error, as v54.2 does at the very end of
+/// sending its guest away.
+async fn refuse(listener: tokio::net::UnixListener) {
+    const ERROR: &str =
+        r#"["Error from API","API response receive error","receiving on a closed channel"]"#;
+    let answer = format!(
+        "HTTP/1.1 500 \r\nContent-Length: {}\r\n\r\n{ERROR}",
+        ERROR.len()
+    );
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.read(&mut [0; 1024]).await;
+    }
+}
+
+/// An error does not say that nothing is open, and does not say that the guest has
+/// failed either: a failed one is started again, and this one may be somewhere else.
+#[tokio::test]
+async fn an_error_says_nothing_of_the_disks() {
+    let Some(guest) = guest() else {
+        eprintln!("skipped: needs root, systemd, /dev/kvm, both hypervisors and a guest");
+        return;
+    };
+    let node = Node::with("cloud-hypervisor", "quiet-5", &guest).await;
+    let socket = node.layout.socket(node.instance(), "api.sock");
+    let aside = socket.with_extension("aside");
+    std::fs::rename(&socket, &aside).unwrap();
+    let server = tokio::spawn(refuse(tokio::net::UnixListener::bind(&socket).unwrap()));
+    let host = node.vmm.observe().await.unwrap();
+    let state = host.vms.get(node.instance()).map(|vm| vm.state);
+    assert_eq!(state, Some(InstanceState::Stopped));
+    assert!(host.silent_on_disks.contains(node.instance()));
+    assert!(host.unanswered.contains(node.instance()));
+
+    server.abort();
+    std::fs::rename(&aside, &socket).unwrap();
+    node.until(InstanceState::Running).await;
+    let host = node.vmm.observe().await.unwrap();
+    assert!(!host.silent_on_disks.contains(node.instance()));
+    node.vmm.delete(node.instance()).await.unwrap();
 }
 
 /// And then it is ended before the next one begins: never two of them.

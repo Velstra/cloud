@@ -93,7 +93,7 @@ Use the endpoint and TLS identity that belong to each service. Swapping endpoint
 | 4900 to 4950 | Live migration: the nodes of the cell, and nobody else |
 | 2379, 2380 | etcd: the control planes, and nobody else |
 
-The Debian package brings no firewall: close the cell's internal ports to everybody else yourself. The Nix image opens 8443, 8447 and 22 to every network the machine is on. Neither needs a rule against the machine's own guests, which the node agent keeps away by itself.
+The Debian package brings no firewall: close the cell's internal ports to everybody else yourself. Only the etcd ports are [limited by the scripts](control-plane-membership.md#who-may-reach-etcd) that set up several control planes. The Nix image opens 8443, 8447 and 22 to every network the machine is on. Neither needs a rule against the machine's own guests, which the node agent keeps away by itself.
 
 ## Multiple cells or control-plane replicas
 

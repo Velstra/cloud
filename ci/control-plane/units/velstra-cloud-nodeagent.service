@@ -1,0 +1,14 @@
+[Unit]
+After=network-online.target
+
+[Service]
+ExecStartPre=-/usr/sbin/ip link add vmeta0 type dummy
+ExecStartPre=-/usr/sbin/ip addr add 169.254.169.254/32 dev vmeta0
+ExecStartPre=-/usr/sbin/ip link set vmeta0 up
+EnvironmentFile=/etc/velstra/node.env
+ExecStart=/bin/sh -c 'exec /usr/bin/velstra-cloud-nodeagent --node "$VELSTRA_NODE" --cell "$VELSTRA_CELL" --region "$VELSTRA_REGION" --api "$VELSTRA_API_URL" --api-token-file "$(ls /etc/velstra/node-token /var/lib/velstra/node-token 2>/dev/null | head -1)" --vmm fake --state-dir /var/lib/velstra'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

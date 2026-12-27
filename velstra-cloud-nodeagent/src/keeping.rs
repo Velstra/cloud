@@ -13,9 +13,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
+use velstra_cloud_fetch::Fetcher;
 use velstra_cloud_model::{network::Cidr, public::NEXT_HOP_V4};
 
 use crate::{hostguard::resolve, localnet::With};
@@ -85,11 +86,39 @@ impl Kept {
             .map(|(at, what)| With::Needed(at, what.to_string()))
     }
 
+    /// What is at this address, in words for the log of this machine.
+    fn what_is_at(&self, ip: IpAddr) -> Option<String> {
+        self.in_the_way_of(&Cidr::host(ip)).map(|with| match with {
+            With::Needed(_, what) => what,
+            other => format!("{other:?}"),
+        })
+    }
+
     /// All of it as ranges, for the node's own report.
     pub fn ranges(&self) -> impl Iterator<Item = Cidr> + '_ {
         let needed = self.needed.iter().map(|(at, _)| Cidr::host(*at));
         needed.chain(self.reserved.iter().copied())
     }
+}
+
+/// Let no image come from what a node keeps free, which looks for that with its passes.
+pub fn keeping_off(fetcher: Fetcher, keeping: Arc<Keeping>) -> Fetcher {
+    fetcher.keeping_off(move |ip| {
+        let found = keeping.now().what_is_at(ip);
+        std::future::ready(Ok(found))
+    })
+}
+
+/// The same for an agent that does not look otherwise.
+pub fn keeping_off_and_looking(fetcher: Fetcher, told: Told) -> Fetcher {
+    let keeping = Arc::new(Keeping::new(told));
+    fetcher.keeping_off(move |ip| {
+        let keeping = keeping.clone();
+        async move {
+            keeping.look(&BTreeMap::new()).await;
+            Ok(keeping.now().what_is_at(ip))
+        }
+    })
 }
 
 impl Keeping {
@@ -350,5 +379,35 @@ mod tests {
         keeping.seen().found.insert(gone.clone(), before);
         keeping.look(&BTreeMap::new()).await;
         assert_eq!(needed(&keeping), [format!("10.1.0.7 {gone}")]);
+    }
+
+    /// Public addresses, so nothing but this keeps an image from coming from there.
+    #[tokio::test]
+    async fn no_image_comes_from_what_is_kept_free() {
+        let told = || Told {
+            endpoints: vec![
+                "8.8.4.4:443".into(),
+                "lost.velstra.invalid:443".into(),
+                "1.0.0.1:443".into(),
+            ],
+            reserved: vec![cidr("9.9.9.0/24")],
+            ..Told::default()
+        };
+        let keeping = Arc::new(Keeping::new(told()));
+        keeping.look(&BTreeMap::new()).await;
+        for fetcher in [
+            keeping_off(Fetcher::new(vec![]), keeping),
+            keeping_off_and_looking(Fetcher::new(vec![]), told()),
+        ] {
+            for (url, what) in [
+                ("http://8.8.4.4:8080/image", "8.8.4.4:443"),
+                ("http://[64:ff9b::808:404]/image", "8.8.4.4:443"),
+                ("http://1.0.0.1/image", "1.0.0.1:443"),
+                ("http://9.9.9.9/image", "Reserved"),
+            ] {
+                let failed = fetcher.open(url, 1).await.err().expect(url);
+                assert!(failed.detail().contains(what), "{}", failed.detail());
+            }
+        }
     }
 }

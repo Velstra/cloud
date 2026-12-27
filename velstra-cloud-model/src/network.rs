@@ -55,6 +55,13 @@ pub fn networks(setting: &str, named: &[String]) -> Result<Vec<Cidr>, String> {
         .collect()
 }
 
+/// Each server of a setting that names one or several of them with commas: the stores
+/// or the Fabric controllers of a cell. An empty name is one too, for its reader to
+/// refuse or to leave out.
+pub fn servers(setting: &str) -> impl Iterator<Item = &str> {
+    setting.split(',').map(str::trim)
+}
+
 impl Cidr {
     pub fn parse(s: &str) -> Result<Self, CidrError> {
         let (address, prefix) = s.split_once('/').ok_or(CidrError::NotCidr)?;

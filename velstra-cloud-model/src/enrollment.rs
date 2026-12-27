@@ -204,6 +204,9 @@ pub struct EnrollmentStatus {
     /// node they named. The audit line then carries a human.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_by: String,
+    /// The `meta.uid` of their account, if they have one: the name can be given again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_by_uid: String,
     /// When the credential was collected, if it has been.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<Timestamp>,
@@ -541,6 +544,7 @@ pub fn announced(
         phase: EnrollmentPhase::Pending,
         expires_at: Timestamp(now + DEFAULT_TTL_SECS * 1000),
         approved_by: String::new(),
+        approved_by_uid: String::new(),
         claimed_at: None,
         observed_generation: 0,
         conditions: Vec::new(),

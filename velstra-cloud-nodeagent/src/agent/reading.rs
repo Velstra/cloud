@@ -217,6 +217,18 @@ impl CellView {
         )
     }
 
+    /// The same to make something from: only as the controller has verified it. A
+    /// guest can name an image before there is one, and waits for it here.
+    pub fn verified_image(&self, name: &str) -> Result<&ImageSpec, String> {
+        let spec = self.image(name)?;
+        match self.images.get(name) {
+            Some(image) if !image.status.is_verified_for(&image.spec) => {
+                Err(crate::image_fetch::not_verified(image))
+            }
+            _ => Ok(spec),
+        }
+    }
+
     /// Whether everything the routing daemon announces from can be told.
     pub fn announces_whole(&self) -> bool {
         self.floating.is_known()
@@ -395,7 +407,7 @@ impl CellView {
             .migrations
             .iter()
             .filter(|m| self.is_stale(m))
-            .find(|m| m.spec.instance == guest)
+            .find(|m| m.guest() == guest)
             .map(|m| m.meta.name.to_string());
         moving
             .or_else(|| {
@@ -449,6 +461,11 @@ impl CellView {
     /// The guests nobody could read that may be this node's.
     pub fn unread_guests(&self) -> impl Iterator<Item = &Unread> {
         self.unread_instances.values()
+    }
+
+    /// Whether what is known of this guest is what it once was.
+    pub fn is_stale_guest(&self, name: &str) -> bool {
+        self.stale_instances.contains(name)
     }
 
     pub fn is_unread_guest(&self, name: &str) -> bool {
@@ -547,6 +564,7 @@ impl Agent {
         held: &BTreeSet<String>,
         pass: &mut Pass,
     ) -> Option<CellView> {
+        crate::progress::step("reading the cell");
         let known = &self.known;
         let ports = self
             .assigned(
@@ -605,6 +623,7 @@ impl Agent {
                     "without the {} there is no plan to make; skipping the pass",
                     stopped.0
                 );
+                crate::progress::gave_up(format!("reading the cell, without the {}", stopped.0));
                 return None;
             }
         }
@@ -679,10 +698,10 @@ impl Agent {
         for migration in migrations.filter(|m| {
             !m.meta.is_deleting()
                 && m.status.completed_at.is_none()
-                && m.spec.to_node == self.config.node
+                && m.destination() == self.config.node
         }) {
-            let name = &migration.spec.instance;
-            if !found.instances.iter().any(|i| i.name() == *name) {
+            let name = migration.guest();
+            if !found.instances.iter().any(|i| i.name() == name) {
                 match self.cell.instance(name).await {
                     Ok(Some(instance)) => found.instances.push(instance),
                     Ok(None) => {}
@@ -691,14 +710,14 @@ impl Agent {
                         pass.failures += 1;
                         found
                             .unread_instances
-                            .insert(name.clone(), Unread::named(name));
+                            .insert(name.to_string(), Unread::named(name));
                     }
                 }
             }
             let wires: Vec<String> = found
                 .instances
                 .iter()
-                .filter(|i| i.name() == *name)
+                .filter(|i| i.name() == name)
                 .flat_map(|i| i.spec.ports.clone())
                 .filter(|port| !ports.contains_key(port))
                 .collect();

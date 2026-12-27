@@ -291,12 +291,12 @@ async fn sign_in(State(api): State<Api>, Json(body): Json<SignInBody>) -> ApiRes
     let verdict = api.identity().sign_in(&body.username, &body.password).await;
     match verdict {
         Ok(signed_in) => {
-            api.record_session(
-                velstra_cloud_model::audit::AuditKind::SignedIn,
-                &signed_in.subject,
-                "",
-            )
-            .await;
+            let who = Identity {
+                account: signed_in.account.clone(),
+                ..Identity::new(&signed_in.subject)
+            };
+            api.record_session(velstra_cloud_model::audit::AuditKind::SignedIn, &who, "")
+                .await;
             Ok((StatusCode::CREATED, Json(signed_in)).into_response())
         }
         Err(e) => {
@@ -306,7 +306,7 @@ async fn sign_in(State(api): State<Api>, Json(body): Json<SignInBody>) -> ApiRes
             // one. The username is recorded as submitted — it may be nobody.
             api.record_session(
                 velstra_cloud_model::audit::AuditKind::Refused,
-                &body.username,
+                &Identity::new(&body.username),
                 &e.message,
             )
             .await;
@@ -323,16 +323,12 @@ async fn sign_in(State(api): State<Api>, Json(body): Json<SignInBody>) -> ApiRes
 async fn sign_out(
     State(api): State<Api>,
     headers: HeaderMap,
-    Extension(_who): Extension<Identity>,
+    Extension(who): Extension<Identity>,
 ) -> ApiResult<StatusCode> {
     let token = bearer(&headers).unwrap_or_default();
     api.identity().sign_out(&token).await?;
-    api.record_session(
-        velstra_cloud_model::audit::AuditKind::SignedOut,
-        &_who.subject,
-        "",
-    )
-    .await;
+    api.record_session(velstra_cloud_model::audit::AuditKind::SignedOut, &who, "")
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -24,9 +24,11 @@
 use tracing::info;
 use velstra_cloud_model::{
     access::Writer,
+    ha,
+    handover::HANDED_OVER_LABEL,
     meta::{ConditionStatus, condition},
     reconcile::{FinalizerStep, finalizer_step},
-    resources::{Instance, InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER},
+    resources::{Instance, InstanceSpec, InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER},
 };
 use velstra_cloud_store::TypedStore;
 
@@ -89,6 +91,34 @@ impl Reconciler for InstanceController {
         let Some(instance) = object else {
             return Ok(());
         };
+
+        // Given back to the node it was once taken from: that node holds it like
+        // any other from here on, and an old mark would take it away again the
+        // next time the guest moves.
+        if let Some(node) = instance.spec.node.as_deref()
+            && ha::fenced_from(&instance.meta.labels).any(|fenced| fenced == node)
+        {
+            let mut next = instance.clone();
+            ha::unmark_fenced_from(&mut next.meta.labels, node);
+            self.instances
+                .update(&next, &Writer::controller(WHO))
+                .await?;
+            return Ok(());
+        }
+
+        // Its new node has reported it, or it is not that node's any more.
+        if let Some(node) = instance.meta.labels.get(HANDED_OVER_LABEL)
+            && (instance.spec.node.as_ref() != Some(node)
+                || (instance.status.node.as_ref() == Some(node)
+                    && instance.status.state != InstanceState::Unknown))
+        {
+            let mut next = instance.clone();
+            next.meta.labels.remove(HANDED_OVER_LABEL);
+            self.instances
+                .update(&next, &Writer::controller(WHO))
+                .await?;
+            return Ok(());
+        }
 
         match finalizer_step(&instance.meta, NODE_RELEASE_FINALIZER) {
             FinalizerStep::Add => {

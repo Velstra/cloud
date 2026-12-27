@@ -21,13 +21,15 @@ use std::{
 };
 
 use sha2::Sha256;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
-    file_calls::on_file,
-    host::{HostError, Result},
+    file_calls::on_file_within,
+    host::{HostError, Result, VmRequest},
+    image_fetch::{Arrived, arriving_as, forget_unfinished},
+    progress,
 };
 
 /// Whose systemd runs the guests.
@@ -146,6 +148,8 @@ pub struct Layout {
     /// ordinary answer and means QEMU's own defaults, which is right on a
     /// machine where Ceph was installed the usual way.
     pub ceph: crate::ceph_access::CephAccess,
+    /// For how long guests may be started here. See [`crate::lease`].
+    pub lease: crate::lease::Lease,
     /// How long a VMM may say nothing before a guest that should run is taken
     /// out of it and started again. See [`crate::guest_units::Silences`].
     pub patience: std::time::Duration,
@@ -169,10 +173,14 @@ impl Default for Layout {
             migration_ports: 4900..4950,
             migration_tls_dir: None,
             ceph: crate::ceph_access::CephAccess::default(),
+            lease: crate::lease::Lease::default(),
             patience: std::time::Duration::from_secs(180),
         }
     }
 }
+
+const ROOT_DISK: &str = "root.raw";
+const CONSOLE_LOG: &str = "console.log";
 
 impl Layout {
     pub fn dir(&self, instance: &str) -> PathBuf {
@@ -180,7 +188,13 @@ impl Layout {
     }
 
     pub fn disk(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("root.raw")
+        self.dir(instance).join(ROOT_DISK)
+    }
+
+    /// Where the root disk of a guest is, whether that is a volume or its own file.
+    pub fn root_of(&self, request: &VmRequest) -> String {
+        let own = || self.disk(&request.instance).display().to_string();
+        request.boot_disk.clone().unwrap_or_else(own)
     }
 
     /// Where the guest's serial output is kept.
@@ -191,7 +205,7 @@ impl Layout {
     /// exist. A console is also the only thing that answers "why is it not
     /// coming up" for an image the operator did not build.
     pub fn console(&self, instance: &str) -> PathBuf {
-        self.dir(instance).join("console.log")
+        self.dir(instance).join(CONSOLE_LOG)
     }
 
     /// The guest's serial line, as something that can be attached to.
@@ -213,15 +227,114 @@ impl Layout {
     }
 }
 
-/// How large a guest's disk file is, in whole gibibytes.
+/// How long a file may take to be looked at.
+pub(crate) const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How large a guest's disk file is, in whole gibibytes, or `None` when there is
+/// none. An error when its storage does not say.
 ///
 /// The apparent size, not what it occupies: a sparse or backing-file disk
 /// takes far less room than it presents, and what a guest sees is the number
 /// its spec is about.
-pub fn disk_gib(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .map(|m| m.len() / (1024 * 1024 * 1024))
-        .unwrap_or(0)
+pub async fn root_disk_gib(path: &Path) -> Result<Option<u64>> {
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    // By its directory, as [`look_at`] asks. One of them that hangs is enough.
+    let dir = path.parent().unwrap_or(path);
+    on_file_within(dir, LOOK_TAKES, move |dir| size_of_disk(&dir.join(name))).await
+}
+
+fn size_of_disk(path: &Path) -> Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(found) => Ok(Some(found.len() / GIB)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(HostError::failed(format!("{}: {e}", path.display()))),
+    }
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Whether there is something at `path` in the directory of a guest. Not, if its
+/// storage does not say.
+pub async fn is_there(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    let dir = path.parent().unwrap_or(path);
+    let looked = on_file_within(dir, LOOK_TAKES, move |dir| Ok(dir.join(name).exists()));
+    looked.await.unwrap_or(false)
+}
+
+/// What the files of a guest say about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// 0 without a disk here, and nothing if that is not known.
+    pub disk_gib: Option<u64>,
+    pub console_tail: String,
+    pub console_bytes: u64,
+    /// When something was last made in its directory, for a guest whose sockets
+    /// are not kept anywhere else.
+    pub made_at: Option<Timestamp>,
+}
+
+/// How much of a console is kept, and above which size it is cut to that.
+const CONSOLE_KEEPS: u64 = 4 << 20;
+const CONSOLE_AT_MOST: u64 = 32 << 20;
+
+/// Look at the files of all these guests, by the name of their directory.
+///
+/// All at once, so however many are on storage that does not answer, this takes
+/// no longer than one of them. Each keeps a thread until its storage answers, and
+/// is not looked at again before that. What it says about its guest is nothing,
+/// and the others are not held up by it.
+pub async fn look_at(
+    layout: &Layout,
+    dirs: &BTreeSet<String>,
+    console: Console,
+) -> BTreeMap<String, Look> {
+    look_within(LOOK_TAKES, layout, dirs, console).await
+}
+
+/// Whether a hypervisor goes on at the end of its console when that is cut
+/// short, or where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    Appended,
+    Written,
+}
+
+async fn look_within(
+    patience: std::time::Duration,
+    layout: &Layout,
+    dirs: &BTreeSet<String>,
+    console: Console,
+) -> BTreeMap<String, Look> {
+    let looks = dirs.iter().map(|name| async move {
+        let dir = layout.run_dir.join(name);
+        let found = on_file_within(&dir, patience, move |dir| Ok(look_into(dir, console))).await;
+        let look = found.unwrap_or_else(|why| {
+            tracing::warn!(guest = %unslug(name), "its files cannot be looked at: {why}");
+            Look::default()
+        });
+        (name.clone(), look)
+    });
+    futures::future::join_all(looks).await.into_iter().collect()
+}
+
+fn look_into(dir: &Path, console: Console) -> Look {
+    let log = dir.join(CONSOLE_LOG);
+    // Before it is read: a guest that starts again and again writes to it for
+    // ever, and it would fill the disk of a small host. A guest that has just
+    // died still has its last words in it.
+    if console == Console::Appended {
+        trim_console(&log, CONSOLE_AT_MOST, CONSOLE_KEEPS);
+    }
+    let cap = velstra_cloud_model::resources::CONSOLE_TAIL_BYTES;
+    let (console_tail, console_bytes) = console_tail(&log, cap);
+    let disk = size_of_disk(&dir.join(ROOT_DISK));
+    Look {
+        disk_gib: disk.ok().map(|gib| gib.unwrap_or(0)),
+        console_tail,
+        console_bytes,
+        made_at: started_at(dir),
+    }
 }
 
 /// The last `cap` bytes a guest wrote to its console, and how much it wrote.
@@ -420,6 +533,7 @@ pub async fn hash_file(
         if read == 0 {
             break;
         }
+        progress::made();
         match algorithm {
             velstra_cloud_model::images::Algorithm::Sha256 => sha256.update(&buffer[..read]),
             velstra_cloud_model::images::Algorithm::Sha512 => sha512.update(&buffer[..read]),
@@ -459,311 +573,9 @@ pub fn stored_as(digest: &str) -> Option<String> {
     digest_of(digest).map(|d| d.stored())
 }
 
-/// How long a fetch may make no progress before it is abandoned.
-///
-/// **This is a safety control, not a convenience.** The agent's pass is serial:
-/// the heartbeat and the self-fence both run in the same loop as the fetch, so
-/// a download that never returns is a node that stops saying it is alive and
-/// never fences itself either — while its guests keep running. At
-/// `fenceAfterS + 60 s` the control plane takes the node for gone and starts
-/// those guests somewhere else, and on shared storage that is two machines
-/// writing one volume.
-///
-/// `ha.rs` says the agent "really does self-fence", tested by killing its
-/// connection. That is the case that works — the read fails at once and the
-/// pass returns. A mirror that accepts the connection and then sends nothing is
-/// the case that did not, and it had no bound at all.
-///
-/// Applied per stalled read rather than to the whole download: a large image on
-/// a slow link is not a fault, and cutting it off at a wall-clock deadline would
-/// make big images unfetchable rather than making the node safe.
-const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
-
-const COPIED_AT_ONCE: usize = 1 << 20;
-
-/// How long to wait for the far end to accept a connection at all.
-const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Where an image's bytes are fetched from, as its record says it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageSource<'a> {
-    pub url: &'a str,
-    /// The directories a `file://` URL may point into: the targets captures are
-    /// written to.
-    pub local_roots: &'a [PathBuf],
-}
-
-/// The file at `path`, when it really is below one of the roots and called
-/// `name`, with links and `..` followed first.
-///
-/// A capture is named after its digest. A target has other files, and those are
-/// not images.
-fn below_a_root(path: &Path, name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
-    let file = std::fs::canonicalize(path).ok()?;
-    if file.file_name()? != name {
-        return None;
-    }
-    let is_below = |root: &PathBuf| {
-        root.is_absolute()
-            && std::fs::canonicalize(root)
-                .is_ok_and(|root| root.parent().is_some() && file.starts_with(root))
-    };
-    (file.is_file() && roots.iter().any(is_below)).then_some(file)
-}
-
-/// Copy a `file://` image to `partial`.
-///
-/// One answer for whatever is wrong with the path.
-async fn copy_local(
-    source: ImageSource<'_>,
-    (image, name): (&str, &str),
-    path: &Path,
-    partial: &Path,
-) -> Result<()> {
-    let (roots, name) = (source.local_roots.to_vec(), name.to_string());
-    let file = on_file(path, move |path| Ok(below_a_root(path, &name, &roots)))
-        .await?
-        .ok_or_else(|| {
-            HostError::failed(format!(
-                "{image} names {}, and a file:// image is only read from a capture: a file below \
-                 one of the cell's backup targets that is named after its digest",
-                path.display()
-            ))
-        })?;
-    let failed =
-        |e: String| HostError::failed(format!("copying {image} from {}: {e}", file.display()));
-    let mut from = tokio::time::timeout(STALLED_AFTER, tokio::fs::File::open(&file))
-        .await
-        .map_err(|_| failed("it does not answer".into()))?
-        .map_err(|e| failed(e.to_string()))?;
-    let mut to = tokio::fs::File::create(partial).await?;
-    let mut buffer = vec![0u8; COPIED_AT_ONCE];
-    loop {
-        // Each read by itself, as a download is: a large image may take as long
-        // as it needs, and a target that stopped answering may not.
-        let read = tokio::time::timeout(STALLED_AFTER, from.read(&mut buffer))
-            .await
-            .map_err(|_| failed("it stopped answering".into()))?
-            .map_err(|e| failed(e.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        to.write_all(&buffer[..read]).await?;
-    }
-    to.flush().await?;
-    Ok(())
-}
-
-/// Fetch an image from `source` into the incoming directory, then verify and
-/// publish it.
-///
-/// **The digest is the integrity control, not the transport.** The image's own
-/// resource name carries its `sha256:`, and [`publish_image`] below refuses
-/// anything that does not hash to it — so bytes that arrive over a plain,
-/// unauthenticated connection still cannot make this node boot something other
-/// than what the operator registered. That is the same property a container
-/// layer or a Nix fixed-output derivation relies on, and it is why fetching over
-/// `http://` is a defensible thing for this to do rather than a corner cut.
-/// What a transport would add is confidentiality and knowing *who* served the
-/// bytes; neither changes what gets booted.
-///
-/// Nothing is fetched when a verified copy is already published — an image is
-/// content-addressed, so "already here" is a complete answer.
-pub async fn fetch_image(
-    layout: &Layout,
-    image: &str,
-    digest: &str,
-    source: ImageSource<'_>,
-) -> Result<()> {
-    // Refuse an image with no usable digest before spending a download on it:
-    // publish would refuse it afterwards anyway, and saying so first costs the
-    // operator a wait rather than a gigabyte.
-    let name = stored_as(digest).ok_or_else(|| {
-        HostError::failed(format!(
-            "{image} carries no digest this node can read — `sha256:<64 hex>` or \
-             `sha512:<128 hex>` — so there is nothing to verify what it downloads against"
-        ))
-    })?;
-    if layout.image_dir.join(&name).exists() {
-        return Ok(());
-    }
-
-    let incoming = layout.incoming_dir.join(&name);
-    if incoming.exists() {
-        // A copy is already here — from a previous attempt, or placed by hand.
-        // Verification below is what decides whether it is usable.
-        return publish_image(layout, image, digest).await;
-    }
-    std::fs::create_dir_all(&layout.incoming_dir)?;
-
-    // Downloaded to a private name and renamed into place, so a second agent
-    // pass never reads a half-written file and calls it "already arrived".
-    let partial = layout.incoming_dir.join(format!("{name}.partial"));
-    let _ = std::fs::remove_file(&partial);
-    let url = source.url;
-    match url.split_once("://") {
-        Some(("file", path)) => {
-            // A pre-seeded or shared-storage deployment: the bytes are already
-            // on a filesystem this node can see. Copied rather than linked —
-            // publish renames, and renaming a hard link would move the
-            // operator's own file out from under them.
-            copy_local(source, (image, &name), Path::new(path), &partial).await?;
-        }
-        Some(("http", _)) => fetch_http(url, &partial).await?,
-        Some(("https", _)) => {
-            // The bytes are verified against the digest either way — that is
-            // what makes plain http safe here. What https buys is that the
-            // image can be fetched from where images actually *are*: refusing
-            // it meant telling an operator to go and find an http mirror of
-            // Debian, and it is the reason every guest built from a normal
-            // `https://cloud.debian.org/…` URL failed to start.
-            fetch_https(url, &partial).await?;
-        }
-        _ => {
-            let _ = std::fs::remove_file(&partial);
-            return Err(HostError::failed(format!(
-                "{image} has source {url:?}, which names no scheme this agent                  can fetch (http:// or file://)"
-            )));
-        }
-    }
-    std::fs::rename(&partial, &incoming)?;
-    let published = publish_image(layout, image, digest).await;
-    if url.starts_with("file://") && published.is_err() {
-        // The answer is about the record. What the file hashes to is in the log.
-        return Err(HostError::failed(format!(
-            "the file {image} names is not the one its digest was taken of"
-        )));
-    }
-    published
-}
-
-/// Stream an `http://` URL into `dest`.
-///
-/// Streamed rather than buffered: an image is measured in gigabytes and this
-/// runs on a hypervisor whose memory belongs to the guests.
-/// Stream an `https://` URL into `dest`, with the certificate checked.
-///
-/// A separate function from [`fetch_http`] rather than a flag on it, because
-/// they are different mechanisms: the plain one is a hand-rolled hyper request
-/// with no trust in it at all, and this one is a TLS client that verifies the
-/// server. Keeping them apart means neither can quietly become the other.
-///
-/// Streamed to disk, never held in memory: a cloud image is a gigabyte and a
-/// node has better uses for that.
-async fn fetch_https(url: &str, dest: &Path) -> Result<()> {
-    use futures_util::StreamExt;
-
-    let response = reqwest::Client::builder()
-        .user_agent(concat!("velstra-cloud/", env!("CARGO_PKG_VERSION")))
-        // Not a total deadline: `read_timeout` bounds the gap between bytes, so
-        // a slow-but-moving mirror finishes and a silent one does not hold the
-        // pass. See `STALLED_AFTER`.
-        .connect_timeout(CONNECT_WITHIN)
-        .read_timeout(STALLED_AFTER)
-        .build()
-        .map_err(|e| HostError::failed(format!("no https client: {e}")))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| HostError::failed(format!("fetching {url}: {e}")))?;
-    if !response.status().is_success() {
-        return Err(HostError::failed(format!(
-            "fetching {url}: the server answered {}",
-            response.status()
-        )));
-    }
-
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| HostError::failed(format!("{}: {e}", dest.display())))?;
-    let mut body = response.bytes_stream();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| HostError::failed(format!("reading {url}: {e}")))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| HostError::failed(format!("writing {}: {e}", dest.display())))?;
-    }
-    file.flush()
-        .await
-        .map_err(|e| HostError::failed(format!("writing {}: {e}", dest.display())))?;
-    Ok(())
-}
-
-async fn fetch_http(url: &str, dest: &Path) -> Result<()> {
-    use http_body_util::BodyExt;
-
-    let uri: hyper::Uri = url
-        .parse()
-        .map_err(|e| HostError::failed(format!("{url} is not a URL: {e}")))?;
-    let host = uri
-        .host()
-        .ok_or_else(|| HostError::failed(format!("{url} names no host")))?;
-    let port = uri.port_u16().unwrap_or(80);
-    let stream = tokio::time::timeout(CONNECT_WITHIN, tokio::net::TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| {
-            HostError::failed(format!(
-                "connecting to {host}:{port}: nothing answered within {} s",
-                CONNECT_WITHIN.as_secs()
-            ))
-        })?
-        .map_err(|e| HostError::failed(format!("connecting to {host}:{port}: {e}")))?;
-    let io = hyper_util::rt::TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| HostError::failed(format!("http handshake with {host}: {e}")))?;
-    // The connection task ends when the response body is done; a failure there
-    // surfaces as a short read below rather than being swallowed here.
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let path = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/")
-        .to_string();
-    let request = hyper::Request::builder()
-        .uri(path)
-        .header(hyper::header::HOST, host)
-        .body(String::new())
-        .map_err(|e| HostError::failed(format!("building request for {url}: {e}")))?;
-    let mut response = sender
-        .send_request(request)
-        .await
-        .map_err(|e| HostError::failed(format!("fetching {url}: {e}")))?;
-    if !response.status().is_success() {
-        return Err(HostError::failed(format!(
-            "fetching {url}: the server answered {}",
-            response.status()
-        )));
-    }
-
-    let mut file = tokio::fs::File::create(dest).await?;
-    // Bounded per frame, for the reason `STALLED_AFTER` gives: an unbounded
-    // read here is an unbounded pass, and an unbounded pass is a node that
-    // neither reports nor fences while its guests keep running.
-    while let Some(frame) = match tokio::time::timeout(STALLED_AFTER, response.frame()).await {
-        Ok(frame) => frame,
-        Err(_) => {
-            return Err(HostError::failed(format!(
-                "fetching {url}: nothing arrived for {} s",
-                STALLED_AFTER.as_secs()
-            )));
-        }
-    } {
-        let frame = frame.map_err(|e| HostError::failed(format!("reading {url}: {e}")))?;
-        if let Some(chunk) = frame.data_ref() {
-            file.write_all(chunk).await?;
-        }
-    }
-    file.flush().await?;
-    Ok(())
-}
-
 /// Verify bytes that arrived in `incoming` and publish them under their digest.
 ///
-/// Fetching them is [`fetch_image`]'s job; this one's is to refuse to boot
+/// Fetching them is [`crate::image_fetch`]'s job; this one's is to refuse to boot
 /// anything it has not hashed itself. Identical on both backends because it is
 /// about bytes on a disk and not about a hypervisor.
 /// Remove a published image from this node.
@@ -796,16 +608,11 @@ pub fn image_age_seconds(layout: &Layout, stored_as: &str) -> Option<u64> {
     at.modified().ok()?.elapsed().ok().map(|d| d.as_secs())
 }
 
+/// Verify and publish the copy of an image under its name in the incoming directory.
 pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result<()> {
-    let expected = digest_of(digest).ok_or_else(|| {
-        HostError::failed(format!(
-            "{image} carries no digest this node can read — `sha256:<64 hex>` or \
-             `sha512:<128 hex>` — so there is nothing to verify what it downloads against"
-        ))
-    })?;
+    let expected = readable(image, digest)?;
     let name = expected.stored();
-    let published = layout.image_dir.join(&name);
-    if published.exists() {
+    if layout.image_dir.join(&name).exists() {
         return Ok(());
     }
     let incoming = layout.incoming_dir.join(&name);
@@ -814,10 +621,40 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
             "no copy of {image} has arrived on this node"
         )));
     }
+    verify_and_publish(layout, &incoming, image, &expected).await
+}
+
+/// The same for one that arrived in a file nobody else knows.
+pub async fn accept_image(
+    layout: &Layout,
+    arrived: &Arrived,
+    image: &str,
+    digest: &str,
+) -> Result<()> {
+    let expected = readable(image, digest)?;
+    verify_and_publish(layout, arrived.path(), image, &expected).await
+}
+
+fn readable(image: &str, digest: &str) -> Result<velstra_cloud_model::images::Digest> {
+    digest_of(digest).ok_or_else(|| {
+        HostError::failed(format!(
+            "{image} carries no digest this node can read — `sha256:<64 hex>` or \
+             `sha512:<128 hex>` — so there is nothing to verify what it downloads against"
+        ))
+    })
+}
+
+async fn verify_and_publish(
+    layout: &Layout,
+    copy: &Path,
+    image: &str,
+    expected: &velstra_cloud_model::images::Digest,
+) -> Result<()> {
+    let name = expected.stored();
     // With the function the image names, never a fixed one: an image
     // committing to a sha512 and hashed as a sha256 never matches, and the
     // rejection reads as a bad mirror rather than as this node's mistake.
-    let actual = hash_file(&incoming, expected.algorithm).await?;
+    let actual = hash_file(copy, expected.algorithm).await?;
     if actual != expected.hex {
         // Kept, but out of the way. Leaving it under the name it was fetched
         // as bricked that image on that node for good: the next pass found an
@@ -827,17 +664,17 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
         //
         // One rejected copy per image, overwritten: a node that kept every bad
         // download of a bad mirror would fill the disk the guests live on.
-        let rejected = incoming.with_extension("rejected");
+        let rejected = layout.incoming_dir.join(format!("{name}.rejected"));
         // And if it cannot be moved aside, it goes. Leaving it warned and
         // carried on while the sentence below still promised "the copy is
         // kept as …" — so the bad bytes stayed under the incoming name, every
         // later pass re-hashed and re-refused them, and the platform said a
         // file was somewhere it was not.
-        let aside = match std::fs::rename(&incoming, &rejected) {
+        let aside = match std::fs::rename(copy, &rejected) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(error = %e, image, "could not set the bad copy aside; removing it");
-                let _ = std::fs::remove_file(&incoming);
+                let _ = std::fs::remove_file(copy);
                 false
             }
         };
@@ -853,9 +690,12 @@ pub async fn publish_image(layout: &Layout, image: &str, digest: &str) -> Result
         )));
     }
     std::fs::create_dir_all(&layout.image_dir)?;
+    // On the disk before it has a trusted name. A machine that loses its power
+    // would otherwise find that name on a file with holes in it.
+    tokio::fs::File::open(copy).await?.sync_all().await?;
     // The rename is the commit: a reader either sees no image or sees a
     // verified one, never a half-written file under a trusted name.
-    std::fs::rename(&incoming, &published)?;
+    std::fs::rename(copy, layout.image_dir.join(&name))?;
     Ok(())
 }
 
@@ -932,12 +772,14 @@ pub async fn create_disk(
             let _ = std::fs::remove_file(&partial);
             match format {
                 ImageFormat::Qcow2 => {
-                    convert_image("qemu-img", image, Disk::raw(&partial)).await?;
+                    let work = convert_image("qemu-img", image, Disk::raw(&partial));
+                    progress::while_written(&partial, work).await?;
                 }
                 // Copied and not converted, so a node needs no `qemu-img` for it.
                 ImageFormat::Raw => {
                     check_image(image).await?;
-                    tokio::fs::copy(image.path, &partial).await?;
+                    let work = tokio::fs::copy(image.path, &partial);
+                    progress::while_written(&partial, work).await?;
                 }
             }
         }
@@ -961,6 +803,11 @@ pub async fn create_disk(
 }
 
 // ---- the filesystem ------------------------------------------------------
+
+/// The same, of a directory that may be on storage that does not answer.
+pub async fn dir_names(dir: &Path) -> Result<BTreeSet<String>> {
+    on_file_within(dir, LOOK_TAKES, read_dir_names).await
+}
 
 pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
@@ -993,12 +840,15 @@ pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
 /// A name is kept only when it is a digest. `host.fetching` is a set of
 /// digests; a name that is not one is not a fetch, whatever it is — which is a
 /// rule rather than a list of suffixes that will be one short again.
-pub fn arriving(incoming_dir: &Path) -> BTreeSet<String> {
-    read_dir_names(incoming_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| !name.ends_with(".rejected"))
-        .map(|name| name.strip_suffix(".partial").unwrap_or(&name).to_string())
+pub async fn arriving(incoming_dir: &Path) -> BTreeSet<String> {
+    let names = on_file_within(incoming_dir, LOOK_TAKES, |dir| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
+        Ok(names.collect::<Vec<_>>())
+    });
+    let names = names.await.unwrap_or_default().into_iter();
+    names
+        .map(|name| arriving_as(&name).unwrap_or(&name).to_string())
         .filter(|name| stored_is_a_digest(name))
         .collect()
 }
@@ -1018,8 +868,7 @@ fn stored_is_a_digest(stored: &str) -> bool {
 ///
 /// * `*.rejected` — evidence of a bad mirror, kept so somebody can look, and
 ///   kept only as long as this node keeps any bytes nobody needs.
-/// * `*.partial` — a download with no writer. Nothing has touched it in
-///   [`STALLED_AFTER`], so whatever was writing it is gone.
+/// * `*.partial` — a download with no writer, see [`crate::image_fetch`].
 /// * a bare incoming copy of the same age — a fetch that died between
 ///   finishing and verifying.
 ///
@@ -1031,20 +880,17 @@ pub fn forget_stale_arrivals(incoming_dir: &Path, older_than_seconds: u64) -> us
         return 0;
     };
     let now = std::time::SystemTime::now();
-    let mut gone = 0;
+    let mut gone = forget_unfinished(incoming_dir);
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+        if arriving_as(&entry.file_name().to_string_lossy()).is_some() {
+            continue;
+        }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         let age = now.duration_since(modified).unwrap_or_default();
-        let stale = if name.ends_with(".partial") {
-            age >= STALLED_AFTER
-        } else {
-            age.as_secs() >= older_than_seconds
-        };
-        if !stale {
+        if age.as_secs() < older_than_seconds {
             continue;
         }
         match std::fs::remove_file(&path) {
@@ -1075,22 +921,29 @@ pub fn started_at(dir: &Path) -> Option<Timestamp> {
 ///
 /// A unit that fails stays known, with the reason: see [`crate::guest_failures`].
 /// One of the same name that has failed before is forgotten here.
+///
+/// Nothing is started once this node's time is over. What led here may have been
+/// held up for as long as that by the storage, and the guest be another node's.
 pub async fn systemd_run(
-    scope: Scope,
+    layout: &Layout,
     unit: &str,
-    slice: &str,
     dir: &Path,
     program: &str,
     args: &[OsString],
 ) -> Result<()> {
-    forget_failure(scope, unit).await;
+    if layout.lease.is_over(crate::clock::Moment::now()) {
+        return Err(HostError::failed(format!(
+            "{unit} is not started: this node has not been heard from for its fencing deadline"
+        )));
+    }
+    forget_failure(layout.scope, unit).await;
     let mut command = tokio::process::Command::new("systemd-run");
-    if let Some(flag) = scope.flag() {
+    if let Some(flag) = layout.scope.flag() {
         command.arg(flag);
     }
     command
         .arg(format!("--unit={unit}"))
-        .arg(format!("--slice={slice}"))
+        .arg(format!("--slice={}", layout.slice))
         // The unit gets its own cgroup subtree, which is where a node's limits
         // for guests go — separate from the agent's own, so a busy node
         // throttles guests rather than the thing that manages them.
@@ -1306,6 +1159,72 @@ pub async fn vm_units(scope: Scope, prefix: &str) -> Vec<String> {
         .filter_map(|u| u.strip_suffix(".service"))
         .map(str::to_string)
         .collect()
+}
+
+/// What one process does on a TCP port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortUse {
+    pub listening: bool,
+    pub connected: bool,
+}
+
+/// Read from `/proc`, for a hypervisor that answers no questions while it
+/// waits for a guest or takes one in.
+///
+/// Of this process only. A port is given out again once its guest has arrived,
+/// and the next receiver's socket says nothing about that guest.
+pub fn port_use(pid: u32, port: u16) -> PortUse {
+    let mut own = BTreeSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(target) = std::fs::read_link(entry.path())
+            && let Some(inode) = target
+                .to_str()
+                .and_then(|t| t.strip_prefix("socket:["))
+                .and_then(|t| t.strip_suffix(']'))
+        {
+            own.insert(inode.to_string());
+        }
+    }
+    let mut found = PortUse::default();
+    for table in ["tcp", "tcp6"] {
+        let table = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap_or_default();
+        let one = port_use_in(&table, port, &own);
+        found.listening |= one.listening;
+        found.connected |= one.connected;
+    }
+    found
+}
+
+fn port_use_in(table: &str, port: u16, own: &BTreeSet<String>) -> PortUse {
+    // The kernel's numbers: include/net/tcp_states.h.
+    const ESTABLISHED: &str = "01";
+    const CLOSE_WAIT: &str = "08";
+    const LISTEN: &str = "0A";
+    let mut found = PortUse::default();
+    for line in table.lines().skip(1) {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let (Some(local), Some(state), Some(inode)) =
+            (columns.get(1), columns.get(3), columns.get(9))
+        else {
+            continue;
+        };
+        let here = local
+            .rsplit(':')
+            .next()
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+        if here != Some(port) || !own.contains(*inode) {
+            continue;
+        }
+        found.listening |= *state == LISTEN;
+        // Also when the source has closed its end: what it sent last is still
+        // to be read.
+        found.connected |= matches!(*state, ESTABLISHED | CLOSE_WAIT);
+    }
+    found
 }
 
 /// Have systemd forget that a unit failed. It does nothing to one that runs.
@@ -1563,74 +1482,6 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 
 #[cfg(test)]
 mod tests {
-    /// A `file://` image comes from where captures are written, and from
-    /// nowhere else on the machine.
-    #[tokio::test]
-    async fn a_local_image_is_only_fetched_from_below_a_target() {
-        use super::{ImageSource, Layout, fetch_image, sha256_file};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (target, other) = (dir.path().join("target"), dir.path().join("other"));
-        std::fs::create_dir_all(target.join("inner")).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("made"), b"x").unwrap();
-        // The right one for every file here, so nothing else is what refuses.
-        let digest = format!("sha256:{}", sha256_file(&other.join("made")).await.unwrap());
-        let image = digest.replace(':', "-");
-        std::fs::rename(other.join("made"), other.join(&image)).unwrap();
-        std::fs::write(target.join(&image), b"x").unwrap();
-        std::fs::write(target.join("a-backup"), b"x").unwrap();
-        std::fs::create_dir(target.join("links")).unwrap();
-        std::os::unix::fs::symlink(other.join(&image), target.join("links").join(&image)).unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join("mounted")).unwrap();
-
-        let fetch = async |path: std::path::PathBuf, roots: &[std::path::PathBuf]| {
-            let node = tempfile::tempdir().unwrap();
-            let layout = Layout {
-                image_dir: node.path().join("images"),
-                incoming_dir: node.path().join("images/incoming"),
-                ..Layout::default()
-            };
-            let source = ImageSource {
-                url: &format!("file://{}", path.display()),
-                local_roots: roots,
-            };
-            let done = fetch_image(&layout, "images/i", &digest, source).await;
-            let there = layout.image_dir.join(digest.replace(':', "-"));
-            assert_eq!(done.is_ok(), there.exists());
-            done.map_err(|e| e.to_string())
-        };
-        let roots = [dir.path().join("mounted")];
-        for allowed in [
-            target.join(&image),
-            target.join("inner/..").join(&image),
-            dir.path().join("mounted").join(&image),
-        ] {
-            fetch(allowed, &roots).await.unwrap();
-        }
-        for refused in [
-            other.join(&image),
-            target.join("../other").join(&image),
-            target.join("links").join(&image),
-            target.join("a-backup"),
-            target.join("inner"),
-            target.join("missing"),
-        ] {
-            let why = fetch(refused, &roots).await.unwrap_err();
-            assert!(why.contains("backup targets"), "{why}");
-        }
-        // No targets, and targets that would be the whole machine.
-        for roots in [vec![], vec!["/".into()], vec!["".into()], vec![".".into()]] {
-            let why = fetch(target.join(&image), &roots).await.unwrap_err();
-            assert!(why.contains("backup targets"), "{roots:?}: {why}");
-        }
-        // A file with other bytes is refused, by what the record says.
-        std::fs::write(target.join(&image), b"y").unwrap();
-        let why = fetch(target.join(&image), &roots).await.unwrap_err();
-        let really = sha256_file(&target.join(&image)).await.unwrap();
-        assert!(!why.contains(&really) && why.contains("digest"), "{why}");
-    }
-
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
     /// `localhost` stands in for the machine's own name, which `/etc/hosts`
@@ -1825,6 +1676,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_ports_sockets_are_read_out_of_the_kernels_table() {
+        let row = |n: u8, local: &str, state: &str, inode: &str| {
+            format!(
+                "   {n}: 0100007F:{local} 0200007F:D431 {state} 00000000:00000000 \
+                 00:00000000 00000000     0        0 {inode} 1 0000 100 0 0 10 0\n"
+            )
+        };
+        let table = [
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n".to_string(),
+            row(0, "1324", "0A", "11"),
+            row(1, "1324", "01", "12"),
+            row(2, "1325", "0A", "13"),
+            row(3, "1326", "0A", "99"),
+        ]
+        .concat();
+        let own = ["11", "12", "13"].map(String::from).into();
+        let on = |port| {
+            let found = port_use_in(&table, port, &own);
+            (found.listening, found.connected)
+        };
+        assert_eq!(on(4900), (true, true));
+        assert_eq!(on(4901), (true, false));
+        assert_eq!(on(4902), (false, false), "another process listens there");
+        assert_eq!(on(4903), (false, false));
+    }
+
+    #[test]
+    fn a_process_is_found_listening_and_connected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        let waiting = port_use(me, port);
+        assert!(waiting.listening && !waiting.connected, "{waiting:?}");
+
+        let _caller = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        drop(listener);
+        let receiving = port_use(me, port);
+        assert!(!receiving.listening && receiving.connected, "{receiving:?}");
+    }
+
+    #[test]
     fn a_name_survives_the_trip_through_the_filesystem() {
         // `observe` maps a directory back to the object it belongs to. If this
         // is not reversible, a restarted agent cannot say which guest it found.
@@ -1959,6 +1852,94 @@ mod tests {
     fn a_url_gives_up_its_port() {
         assert_eq!(port_of("tcp:10.0.0.2:4901"), Some(4901));
         assert_eq!(port_of("unix:/tmp/sock"), None);
+    }
+
+    /// The step before this one can have waited for the storage for minutes.
+    #[tokio::test]
+    async fn nothing_is_started_once_this_nodes_time_is_over() {
+        let long_ago = crate::clock::Moment::now().earlier_by(31_000);
+        let layout = Layout {
+            scope: Scope::User,
+            lease: crate::lease::Lease::new(long_ago, 30),
+            ..Default::default()
+        };
+        let unit = "velstra-vm-never";
+        let refused = systemd_run(&layout, unit, Path::new("/"), "true", &[]).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("fencing deadline"), "{why}");
+    }
+
+    /// The console of a guest whose storage hangs: a pipe nobody writes to takes
+    /// for ever to open. Until this is dropped, because a thread that waits keeps
+    /// the test from ending.
+    struct Hanging(PathBuf);
+
+    impl Hanging {
+        fn guest(layout: &Layout, name: &str) -> Self {
+            let console = layout.console(name);
+            std::fs::create_dir_all(console.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&console).status();
+            assert!(made.unwrap().success());
+            Self(console)
+        }
+    }
+
+    impl Drop for Hanging {
+        fn drop(&mut self) {
+            let mut both = std::fs::OpenOptions::new();
+            drop(both.read(true).write(true).open(&self.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn guests_whose_storage_hangs_cost_one_wait_together_and_no_second_one() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            run_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let _hanging: Vec<Hanging> = (0..40)
+            .map(|n| Hanging::guest(&layout, &format!("h{n}")))
+            .collect();
+        let disk = layout.disk("well");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        std::fs::File::create(&disk)
+            .unwrap()
+            .set_len(3 * GIB)
+            .unwrap();
+        std::fs::write(layout.console("well"), "login:").unwrap();
+        let here = dir_names(&layout.run_dir).await.unwrap();
+        assert_eq!(here.len(), 41);
+
+        let patience = std::time::Duration::from_millis(500);
+        for round in ["the first", "the second"] {
+            let began = std::time::Instant::now();
+            let looks = look_within(patience, &layout, &here, Console::Appended).await;
+            let took = began.elapsed();
+            assert!(took < patience * 4, "{round}: {took:?}");
+            if round == "the second" {
+                assert!(took < patience, "{round}: {took:?}");
+            }
+            assert_eq!(looks["well"].disk_gib, Some(3));
+            assert_eq!(looks["well"].console_tail, "login:");
+            assert_eq!(looks["h7"], Look::default());
+        }
+        let why = root_disk_gib(&layout.disk("h7")).await.unwrap_err();
+        assert!(matches!(why, HostError::NoAnswer(_)), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_is_not_there_is_not_an_error_and_one_nobody_can_look_at_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("root.raw");
+        assert_eq!(root_disk_gib(&disk).await.unwrap(), None);
+        std::fs::File::create(&disk)
+            .unwrap()
+            .set_len(3 * GIB)
+            .unwrap();
+        assert_eq!(root_disk_gib(&disk).await.unwrap(), Some(3));
+        // Below a file, where nothing can be.
+        assert!(root_disk_gib(&disk.join("root.raw")).await.is_err());
     }
 }
 

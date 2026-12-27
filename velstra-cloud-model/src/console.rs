@@ -84,6 +84,9 @@ pub struct ConsoleSessionSpec {
     /// machine reads.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
+    /// The `meta.uid` of their account, if they have one. A name can be given again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject_uid: String,
     /// The ticket, hashed. **Never the ticket.** See the module note.
     ///
     /// Always written, even when empty. A `skip_serializing_if` here would keep
@@ -257,6 +260,7 @@ mod tests {
             instance: "projects/p/instances/i1".into(),
             node: node.into(),
             subject: "ada".into(),
+            subject_uid: String::new(),
             ticket_sha256: sha256_hex(ticket),
             expires_at: Timestamp(expires),
             read_only: false,

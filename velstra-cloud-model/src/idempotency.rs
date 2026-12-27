@@ -149,11 +149,18 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 /// Hashed rather than spelled out: the key is the caller's own string, and a
 /// store key built by concatenation is one a caller can escape from with a
 /// slash. The hash also bounds the length, which the key itself does not.
-pub fn record_id(subject: &str, parent: &str, kind: &str, key: &str) -> String {
+///
+/// `uid` is that of the caller's account, if there is one: whoever is given a name
+/// again has none of the answers of the one before. Without one the name is what it
+/// always was.
+pub fn record_id((subject, uid): (&str, &str), parent: &str, kind: &str, key: &str) -> String {
     let mut h = Sha256::new();
     // Length-prefixed, so that no two different tuples can hash the same by
     // moving a slash from one field to the next.
-    for part in [subject, parent, kind, key] {
+    let who = [subject, uid]
+        .into_iter()
+        .take(1 + usize::from(!uid.is_empty()));
+    for part in who.chain([parent, kind, key]) {
         h.update(part.len().to_be_bytes());
         h.update(part.as_bytes());
     }
@@ -266,9 +273,11 @@ mod tests {
     /// Two callers who picked the same string do not share a record.
     #[test]
     fn a_record_is_one_callers() {
-        let mine = record_id("alice", "projects/p", "instances", "k");
-        let theirs = record_id("bob", "projects/p", "instances", "k");
+        let mine = record_id(("alice", ""), "projects/p", "instances", "k");
+        let theirs = record_id(("bob", ""), "projects/p", "instances", "k");
         assert_ne!(mine, theirs);
+        let again = record_id(("alice", "u2"), "projects/p", "instances", "k");
+        assert_ne!(mine, again, "an account that has the name by now");
         assert_eq!(mine.len(), 64, "a record name is a whole digest");
     }
 
@@ -277,7 +286,7 @@ mod tests {
     #[test]
     fn record_names_and_fingerprints_are_pinned() {
         assert_eq!(
-            record_id("alice", "projects/p", "instances", "k"),
+            record_id(("alice", ""), "projects/p", "instances", "k"),
             "5a2085680b9a006c52bc200be453ee395e74955de4485cc70bd5cde93044c8b2"
         );
         assert_eq!(
@@ -290,8 +299,8 @@ mod tests {
     #[test]
     fn the_fields_cannot_be_slid_into_each_other() {
         assert_ne!(
-            record_id("a", "b", "instances", "k"),
-            record_id("ab", "", "instances", "k"),
+            record_id(("a", ""), "b", "instances", "k"),
+            record_id(("ab", ""), "", "instances", "k"),
         );
     }
 

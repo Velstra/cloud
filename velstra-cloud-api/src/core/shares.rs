@@ -144,9 +144,20 @@ impl Api {
     ) -> ApiResult<Listing> {
         Self::is_for_agent(me, kind, filter)?;
         may_be_under(parent, kind)?;
-        let gate = Gate::Machine(self.share_for(me, kind).await?);
+        // A receiver opens what is attached to a guest before any of it is its own.
+        // It asks for the attachments of that guest's project, and names no node.
+        let (share, assignee) = match me {
+            Assignee::Node(node)
+                if kind == "attachments" && !parent.is_empty() && filter.assignee.is_none() =>
+            {
+                let share = self.arriving_at(node).await?;
+                (Arc::new(Arc::unwrap_or_clone(share).listing_moves()), None)
+            }
+            _ => (self.share_for(me, kind).await?, Some(me.clone())),
+        };
+        let gate = Gate::Machine(share);
         let filter = Filter {
-            assignee: Some(me.clone()),
+            assignee,
             ..filter.clone()
         };
         self.list_gated(parent, kind, &filter, paging, &gate).await
@@ -170,8 +181,12 @@ impl Api {
         // Before the list, so that nothing falls between the two.
         let gate = Gate::Machine(Arc::new(Share::empty(me.clone())));
         let events = self.watch_gated(parent, kind, from, filter, gate)?.boxed();
-        let (all, unpaged) = (Filter::none(), Paging::unpaged());
-        let listed = self.list_told(me, parent, kind, &all, &unpaged).await?;
+        let own = Filter {
+            assignee: Some(me.clone()),
+            ..Filter::none()
+        };
+        let unpaged = Paging::unpaged();
+        let listed = self.list_told(me, parent, kind, &own, &unpaged).await?;
         let unread = listed.unreadable.iter().map(|unread| unread.name.clone());
         let telling = Telling {
             api: self.clone(),

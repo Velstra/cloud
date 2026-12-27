@@ -872,6 +872,7 @@ mod settled {
             running_size: None,
             hypervisor: None,
             stop_requested_at: None,
+            on_node_loss: Some(Default::default()),
             console_tail: String::new(),
             console_bytes: 0,
             devices: Vec::new(),
@@ -898,6 +899,7 @@ mod settled {
             node: Some("hv-1".into()),
             addresses: vec!["10.0.0.5".into()],
             vmm_pid: Some(4242),
+            transfer: None,
             started_at: Some(Timestamp(1)),
         }
     }

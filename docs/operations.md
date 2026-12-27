@@ -44,16 +44,110 @@ In a separate shell, run `etcdctl --endpoints=http://127.0.0.1:23790 endpoint he
 
 ## Recover after host loss
 
-**At most one node may run a guest, and both sides measure the silence from the same heartbeat.** The cell counts from the last heartbeat it has stored in `status.lastHeartbeat`. The node counts from the last heartbeat the cell has accepted, which is that same value. A node that can still report therefore keeps its guests, even if it cannot read anything else, and is not recovered from. A node whose heartbeats are not accepted for `spec.fenceAfterS` stops its guests, for whatever reason they are refused, including an API that answers but has lost its store. Recovery waits for longer than that. A guest that was given to another node in the meantime is stopped on the first one as soon as that node can read it again.
+**At most one node may run a guest, and both sides measure the silence from the same heartbeat.** The cell counts from the last heartbeat it has stored in `status.lastHeartbeat`. The node counts from just before it sent the last heartbeat the cell has accepted, by a clock that nobody sets: the time of day can be put forward or back on the node without moving its deadline. A node that can still report therefore keeps its guests, even if it cannot read anything else, and is not recovered from. A node whose heartbeats are not accepted for `spec.fenceAfterS` stops the guests that can be started on another node, for whatever reason they are refused, including an API that answers but has lost its store. These are the guests whose `onNodeLoss` is `restart` and those that are being moved, as far as this node knows. All others go on running: nobody starts them elsewhere. A guest that is still on its way to such a node by live migration is refused, and goes on running where it is. Recovery waits for 60 seconds longer than the deadline. A guest that was given to another node in the meantime is stopped on the first one as soon as that node can read it again, and every migration that may be about it.
 
-A node may still be running guests after its management path fails. Cordon it and verify external fencing through an independent mechanism. Keep it fenced. Read the node’s last reported heartbeat **after** fencing and use the recovery procedure for that same host and heartbeat:
+**The guests are killed at the deadline, not asked.** The agent does that apart from everything else it does, with what it has in memory, and at the latest at the deadline itself. It does not wait for storage that hangs, for the store, for systemd or for a hypervisor that does not answer. A guest whose start was held up until after the deadline is not started, or killed within half a second. An ordinary stop still gives a guest its time.
+
+**A node says so if it could not end a guest at its deadline.** Its condition `GuestsCanBeEnded` is then `False` with the guest and the reason, and the log has the same line as an error. With `NotFound`, move or restart the guest. With `CannotBeKilled`, the kernel of the node has no `cgroup.kill`, which Linux has from 5.14 on: move the guests away and boot a newer kernel.
+
+**A node whose agent is not running stops nothing.** Its guests run on, and nobody watches the deadline. Before you stop the agent for longer than `spec.fenceAfterS`, or work on a node in a way that may take that long, move its guests away or stop them, and declare a maintenance window. Never confirm the fencing of such a node while the machine is on.
+
+**Killed is not the same as written to the end.** A process that waits for its storage ends only once that storage answers, and no signal changes that. The log says so for a guest that is still there after ten seconds. What such a guest had begun to write can still arrive then. And if the agent has died, no guest is ended at all. That is why they are started elsewhere only after you have confirmed that the machine is off.
+
+A node is not silent because it is busy or because something else does not answer: it goes on sending heartbeats while it copies an image or makes a disk, and while no Fabric controller can be reached, at least one in every quarter of `spec.fenceAfterS`. It looks at the disks of its own guests, at all of them together for no longer than five seconds, and one that does not answer holds up only its own guest, which says so.
+
+**A node that is heard and gets nothing done is not ready.** If it has not got any further for five minutes, or no pass has come to its work for as long because the machine, its datapath or the cell could not be read, its condition `Ready` is `False` with the reason `PassIsStuck` and says with what. It is given no new guests, and the alert `stuck` follows if that lasts. A slow copy that still grows does not count. Its guests run on: none is ended, started elsewhere or moved away for it, also when many nodes are in this state at once. The node is ready again as soon as it goes on. If it does not, restart its agent: that does not touch the guests.
+
+**A node that comes back has to read before it starts anything.** A node that was silent for `spec.fenceAfterS` or longer (60 seconds if it is 0), or whose fencing was confirmed, may have lost guests to another node without knowing. This also holds if its agent was restarted in between. Its next heartbeat alone is therefore not enough: it first has to read its guests and migrations completely, after that heartbeat was accepted. While it cannot, it has the condition `GuestsKnown=False` with the reason `OwnershipUnknown`, which names the guests, the alert `node-ownership-unknown` is raised, and the node starts nothing. If only one guest or its migration cannot be read, only that guest is in doubt. Should it end by itself in that time, its state is `Unknown` and names the migration. A migration that does not say which guest it is about counts against every guest of its project on the node. Every further silence or confirmation puts all guests in doubt again.
+
+**A guest that is still in doubt after `spec.fenceAfterS` is stopped if it can be running on another node**: if its `onNodeLoss` is `restart`, or if it was being moved. The guest and the alert say why. The node starts it again as soon as it can read that the guest is still its own. All other guests go on running and are only reported. With `fenceAfterS` 0 no guest is stopped. The catch: if the node was silent and then cannot read its guests for a long time, for example because the API answers and its store does not, it also stops guests that were never given away, because running twice is worse than being down. If the agents of many nodes were silent for longer than the deadline, by an outage of the network or an update that takes too long, and the cell cannot be read after it, this happens on all of those nodes at once.
+
+The node keeps what it needs for this in `/run/velstra-guests/guests-<node>.json`, on the machine itself and not on storage it shares: its last accepted heartbeat, its deadline and, as it last read it, which guests can be started elsewhere. A guest that is missing there counts as one that can. The file names its cell and its node, and one that names others is not used. It is gone after a reboot, as are the guests. So a restarted agent counts from the last heartbeat and not from its own start. If that is longer ago than `spec.fenceAfterS`, it tries for 15 seconds to be heard before it stops guests, but never later than 30 seconds after the deadline: from then on recovery may be about to act. An agent restart without such a silence changes nothing.
+
+**If the whole store is down for longer than `spec.fenceAfterS`, every node stops its guests with `onNodeLoss: restart`.** A node cannot tell this from being the only one that is cut off, and in that case its guests may be started elsewhere. The others run on. The ended ones start again by themselves, once, as soon as the nodes are heard. So set `spec.fenceAfterS` longer than a failover of the storage below the store usually takes, and set `restart` only for guests that you would rather have stopped than running without the cell. The first start of an agent of this version does not have this file yet and writes it with the first complete read, so upgrade agents while the cell answers: without the file and without the cell a node knows no deadline.
+
+**The label `velstra.io/fenced-heartbeat` has one meaning: the machine is switched off or its power is cut, and it is not only unreachable. If it still runs, a guest can run twice and damage its disk.** It is your word, and the cell cannot check it. That a node cannot be reached, or should have ended its guests by now, is no reason to set it. The deadline on the node is a second barrier for the case that the label is wrong, and it does not hold if the agent has died. If the label is wrong, the guest can run twice until the node has read who holds it. Look for `OwnershipUnknown` when a node comes back:
+
+```sh
+velstra get nodes node-a --json | jq '.status.conditions[] | select(.kind == "GuestsKnown")'
+```
+
+A node may still be running guests after its management path fails. Cordon it, switch the machine off, and make sure in a way that does not depend on the node that it is off, for example with its management controller or at the power supply. Keep it off. Read the node’s last reported heartbeat **after** that and use the recovery procedure for that same host and heartbeat:
 
 ```sh
 velstra get nodes node-a --json | jq '.status.lastHeartbeat'
 velstra --project p1 explain instances web-1 recovery
 ```
 
-Only after confirming that external fencing succeeded, a cell operator may record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding.
+Only then may a cell operator record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding. A recovery can take some minutes after the confirmation: the controller looks at lost nodes in its regular round, every 300 seconds unless `--resync-interval` says otherwise, and a guest that was being moved can need a second round.
+
+**If you cannot switch the machine off from afar, do not confirm anything.** Its guests stay down, or run on where nobody sees them, until somebody has been at the machine or its power supply. Nothing else in the cell waits for that.
+
+**`onNodeLoss` can still be set to `restart` after the node was lost.** Recovery goes by the instance as it is now. The node goes by the policy it had read before and does not end such a guest at its deadline, so nothing but the switched-off machine keeps the guest from running twice. `status.onNodeLoss` of the instance is the policy its node goes by.
+
+## A live migration that does not end
+
+At any moment at most one node may run a guest. During a live migration two hypervisors have a copy of it, so both nodes have to say what they see before anything is started or removed:
+
+- The source lets go of the guest only after the destination has reported that it runs there.
+- If the guest is gone from the source and the destination has not reported it, it is started nowhere. The instance is `Unknown` and names the node that has to answer.
+- A deleted migration stays until both nodes agree. Deleting it cancels the transfer if it is still possible; a guest that has already arrived stays on the destination.
+
+Under QEMU a guest cannot be moved live while a volume is attached to it. `HostActions` on the instance names the volume, and the guest runs on where it is. Detach the volume, or delete that migration and create one with the mode `Reboot` as soon as it is gone; that works on a node that is being emptied as well. A volume the guest boots from is no obstacle.
+
+A migration cannot be changed once it is created: both nodes act on what they agreed to when it began. To move a guest somewhere else, delete the migration and create a new one.
+
+The condition `Moved` says what a migration waits for. For a node that is being emptied, `:explainMaintenance` lists the same for each guest under `moving`:
+
+```sh
+velstra --project p1 get migrations m1 --json | jq '.status.conditions[] | select(.kind == "Moved")'
+```
+
+| Reason | What to do |
+|---|---|
+| `HandingOver` | Nothing, if the source is up. It ends its copy next. |
+| `WaitingForDestination` | Bring the agent on the destination back. It answers from what runs there. A guest that was once recovered from the destination is moved back with `Reboot` only after that answer, and runs on the source until then. |
+| `Cancelling` | Bring the agent on the named node back. |
+| `DestinationTooOld` | Upgrade the agent on the destination, then delete the migration and create it again. |
+| `WaitingForController` | Check that the controllers run. The guest was once recovered from the destination, and a controller has to note that nothing old is left there before it may return. |
+| `NotMoved` | The guest is on the source. Read `HostActions` on the instance for the reason, delete the migration and create a new one. |
+
+If the named node will not come back, switch it off and record its heartbeat as described under [Recover after host loss](#recover-after-host-loss). The migration then goes on without its answer: the guest is given to the destination if that node had reported it, and otherwise belongs to the source. If the source had begun to send, a deleted migration then stays until that node is back or the guest was given to another one, so that the node finds out that the guest never left. If the source is the node that was lost and the guest had not arrived, recovery starts it according to its restart-on-loss policy. Do not record a heartbeat for a node that is only unreachable. It may be running the guest.
+
+If the migration object itself is missing, for example after a restore, an instance can be left `Unknown` with a message that says so. Check on both hosts that no hypervisor runs the guest. Then stop the instance and start it again.
+
+**What this does not prevent.** The hypervisors do the last step of a transfer between themselves. If the connection breaks after the destination has resumed the guest and before the source has heard of it, the source's hypervisor resumes its copy on its own. Both copies can then write to the same disk until the source's agent reads the destination's report and ends the copy there, which it logs as an error. The same can happen if a transfer is cancelled in the moment the guest is switched over. Check the guest's filesystems if you find that message.
+
+Cloud Hypervisor before v54 has no command to cancel a transfer. After a cancel the copying continues until the guest has moved or `timeoutS` has passed, and the migration stays until then.
+
+A completed migration whose `Moved` message says that the guest was started again from its disk did not keep the guest running: it arrived, its hypervisor ended, and it booted on the destination.
+
+### Upgrade the agents first
+
+1. Let every live migration finish or delete it, and start none until the upgrade is complete.
+2. **Drain no node until the upgrade is complete.** The controllers create live migrations on their own to empty a node. So set `spec.evacuate` on no node, let no maintenance window with `drain=true` begin, and start no rollout that evacuates. A node that is being emptied while the versions differ stays full: from an upgraded node to one that is not, and between upgraded nodes before the controllers are, nothing is sent.
+3. Upgrade the agents on all nodes. A package upgrade restarts the agent and leaves the guests running. An appliance is restarted: move its guests away first with migrations of the mode `Reboot`, which stop the guest here and start it there, or stop them. Such a move works at every step of the upgrade.
+4. Upgrade the API and the controllers.
+
+The two nodes of a live migration and the controllers have to be of one version to agree where the guest is. Until step 4 is done, change no migration. Between upgraded agents nothing is sent before the controllers are upgraded; such a migration waits. Delete it and create a new one after the upgrade.
+
+### After the upgrade, compare the guests with their records
+
+On each node list the hypervisors, and compare them with `status.node` of the instances. Each guest should run on that node and on no other.
+
+```sh
+systemctl list-units --plain --no-legend 'velstra-vm-*' 'velstra-in-*'
+```
+
+A `velstra-in-*` unit holds a guest that arrived by migration. For a guest that runs on a node other than the one in its record:
+
+1. Decide which copy to keep. If only one runs, keep that one. If two run, both have written to the same disk: keep the one in use, usually the copy that arrived last (`velstra-in-*`), save what you need from inside it, and expect to repair its filesystem.
+2. Prevent an automatic start: set the instance to stopped. Its agent then ends the copy on the recorded node. The agent on the other node does not touch the copy there.
+3. End the remaining copy from inside the guest with a normal shutdown, or with `systemctl stop` on that unit if it does not react. Check on both nodes that no unit of the guest is left.
+4. If the disk was written by two copies, check its filesystem before the next start.
+5. Start the instance. It boots on the recorded node. Move it from there if it belongs elsewhere.
+
+There is no way to put a running copy on the other node into the record. The guest has to be shut down once.
 
 ## Ceph pools for the cell
 

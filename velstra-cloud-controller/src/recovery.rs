@@ -1,7 +1,7 @@
 //! Bringing guests back from a node that stopped answering.
 //!
 //! This controller does exactly one thing: it clears `spec.node` on a guest
-//! whose node has exceeded its quiet deadline and has confirmed external fencing.
+//! whose node has exceeded its quiet deadline and is confirmed to be off.
 //! The scheduler then does what it always does with an unplaced guest, and the
 //! destination's agent starts it.
 //!
@@ -13,9 +13,9 @@
 //! ## What makes it safe
 //!
 //! Silence alone does not authorize recovery. The node's deadline and margin
-//! must have elapsed and an operator must have confirmed external fencing for
-//! this exact last heartbeat. The agent's own process may be dead while its
-//! guests continue running, so its best-effort self-fence cannot prove safety.
+//! must have elapsed and an operator must have confirmed, for this exact last
+//! heartbeat, that the machine is off. The agent's own process may be dead while
+//! its guests continue running, so that it ends them by itself proves nothing.
 //!
 //! ## Where the reasons are, and why they are not here
 //!
@@ -42,9 +42,12 @@
 use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
-    ha::{self, GuestView, NodeView, OnNodeLoss},
-    meta::{ConditionStatus, Timestamp},
-    resources::{Instance, InstanceSpec, InstanceState, InstanceStatus, NodeSpec, NodeStatus},
+    ha::{self, NotRecoverable, OnNodeLoss},
+    handover::HANDED_OVER_LABEL,
+    meta::Timestamp,
+    migration::{MigrationSpec, MigrationStatus},
+    recovery::{self, Migrations},
+    resources::{Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
 };
 use velstra_cloud_store::TypedStore;
 
@@ -55,6 +58,7 @@ const WHO: &str = "recovery";
 pub struct RecoveryController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
+    migrations: TypedStore<MigrationSpec, MigrationStatus>,
     margin_s: u32,
     now: std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
@@ -63,10 +67,12 @@ impl RecoveryController {
     pub fn new(
         instances: TypedStore<InstanceSpec, InstanceStatus>,
         nodes: TypedStore<NodeSpec, NodeStatus>,
+        migrations: TypedStore<MigrationSpec, MigrationStatus>,
     ) -> Self {
         Self {
             instances,
             nodes,
+            migrations,
             margin_s: ha::RECOVERY_MARGIN_S,
             now: std::sync::Arc::new(Timestamp::now),
         }
@@ -81,6 +87,17 @@ impl RecoveryController {
     pub fn with_margin(mut self, margin_s: u32) -> Self {
         self.margin_s = margin_s;
         self
+    }
+}
+
+impl RecoveryController {
+    /// Every migration there is. See [`Migrations`].
+    async fn migrations(&self) -> Result<Migrations> {
+        let found = self.migrations.list_accounted().await?;
+        Ok(Migrations {
+            readable: found.objects,
+            unreadable: found.unreadable,
+        })
     }
 }
 
@@ -122,23 +139,19 @@ impl Reconciler for RecoveryController {
             return Ok(());
         };
 
-        let guest = GuestView {
-            name: name.to_string(),
-            on_node_loss: instance.spec.on_node_loss,
-            was_running: instance.status.state == InstanceState::Running,
-            devices: instance.status.devices.clone(),
-            deleting: instance.meta.is_deleting(),
+        let migrations = if recovery::needs_migrations(&node) {
+            self.migrations().await?
+        } else {
+            Migrations::default()
         };
-        let view = NodeView {
-            name: node_name.clone(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == ConditionStatus::True),
-        };
-
-        match ha::may_recover(&guest, &view, (self.now)(), self.margin_s) {
+        match recovery::may_recover(instance, &node, &migrations, (self.now)(), self.margin_s) {
+            Err(
+                why @ (NotRecoverable::MayRunAtTheDestination { .. }
+                | NotRecoverable::MigrationUnreadable { .. }),
+            ) => {
+                warn!(instance = %name, node = %node_name, %why, "not recovered");
+                Ok(())
+            }
             // Nothing, and nothing written. Why is answerable at
             // `:explainRecovery`, which runs this same function on demand.
             Err(_) => Ok(()),
@@ -155,6 +168,10 @@ impl Reconciler for RecoveryController {
                 // now unplaced like any other.
                 let mut next = instance.clone();
                 next.spec.node = None;
+                next.meta.labels.remove(HANDED_OVER_LABEL);
+                // The dead node still stands in the status as the holder, and
+                // cannot take itself out.
+                ha::mark_fenced_from(&mut next.meta.labels, &node_name);
                 // A spec change no agent can notice is not a spec change — the
                 // same rule the scheduler follows when it assigns one.
                 next.meta.generation += 1;
@@ -175,13 +192,17 @@ mod tests {
     };
 
     use velstra_cloud_model::{
+        handover::ReceiverState,
         meta::{Condition, Meta, Placement, ResourceName, set_condition},
-        resources::Resource,
+        migration::{Migration, MigrationMode},
+        resources::{InstanceState, Resource},
     };
     use velstra_cloud_store::{MemoryStore, Store};
 
     use super::*;
+    use crate::migration::MigrationController;
 
+    const MOVE: &str = "projects/p1/migrations/m1";
     const GUEST: &str = "projects/p1/instances/i1";
     const NODE: &str = "nodes/node-b";
     const S: u64 = 1000;
@@ -257,6 +278,7 @@ mod tests {
             InstanceStatus {
                 state: InstanceState::Running,
                 node: Some("node-b".into()),
+                on_node_loss: Some(policy),
                 ..Default::default()
             },
         );
@@ -268,9 +290,13 @@ mod tests {
 
         let now = Arc::new(AtomicU64::new(heard));
         let reading = now.clone();
-        let controller = RecoveryController::new(instances.clone(), nodes)
-            .with_margin(60)
-            .with_clock(move || Timestamp(reading.load(Ordering::Relaxed)));
+        let controller = RecoveryController::new(
+            instances.clone(),
+            nodes,
+            TypedStore::new(store.clone(), "cell-1", "migrations"),
+        )
+        .with_margin(60)
+        .with_clock(move || Timestamp(reading.load(Ordering::Relaxed)));
 
         Fixture {
             instances,
@@ -283,6 +309,19 @@ mod tests {
     impl Fixture {
         fn quiet_for(&self, seconds: u64) {
             self.now.store(self.heard + seconds * S, Ordering::Relaxed);
+        }
+
+        /// What the operator has put on the node, if anything.
+        async fn confirm(&self, heartbeat: Option<&str>) {
+            let nodes = &self.controller.nodes;
+            let mut n = nodes.get(NODE).await.unwrap().unwrap();
+            n.meta.labels.remove(ha::FENCED_HEARTBEAT_LABEL);
+            if let Some(heartbeat) = heartbeat {
+                n.meta
+                    .labels
+                    .insert(ha::FENCED_HEARTBEAT_LABEL.into(), heartbeat.into());
+            }
+            nodes.update(&n, &Writer::controller("test")).await.unwrap();
         }
 
         async fn pass(&self) {
@@ -308,24 +347,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            ha::may_recover(
-                &GuestView {
-                    name: GUEST.into(),
-                    on_node_loss: i.spec.on_node_loss,
-                    was_running: i.status.state == InstanceState::Running,
-                    devices: i.status.devices.clone(),
-                    deleting: i.meta.is_deleting(),
-                },
-                &NodeView {
-                    name: n.meta.name.to_string(),
-                    last_heartbeat: n.status.last_heartbeat,
-                    fenced_heartbeat: ha::confirmed_heartbeat(&n.meta.labels),
-                    fence_after_s: n.spec.fence_after_s,
-                    ready: true,
-                },
-                Timestamp(self.now.load(Ordering::Relaxed)),
-                60,
-            )
+            let migrations = self.controller.migrations().await.unwrap();
+            let now = Timestamp(self.now.load(Ordering::Relaxed));
+            recovery::may_recover(&i, &n, &migrations, now, 60)
         }
     }
 
@@ -362,6 +386,178 @@ mod tests {
             None,
             "the guest was not handed back to the scheduler"
         );
+    }
+
+    /// Silence is never enough, however long: a node nobody hears may be running
+    /// its guests. Only the operator's word for exactly this silence moves them.
+    #[tokio::test]
+    async fn no_silence_moves_a_guest_until_the_fencing_is_confirmed() {
+        let f = fixture(60, OnNodeLoss::Restart).await;
+        let earlier = (f.heard - 1).to_string();
+        for confirmed in [None, Some(earlier.as_str()), Some("yes")] {
+            f.confirm(confirmed).await;
+            for quiet in [130, 86_400, 365 * 86_400] {
+                f.quiet_for(quiet);
+                f.pass().await;
+                assert_eq!(
+                    f.placed_on().await.as_deref(),
+                    Some("node-b"),
+                    "moved after {quiet} s with {confirmed:?} as the confirmation"
+                );
+                assert!(matches!(
+                    f.verdict().await,
+                    Err(ha::NotRecoverable::FenceNotConfirmed { .. })
+                ));
+            }
+        }
+
+        f.confirm(Some(&f.heard.to_string())).await;
+        f.pass().await;
+        assert_eq!(f.placed_on().await, None);
+    }
+
+    /// It may run where it was being moved to, whatever project that is written in.
+    #[tokio::test]
+    async fn a_stored_migration_of_another_project_holds_back_recovery() {
+        for project in ["projects/p1", "projects/p2"] {
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let name = format!("{project}/migrations/m1");
+            let migration = Resource::new(
+                Meta::new(
+                    ResourceName::parse(&name).unwrap(),
+                    Placement::new("eu", "cell-1"),
+                ),
+                MigrationSpec {
+                    instance: GUEST.into(),
+                    from_node: "node-b".into(),
+                    to_node: "node-c".into(),
+                    ..Default::default()
+                },
+                MigrationStatus {
+                    node: Some("node-c".into()),
+                    ..Default::default()
+                },
+            );
+            let (migrations, test) = (&f.controller.migrations, Writer::controller("test"));
+            migrations.create(&migration, &test).await.unwrap();
+            f.quiet_for(130);
+            f.pass().await;
+            assert_eq!(f.placed_on().await.as_deref(), Some("node-b"), "{name}");
+            assert!(matches!(
+                f.verdict().await,
+                Err(NotRecoverable::MayRunAtTheDestination { .. })
+            ));
+
+            let stored = migrations.get(&name).await.unwrap().unwrap();
+            migrations
+                .delete(&name, stored.meta.revision, &test)
+                .await
+                .unwrap();
+            f.pass().await;
+            assert_eq!(f.placed_on().await, None, "{name}");
+        }
+    }
+
+    fn moved(mode: MigrationMode, from: &str, to: &str, says: ReceiverState) -> Migration {
+        Resource::new(
+            Meta::new(
+                ResourceName::parse(MOVE).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            MigrationSpec {
+                instance: GUEST.into(),
+                from_node: from.into(),
+                to_node: to.into(),
+                mode,
+                ..Default::default()
+            },
+            MigrationStatus {
+                node: Some(to.into()),
+                receiver_state: says,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The source is off and the guest was on its way. Only the destination can say
+    /// whether it arrived, and starting it on a third node before that is a second copy.
+    #[tokio::test]
+    async fn a_guest_that_was_being_sent_waits_for_the_word_of_its_destination() {
+        for (says, held) in [
+            (ReceiverState::Waiting, true),
+            (ReceiverState::Receiving, true),
+            (ReceiverState::Holding, true),
+            (ReceiverState::Closed, false),
+        ] {
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let sent = moved(MigrationMode::Live, "node-b", "node-c", says);
+            let test = Writer::controller("test");
+            f.controller.migrations.create(&sent, &test).await.unwrap();
+            f.quiet_for(130);
+            f.pass().await;
+            let expected = held.then_some("node-b");
+            assert_eq!(f.placed_on().await.as_deref(), expected, "{says:?}");
+        }
+    }
+
+    /// The guest had been handed to a node that is off now, and the migration has no
+    /// end yet. If recovery put the guest on the node it came from before the
+    /// migration has noted that the other one is off, the migration would take it away
+    /// from there again: for good, if that node is heard from in between.
+    #[tokio::test]
+    async fn a_recovered_guest_is_not_handed_back_to_the_node_it_was_lost_on() {
+        let modes = [MigrationMode::Live, MigrationMode::Reboot];
+        for (mode, returns) in modes.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let what = format!("{mode:?}, the lost node returns: {returns}");
+            let f = fixture(60, OnNodeLoss::Restart).await;
+            let test = Writer::controller("test");
+            let (instances, migrations) = (&f.instances, &f.controller.migrations);
+            let nodes = &f.controller.nodes;
+            let handed = moved(mode, "node-a", "node-b", ReceiverState::Holding);
+            migrations.create(&handed, &test).await.unwrap();
+            // It was lost before it had said that it has the guest.
+            let mut i = instances.get(GUEST).await.unwrap().unwrap();
+            i.status.node = None;
+            let there = Writer::agent("node-b");
+            instances.update(&i, &there).await.unwrap();
+            let moving = MigrationController::new(
+                instances.clone(),
+                migrations.clone(),
+                nodes.clone(),
+                "cell-1",
+            );
+
+            f.quiet_for(130);
+            let mut was_on = Vec::new();
+            for round in 0..3 {
+                f.pass().await;
+                // The scheduler, and the node the guest came from is the one with room.
+                let mut i = instances.get(GUEST).await.unwrap().unwrap();
+                if i.spec.node.is_none() {
+                    i.spec.node = Some("node-a".into());
+                    i.meta.generation += 1;
+                    instances.update(&i, &test).await.unwrap();
+                }
+                was_on.extend(f.placed_on().await);
+                if returns && round == 0 {
+                    let mut n = nodes.get(NODE).await.unwrap().unwrap();
+                    n.status.last_heartbeat = Timestamp(f.heard + 131 * S);
+                    nodes.update(&n, &there).await.unwrap();
+                }
+                for _ in 0..3 {
+                    let m = migrations.get(MOVE).await.unwrap();
+                    moving.reconcile(MOVE, m.as_ref()).await.unwrap();
+                }
+                was_on.extend(f.placed_on().await);
+            }
+            was_on.dedup();
+            let expected: &[&str] = match returns {
+                // Heard from again, it goes on with the guest it was handed.
+                true => &["node-b"],
+                false => &["node-b", "node-a"],
+            };
+            assert_eq!(was_on, expected, "{what}");
+        }
     }
 
     /// A node that does not fence is never recovered from, however long it has
@@ -403,6 +599,26 @@ mod tests {
             after.meta.revision, before,
             "a guest nobody asked to recover was written about anyway"
         );
+    }
+
+    /// The machine is off, so it does not matter that its node had read that the
+    /// guest stays where it is.
+    #[tokio::test]
+    async fn a_policy_set_after_the_node_was_lost_counts() {
+        let f = fixture(60, OnNodeLoss::Leave).await;
+        let mut i = f.instances.get(GUEST).await.unwrap().unwrap();
+        i.spec.on_node_loss = OnNodeLoss::Restart;
+        i.meta.generation += 1;
+        let test = Writer::controller("test");
+        f.instances.update(&i, &test).await.unwrap();
+        f.quiet_for(130);
+        f.confirm(None).await;
+        f.pass().await;
+        assert_eq!(f.placed_on().await.as_deref(), Some("node-b"));
+
+        f.confirm(Some(&f.heard.to_string())).await;
+        f.pass().await;
+        assert_eq!(f.placed_on().await, None);
     }
 
     /// Once unplaced, this controller has nothing more to say.

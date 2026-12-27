@@ -20,9 +20,10 @@
 }:
 let
   cfg = config.velstra.cloud.pool;
+  addresses = import ./addresses.nix { inherit lib; };
 in
 {
-  options.velstra.cloud.pool = {
+  options.velstra.cloud.pool = addresses.options // {
     enable = lib.mkEnableOption "a Velstra Cloud storage pool agent";
 
     fromSeed = lib.mkEnableOption ''
@@ -238,6 +239,7 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
+      environment = addresses.environment cfg;
       path =
         [
           # `qemu-img` for the directory backend, `rbd` for Ceph. Both are on

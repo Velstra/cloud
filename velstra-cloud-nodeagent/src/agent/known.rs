@@ -376,7 +376,7 @@ impl Reads {
 }
 
 /// The first few names, and how many more there are.
-fn listing(names: &BTreeSet<String>) -> String {
+pub(super) fn listing(names: &BTreeSet<String>) -> String {
     const SHOWN: usize = 5;
     let shown: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
     match names.len().saturating_sub(SHOWN) {

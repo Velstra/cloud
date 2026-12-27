@@ -446,6 +446,7 @@ mod tests {
                 instance: "projects/p/instances/i1".into(),
                 node: node.into(),
                 subject: "ada".into(),
+                subject_uid: String::new(),
                 ticket_sha256: sha256_hex(ticket),
                 expires_at: Timestamp(Timestamp::now().0 + TICKET_LIFETIME_MS),
                 kind: velstra_cloud_model::console::ConsoleKind::Serial,

@@ -5,7 +5,7 @@
 mod common;
 mod wires;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use common::*;
 use velstra_cloud_model::{
@@ -19,6 +19,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_nodeagent::{
     fake::FakeNetwork,
+    hostguard::endpoints_of,
     keeping::{Keeping, Told},
 };
 use velstra_cloud_store::TypedStore;
@@ -408,6 +409,58 @@ async fn no_address_of_a_project_is_one_the_node_needs() {
         assert_eq!(own.lines().count(), 1, "{own}");
     }
     assert!(site.outside.reaches_from(FRIEND, "10.0.0.9", 8443));
+}
+
+/// Three Fabric controllers in a public range of the cell, and the name of one does not
+/// resolve any more. No project gets the address of any of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_public_address_is_that_of_any_fabric_controller() {
+    if !in_a_namespace("no_public_address_is_that_of_any_fabric_controller") {
+        return;
+    }
+    const ALL: [&str; 3] = ["203.0.113.71", "203.0.113.72", "203.0.113.73"];
+    const LOST: &str = "lost.velstra.invalid:50052";
+    let site = Site::new().await;
+    scene::create_public_range(&site.store).await;
+    let _guest = site.guest(WEB_GUEST, WEB, "10.0.0.5", &[]).await;
+    a_public_address(&site, "good", scene::PUBLIC, "203.0.113.7").await;
+    for (n, address) in ALL.into_iter().enumerate() {
+        let there = format!("ip addr add {address}/32 dev eth0");
+        site.outside.run(&there);
+        a_public_address(&site, &format!("bad-{n}"), scene::PUBLIC, address).await;
+    }
+    let led_to_guests = || {
+        let routes = says("ip route show type unicast");
+        let leads = |address: &&str| routes.contains(&format!("{address} dev vbr"));
+        ALL.into_iter().filter(leads).collect::<Vec<_>>()
+    };
+
+    let [first, second, third] = ALL;
+    let named = format!("https://{first}:50052,https://{LOST}, https://{third}:50052");
+    let kept = keeping(Told {
+        endpoints: endpoints_of(&named).collect(),
+        ..Default::default()
+    });
+    let before = vec![format!("{second}:50052").parse().unwrap()];
+    kept.look(&BTreeMap::from([(LOST.to_string(), before)]))
+        .await;
+    let agent = first_hop(&site.store, &site.vmm).keeping_free(kept);
+    for _ in 0..3 {
+        agent.resync().await;
+        assert_eq!(led_to_guests(), [""; 0]);
+        assert!(ALL.into_iter().all(node_reaches));
+    }
+    assert!(says("ip route show type unicast").contains("203.0.113.7 dev vbr"));
+
+    // Nothing else keeps them free: an agent that knows the first only.
+    let only_one = keeping(Told {
+        endpoints: vec![format!("{first}:50052")],
+        ..Default::default()
+    });
+    let agent = first_hop(&site.store, &site.vmm).keeping_free(only_one);
+    agent.resync().await;
+    assert_eq!(led_to_guests(), [second, third]);
+    assert!(node_reaches(first) && !node_reaches(second));
 }
 
 /// Inside the subnet that is named, and nowhere else.

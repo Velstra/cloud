@@ -42,6 +42,10 @@ fn machine_of(memory_mib: u64) -> Capacity {
     }
 }
 
+async fn has_disk(vmm: &FakeVmm, guest: &str) -> bool {
+    vmm.root_disk_gib(guest).await.unwrap().is_some()
+}
+
 /// Two nodes on one wire, a guest running on the first of them, and a migration
 /// asking for it to be on the second.
 struct Cell {
@@ -109,6 +113,20 @@ impl Cell {
         self.destination.resync().await;
         self.destination.resync().await;
     }
+
+    /// The source's two passes up to the transfer: write down that it begins,
+    /// then begin. An agent replaced in between has to be able to find out.
+    async fn source_sends(&self) -> Pass {
+        self.source.resync().await;
+        self.source.resync().await
+    }
+
+    /// And the end of it: the destination says that it has the guest, and only
+    /// then does the source let go.
+    async fn hand_over(&self) {
+        self.destination.resync().await;
+        self.source.resync().await;
+    }
 }
 
 #[tokio::test]
@@ -148,7 +166,7 @@ async fn the_destination_publishes_a_url_before_the_source_does_anything_at_all(
     // resumes into and not the tap its configuration names.
     let host = cell.destination_vmm.observe().await.unwrap();
     assert!(
-        host.disks.contains(I1),
+        has_disk(&cell.destination_vmm, I1).await,
         "the guest would arrive with no disk"
     );
     assert!(
@@ -203,7 +221,7 @@ async fn a_failed_send_leaves_the_guest_running_where_it_was() {
     cell.source_vmm
         .fail(Fault::Send, I1, "the far end stopped answering");
 
-    let pass = cell.source.resync().await;
+    let pass = cell.source_sends().await;
 
     assert!(
         cell.source_vmm.is_running(I1),
@@ -223,22 +241,16 @@ async fn a_failed_send_leaves_the_guest_running_where_it_was() {
     assert_eq!(host.status, ConditionStatus::False);
     assert!(host.message.contains("stopped answering"), "{host:?}");
 
-    // What was copied before it failed is not pretended away: the destination
-    // reports it, because the destination is the one that received it.
+    // The receiver took part of a guest and will not take another one. It is
+    // closed, and a new one opened.
+    cell.destination.resync().await;
     cell.destination.resync().await;
     let migration = read_migration(&cell.store, M1).await;
-    assert!(
-        migration.status.transferred_mib > 0,
-        "a transfer that copied memory reported none: {:?}",
-        migration.status
-    );
-    assert!(
-        migration.status.receiver_ready,
-        "the receiver was torn down after one failure"
-    );
+    assert!(migration.status.receiver_ready, "{:?}", migration.status);
+    assert_eq!(cell.destination_vmm.count(Fault::PrepareReceiver, I1), 2);
 
     // The machine recovers and nobody has to intervene: the next pass sends
-    // again, on the receiver that is still listening.
+    // again.
     cell.source_vmm.heal(Fault::Send, I1);
     cell.source.resync().await;
     assert!(
@@ -264,9 +276,9 @@ async fn a_failed_source_guest_repairs_itself_before_migration_continues() {
     assert_eq!(instance.status.node.as_deref(), Some(SOURCE));
     assert_eq!(instance.status.state, InstanceState::Running);
 
-    // The next pass resumes the pending migration without an operator having
-    // to cancel it, restart the guest, or submit a second request.
-    cell.source.resync().await;
+    // The pending migration goes on without an operator having to cancel it,
+    // restart the guest, or submit a second request.
+    cell.source_sends().await;
     assert!(!cell.source_vmm.is_running(I1));
     assert!(cell.destination_vmm.is_running(I1));
 }
@@ -277,23 +289,20 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
     cell.destination_listens().await;
     let before = read_migration(&cell.store, M1).await.meta.revision;
 
-    cell.source.resync().await;
+    cell.source_sends().await;
 
     // The guest is on the other machine, and it is the same guest: the fake
     // carries its start time across, the way a live migration does.
     assert!(!cell.source_vmm.is_running(I1));
     assert!(cell.destination_vmm.is_running(I1));
 
+    // That it is gone from here is not proof that it is there. The source says
+    // what it sees and holds on.
+    cell.source.resync().await;
     let instance = read_instance(&cell.store, I1).await;
-    assert_eq!(
-        instance.status.node, None,
-        "the source did not let go, so nothing can ever pick it up"
-    );
-    // `Unknown` and not `Stopped`: this node stopped nothing, it simply cannot
-    // see the guest any more.
+    assert_eq!(instance.status.node.as_deref(), Some(SOURCE));
     assert_eq!(instance.status.state, InstanceState::Unknown);
-    assert!(instance.status.vmm_pid.is_none());
-    assert!(instance.status.addresses.is_empty());
+    assert!(!cell.source_vmm.is_running(I1), "it was started again");
 
     // And the source wrote nothing at all on the migration. It is not its
     // object: two agents on one status is the failure this whole design
@@ -304,6 +313,18 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
         "the source wrote the migration's status"
     );
     assert_eq!(after.status.node.as_deref(), Some(DESTINATION));
+
+    cell.hand_over().await;
+    let instance = read_instance(&cell.store, I1).await;
+    assert_eq!(
+        instance.status.node, None,
+        "the source did not let go, so nothing can ever pick it up"
+    );
+    // `Unknown` and not `Stopped`: this node stopped nothing, it simply cannot
+    // see the guest any more.
+    assert_eq!(instance.status.state, InstanceState::Unknown);
+    assert!(instance.status.vmm_pid.is_none());
+    assert!(instance.status.addresses.is_empty());
 
     // Nothing has claimed the instance yet, and the source does not take it
     // back on the next pass even though the spec still names it.
@@ -320,7 +341,8 @@ async fn a_finished_send_is_reported_by_letting_go_and_by_nothing_else() {
 async fn a_migration_that_has_happened_costs_nothing_to_reconcile() {
     let cell = two_nodes(MigrationStatus::default()).await;
     cell.destination_listens().await;
-    cell.source.resync().await;
+    cell.source_sends().await;
+    cell.hand_over().await;
 
     // The controller's one spec write, at the one moment the model allows it:
     // the source has reported that it no longer has the guest.
@@ -467,7 +489,7 @@ async fn a_transfer_that_is_under_way_is_not_started_a_second_time() {
     cell.destination_listens().await;
     cell.source_vmm.stall(I1);
 
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.source_vmm.is_sending(I1), "the transfer never started");
     assert!(
         cell.source_vmm.is_running(I1),
@@ -483,9 +505,8 @@ async fn a_transfer_that_is_under_way_is_not_started_a_second_time() {
         "the source started the transfer again while it was still running"
     );
 
-    // When it lands, the source notices on its own — nobody tells it.
     cell.source_vmm.finish_transfer(I1).unwrap();
-    cell.source.resync().await;
+    cell.hand_over().await;
     assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
     assert!(cell.destination_vmm.is_running(I1));
 }
@@ -495,7 +516,7 @@ async fn abandoning_a_migration_keeps_the_guest_and_stops_the_receiver() {
     let cell = two_nodes(MigrationStatus::default()).await;
     cell.destination_listens().await;
     cell.source_vmm.stall(I1);
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.source_vmm.is_sending(I1));
 
     request_delete_migration(&cell.store, M1).await;
@@ -555,6 +576,47 @@ async fn a_destination_that_cannot_listen_says_so_and_the_source_stays_put() {
     cell.destination.resync().await;
     assert!(cell.destination_vmm.is_receiving(I1));
     assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+}
+
+/// While the image is on its way there, the move waits and the guest runs on.
+#[tokio::test]
+async fn a_move_waits_for_an_image_that_is_on_its_way() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.image_is_slow(IMAGE, true);
+    cell.destination.resync().await;
+    let pass = cell.destination.resync().await;
+    assert_eq!(pass.failures, 0, "{pass:?}");
+
+    let migration = read_migration(&cell.store, M1).await;
+    assert!(!migration.status.receiver_ready);
+    let said = condition(&migration.status.conditions, "HostActions");
+    assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
+    assert_eq!(said.reason, "FetchingImage");
+    assert_eq!(cell.source.resync().await, Pass::default());
+    assert!(cell.source_vmm.is_running(I1));
+
+    cell.destination_vmm.image_is_slow(IMAGE, false);
+    cell.destination.resync().await;
+    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+}
+
+/// It is judged when the guest is to arrive, not when its image was asked for.
+#[tokio::test]
+async fn a_move_is_judged_again_once_the_image_is_here() {
+    const THEIRS: &str = "projects/p2/volumes/v";
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.image_is_slow(IMAGE, true);
+    cell.destination.resync().await;
+    edit_instance(&cell.store, I1, |spec| spec.volumes = vec![THEIRS.into()]).await;
+    cell.destination_vmm.image_is_slow(IMAGE, false);
+    for _ in 0..2 {
+        cell.destination.resync().await;
+    }
+    assert!(!cell.destination_vmm.is_receiving(I1));
+    let migration = read_migration(&cell.store, M1).await;
+    assert!(!migration.status.receiver_ready);
+    let said = condition(&migration.status.conditions, "HostActions");
+    assert!(said.message.contains(THEIRS), "{said:?}");
 }
 
 /// The destination listens for no guest it has no memory for, whatever whoever asked
@@ -658,7 +720,7 @@ async fn an_agent_restarted_mid_migration_finds_its_own_receiver() {
 
     // And the migration still completes, driven by the agent that did not start
     // it.
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert!(cell.destination_vmm.is_running(I1));
 }
 
@@ -762,9 +824,9 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
         )
         .await
         .unwrap();
-    assert!(cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(has_disk(&cell.source_vmm, I1).await);
     cell.source.resync().await;
-    assert!(cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(has_disk(&cell.source_vmm, I1).await);
     let mut completed = read_migration(&cell.store, M1).await;
     completed.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
     migrations(&cell.store)
@@ -775,8 +837,73 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
         .await
         .unwrap();
     cell.source.resync().await;
-    assert!(!cell.source_vmm.observe().await.unwrap().disks.contains(I1));
+    assert!(!has_disk(&cell.source_vmm, I1).await);
     assert!(cell.destination_vmm.is_running(I1));
+}
+
+/// Its hypervisor stops answering a moment before its process ends. A node that
+/// asked for that waits for the end and does not take it for a failure, which it
+/// would mend by starting the guest again.
+#[tokio::test]
+async fn a_guest_that_goes_down_for_a_cold_move_is_not_started_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    let boots = cell.source_vmm.boots(I1);
+    cell.source_vmm.deafen(I1);
+    cell.source.resync().await;
+    cell.source_vmm.silence(I1);
+    for _ in 0..3 {
+        cell.source.resync().await;
+        assert_eq!(cell.source_vmm.boots(I1), boots);
+        assert!(!cell.source_vmm.was_killed(I1));
+        let owner = read_instance(&cell.store, I1).await.status.node;
+        assert_eq!(owner.as_deref(), Some(SOURCE));
+    }
+
+    cell.source_vmm.vanish(I1);
+    cell.source.resync().await;
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    assert_eq!(cell.source_vmm.boots(I1), boots);
+}
+
+/// An error in place of an answer says no more of its end than silence does, whether
+/// the guest was asked to stop already or not.
+#[tokio::test]
+async fn a_guest_is_not_handed_over_while_its_hypervisor_gives_no_clear_answer() {
+    for was_asked in [true, false] {
+        let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+        cell.destination_listens().await;
+        cell.source_vmm.deafen(I1);
+        if was_asked {
+            cell.source.resync().await;
+        }
+        cell.source_vmm.answers_unclearly(I1, true);
+        cell.source.resync().await;
+        assert!(!cell.source_vmm.was_killed(I1), "asked: {was_asked}");
+        let owner = read_instance(&cell.store, I1).await.status.node;
+        assert_eq!(owner.as_deref(), Some(SOURCE), "asked: {was_asked}");
+
+        cell.source_vmm.answers_unclearly(I1, false);
+        cell.source.resync().await;
+        cell.source_vmm.vanish(I1);
+        cell.source.resync().await;
+        assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    }
+}
+
+/// The same when its process has ended by the time the node looks, and only what
+/// it left behind is found.
+#[tokio::test]
+async fn a_guest_that_went_down_for_a_cold_move_is_handed_over() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    let boots = cell.source_vmm.boots(I1);
+    cell.source_vmm.deafen(I1);
+    cell.source.resync().await;
+    cell.source_vmm.crash(I1);
+    cell.source.resync().await;
+    assert_eq!(cell.source_vmm.boots(I1), boots);
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
 }
 
 /// The destination does not start it while the source still has it.
@@ -828,14 +955,14 @@ async fn a_cold_move_that_is_abandoned_leaves_the_guest_to_the_source() {
     );
 }
 
-/// The power button is a request, and it is pressed once.
+/// The power button is a request, and it is not pressed on every pass.
 ///
 /// `stop` is ACPI. Level-triggered and unguarded, a cold move pressed it seven
 /// times in three seconds on a real machine while the guest wound down — and a
 /// guest that ignores the button would have been asked four times a second for
 /// as long as the migration stayed open.
 ///
-/// So: asked once, then waited for. And when the wait is over, the honest end is
+/// So: asked, then waited for. And when the wait is over, the honest end is
 /// to take the guest down — a node that cannot finish a handover is a node that
 /// never drains.
 #[tokio::test]
@@ -856,6 +983,7 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
         !cell.source_vmm.was_killed(I1),
         "the wait was never given: the guest's plug was pulled straight away"
     );
+    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 1);
 
     // The migration's own timeout is what the wait is measured against, and
     // this cell's is zero — so the very next pass is past it.
@@ -872,6 +1000,56 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
         cell.source_vmm.was_killed(I1),
         "a guest that never answers the power button held the move open for ever"
     );
+    assert!(!cell.source_vmm.is_running(I1));
+}
+
+/// What was asked of a guest for one move says nothing about the next one: moved
+/// away, back, and away again, it is asked again and has its time again.
+#[tokio::test]
+async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source.resync().await;
+    // It goes down at once, and this node does not look again before it has arrived.
+    assert!(!cell.source_vmm.is_running(I1));
+    reassign_instance(&cell.store, I1, DESTINATION).await;
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(cell.destination_vmm.is_running(I1));
+    let first = read_migration(&cell.store, M1).await;
+    assert!(first.status.completed_at.is_some(), "{:?}", first.status);
+
+    let (back, again) = ("projects/p1/migrations/back", "projects/p1/migrations/m2");
+    let cold = MigrationMode::Reboot;
+    let new = MigrationStatus::default;
+    create_migration(&cell.store, back, I1, DESTINATION, SOURCE, cold, new()).await;
+    cell.destination.resync().await;
+    cell.destination.resync().await;
+    reassign_instance(&cell.store, I1, SOURCE).await;
+    for _ in 0..3 {
+        cell.source.resync().await;
+    }
+    assert!(cell.source_vmm.is_running(I1));
+
+    // It does not go at once, so what is done to it can be seen.
+    cell.source_vmm.deafen(I1);
+    let before = cell.source_vmm.count(Fault::Stop, I1);
+    create_migration(&cell.store, again, I1, SOURCE, DESTINATION, cold, new()).await;
+    cell.source.resync().await;
+    cell.source.resync().await;
+    assert_eq!(cell.source_vmm.count(Fault::Stop, I1), before + 1);
+    assert!(cell.source_vmm.is_running(I1), "it was not given its time");
+}
+
+/// A button that could not be pressed is tried again with the next pass.
+#[tokio::test]
+async fn a_guest_that_could_not_be_asked_is_asked_again() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source_vmm.fail(Fault::Stop, I1, "the monitor is busy");
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_running(I1));
+    cell.source_vmm.heal(Fault::Stop, I1);
+    cell.source.resync().await;
     assert!(!cell.source_vmm.is_running(I1));
 }
 
@@ -997,6 +1175,80 @@ async fn a_missing_local_disk_never_releases_the_source() {
     );
 }
 
+/// Between looking at a receiver and ending it, the guest can arrive in it. A
+/// hypervisor that is still there afterwards and says nothing may be running it,
+/// and it is the only copy.
+#[tokio::test]
+async fn a_guest_that_arrives_while_its_receiver_is_closed_is_not_ended() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    request_delete_migration(&cell.store, M1).await;
+    cell.destination_vmm.arrive_while_it_is_closed(I1);
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(
+        !cell.destination_vmm.was_killed(I1),
+        "it was ended on a guess"
+    );
+    let migration = read_migration(&cell.store, M1).await;
+    let host = condition(&migration.status.conditions, "HostActions");
+    assert_ne!(
+        migration.status.receiver_state,
+        velstra_cloud_model::handover::ReceiverState::Closed,
+        "{host:?}"
+    );
+
+    cell.destination_vmm.hear(I1);
+    cell.destination.resync().await;
+    let migration = read_migration(&cell.store, M1).await;
+    assert_eq!(
+        migration.status.receiver_state,
+        velstra_cloud_model::handover::ReceiverState::Holding
+    );
+}
+
+/// The two nodes' clocks are apart. What is still on the wire gets its time to
+/// load by the clock of the node it loads on.
+#[tokio::test]
+async fn a_receiver_is_not_ended_early_because_two_clocks_are_apart() {
+    use velstra_cloud_model::{
+        handover::{GuestTransfer, LAST_BYTES_GRACE_MS, TransferState},
+        meta::Timestamp,
+    };
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    cell.source_vmm.stall(I1);
+    cell.source_sends().await;
+    assert!(cell.source_vmm.is_sending(I1));
+
+    let mut instance = read_instance(&cell.store, I1).await;
+    instance.status.transfer = Some(GuestTransfer {
+        migration: read_migration(&cell.store, M1).await.meta.uid,
+        state: TransferState::Gone,
+        since: Timestamp(Timestamp::now().0 - 10 * LAST_BYTES_GRACE_MS),
+    });
+    instances(&cell.store)
+        .update(
+            &instance,
+            &velstra_cloud_model::access::Writer::agent(SOURCE),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    assert!(
+        !cell.destination_vmm.was_killed(I1),
+        "ended by the source's clock"
+    );
+
+    cell.destination
+        .pretend_it_was_asked(std::time::Duration::from_millis(LAST_BYTES_GRACE_MS));
+    cell.destination.resync().await;
+    assert!(cell.destination_vmm.was_killed(I1), "it waits for ever");
+}
+
 /// A guest takes its open disks along by their places, so one that has a disk
 /// open where none of its volumes is stays where it is.
 #[tokio::test]
@@ -1019,6 +1271,71 @@ async fn a_guest_with_a_disk_at_another_place_is_not_sent() {
     let why = condition(&guest.status.conditions, "HostActions");
     assert_eq!(why.status, ConditionStatus::False);
     assert!(why.message.contains("projects/p1/volumes/data"), "{why:?}");
+}
+
+/// It would not arrive, and stand still on its node after everything was sent.
+#[tokio::test]
+async fn a_guest_is_not_sent_without_the_volumes_that_are_attached_to_it() {
+    let volume = "projects/p1/volumes/data";
+    for leaves_them_behind in [true, false] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        cell.source_vmm.leaves_volumes_behind(leaves_them_behind);
+        let own = OpenDisk {
+            volume: Some(volume.into()),
+            place: "/srv/pool/projects~p1~volumes~data.qcow2".into(),
+        };
+        cell.source_vmm.has_open(I1, own);
+        cell.destination_listens().await;
+        cell.source.resync().await;
+        cell.source.resync().await;
+        let sent = cell.source_vmm.count(Fault::Send, I1);
+        assert_eq!(sent == 0, leaves_them_behind);
+        if leaves_them_behind {
+            assert!(cell.source_vmm.is_running(I1));
+            let guest = read_instance(&cell.store, I1).await;
+            let why = condition(&guest.status.conditions, "HostActions");
+            assert!(why.message.contains(volume), "{why:?}");
+        }
+    }
+}
+
+/// Nor is it stopped for a cold move, also not while its hypervisor says nothing.
+#[tokio::test]
+async fn a_guest_with_a_disk_at_another_place_is_not_stopped_for_a_move() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let volume = "projects/p1/volumes/data";
+    let wrong = OpenDisk {
+        volume: Some(volume.into()),
+        place: "/srv/pool/projects~p2~volumes~data.qcow2".into(),
+    };
+    cell.source_vmm.has_open(I1, wrong);
+    for is_silent in [false, true] {
+        cell.source_vmm.does_not_say_its_disks(I1, is_silent);
+        for _ in 0..3 {
+            cell.source.resync().await;
+            cell.destination.resync().await;
+        }
+        assert!(cell.source_vmm.is_running(I1), "silent: {is_silent}");
+        assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 0);
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+        let why = condition(&guest.status.conditions, "HostActions");
+        assert!(why.message.contains(volume), "{why:?}");
+    }
+
+    // Somebody has decided: it is stopped and started again, with its own disk.
+    cell.source_vmm.does_not_say_its_disks(I1, false);
+    cell.source_vmm.vanish(I1);
+    for agent in [
+        &cell.source,
+        &cell.source,
+        &cell.destination,
+        &cell.destination,
+    ] {
+        agent.resync().await;
+    }
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node, None, "the move goes on");
 }
 
 /// The node a guest moves to opens the disk it boots from, and judges the place
@@ -1046,6 +1363,36 @@ async fn a_destination_takes_a_guest_only_with_its_own_boot_volume() {
             is_its_own,
             "{image}: {said:?}"
         );
+    }
+}
+
+/// Nor does it listen before it has heard of every volume that comes with the
+/// guest, whatever the attachment is called. `/dev/null` cannot be synced.
+#[tokio::test]
+async fn a_destination_hears_of_the_volumes_that_arrive_with_a_guest() {
+    const VOLUME: &str = "projects/p1/volumes/data";
+    let pool = tempfile::tempdir().unwrap();
+    let at = pool.path().join("projects~p1~volumes~data.qcow2");
+    for can_be_synced in [false, true] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        let name = "projects/p1/attachments/by-hand";
+        create_attachment(&cell.store, name, VOLUME, I1, SOURCE).await;
+        let mut stored = read_attachment(&cell.store, name).await;
+        stored.spec.at = at.display().to_string();
+        stored.meta.generation += 1;
+        attachments(&cell.store)
+            .update(&stored, &velstra_cloud_model::Writer::controller("test"))
+            .await
+            .unwrap();
+        match can_be_synced {
+            true => {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::write(&at, [0; 4096]).unwrap();
+            }
+            false => std::os::unix::fs::symlink("/dev/null", &at).unwrap(),
+        }
+        cell.destination_listens().await;
+        assert_eq!(cell.destination_vmm.is_receiving(I1), can_be_synced);
     }
 }
 
@@ -1088,5 +1435,102 @@ async fn a_guest_is_moved_by_its_own_project_only() {
             let why = condition(&guest.status.conditions, "HostActions");
             assert_eq!(why.status, ConditionStatus::True, "{why:?}");
         }
+    }
+}
+
+/// The guest has arrived and nobody has assigned it to its new node yet. That the
+/// migration is deleted at this moment does not bring it back: the node it left does
+/// not start it, not even after a restart of its agent, and the new one keeps it.
+#[tokio::test]
+async fn a_guest_that_has_arrived_stays_there_when_its_migration_is_deleted() {
+    const THEIRS: &str = "projects/p2/migrations/m1";
+    let test = velstra_cloud_model::Writer::controller("test");
+    for (is_foreign, has_let_go) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("of another project: {is_foreign}, let go: {has_let_go}");
+        let cell = two_nodes(MigrationStatus::default()).await;
+        cell.destination_listens().await;
+        cell.source_sends().await;
+        cell.destination.resync().await;
+        if has_let_go {
+            cell.source.resync().await;
+        }
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.is_none(), has_let_go, "{what}");
+        assert_eq!(guest.spec.node.as_deref(), Some(SOURCE));
+
+        let mut name = M1;
+        if is_foreign {
+            // Begun by an agent that did not ask whose it is.
+            let own = read_migration(&cell.store, M1).await;
+            let all = migrations(&cell.store);
+            all.delete(M1, own.meta.revision, &test).await.unwrap();
+            let mut theirs = own.clone();
+            theirs.meta.name = THEIRS.parse().unwrap();
+            all.create(&theirs, &test).await.unwrap();
+            name = THEIRS;
+        }
+        request_delete_migration(&cell.store, name).await;
+
+        let starts = cell.source_vmm.count(Fault::Start, I1);
+        let (vmm, datapath) = (&cell.source_vmm, &cell.source_datapath);
+        let restarted = node_agent(cell.store.clone(), SOURCE, vmm, datapath);
+        for agent in [&cell.source, &restarted, &cell.destination, &restarted] {
+            agent.resync().await;
+            agent.resync().await;
+        }
+        assert!(!cell.source_vmm.is_running(I1), "{what}");
+        assert!(cell.destination_vmm.is_running(I1), "{what}");
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node, None, "{what}");
+        let left = read_migration(&cell.store, name).await;
+        assert!(velstra_cloud_model::migration::should_reassign(
+            &left, &guest
+        ));
+
+        // What the controller does then, and the migration may go.
+        reassign_instance(&cell.store, I1, DESTINATION).await;
+        for agent in [&restarted, &cell.destination, &cell.destination, &restarted] {
+            agent.resync().await;
+        }
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(DESTINATION), "{what}");
+        assert!(cell.destination_vmm.is_running(I1), "{what}");
+        assert_eq!(cell.destination_vmm.count(Fault::Start, I1), 0, "{what}");
+        assert!(!cell.source_vmm.is_running(I1), "{what}");
+        assert_eq!(cell.source_vmm.count(Fault::Start, I1), starts, "{what}");
+    }
+}
+
+/// The destination of a cold move is off, and somebody has confirmed that. The guest
+/// is an ordinary guest of its node again, whether it had been stopped already or not.
+#[tokio::test]
+async fn a_cold_move_to_a_node_that_was_fenced_leaves_the_guest_where_it_is() {
+    for was_stopped in [false, true] {
+        let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+        if was_stopped {
+            cell.source.resync().await;
+            assert!(!cell.source_vmm.is_running(I1));
+            assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+        }
+        let mut fenced = read_migration(&cell.store, M1).await;
+        let label = velstra_cloud_model::handover::DESTINATION_FENCED_LABEL;
+        fenced.meta.labels.insert(label.into(), "17".into());
+        let test = velstra_cloud_model::Writer::controller("test");
+        migrations(&cell.store)
+            .update(&fenced, &test)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            cell.source.resync().await;
+        }
+        assert!(cell.source_vmm.is_running(I1), "stopped: {was_stopped}");
+        let guest = read_instance(&cell.store, I1).await;
+        assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+        let said = velstra_cloud_model::migration::migration_condition(&fenced, Some(&guest), 1);
+        assert_eq!(
+            (said.status, said.reason.as_str()),
+            (ConditionStatus::False, "NotMoved")
+        );
+        assert!(said.message.contains(DESTINATION), "{}", said.message);
     }
 }

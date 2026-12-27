@@ -18,7 +18,7 @@
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
 //! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
-//! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point at which its guests are certainly stopped ([`velstra_cloud_model::ha::is_fenced`]) |
+//! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point from which its guests may be started elsewhere once somebody confirms that the machine is off ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
 //! | `quota-exhausted` | a project has used every unit of some quota dimension, so its next create is refused |
@@ -106,7 +106,7 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     allowance::dimensions,
     filtering::GUESTS_FILTERED,
-    ha::{NodeView, is_fenced},
+    ha::{NodeView, is_fenced, what_a_confirmation_says},
     meta::{ConditionStatus, Timestamp, condition},
     resources::{NodeSpec, NodeStatus, PoolSpec, PoolStatus, ProjectSpec, ProjectStatus, Resource},
     storage::DISKS_IN_PLACE,
@@ -220,6 +220,9 @@ impl Severity {
 pub const RULES: &[(&str, Severity)] = &[
     // A machine is gone and its guests are stopped. Nothing about this waits.
     ("node-silent", Severity::Critical),
+    // It came back and cannot tell whether its guests are running elsewhere by
+    // now. If they are, two copies are writing to one disk.
+    ("node-ownership-unknown", Severity::Critical),
     // Guests on it have wires that lead nowhere. Not critical — nothing is
     // *lost* — but it is the shape that looks like a working cell and is not,
     // and an operator who does not know will spend the day on the guest.
@@ -412,18 +415,25 @@ pub fn evaluate(
     }
 
     for node in nodes {
-        let view = NodeView {
-            name: node.meta.name.to_string(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == velstra_cloud_model::meta::ConditionStatus::True),
-        };
+        let view = NodeView::of(node);
         // A machine that has never reported is a machine being registered,
         // not one that fell silent; nothing is stopped on it yet.
         if node.status.last_heartbeat == Timestamp(0) {
             continue;
+        }
+        // Before the maintenance below: a machine that is being worked on is one
+        // that was away, and declaring it makes a second copy no less real.
+        if let Some(doubt) = condition(
+            &node.status.conditions,
+            velstra_cloud_model::ha::GUESTS_KNOWN,
+        )
+        .filter(|c| c.status == velstra_cloud_model::meta::ConditionStatus::False)
+        {
+            out.push(Alert {
+                rule: "node-ownership-unknown",
+                subject: view.name.clone(),
+                message: format!("{}: {}", view.name, doubt.message),
+            });
         }
         // Nor is a machine somebody is deliberately working on. An operator
         // who declared a window and pulled the power got paged for doing
@@ -439,9 +449,12 @@ pub fn evaluate(
                 rule: "node-silent",
                 subject: view.name.clone(),
                 message: format!(
-                    "{} has not reported for {quiet} s, past its fencing deadline of {} s; \
-                     its guests are stopped and recovery may move them",
-                    view.name, node.spec.fence_after_s
+                    "{} has not reported for {quiet} s, past its fencing deadline of {} s; if \
+                     it does not come back, switch it off and confirm that, and recovery starts \
+                     its guests elsewhere if they allow it. {}",
+                    view.name,
+                    node.spec.fence_after_s,
+                    what_a_confirmation_says(&view.name)
                 ),
             });
         }
@@ -1300,6 +1313,45 @@ mod tests {
         assert_eq!(alerts[0].rule, "node-silent");
         assert_eq!(alerts[0].subject, "nodes/quiet");
         assert!(alerts[0].message.contains("120 s"));
+    }
+
+    /// Also in a declared window: it is about guests, not about the machine.
+    #[test]
+    fn a_node_that_cannot_tell_whose_its_guests_are_is_a_loud_alert_that_names_them() {
+        use velstra_cloud_model::{
+            ha,
+            meta::{Condition, ConditionStatus, set_condition},
+        };
+        let mut back = node("back", 60, NOW.0 - 5_000);
+        let mut said = |status| {
+            set_condition(
+                &mut back.status.conditions,
+                Condition::new(
+                    ha::GUESTS_KNOWN,
+                    status,
+                    ha::OWNERSHIP_UNKNOWN,
+                    "may run twice: projects/p1/instances/i1",
+                    1,
+                ),
+            );
+            evaluate(
+                std::slice::from_ref(&back),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &Rules::default(),
+                NOW,
+            )
+        };
+        let alerts = said(ConditionStatus::False);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, "node-ownership-unknown");
+        assert_eq!(alerts[0].severity(), Severity::Critical);
+        assert!(alerts[0].message.contains("projects/p1/instances/i1"));
+        assert!(said(ConditionStatus::True).is_empty());
     }
 
     /// Delivery timing for tests: quick retries, an attempt long enough that a

@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use velstra_cloud_model::{
+    handover::ReceiverPhase,
     hypervisor::{GuestHypervisor, board_version, to_start_with},
     migration::MigrationMode,
     resources::{Capacity, InstanceState},
@@ -46,13 +47,16 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     disk_image,
+    guest_cgroups::GuestCgroups,
     guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
     guest_units::{self, Silences},
     host::{
         HostError, HostState, OpenDisk, Receiver, Result, Transfer, VmObservation, VmRequest, Vmm,
     },
-    hostfs::{self, Boot, ImageSource, Layout, unslug},
+    hostfs::{self, Boot, Console, Layout, unslug},
+    image_fetch::{self, ImageSource},
+    old_errors,
     options::{Options, checked_path, checked_transfer_url},
     qemu_release::QemuRelease,
 };
@@ -66,6 +70,7 @@ const RECEIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct QemuVmm {
     layout: Layout,
+    cgroups: GuestCgroups,
     /// Ceph's tools, held rather than built per observation.
     ///
     /// Held for two reasons. It keeps whatever binaries this node was
@@ -85,6 +90,7 @@ impl QemuVmm {
     pub fn new(layout: Layout) -> Self {
         let release = QemuRelease::new(&layout.binary);
         Self {
+            cgroups: GuestCgroups::new(layout.scope, &layout.slice),
             layout,
             cephadm: CephAdmin::default(),
             release,
@@ -146,6 +152,13 @@ impl QemuVmm {
         self.layout
             .socket_of(instance, INCOMING_MONITOR, &self.incoming_unit(instance))
             .await
+    }
+
+    /// Only where this machine makes them: one in the guest's directory may be
+    /// another machine's, and in use.
+    fn forget_receiver_sockets(&self, instance: &str) {
+        let _ = std::fs::remove_file(self.layout.socket(instance, INCOMING_MONITOR));
+        let _ = std::fs::remove_file(self.migrate_socket(instance));
     }
 
     async fn write_cloud_init_seed(&self, request: &VmRequest) -> Result<()> {
@@ -353,7 +366,7 @@ impl QemuVmm {
     /// the pathname of a monitor is removed there is no way to reconnect, and
     /// every later migration stalls without moving a byte.
     ///
-    /// A VMM that only waits for a guest is ended, and so is one whose monitor
+    /// A VMM without a guest is ended, and so is one whose monitor
     /// is missing or silent, because it can be neither managed nor migrated. The
     /// silent one may only be busy, and is given time.
     async fn make_way(&self, instance: &str) -> Result<bool> {
@@ -372,7 +385,11 @@ impl QemuVmm {
                 continue;
             }
             match self.run_state_at(&monitor).await.as_deref() {
-                Some("inmigrate") => {}
+                // The second has sent its guest away, and the guest did not arrive:
+                // whoever asks for a start knows that. It would stand still for
+                // ever. It is not resumed but started from its disk, because
+                // nobody can say that nothing was written there meanwhile.
+                Some("inmigrate" | "postmigrate") => {}
                 Some(_) => return Ok(false),
                 None => silent.push(monitor),
             }
@@ -422,12 +439,21 @@ impl QemuVmm {
         let incoming = hostfs::url_in(
             &hostfs::unit_command(self.layout.scope, &self.incoming_unit(instance)).await?,
         )?;
+        let progress = self
+            .qmp_at(
+                &self.incoming_monitor(instance).await,
+                "query-migrate",
+                json!({}),
+            )
+            .await
+            .ok();
         Some(Receiver {
             url: self.published_url(&incoming)?,
             // The destination's `query-migrate` carries the counters only once
             // pages start arriving, and often not at all; it reports what it
             // has and nothing when it has nothing.
-            received_mib: self.received_mib(instance).await,
+            received_mib: progress.as_ref().map(transferred_mib).unwrap_or(0),
+            phase: receiver_phase(progress.as_ref()),
         })
     }
 
@@ -500,14 +526,6 @@ impl QemuVmm {
         Some(disk_traffic_of(&answer))
     }
 
-    /// **Untested:** needs a live QEMU.
-    async fn received_mib(&self, instance: &str) -> u64 {
-        match self.qmp(instance, "query-migrate", json!({})).await {
-            Ok(answer) => transferred_mib(&answer),
-            Err(_) => 0,
-        }
-    }
-
     /// What `-incoming` says, turned into what a source can send to.
     ///
     /// Rebuilt from the configured address rather than passed on: a receiver an
@@ -540,7 +558,7 @@ impl QemuVmm {
     /// using them.
     async fn ports_in_use(&self) -> Result<BTreeSet<u16>> {
         let mut taken = BTreeSet::new();
-        for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
+        for entry in hostfs::dir_names(&self.layout.run_dir).await? {
             let instance = unslug(&entry);
             let Some(command) =
                 // The incoming unit is the one started with `-incoming <url>`, so
@@ -565,6 +583,10 @@ impl Vmm for QemuVmm {
     /// **Partly untested:** the directory and image scan need only a
     /// filesystem and are exercised below; the run state of a live guest is
     /// not.
+    fn moves_with_volumes(&self) -> bool {
+        false
+    }
+
     fn vmm_name(&self) -> &'static str {
         "qemu"
     }
@@ -572,14 +594,14 @@ impl Vmm for QemuVmm {
     async fn observe(&self) -> Result<HostState> {
         let mut host = HostState::default();
 
-        for digest in hostfs::read_dir_names(&self.layout.image_dir)? {
+        for digest in hostfs::dir_names(&self.layout.image_dir).await? {
             host.images.insert(unslug(&digest));
         }
 
         // What is on its way in. The incoming directory holds a copy that has
         // not been verified and moved across yet — which is what a fetch in
         // progress *is*, so there is nothing to record and nothing to go stale.
-        for name in hostfs::arriving(&self.layout.incoming_dir) {
+        for name in hostfs::arriving(&self.layout.incoming_dir).await {
             if !host.images.contains(&name) {
                 host.fetching.insert(name);
             }
@@ -622,20 +644,13 @@ impl Vmm for QemuVmm {
         }
 
         let units = hostfs::known_units(self.layout.scope, &UNIT_PREFIXES).await;
-        for entry in hostfs::read_dir_names(&self.layout.run_dir)? {
+        let mut here = hostfs::dir_names(&self.layout.run_dir).await?;
+        here.retain(|entry| !self.is_elsewhere(&unslug(entry), units.as_ref()));
+        let mut looks = hostfs::look_at(&self.layout, &here, Console::Appended).await;
+        for entry in here {
             let instance = unslug(&entry);
-            let dir = self.layout.run_dir.join(&entry);
-            let disk = dir.join("root.raw");
-            if disk.exists() {
-                host.disks.insert(instance.clone());
-                host.disk_gib
-                    .insert(instance.clone(), hostfs::disk_gib(&disk));
-            }
-            if self.is_elsewhere(&instance, units.as_ref()) {
-                continue;
-            }
-            let started_at = hostfs::started_at(&self.layout.sockets(&instance))
-                .or_else(|| hostfs::started_at(&dir));
+            let look = looks.remove(&entry).unwrap_or_default();
+            let started_at = hostfs::started_at(&self.layout.sockets(&instance)).or(look.made_at);
             if !self.live(&instance).await.1.exists() {
                 // No monitor. Usually that means no VMM was ever asked for here
                 // — a directory left from a guest that has gone — and skipping
@@ -664,6 +679,9 @@ impl Vmm for QemuVmm {
                         .seen(self.layout.scope, &self.unit(&instance))
                         .await
                 };
+                if pid.is_some() {
+                    host.unanswered.insert(instance.clone());
+                }
                 if !self.has_ended(&instance).await {
                     host.silent_on_disks.insert(instance.clone());
                 }
@@ -686,25 +704,18 @@ impl Vmm for QemuVmm {
                 }
                 continue;
             }
-            // Trimmed before it is read: a guest stuck in a boot loop writes
-            // its console for ever into a file nothing reads back whole, and
-            // on a small host the log becomes the thing that fills the disk.
-            // 32 MiB cap, 4 MiB kept — the tail is what a console shows.
-            hostfs::trim_console(&self.layout.console(&instance), 32 << 20, 4 << 20);
-            // Read once per guest per pass, before either branch: a VMM that
-            // has just died still has its log on disk, and this is the moment
-            // to pick it up.
-            let (console_tail, console_bytes) = hostfs::console_tail(
-                &self.layout.console(&instance),
-                velstra_cloud_model::resources::CONSOLE_TAIL_BYTES,
-            );
+            let (console_tail, console_bytes) = (look.console_tail, look.console_bytes);
             let Some(state) = self.run_state(&instance).await else {
                 // The socket is there and nobody answers: the VMM died and left
-                // it, or it is busy. A failure, not a stop — the two want
+                // it, or it runs and is busy. A failure, not a stop — the two want
                 // different things done about them.
+                //
+                // One that may be alive is nothing anybody may give a guest up
+                // for, nor release a volume of.
                 let (unit, _) = self.live(&instance).await;
                 let why = self.failures.seen(self.layout.scope, &unit).await;
                 if !self.has_ended(&instance).await {
+                    host.unanswered.insert(instance.clone());
                     host.silent_on_disks.insert(instance.clone());
                 }
                 host.vms.insert(
@@ -734,8 +745,15 @@ impl Vmm for QemuVmm {
                 // Waiting for a guest, not holding one. Reporting a VM here
                 // would tell the control plane the instance has arrived while
                 // the source still has it.
-                if let Some(receiver) = self.observe_receiver(&instance).await {
-                    host.receivers.insert(instance, receiver);
+                match self.observe_receiver(&instance).await {
+                    Some(receiver) => {
+                        host.receivers.insert(instance, receiver);
+                    }
+                    // It answered a moment ago and does not now. That is no
+                    // guest, and no sign that there is none.
+                    None => {
+                        host.unanswered.insert(instance);
+                    }
                 }
                 continue;
             }
@@ -772,15 +790,18 @@ impl Vmm for QemuVmm {
                 host.open_disks.insert(instance.clone(), open);
             }
 
+            if self.live(&instance).await.0 == self.incoming_unit(&instance) {
+                host.arrived.insert(instance.clone());
+            }
+            let command = hostfs::unit_command(self.layout.scope, &self.unit(&instance))
+                .await
+                .unwrap_or_default();
+            // Unreported when its storage does not answer.
+            let size = look.disk_gib.and_then(|gib| running_size(&command, gib));
             host.vms.insert(
                 instance.clone(),
                 VmObservation {
-                    size: running_size(
-                        &hostfs::unit_command(self.layout.scope, &self.unit(&instance))
-                            .await
-                            .unwrap_or_default(),
-                        hostfs::disk_gib(&self.layout.disk(&instance)),
-                    ),
+                    size,
                     console_tail,
                     console_bytes,
                     state: state_of(&state),
@@ -791,11 +812,7 @@ impl Vmm for QemuVmm {
                     // remembers nothing: a restarted agent recovers which
                     // guest holds which device from the machine, which is the
                     // rule this whole crate is built on.
-                    devices: passed_devices(
-                        &hostfs::unit_command(self.layout.scope, &self.unit(&instance))
-                            .await
-                            .unwrap_or_default(),
-                    ),
+                    devices: passed_devices(&command),
                 },
             );
         }
@@ -813,9 +830,14 @@ impl Vmm for QemuVmm {
                     continue;
                 };
                 let instance = hostfs::from_unit_slug(slugged);
-                if host.vms.contains_key(&instance) || host.receivers.contains_key(&instance) {
+                if host.vms.contains_key(&instance)
+                    || host.receivers.contains_key(&instance)
+                    || host.unanswered.contains(&instance)
+                {
                     continue;
                 }
+                // Nobody has asked it anything.
+                host.unanswered.insert(instance.clone());
                 host.silent_on_disks.insert(instance.clone());
                 host.vms.insert(
                     instance.clone(),
@@ -844,7 +866,7 @@ impl Vmm for QemuVmm {
     }
 
     async fn pull_image(&self, image: &str, digest: &str, source: ImageSource<'_>) -> Result<()> {
-        hostfs::fetch_image(&self.layout, image, digest, source).await
+        image_fetch::fetch_image(&self.layout, image, digest, source).await
     }
 
     async fn create_disk(
@@ -860,6 +882,22 @@ impl Vmm for QemuVmm {
     async fn grow_disk(&self, instance: &str, gib: u64) -> Result<()> {
         hostfs::grow_disk(&self.layout, instance, gib).await
     }
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
+        hostfs::root_disk_gib(&self.layout.disk(instance)).await
+    }
+
+    fn guests_alive(&self) -> Vec<String> {
+        self.cgroups.alive()
+    }
+
+    fn guests_out_of_reach(&self) -> Vec<String> {
+        self.cgroups.out_of_reach()
+    }
+
+    fn pull_the_plug(&self, instance: &str) -> Result<()> {
+        self.cgroups.kill(instance)
+    }
+
     async fn forget_image(&self, stored_as: &str) -> Result<()> {
         hostfs::forget_image(&self.layout, stored_as)
     }
@@ -904,10 +942,10 @@ impl Vmm for QemuVmm {
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
+        old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &unit,
-            &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(
@@ -955,6 +993,15 @@ impl Vmm for QemuVmm {
         Ok(())
     }
 
+    async fn holds_process(&self, instance: &str) -> Result<bool> {
+        for unit in self.units(instance) {
+            if !guest_units::is_over(self.layout.scope, &unit).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn delete(&self, instance: &str) -> Result<()> {
         if self.live(instance).await.1.exists() {
             let _ = self.qmp(instance, "quit", json!({})).await;
@@ -983,6 +1030,7 @@ impl Vmm for QemuVmm {
         let id = crate::hostfs::qmp_id(volume);
         let node = block_node_name(volume);
         self.layout.ceph.probe(at, &self.layout.binary).await?;
+        old_errors::hear(at).await?;
         self.qmp(
             instance,
             "blockdev-add",
@@ -1103,10 +1151,10 @@ impl Vmm for QemuVmm {
         if let Some(place) = &request.boot_disk {
             self.layout.ceph.probe(place, &self.layout.binary).await?;
         }
+        old_errors::hear(&self.layout.root_of(request)).await?;
         hostfs::systemd_run(
-            self.layout.scope,
+            &self.layout,
             &unit,
-            &self.layout.slice,
             &dir,
             &self.layout.binary,
             &qemu_args(&self.layout, request, &monitor, Some(&incoming))?,
@@ -1131,13 +1179,34 @@ impl Vmm for QemuVmm {
         // migration killing what it just moved.
         // Asked of the incoming VMM by name: on one machine the outgoing one is
         // still answering, and it is not the one that may be stopped.
-        let monitor = self.incoming_monitor(instance).await;
-        if self.run_state_at(&monitor).await.as_deref() == Some("inmigrate") {
-            hostfs::stop_unit(self.layout.scope, &self.incoming_unit(instance)).await;
+        let unit = self.incoming_unit(instance);
+        if !guest_units::is_over(self.layout.scope, &unit).await? {
+            let monitor = self.incoming_monitor(instance).await;
+            match self.run_state_at(&monitor).await.as_deref() {
+                Some("inmigrate") => {
+                    let progress = self.qmp_at(&monitor, "query-migrate", json!({})).await.ok();
+                    if receiver_phase(progress.as_ref()) == ReceiverPhase::Receiving {
+                        return Err(HostError::failed(format!(
+                            "{instance} is on its way in; its receiver is not ended now"
+                        )));
+                    }
+                }
+                Some(_) => return Ok(()),
+                None => {
+                    return Err(HostError::NoAnswer(format!(
+                        "the receiver of {instance} does not say whether a guest is in it, so it \
+                         is not ended"
+                    )));
+                }
+            }
+            hostfs::stop_unit(self.layout.scope, &unit).await;
+            if !guest_units::is_over(self.layout.scope, &unit).await? {
+                return Err(HostError::failed(format!("{unit} did not stop")));
+            }
+            self.failures.forget(&[unit]);
             let _ = std::fs::remove_file(&monitor);
         }
-        self.failures.forget(&[self.incoming_unit(instance)]);
-        let _ = std::fs::remove_file(self.migrate_socket(instance));
+        self.forget_receiver_sockets(instance);
         Ok(())
     }
 
@@ -1205,7 +1274,18 @@ impl Vmm for QemuVmm {
     /// **Untested:** needs a live QEMU. Under pre-copy the guest never stopped
     /// running here, so cancelling costs the memory that was copied and nothing
     /// else.
+    ///
+    /// That is asked first and not assumed. QEMU also accepts a cancel in the
+    /// last phase, with the guest stopped and everything sent, and resumes it.
+    /// What remains is the time between this question and the command.
     async fn cancel_send(&self, instance: &str) -> Result<()> {
+        let status = self.qmp(instance, "query-status", json!({})).await?;
+        let status = status.get("status").and_then(Value::as_str);
+        if matches!(status, Some("finish-migrate" | "postmigrate")) {
+            tracing::info!(%instance, ?status,
+                "not cancelling: the guest is stopped here and may already run on the destination");
+            return Ok(());
+        }
         self.qmp(instance, "migrate_cancel", json!({}))
             .await
             .map(|_| ())
@@ -1833,6 +1913,21 @@ fn still_going(status: &str) -> bool {
     )
 }
 
+/// How far an incoming transfer has got, from the destination's
+/// `query-migrate`. No answer reads as a guest on its way in: that is the
+/// reading under which nobody ends this process.
+fn receiver_phase(answer: Option<&Value>) -> ReceiverPhase {
+    let Some(answer) = answer else {
+        return ReceiverPhase::Receiving;
+    };
+    match answer.get("status").and_then(Value::as_str) {
+        // An empty answer until somebody connects.
+        None | Some("none" | "setup") => ReceiverPhase::Waiting,
+        Some("failed" | "cancelled" | "cancelling") => ReceiverPhase::Failed,
+        Some(_) => ReceiverPhase::Receiving,
+    }
+}
+
 fn migration_failure(answer: &Value) -> Option<String> {
     (answer.get("status").and_then(Value::as_str) == Some("failed")).then(|| {
         format!(
@@ -1877,6 +1972,22 @@ fn throttle_args(id: &str, limits: velstra_cloud_model::throttle::Limits) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receiver_says_how_far_it_has_got() {
+        let phase = |answer| receiver_phase(Some(&answer));
+        assert_eq!(phase(json!({})), ReceiverPhase::Waiting);
+        assert_eq!(phase(json!({"status": "setup"})), ReceiverPhase::Waiting);
+        assert_eq!(phase(json!({"status": "active"})), ReceiverPhase::Receiving);
+        assert_eq!(phase(json!({"status": "device"})), ReceiverPhase::Receiving);
+        assert_eq!(
+            phase(json!({"status": "completed"})),
+            ReceiverPhase::Receiving,
+            "everything has arrived and the guest does not run yet"
+        );
+        assert_eq!(phase(json!({"status": "failed"})), ReceiverPhase::Failed);
+        assert_eq!(receiver_phase(None), ReceiverPhase::Receiving);
+    }
     use crate::host::Nic;
 
     #[test]
@@ -2807,6 +2918,42 @@ mod tests {
         std::fs::write(vmm.layout.socket(guest, INCOMING_MONITOR), b"").unwrap();
         assert!(!vmm.is_elsewhere(guest, Some(&none)));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two machines share the directories of their guests. The end of a receiver
+    /// on one of them takes nothing the other one listens on.
+    #[test]
+    fn the_end_of_a_receiver_leaves_another_machines_sockets_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let on = |machine: &str| {
+            QemuVmm::new(Layout {
+                run_dir: root.path().join("shared"),
+                sockets_dir: Some(root.path().join(machine)),
+                ..Default::default()
+            })
+        };
+        let (here, there) = (on("here"), on("there"));
+        let guest = "projects/p1/instances/i1";
+        let shared = here.layout.dir(guest);
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut others = Vec::new();
+        for name in [INCOMING_MONITOR, MIGRATE] {
+            // Of an agent from before the sockets were made on the machine itself.
+            others.push(shared.join(name));
+            others.push(there.layout.socket(guest, name));
+        }
+        let own = [INCOMING_MONITOR, MIGRATE].map(|name| here.layout.socket(guest, name));
+        for vmm in [&here, &there] {
+            vmm.layout.make_sockets_dir(guest).unwrap();
+        }
+        for socket in others.iter().chain(&own) {
+            std::fs::write(socket, b"").unwrap();
+        }
+
+        here.forget_receiver_sockets(guest);
+
+        assert!(own.iter().all(|socket| !socket.exists()));
+        assert!(others.iter().all(|socket| socket.exists()), "{others:?}");
     }
 
     /// A kill leaves nothing for the next observation to find.

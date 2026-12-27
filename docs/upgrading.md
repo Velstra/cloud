@@ -15,6 +15,8 @@ velstra get nodes
 
 ## Start with one node
 
+If the release notes say that node agents have to be upgraded before the API and the controllers, a rollout must not evacuate: see [Upgrade the agents first](operations.md#upgrade-the-agents-first).
+
 Select one node that can be taken out of service. Inspect its current build and maintenance report before using the upgrade action. For a group, create a rollout specifying the release, target nodes, maximum unavailable count and whether to evacuate.
 
 ```sh

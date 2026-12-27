@@ -18,16 +18,19 @@ use base64::Engine;
 use ring::signature::KeyPair;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use velstra_cloud_api::{Api, StaticTokenVerifier, TokenVerifier};
+use velstra_cloud_api::{Api, Identity, StaticTokenVerifier, TokenVerifier};
 use velstra_cloud_store::MemoryStore;
 
 const TOKEN: &str = "development-token";
 
 fn api() -> axum::Router {
-    let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::new([(
-        TOKEN.to_string(),
-        velstra_cloud_api::Identity::new("ada"),
-    )]));
+    api_for(Identity::new("ada"))
+}
+
+/// With this person behind the token.
+fn api_for(ada: Identity) -> axum::Router {
+    let verifier: Arc<dyn TokenVerifier> =
+        Arc::new(StaticTokenVerifier::new([(TOKEN.to_string(), ada)]));
     let api = Api::new(
         Arc::new(MemoryStore::new()),
         "eu-central",
@@ -501,6 +504,7 @@ async fn an_approval_by_a_session_admin_is_executed_not_reauthorised() {
         velstra_cloud_api::Identity {
             subject: "admin".into(),
             scopes: vec![CELL_ADMIN_SCOPE.into()],
+            account: None,
         },
     )]));
     let router = velstra_cloud_api::server(
@@ -789,4 +793,34 @@ async fn nobody_can_send_the_approver() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (_, after) = send(&router, "GET", &format!("enrollments/{id}"), Value::Null).await;
     assert_eq!(after["status"]["approvedBy"], Value::Null, "{after}");
+}
+
+/// The machine comes for its credential later. Whose approval it was is written down
+/// with the account, and not only with a name that somebody else may have by then.
+#[tokio::test]
+async fn the_line_about_a_machine_is_of_the_account_that_approved_it() {
+    let router = api_for(Identity::recorded("ada", "the-first-ada"));
+    let (pair, public) = keypair();
+    let announce = "enrollments:announce";
+    let (_, announced) = anon(&router, "POST", announce, announcement(&public)).await;
+    let id = announced["id"].as_str().expect("an id").to_string();
+    let approval = json!({ "spec": { "node": "peter", "runsGuests": true, "approved": true } });
+    let path = format!("enrollments/{id}");
+    let (_, approved) = send(&router, "PATCH", &path, approval).await;
+    let uid = &approved["status"]["approvedByUid"];
+    assert_eq!(uid, &json!("the-first-ada"), "{approved}");
+    let claim = json!({ "id": &id, "signature": sign_claim(&pair, &id) });
+    let (status, issued) = anon(&router, "POST", "enrollments:claim", claim).await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+
+    let (_, audit) = send(&router, "GET", "audit", Value::Null).await;
+    let lines = audit["items"].as_array().expect("lines").iter();
+    let about: Vec<_> = lines
+        .filter(|line| line["spec"]["target"] == json!("nodes/peter"))
+        .collect();
+    assert!(!about.is_empty(), "{audit}");
+    for line in about {
+        assert_eq!(line["spec"]["subject"], json!("ada"), "{line}");
+        assert_eq!(line["spec"]["subjectUid"], json!("the-first-ada"), "{line}");
+    }
 }

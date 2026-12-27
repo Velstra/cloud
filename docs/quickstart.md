@@ -14,6 +14,8 @@ nix run .#dev
 
 The first run fetches or builds the dependencies. Leave the process running. It prints the console URL, the development token and two host names. The default URL is `http://127.0.0.1:8080/`. If the port is busy, choose another one with `nix run .#dev -- 127.0.0.1:9090`.
 
+To create an image from a server on your own machine or network, name the server when you start the cell: `VELSTRA_IMAGE_SERVERS=127.0.0.1:9000 nix run .#dev`.
+
 ## Inspect the seeded workload
 
 1. Open the printed URL, sign in with the printed token and select project **p1**.

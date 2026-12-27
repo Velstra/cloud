@@ -26,6 +26,7 @@ axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls-pki-types = { workspace = true }
 futures-util = "0.3"
 velstra-cloud-fabric = { workspace = true }
+velstra-cloud-fetch = { workspace = true }
 velstra-cloud-model = { workspace = true }
 velstra-cloud-store = { workspace = true }
 velstra-cloud-wire = { workspace = true }
@@ -51,7 +52,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 tempfile = "3"
 # Only the write-through-API test needs a real API to talk to; the agent crate

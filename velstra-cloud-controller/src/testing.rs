@@ -9,7 +9,9 @@ use velstra_cloud_model::{
     meta::{Meta, Placement, ResourceName, Revision},
     resources::{Port, PortSpec, PortStatus, Resource},
 };
-use velstra_cloud_store::{Admission, Entry, Event, Expect, Page, Result, Store, TypedStore};
+use velstra_cloud_store::{
+    Admission, Entry, Event, Expect, Page, Result, Store, StoreError, TypedStore,
+};
 
 use crate::{address::AddressController, runner::Reconciler, status::StatusWriter};
 
@@ -29,7 +31,8 @@ pub(crate) struct Held {
 
 impl Held {
     /// The store, the signal that the first reader of `prefix` is parked, and
-    /// the switch that lets it continue. Only the first reader is held.
+    /// the switch that lets it continue. Dropped instead, that read fails. Only the
+    /// first reader is held.
     pub(crate) fn over(
         inner: Arc<dyn Store>,
         prefix: String,
@@ -58,8 +61,11 @@ impl Store for Held {
             if let Some(reached) = reached {
                 let release = self.release.lock().unwrap().take();
                 let _ = reached.send(());
-                if let Some(release) = release {
-                    let _ = release.await;
+                if let Some(release) = release
+                    && release.await.is_err()
+                {
+                    let (may_be_done, why) = (false, "no answer".into());
+                    return Err(StoreError::Unavailable { may_be_done, why });
                 }
             }
         }

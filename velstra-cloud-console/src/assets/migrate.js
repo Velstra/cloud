@@ -84,9 +84,8 @@ const migrationArrived = (r) => {
 /// The `Moved` condition, said in words.
 ///
 /// The order is the model's own: arrived beats everything, a refusal beats a
-/// report about progress, and a receiver that is not listening beats a reason
-/// written before it stopped — because "the destination is not listening" is a
-/// fact about now and a condition is a summary of a moment that has passed.
+/// report about progress. Whatever says that a node has to answer is given in
+/// the platform's words: it names the node, and what to do if it is gone.
 function movedWords(r, f) {
   const c = condition(r, "Moved");
   const reason = c ? c.reason : "";
@@ -112,7 +111,16 @@ function movedWords(r, f) {
         : "The Moved condition is false and says nothing more."),
     };
   }
-  if (!f.ready) {
+  if (reason === "WaitingForDestination" || reason === "Cancelling") {
+    return {
+      kind: "drifting",
+      word: reason === "Cancelling" ? "Cancelling" : "Waiting for " + f.to,
+      why: c.message || "One of the two nodes has not said yet where the guest is.",
+    };
+  }
+  // Not while a guest is arriving: a receiver that has one takes no other, and
+  // is not ready any more.
+  if (!f.ready && reason !== "Transferring" && reason !== "HandingOver") {
     return {
       kind: "unreported", word: "Not listening yet",
       why: f.to + " has not started receiving. Nothing has been sent, and the guest is still running on " +
@@ -122,8 +130,7 @@ function movedWords(r, f) {
   if (reason === "HandingOver") {
     return {
       kind: "drifting", word: "Handing over",
-      why: "The source has let go and " + f.to +
-        " has not claimed the guest yet. It is running on neither node at this moment.",
+      why: c.message || "The guest is on " + f.to + " and " + f.from + " is giving it up.",
     };
   }
   if (reason === "Transferring" || f.copied > 0) {

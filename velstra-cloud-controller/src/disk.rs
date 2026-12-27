@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
+    ha,
     meta::{Meta, ResourceName},
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
@@ -305,7 +306,9 @@ impl Reconciler for DiskController {
         // Ownership follows the guest only after the destination actually claims it.
         // This includes attachments created through the API: the minted label
         // controls lifecycle, not whether an attached disk follows its guest.
-        // The old node closes its handle before the new node claims the attachment.
+        // The old node closes its handle before the new node claims the attachment. One
+        // the guest was recovered from is confirmed to be off and closes nothing any
+        // more, so its hold ends the way its hold on the guest did.
         for attachment in self
             .attachments
             .list()
@@ -317,6 +320,12 @@ impl Reconciler for DiskController {
                 let mut next = attachment.clone();
                 next.spec.node = node.clone();
                 next.meta.generation += 1;
+                ha::unmark_fenced_from(&mut next.meta.labels, &node);
+                if let Some(holder) = attachment.status.node.as_deref()
+                    && ha::taken_from(&instance.meta.labels, Some(&node), holder)
+                {
+                    ha::mark_fenced_from(&mut next.meta.labels, holder);
+                }
                 self.attachments
                     .update(&next, &Writer::controller(WHO))
                     .await?;
@@ -736,6 +745,43 @@ mod boot_volume_tests {
         guest.status.node = Some("nodes/n2".into());
         disk.reconcile(GUEST, Some(&guest)).await.unwrap();
         assert_eq!(attachments.list().await.unwrap()[0].spec.node, "nodes/n2");
+    }
+
+    /// The node the guest was recovered from is off. It will not say that it has let
+    /// go of the disk, and nobody waits for that.
+    #[tokio::test]
+    async fn the_disks_of_a_recovered_guest_are_taken_from_the_lost_node() {
+        for lost in [false, true] {
+            let (disk, attachments, instances) = cell().await;
+            let mut guest = booted_from(&instances, "projects/p1/volumes/root-1", &[]).await;
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            let mut held = attachments.list().await.unwrap().remove(0);
+            held.status.node = Some("nodes/n1".into());
+            attachments
+                .update(&held, &Writer::agent("nodes/n1"))
+                .await
+                .unwrap();
+            if lost {
+                ha::mark_fenced_from(&mut guest.meta.labels, "nodes/n1");
+            }
+            guest.spec.node = Some("nodes/n2".into());
+            guest.status.node = Some("nodes/n2".into());
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+
+            let mut moved = attachments.list().await.unwrap().remove(0);
+            assert_eq!(moved.spec.node, "nodes/n2");
+            moved.status.node = Some("nodes/n2".into());
+            let taken = attachments.update(&moved, &Writer::agent("nodes/n2")).await;
+            assert_eq!(taken.is_ok(), lost, "{taken:?}");
+
+            // Back on the first node, that one holds it like any other.
+            ha::unmark_fenced_from(&mut guest.meta.labels, "nodes/n1");
+            guest.spec.node = Some("nodes/n1".into());
+            guest.status.node = Some("nodes/n1".into());
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            let back = attachments.list().await.unwrap().remove(0);
+            assert_eq!(ha::fenced_from(&back.meta.labels).count(), 0);
+        }
     }
 
     #[tokio::test]

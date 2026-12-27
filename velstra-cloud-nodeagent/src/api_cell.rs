@@ -32,6 +32,7 @@ use rustls_pki_types::pem::PemObject;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use velstra_cloud_model::{
+    meta::ResourceName,
     migration::Migration,
     resources::{Attachment, Image, Instance, Network, Port, Subnet},
     security::SecurityGroup,
@@ -96,6 +97,20 @@ pub struct ApiCell {
     parent: String,
     /// The TLS client config, when the API is https. `None` is plain HTTP.
     tls: Option<std::sync::Arc<tokio_rustls::rustls::ClientConfig>>,
+}
+
+/// What the API's certificate has to name: the host of `authority`. An IPv6
+/// address is in brackets there, and they are not a part of it.
+fn certificate_name(authority: &str) -> &str {
+    let bracketed = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'));
+    match bracketed {
+        Some((address, _)) => address,
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    }
 }
 
 /// A client config whose **only** root is the cell's own certificate.
@@ -326,12 +341,7 @@ impl ApiCell {
         let io: Box<dyn Stream> = match &self.tls {
             None => Box::new(stream),
             Some(config) => {
-                let host = self
-                    .authority
-                    .rsplit_once(':')
-                    .map(|(h, _)| h)
-                    .unwrap_or(&self.authority)
-                    .to_string();
+                let host = certificate_name(&self.authority).to_string();
                 let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host)
                     .map_err(|e| HostError::failed(format!("{}: {e}", self.base)))?;
                 let connected = tokio_rustls::TlsConnector::from(config.clone())
@@ -491,6 +501,17 @@ impl CellReader for ApiCell {
 
     async fn attachment(&self, name: &str) -> Result<Option<Attachment>> {
         self.get_one(name).await
+    }
+
+    /// By the project, and without this node's name: that list has the attachments
+    /// of a guest that is on its way here as well.
+    async fn attachments_of(&self, instance: &str) -> Result<Vec<Attachment>> {
+        let project = ResourceName::parse(instance)
+            .ok()
+            .and_then(|name| name.parent())
+            .ok_or_else(|| HostError::failed(format!("{instance} is in no project")))?;
+        let path = format!("/api/v1/{project}/attachments");
+        crate::cell::of_guest(self.list_at("attachments", &path).await?, instance)
     }
 
     /// Streamed to disk a frame at a time: an image is a gigabyte, and this
@@ -875,6 +896,19 @@ impl crate::cell::PoolReader for ApiCell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_api_is_verified_by_its_name_or_address() {
+        for (authority, name) in [
+            ("cell.example.net:8443", "cell.example.net"),
+            ("cell.example.net", "cell.example.net"),
+            ("10.0.0.11:8443", "10.0.0.11"),
+            ("[fd00::11]:8443", "fd00::11"),
+            ("[fd00::11]", "fd00::11"),
+        ] {
+            assert_eq!(certificate_name(authority), name, "{authority}");
+        }
+    }
 
     async fn read_request_headers(stream: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt;

@@ -28,6 +28,7 @@ use velstra_cloud_model::{
     migration::{Migration, MigrationSpec, MigrationStatus, may_migrate, migration_condition},
     place::CellName,
     reconcile::{TargetView, kind_of, operation_condition, operation_progress, place},
+    recovery::{self, Migrations},
     resources::{
         AttachmentSpec, AttachmentStatus, FloatingIpSpec, FloatingIpStatus, ImageSpec, ImageStatus,
         Instance, InstanceSpec, InstanceStatus, NetworkSpec, NetworkStatus, Node, NodeSpec,
@@ -43,6 +44,7 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::{Event, Expect, Refused, Store};
 
+pub(crate) use self::offboarding::KEPT_NAMES;
 use crate::{
     auth::{Identity, TokenVerifier},
     collection::{Collection, Deleted, DocumentPage, Patch, TypedCollection, merge},
@@ -57,6 +59,7 @@ mod addresses;
 mod consoles;
 mod fields;
 mod half_done;
+mod image_servers;
 mod maintenance;
 mod monitors;
 mod offboarding;
@@ -624,6 +627,8 @@ struct Inner {
     image_signing_keys: Vec<velstra_cloud_model::images::SigningKey>,
     /// Ranges no guest of this cell may have. See [`ranges`].
     reserved_networks: Vec<velstra_cloud_model::network::Cidr>,
+    /// See [`Api::with_image_servers`].
+    image_servers: Vec<velstra_cloud_fetch::InternalServer>,
     /// One watch on the store per assigned collection, however many node agents.
     ///
     /// Only the four that grow with the cell, and only reached through a
@@ -1023,6 +1028,7 @@ impl Api {
                 cell_admins: Vec::new(),
                 image_signing_keys: Vec::new(),
                 reserved_networks: Vec::new(),
+                image_servers: Vec::new(),
                 served: RwLock::new(BTreeMap::new()),
                 membership: std::sync::Mutex::new(None),
                 shares: Default::default(),
@@ -1540,7 +1546,7 @@ impl Api {
         };
         self.record(
             velstra_cloud_model::audit::AuditKind::Refused,
-            &who.subject,
+            who,
             spelled,
             &name.to_string(),
             detail,
@@ -1566,7 +1572,7 @@ impl Api {
         };
         self.record(
             velstra_cloud_model::audit::AuditKind::Changed,
-            &who.subject,
+            who,
             verb,
             &name.to_string(),
             said,
@@ -1576,23 +1582,23 @@ impl Api {
 
     /// Note that a session began or ended.
     ///
-    /// `subject` rather than an `Identity`, because a failed sign-in has no
-    /// identity — and the failures are the half of this an operator needs when
-    /// they are asked whether an account was under attack.
+    /// For a failed sign-in `who` is only the name somebody has typed — and the
+    /// failures are the half of this an operator needs when they are asked whether
+    /// an account was under attack.
     pub async fn record_session(
         &self,
         kind: velstra_cloud_model::audit::AuditKind,
-        subject: &str,
+        who: &Identity,
         detail: &str,
     ) {
-        self.record(kind, subject, "", "", detail).await;
+        self.record(kind, who, "", "", detail).await;
     }
 
     /// One line in the audit, whatever kind it is.
     async fn record(
         &self,
         kind: velstra_cloud_model::audit::AuditKind,
-        subject: &str,
+        who: &Identity,
         verb: &str,
         target: &str,
         detail: &str,
@@ -1601,9 +1607,8 @@ impl Api {
 
         let at = velstra_cloud_model::meta::Timestamp::now();
         let spelled = verb;
-        let who = Identity::new(subject);
         let name_string = target.to_string();
-        let id = record_id(kind, &who.subject, spelled, &name_string, at);
+        let id = record_id(kind, (&who.subject, who.uid()), spelled, &name_string, at);
         let Ok(record_name) = ResourceName::parse(&format!("audit/{id}")) else {
             return;
         };
@@ -1613,6 +1618,7 @@ impl Api {
         let spec = AuditSpec {
             kind,
             subject: who.subject.clone(),
+            subject_uid: who.uid().to_string(),
             target: name_string.clone(),
             verb: spelled.to_string(),
             // The same sentence the caller was given. A paraphrase is one an
@@ -1718,9 +1724,9 @@ impl Api {
             return Ok(false);
         }
         let spec = &document["spec"];
-        if spec.get("subject").and_then(Value::as_str) == Some(who.subject.as_str())
-            && !who.subject.is_empty()
-        {
+        let said = |field: &str| spec.get(field).and_then(Value::as_str).unwrap_or_default();
+        let at = Timestamp(spec.get("at").and_then(Value::as_u64).unwrap_or_default());
+        if who.is_who(said("subject"), said("subject_uid"), at) {
             return Ok(true);
         }
         let Some(target) = spec.get("target").and_then(Value::as_str) else {
@@ -3149,7 +3155,7 @@ impl Api {
         let store_key = velstra_cloud_store::key_for(
             &self.inner.placement.cell,
             IDEMPOTENCY_KIND,
-            &record_id(&who.subject, parent, kind, key),
+            &record_id((&who.subject, who.uid()), parent, kind, key),
         );
         let asked = fingerprint(body);
         let now = Timestamp::now();
@@ -3542,6 +3548,7 @@ impl Api {
         }
         if kind == "images" {
             refuse_a_local_source_from_a_tenant(body.get("spec"), None, self.is_operator(who))?;
+            self.refuse_a_source_nobody_fetches(body.get("spec"), None)?;
             self.refuse_to_share_with_everybody(&name, &spec, who)
                 .await?;
             self.settle_published_image(who, body.get("spec"), &mut spec)
@@ -3679,8 +3686,13 @@ impl Api {
                 ApiError::invalid(format!("labels are a flat map of strings: {e}"))
                     .at("meta.labels")
             })?;
+            crate::collection::refuse_labels_of_the_cell(&Default::default(), labels)?;
         }
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
+        let turn = self.finish_with_the_name(&name).await;
+        if let Some(turn) = turn.map_err(|e| taken(e, kind, &name))? {
+            admission = admission.and(turn);
+        }
         let created = collection
             .create_admitted(meta, spec, admission)
             .await
@@ -4403,7 +4415,7 @@ impl Api {
         // collections as the platform, the way the announce did, and names the
         // person in the audit — the same shape as every controller acting on a
         // spec somebody was allowed to write.
-        let approver = Identity::new(status.approved_by.trim().to_string());
+        let approver = Identity::recorded(status.approved_by.trim(), &status.approved_by_uid);
 
         let node_id = spec.node.trim().to_string();
         let node = ResourceName::parse(&format!("nodes/{node_id}"))
@@ -5279,6 +5291,7 @@ impl Api {
         let stored: velstra_cloud_model::resources::Image = self.typed(name).await?;
         let before = &stored.spec.source_url;
         refuse_a_local_source_from_a_tenant(Some(changed), Some(before), self.is_operator(who))?;
+        self.refuse_a_source_nobody_fetches(Some(changed), Some(&stored.spec))?;
         let mut merged = serde_json::to_value(&stored.spec)
             .map_err(|e| ApiError::invalid(e.to_string()).at("spec"))?;
         merge(&mut merged, changed);
@@ -5340,6 +5353,7 @@ impl Api {
         }
         Ok(Some(json!({
             "approved_by": who.subject,
+            "approved_by_uid": who.uid(),
             "phase": velstra_cloud_model::enrollment::EnrollmentPhase::Approved,
         })))
     }
@@ -5486,12 +5500,23 @@ impl Api {
             ));
         }
         let collection = self.collection(name.collection())?;
+        let kept = self.keep_the_name(name).await?;
         let deleted = match collection.delete(&name.to_string(), expect).await {
             // Gone already, and perhaps by a delete that could not take the
             // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
                 self.offboard(&user).await?;
+                if let Some(kept) = &kept {
+                    self.release_the_name(name, kept).await;
+                }
+                return Err(e);
+            }
+            // There was no project, and no delete of one that has left something.
+            Err(e) if e.code == Code::NotFound => {
+                if let Some(kept) = kept.as_ref().filter(|kept| !kept.was_there) {
+                    self.release_the_name(name, kept).await;
+                }
                 return Err(e);
             }
             deleted => deleted?,
@@ -5510,6 +5535,20 @@ impl Api {
                     "deleted the user but could not remove everything of theirs: {e}"
                 );
                 left = Some(e);
+            } else if let Some(kept) = &kept {
+                self.release_the_name(name, kept).await;
+            }
+        }
+        // The images that others shared with a deleted project are shared with it no
+        // more. Not an error here: the project is gone, and nobody gets its name
+        // before this is done.
+        if name.collection() == "projects"
+            && deleted.gone
+            && let Some(kept) = &kept
+        {
+            match self.unshare_everywhere(name).await {
+                Ok(()) => self.release_the_name(name, kept).await,
+                Err(e) => tracing::error!(%name, "an image is still shared with it: {e}"),
             }
         }
         // A deleted node's agent token goes with it, for the same reason a
@@ -5590,7 +5629,7 @@ impl Api {
         }
         self.record(
             velstra_cloud_model::audit::AuditKind::Changed,
-            &who.subject,
+            who,
             "force-delete",
             &name.to_string(),
             &said,
@@ -6446,16 +6485,27 @@ impl Api {
             return Ok(());
         }
         let mut migration: Migration = serde_json::from_value(document.clone())?;
-        let instance = self.instance_of(&migration.spec.instance).await?;
-        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let instance = self.instance_of(migration.guest()).await?;
+        let condition = self.moved(&migration, instance.as_ref()).await?;
+        set_condition(&mut migration.status.conditions, condition);
+        *document = serde_json::to_value(&migration)?;
+        Ok(())
+    }
 
-        let mut condition = migration_condition(&migration, instance.as_ref(), age);
+    /// The `Moved` condition of a migration as of now.
+    async fn moved(
+        &self,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> ApiResult<Condition> {
+        let age = migration.meta.created_at.age(Timestamp::now()).as_secs();
+        let mut condition = migration_condition(migration, instance, age);
         // A dead or wedged destination cannot report a receiver failure of its
         // own. Use the node heartbeat to turn an otherwise vague
         // "not listening yet" into the actual operator action while the move
         // is still recoverable.
         if condition.status == ConditionStatus::Unknown {
-            if let Some(destination) = self.node(&migration.spec.to_node).await? {
+            if let Some(destination) = self.node(migration.destination()).await? {
                 if migration_node_is_silent(&destination, Timestamp::now()) {
                     condition = Condition::new(
                         "Moved",
@@ -6463,7 +6513,7 @@ impl Api {
                         "DestinationUnreachable",
                         &format!(
                             "{} has not reported within the last {} seconds",
-                            migration.spec.to_node,
+                            migration.destination(),
                             velstra_cloud_model::ceph::NODE_STALE_AFTER_MS / 1000
                         ),
                         migration.meta.generation,
@@ -6486,9 +6536,7 @@ impl Api {
                 migration.meta.created_at.0 + u64::from(migration.spec.timeout_s) * 1_000,
             );
         }
-        set_condition(&mut migration.status.conditions, condition);
-        *document = serde_json::to_value(&migration)?;
-        Ok(())
+        Ok(condition)
     }
 
     /// The instance an object names, or `None` if it is not there.
@@ -7560,6 +7608,7 @@ impl Api {
             instance: name.to_string(),
             node,
             subject: who.subject.clone(),
+            subject_uid: who.uid().to_string(),
             ticket_sha256: velstra_cloud_model::console::sha256_hex(&ticket),
             expires_at: Timestamp(now.0 + velstra_cloud_model::console::TICKET_LIFETIME_MS),
             read_only,
@@ -7777,15 +7826,25 @@ impl Api {
                 velstra_cloud_model::console::Refused::WrongTicket.to_string(),
             ));
         }
-        let mut identity = Identity::new(&session.spec.subject);
+        let person = self
+            .inner
+            .identity
+            .as_they_are(&session.spec.subject, &session.spec.subject_uid);
+        let gone = || {
+            ApiError::new(
+                Code::Unauthenticated,
+                "that account is disabled, or it is gone",
+            )
+        };
+        let mut identity = person.await?.ok_or_else(gone)?;
         // Scoped to the one guest it was minted against, and nothing else. A
         // ticket that carried the asker's own powers would be a session key with
         // a short life, sitting in a URL.
-        identity.scopes.push(format!(
+        identity.scopes = vec![format!(
             "{}{}",
             crate::sessions::CONSOLE_SCOPE_PREFIX,
             session.spec.instance
-        ));
+        )];
         Ok(identity)
     }
 
@@ -8165,6 +8224,7 @@ impl Api {
         // Any open window that says so drains the node, not only the one shown.
         let draining =
             velstra_cloud_model::maintenance::draining(&here, &views, now) || node.spec.evacuate;
+        let mut under_way = Vec::new();
         let (going, stranded) = if draining || next.is_some_and(|w| w.drain) {
             let all: Vec<Instance> = self.typed_list("", "instances").await?;
             let nodes = self.nodes_with_promises().await?;
@@ -8200,9 +8260,32 @@ impl Api {
             > = self.typed_list("", "migrations").await?;
             let moving: Vec<String> = migrations
                 .iter()
-                .filter(|m| velstra_cloud_model::migration::is_open(m))
-                .map(|m| m.spec.instance.clone())
+                .filter(|m| velstra_cloud_model::handover::is_open(m))
+                .map(|m| m.guest().to_string())
                 .collect();
+            // A move that has begun and cannot end holds up the drain as much as
+            // one that cannot begin. That includes a guest that runs here no more
+            // and has not arrived either.
+            for migration in &migrations {
+                let guest = migration.guest();
+                let Some(guest) = all.iter().find(|i| i.meta.name.to_string() == guest) else {
+                    continue;
+                };
+                let is_here = match guest.status.node.as_deref() {
+                    Some(node) => node == here,
+                    None => migration.source() == here,
+                };
+                if is_here && velstra_cloud_model::handover::is_open(migration) {
+                    let moved = self.moved(migration, Some(guest)).await?;
+                    under_way.push(json!({
+                        "instance": migration.guest(),
+                        "migration": migration.meta.name.to_string(),
+                        "to": migration.destination(),
+                        "state": moved.reason,
+                        "detail": moved.message,
+                    }));
+                }
+            }
             let ranges = self.ranges(&nodes).await?;
             let segments = ranges.segments(&nodes);
             let mut brought = BTreeMap::new();
@@ -8247,6 +8330,7 @@ impl Api {
                 "instance": h.instance,
                 "to": h.to_node,
             })).collect::<Vec<_>>(),
+            "moving": under_way,
             // The half that decides whether tonight goes well. A guest that
             // cannot move will be stopped when the machine is, and the reason
             // is on each line rather than in a footnote.
@@ -9955,20 +10039,43 @@ impl Api {
             ApiError::invalid("a migration names the instance to move").at("spec.instance")
         })?;
         let instance: Instance = self.typed(&name).await?;
-        let pending: Vec<Migration> = self
-            .typed_list(
-                &name.parent().map(|p| p.to_string()).unwrap_or_default(),
-                "migrations",
+        // Of every project, as recovery counts them.
+        let (readable, unreadable) = self.every_readable("migrations").await?;
+        let pending = Migrations {
+            readable,
+            unreadable,
+        };
+        // Whoever creates a migration is an operator and may see all of them.
+        if let Some(unread) = pending.unreadable_of(&instance_name) {
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{unread} cannot be read and may be moving {instance_name}; repair it or take \
+                     it away before starting another migration"
+                ),
             )
-            .await?;
-        if let Some(active) = pending.iter().find(|m| {
-            m.spec.instance == instance_name
-                && !m.meta.is_deleting()
-                && m.status.completed_at.is_none()
-        }) {
-            return Err(ApiError::new(Code::FailedPrecondition,
-                format!("{} is still active; wait for completion or cancel it before starting another migration", active.meta.name))
-                .at("spec.instance"));
+            .at("spec.instance"));
+        }
+        if let Some(active) = pending
+            .readable
+            .iter()
+            .find(|m| m.guest() == instance_name && velstra_cloud_model::handover::is_open(m))
+        {
+            // One that is being deleted counts: until it is gone, its two nodes
+            // have not agreed where the guest is.
+            let what = if active.meta.is_deleting() {
+                "is being cancelled; wait until it is gone"
+            } else {
+                "is still active; wait for completion or cancel it"
+            };
+            return Err(ApiError::new(
+                Code::FailedPrecondition,
+                format!(
+                    "{} {what} before starting another migration",
+                    active.meta.name
+                ),
+            )
+            .at("spec.instance"));
         }
 
         let Some(from) = instance.status.node.clone().filter(|n| !n.is_empty()) else {
@@ -10042,6 +10149,7 @@ impl Api {
             let field = match &refusal {
                 velstra_cloud_model::migration::Refusal::NotRunning { .. }
                 | velstra_cloud_model::migration::Refusal::NotFromThere { .. } => "spec.instance",
+                velstra_cloud_model::migration::Refusal::PostCopyNotAvailable => "spec.mode",
                 _ => "spec.toNode",
             };
             return Err(ApiError::new(
@@ -10265,27 +10373,20 @@ impl Api {
             )
             .await?;
 
-        let guest = velstra_cloud_model::ha::GuestView {
-            name: name.to_string(),
-            on_node_loss: instance.spec.on_node_loss,
-            was_running: instance.status.state
-                == velstra_cloud_model::resources::InstanceState::Running,
-            devices: instance.status.devices.clone(),
-            deleting: instance.meta.is_deleting(),
+        let migrations = if recovery::needs_migrations(&node) {
+            let (readable, unreadable) = self.every_readable("migrations").await?;
+            Migrations {
+                readable,
+                unreadable,
+            }
+        } else {
+            Migrations::default()
         };
-        let view = velstra_cloud_model::ha::NodeView {
-            name: node_name.clone(),
-            last_heartbeat: node.status.last_heartbeat,
-            fenced_heartbeat: velstra_cloud_model::ha::confirmed_heartbeat(&node.meta.labels),
-            fence_after_s: node.spec.fence_after_s,
-            ready: velstra_cloud_model::meta::condition(&node.status.conditions, "Ready")
-                .is_some_and(|c| c.status == velstra_cloud_model::meta::ConditionStatus::True),
-        };
-
-        let verdict = velstra_cloud_model::ha::may_recover(
-            &guest,
-            &view,
-            velstra_cloud_model::meta::Timestamp::now(),
+        let verdict = recovery::may_recover(
+            &instance,
+            &node,
+            &migrations,
+            Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
         Ok(match verdict {
@@ -10305,16 +10406,38 @@ impl Api {
                     N::NotQuietLongEnough { .. } => "WaitingForFencing",
                     N::NodeDoesNotFence { .. } => "NodeDoesNotFence",
                     N::HoldsDevices { .. } => "HoldsDevices",
+                    N::DiskOutOfPlace { .. } => "DiskOutOfPlace",
                     N::NotRunning => "NotRunning",
+                    N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
+                    N::MigrationNotSettled { .. } => "MigrationNotSettled",
+                    N::MigrationUnreadable { .. } => "MigrationUnreadable",
+                };
+                let detail = match why.migration() {
+                    Some(migration) if !self.may_see_migration(who, migration).await? => {
+                        why.without_the_migration()
+                    }
+                    _ => why.to_string(),
                 };
                 json!({
                     "node": node_name,
                     "recoverable": false,
                     "why": token,
-                    "detail": why.to_string(),
+                    "detail": detail,
                 })
             }
         })
+    }
+
+    /// Whether this caller may read the migration of that name.
+    async fn may_see_migration(&self, who: &Identity, migration: &str) -> ApiResult<bool> {
+        let Ok(name) = ResourceName::parse(migration) else {
+            return Ok(self.is_operator(who));
+        };
+        match self.judge(who, Verb::Read, &name, "migrations").await {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == Code::PermissionDenied => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Where this guest could go, with a verdict for **every** node.
@@ -11153,11 +11276,7 @@ fn refuse_a_local_source_from_a_tenant(
     else {
         return Ok(());
     };
-    let is_local = source
-        .trim_start()
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
-    if !is_local || is_operator || before == Some(source) {
+    if !is_local_source(source) || is_operator || before == Some(source) {
         return Ok(());
     }
     Err(ApiError::forbidden(
@@ -11184,6 +11303,11 @@ fn refuse_an_unknown_machine_type(spec: &Value) -> ApiResult<()> {
         format!("{stated} is not a machine type guests are started with; one is `pc-i440fx-10.0`"),
     )
     .at("spec.machineType"))
+}
+
+fn is_local_source(source: &str) -> bool {
+    let scheme = source.trim_start().get(..5);
+    scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
 /// A ratio that would promise a cell's worth of processor out of one machine.
@@ -11392,15 +11516,11 @@ fn check_image(spec: &Value, document: Document) -> ApiResult<()> {
         )
         .at("spec.digest"));
     }
-    // A URL *or* a guest. An image captured from a running machine has no URL
-    // and never did: it says which instance it came from, which is the same
-    // question answered the other way. Demanding the URL refused every capture
-    // this platform makes.
-    if !said("source_url") && !said("source_instance") {
+    // One made of a guest has it too: the file its capture wrote.
+    if !said("source_url") {
         return Err(ApiError::invalid(
-            "an image says where it came from: `sourceUrl` for bytes to fetch, or \
-             `sourceInstance` for a guest it was captured from. Name an existing image in \
-             `from` to publish it instead.",
+            "an image says in `sourceUrl` where its bytes are fetched from. Name an existing \
+             image in `from` to publish it instead, and capture a guest to make one of it.",
         )
         .at("spec.source_url"));
     }

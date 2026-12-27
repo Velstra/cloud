@@ -23,7 +23,7 @@ use velstra_cloud_model::{
     security::ResolvedRule,
 };
 
-use crate::hostfs::ImageSource;
+use crate::image_fetch::ImageSource;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -31,6 +31,14 @@ pub enum HostError {
     /// the object. It is written for them, not for a log parser.
     #[error("{0}")]
     Failed(String),
+    /// Something that is there did not answer in time. Kept apart where silence
+    /// means more than a refusal does.
+    #[error("{0}")]
+    NoAnswer(String),
+    /// Nothing is wrong, and it is not there yet: something was begun that ends by
+    /// itself. Asking again later is how to go on.
+    #[error("{0}")]
+    Waiting(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -93,6 +101,9 @@ pub struct Receiver {
     /// move, and zero from a VMM that will not say — a backend that cannot
     /// count reports nothing rather than an invention.
     pub received_mib: u64,
+    /// How far it has got. A receiver whose transfer failed is of no more use
+    /// and must not go on being offered to the source.
+    pub phase: velstra_cloud_model::handover::ReceiverPhase,
 }
 
 /// What one guest's disks have moved since it started.
@@ -123,17 +134,6 @@ pub struct OpenDisk {
 pub struct HostState {
     /// Keyed by instance resource name.
     pub vms: BTreeMap<String, VmObservation>,
-    /// Instance names that have a root disk.
-    pub disks: BTreeSet<String>,
-    /// How big each of those root disks actually is, in gibibytes, keyed the
-    /// same way. Beside `disks` rather than folded into it: existence and size
-    /// are different questions, and every reader of `disks` asks the first.
-    ///
-    /// It exists because a growth of the root disk was accepted by the API,
-    /// charged against the quota and shown in the console as pending — and
-    /// then nothing ever applied it, because "is there a disk" was the only
-    /// question anybody asked about one.
-    pub disk_gib: BTreeMap<String, u64>,
     /// Image digests present *and verified*. An unverified copy is not in here,
     /// because "cached" is what the agent boots from without asking again.
     pub images: BTreeSet<String>,
@@ -196,6 +196,23 @@ pub struct HostState {
     /// Asynchronous transfer failures reported by the running VMM. These do
     /// not mean the source guest failed or that ownership may be released.
     pub migration_failures: BTreeMap<String, String>,
+    /// Guests with a hypervisor process here that gave no answer, or that could
+    /// not be asked. Whatever else is said about them is a guess: nothing that
+    /// another node depends on may be concluded from it.
+    pub unanswered: BTreeSet<String>,
+    /// Guests that still run in the process they arrived in. One that was moved
+    /// here and is not among them has been started from its disk since.
+    pub arrived: BTreeSet<String>,
+}
+
+impl HostState {
+    /// Whether this guest's hypervisor has said that it is running it.
+    pub fn runs(&self, instance: &str) -> bool {
+        !self.unanswered.contains(instance)
+            && self.vms.get(instance).is_some_and(|vm| {
+                vm.state == velstra_cloud_model::resources::InstanceState::Running
+            })
+    }
 }
 
 /// What a guest needs to exist. Assembled by the agent from the instance's
@@ -341,6 +358,34 @@ pub trait Vmm: Send + Sync + 'static {
     /// next start, and the object says so.
     async fn grow_disk(&self, instance: &str, gib: u64) -> Result<()>;
 
+    /// How large this guest's root disk is, in whole gibibytes, or `None` if it
+    /// has none here.
+    ///
+    /// Asked about one guest and not read for all of them: the directory can be
+    /// every machine's, and a file another one had open when it was lost answers
+    /// nobody for a minute and a half. One that says nothing in time is an error
+    /// and not a guest without a disk.
+    async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
+
+    /// Whether a guest that is moved live takes the volumes along that were attached
+    /// to it. Where not, its new hypervisor would not know them and refuse the guest.
+    fn moves_with_volumes(&self) -> bool {
+        true
+    }
+
+    /// Every guest that has a hypervisor process on this machine, arrived or
+    /// not. From the kernel, and without waiting for anything.
+    fn guests_alive(&self) -> Vec<String>;
+
+    /// Those of them that [`Self::pull_the_plug`] could not end, because this
+    /// kernel does not offer it.
+    fn guests_out_of_reach(&self) -> Vec<String>;
+
+    /// Kill whatever process this guest has here, without asking it and without
+    /// waiting for the end or for anything else. What it leaves behind is for
+    /// [`Self::kill`].
+    fn pull_the_plug(&self, instance: &str) -> Result<()>;
+
     /// Remove a cached image from this machine, by the name its bytes are
     /// filed under. Already gone is not a failure.
     ///
@@ -430,6 +475,13 @@ pub trait Vmm: Send + Sync + 'static {
 
     async fn delete(&self, instance: &str) -> Result<()>;
 
+    /// Whether any hypervisor process of this guest exists here, whatever it is
+    /// doing and whether or not it answers.
+    ///
+    /// The other node starts the guest because this says no, so it is asked of
+    /// whatever supervises the process and never concluded from a socket.
+    async fn holds_process(&self, instance: &str) -> Result<bool>;
+
     /// Open a volume for a guest and return the device the guest sees.
     /// Plug a volume into a running guest.
     ///
@@ -489,6 +541,9 @@ pub trait Vmm: Send + Sync + 'static {
     /// guest — on both backends the receiver *becomes* the guest's VMM the
     /// moment the transfer lands, so "tear down the receiver" and "kill the
     /// guest that just arrived" are one command apart.
+    ///
+    /// So it ends one only on a positive sign that no guest is in it or on its
+    /// way into it. Without one it is left alone, and that is an error.
     async fn tear_down_receiver(&self, instance: &str) -> Result<()>;
 
     /// Begin sending, and return once the transfer is under way — not once it
@@ -502,6 +557,11 @@ pub trait Vmm: Send + Sync + 'static {
 
     /// Abandon a transfer and keep the guest. Only ever safe under pre-copy,
     /// which is why the model refuses to call it under any other mode.
+    ///
+    /// Once the guest is stopped here for the switch this must do nothing. The
+    /// destination may have everything by then and be running it, and a source
+    /// that is cancelled resumes its own copy. Whoever asked finds out from
+    /// `observe` which way it ended.
     async fn cancel_send(&self, instance: &str) -> Result<()>;
 }
 
@@ -603,6 +663,14 @@ pub trait Datapath: Send + Sync + 'static {
     /// the VNI — and its MTU, and neither is derivable from a resource name. The
     /// fake and the tap-only datapath ignore it; the one that programs an
     /// overlay cannot.
+    async fn program(
+        &self,
+        port: &str,
+        spec: &PortSpec,
+        network: &NetworkSpec,
+        rules: &[ResolvedRule],
+    ) -> Result<String>;
+
     /// Prepare the receiver's wire without taking the source's network identity.
     async fn prepare_incoming(
         &self,
@@ -614,13 +682,36 @@ pub trait Datapath: Send + Sync + 'static {
         self.program(port, spec, network, rules).await
     }
 
-    async fn program(
+    /// The guest that uses this port has arrived here: what is left of
+    /// [`Datapath::prepare_incoming`] until its traffic comes here too.
+    ///
+    /// Asked for the moment the guest runs, long before the cell has written
+    /// down that it moved, and while the source still has its half. The port is
+    /// *moved*, never made again, so it keeps its address, its rules and its
+    /// ceiling. An error leaves it where it is.
+    ///
+    /// Only from `from`, the nodes the guest came from. A port that is on any
+    /// other one is there for a reason this node does not know.
+    async fn take_over(
         &self,
-        port: &str,
-        spec: &PortSpec,
-        network: &NetworkSpec,
-        rules: &[ResolvedRule],
-    ) -> Result<String>;
+        _port: &str,
+        _spec: &PortSpec,
+        _network: &NetworkSpec,
+        _from: &[&str],
+    ) -> Result<()> {
+        Ok(())
+    }
 
     async fn unprogram(&self, port: &str) -> Result<()>;
+
+    /// The ports that have a wire on this node and are on another one, or on none,
+    /// as the last [`Datapath::observe`] saw it. That one does not name them: a
+    /// guest here would need its port made first.
+    ///
+    /// A guest that arrives has one until it runs. What is left of a guest that
+    /// was started elsewhere while this node was away is in the way of the next
+    /// one with its address.
+    fn left_over(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
 }

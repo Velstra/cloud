@@ -1,51 +1,42 @@
-//! The one spec write in a migration, and the sentence it carries.
+//! The controller's part in a migration: the guard, and the one spec write.
 //!
 //! Almost nothing about moving a guest is a controller's business. The
-//! destination starts a receiver, the source sends, and both of them report what
-//! they can see on their own machine — that is
-//! [`velstra_cloud_model::migration`], and none of it is here. What is here is
-//! the single moment neither agent may perform for itself: moving
-//! `instance.spec.node` from the source to the destination. It is a `spec`
-//! write, so by invariant 1 it belongs to a controller, and it happens at
-//! exactly one instant — when the source has reported that the guest is no
-//! longer on it.
+//! destination starts a receiver, the source sends, and both report what they
+//! can see on their own machine. How they agree on where the guest is, is
+//! [`velstra_cloud_model::handover`]. What is here is what neither agent may
+//! write for itself:
 //!
-//! Moving it earlier tells the destination to claim an instance the source is
-//! still running. Moving it later leaves a guest that no node is assigned. The
-//! model pins the instant in [`should_reassign`]; this file does not get to
-//! decide it, only to carry it out.
+//! * the finalizer that keeps a live migration from vanishing while the two
+//!   sides have not agreed yet. The source sends nothing before it is there;
+//! * `instance.spec.node`, at the one moment the source has let go. Earlier
+//!   would tell the destination to claim a guest the source still runs, later
+//!   would leave a guest nobody is assigned. [`should_reassign`] pins it;
+//! * what an operator has confirmed about a dead node, copied onto the
+//!   migrations it took part in. On the node that confirmation ends with its
+//!   next heartbeat; the other side may be told after that;
+//! * that a guest may return to a node it was once taken from, by taking the mark
+//!   of that off the guest. See [`handover::is_free_of_the_old_copy`].
 //!
-//! **That is the whole of it.** This controller writes no conditions and
-//! enforces no deadline, and both absences are deliberate:
+//! It writes no conditions and enforces no deadline. What a migration is doing
+//! is [`migration_condition`](velstra_cloud_model::migration::migration_condition),
+//! computed when somebody reads one: a *stored* sentence would be worst when it
+//! is needed most, with the agent that would have to write it dead. The deadline
+//! is kept by the two agents, which are the ones that can end a transfer.
 //!
-//! * What a migration is doing is
-//!   [`migration_condition`](velstra_cloud_model::migration::migration_condition)
-//!   — a pure function of the migration and the instance, computed by the API
-//!   when somebody reads one, the same shape as an operation's `done`. A
-//!   controller writing it would be the second writer on a status the
-//!   destination owns, and a *stored* condition is worst in the case an
-//!   operator needs it most: a migration whose destination agent has died can
-//!   no longer write anything, and that is exactly when somebody wants to be
-//!   told it timed out.
-//! * The transfer's own deadline is `spec.timeout_s`, which is handed to the
-//!   VMM with the send. The thing that can stop a transfer is the thing running
-//!   it; a controller re-deciding it from outside would be a second opinion
-//!   about a clock it does not hold.
-//!
-//! So a settled migration — arrived, abandoned, or still copying — costs this
-//! controller exactly one read and no writes at all, which is what makes the
-//! resync affordable.
+//! A migration that is under way, or finished, costs one read and no write.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
+    ha,
+    handover::{self, MIGRATION_FINALIZER},
     migration::{Migration, MigrationSpec, MigrationStatus, arrived, should_reassign},
-    resources::{InstanceSpec, InstanceStatus},
+    resources::{DesiredState, Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
 };
 use velstra_cloud_store::{TypedStore, prefix_for};
 
@@ -61,6 +52,8 @@ const WHO: &str = "migration";
 /// to keep it that way.
 pub struct MigrationController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
+    migrations: TypedStore<MigrationSpec, MigrationStatus>,
+    nodes: TypedStore<NodeSpec, NodeStatus>,
     cell: String,
     /// Instance name to the migrations that are about it, learned as migrations
     /// are reconciled. Only ever an optimisation — the handover is triggered by
@@ -71,9 +64,16 @@ pub struct MigrationController {
 }
 
 impl MigrationController {
-    pub fn new(instances: TypedStore<InstanceSpec, InstanceStatus>, cell: &str) -> Self {
+    pub fn new(
+        instances: TypedStore<InstanceSpec, InstanceStatus>,
+        migrations: TypedStore<MigrationSpec, MigrationStatus>,
+        nodes: TypedStore<NodeSpec, NodeStatus>,
+        cell: &str,
+    ) -> Self {
         Self {
             instances,
+            migrations,
+            nodes,
             cell: cell.to_string(),
             watching: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -83,6 +83,129 @@ impl MigrationController {
         self.watching.lock().unwrap().values_mut().for_each(|set| {
             set.remove(name);
         });
+    }
+
+    /// The guard on a live migration. `true` when something was written and the
+    /// rest waits for the next pass.
+    async fn guard(
+        &self,
+        name: &str,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> Result<bool> {
+        let wanted = handover::is_transfer(migration)
+            && !instance.is_some_and(|i| arrived(migration, i))
+            && !migration.meta.is_deleting()
+            && migration.status.completed_at.is_none();
+        if !wanted || handover::is_guarded(&migration.meta) {
+            return Ok(false);
+        }
+        let mut next = migration.clone();
+        next.meta.add_finalizer(MIGRATION_FINALIZER);
+        self.migrations
+            .update(&next, &Writer::controller(WHO))
+            .await?;
+        info!(
+            migration = name,
+            "guarded until both nodes agree where the guest is"
+        );
+        Ok(true)
+    }
+
+    /// Let a deleted migration go once nothing depends on it.
+    async fn let_go(
+        &self,
+        name: &str,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> Result<()> {
+        if !handover::may_forget(migration, instance) {
+            return Ok(());
+        }
+        if handover::is_guarded(&migration.meta) {
+            let mut next = migration.clone();
+            next.meta.remove_finalizer(MIGRATION_FINALIZER);
+            self.migrations
+                .update(&next, &Writer::controller(WHO))
+                .await?;
+            return Ok(());
+        }
+        if migration.meta.finalizers.is_empty() {
+            self.migrations
+                .delete(name, migration.meta.revision, &Writer::controller(WHO))
+                .await?;
+            info!(migration = name, "gone");
+        }
+        Ok(())
+    }
+
+    /// Copy what an operator has confirmed about a dead node onto the migration.
+    ///
+    /// For the destination on the instance as well, and there first. The guest is
+    /// started again because of what is written here, and if the destination
+    /// comes back still running it, the migration may be long gone.
+    async fn note_fencing(
+        &self,
+        name: &str,
+        migration: &Migration,
+        instance: Option<&Instance>,
+    ) -> Result<bool> {
+        if migration.status.completed_at.is_some() {
+            return Ok(false);
+        }
+        let is_transfer = handover::is_transfer(migration);
+        let mut next = migration.clone();
+        for (node, label) in [
+            (migration.source(), handover::SOURCE_FENCED_LABEL),
+            (migration.destination(), handover::DESTINATION_FENCED_LABEL),
+        ] {
+            // Nobody waits for the source of a cold move: the guest is on its disk. Its
+            // destination may be on its way back until it has had to do with the move.
+            let is_asked = is_transfer
+                || (label == handover::DESTINATION_FENCED_LABEL
+                    && (migration.status.node.is_some()
+                        || instance.is_some_and(|i| i.spec.node.as_deref() == Some(node))));
+            if !is_asked || next.meta.labels.contains_key(label) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&format!("nodes/{node}")).await? else {
+                continue;
+            };
+            if let Some(heartbeat) = handover::proven_dead(&node) {
+                // A cold move brings nothing to a node before the guest is assigned to
+                // it, and then recovery takes it from there.
+                if is_transfer
+                    && label == handover::DESTINATION_FENCED_LABEL
+                    && migration.status.node.is_some()
+                    && let Some(instance) = instance
+                    && instance.spec.node.as_deref() != Some(migration.destination())
+                    && !ha::fenced_from(&instance.meta.labels)
+                        .any(|fenced| fenced == migration.destination())
+                {
+                    let mut marked = instance.clone();
+                    ha::mark_fenced_from(&mut marked.meta.labels, migration.destination());
+                    self.instances
+                        .update(&marked, &Writer::controller(WHO))
+                        .await?;
+                }
+                next.meta
+                    .labels
+                    .insert(label.to_string(), heartbeat.0.to_string());
+            }
+        }
+        if next.meta.labels == migration.meta.labels {
+            return Ok(false);
+        }
+        warn!(
+            migration = name,
+            from = migration.source(),
+            to = migration.destination(),
+            "a node of this migration was fenced; its answer is not waited for any more"
+        );
+        self.migrations
+            .update(&next, &Writer::controller(WHO))
+            .await?;
+        Ok(true)
     }
 
     fn wake_me_when(&self, instance: &str, migration: &str) {
@@ -127,39 +250,78 @@ impl Reconciler for MigrationController {
             self.forget(name);
             return Ok(());
         };
-        // Being taken away is the agents' half: the source cancels and keeps the
-        // guest, the destination tears its receiver down. There is no spec write
-        // to make and nothing to say about an object on its way out.
-        if migration.meta.is_deleting() {
-            self.forget(name);
+        self.wake_me_when(migration.guest(), name);
+        let instance = self.instances.get(migration.guest()).await?;
+        if self.guard(name, migration, instance.as_ref()).await?
+            || self
+                .note_fencing(name, migration, instance.as_ref())
+                .await?
+        {
+            // Written, and that write brings this migration back here.
             return Ok(());
         }
-        self.wake_me_when(&migration.spec.instance, name);
 
-        let instance = self.instances.get(&migration.spec.instance).await?;
-
+        // After the fencing of the destination has been looked for, so that a mark
+        // made because of it is not taken off for what it said before.
         if let Some(instance) = &instance
-            && should_reassign(migration, instance)
+            && handover::is_free_of_the_old_copy(migration, instance)
         {
             let mut next = instance.clone();
-            next.spec.node = Some(migration.spec.to_node.clone());
-            // A spec change no agent can notice is not a spec change: the
-            // destination compares generations to know there is something new
-            // for it.
-            next.meta.generation += 1;
-            // The compare-and-swap is the whole race protocol. Two controllers
-            // holding the same copy produce one handover and one retry, and the
-            // retry finds an instance that needs none.
+            ha::unmark_fenced_from(&mut next.meta.labels, migration.destination());
             self.instances
                 .update(&next, &Writer::controller(WHO))
                 .await?;
             info!(
                 migration = name,
                 instance = %instance.meta.name,
-                from = migration.spec.from_node,
-                to = migration.spec.to_node,
-                "the source let go; the instance is now assigned to the destination"
+                to = migration.destination(),
+                "nothing old is left of this guest where it was once fenced from; it may be \
+                 moved there"
             );
+            return Ok(());
+        }
+
+        if let Some(instance) = &instance {
+            let dead_source = handover::taken_from_a_dead_source(migration, instance);
+            if dead_source || should_reassign(migration, instance) {
+                let mut next = instance.clone();
+                next.spec.node = Some(migration.destination().to_string());
+                // A spec change no agent can notice is not a spec change: the
+                // destination compares generations to know there is something new
+                // for it.
+                next.meta.generation += 1;
+                ha::unmark_fenced_from(&mut next.meta.labels, migration.destination());
+                if instance.spec.desired_state == DesiredState::Running {
+                    // From here until that node reports, nothing else says that
+                    // this guest was running.
+                    next.meta.labels.insert(
+                        handover::HANDED_OVER_LABEL.to_string(),
+                        migration.destination().to_string(),
+                    );
+                }
+                if dead_source {
+                    ha::mark_fenced_from(&mut next.meta.labels, migration.source());
+                }
+                // The compare-and-swap is the whole race protocol. Two controllers
+                // holding the same copy produce one handover and one retry, and the
+                // retry finds an instance that needs none.
+                self.instances
+                    .update(&next, &Writer::controller(WHO))
+                    .await?;
+                info!(
+                    migration = name,
+                    instance = %instance.meta.name,
+                    from = migration.source(),
+                    to = migration.destination(),
+                    dead_source,
+                    "the instance is now assigned to the destination"
+                );
+                return Ok(());
+            }
+        }
+
+        if migration.meta.is_deleting() {
+            return self.let_go(name, migration, instance.as_ref()).await;
         }
 
         if instance.map(|i| arrived(migration, &i)).unwrap_or(false) {
@@ -176,6 +338,7 @@ mod tests {
     use std::sync::Arc;
 
     use velstra_cloud_model::{
+        ha::FENCED_HEARTBEAT_LABEL,
         meta::{Meta, Placement, ResourceName, Revision, Timestamp},
         migration::MigrationMode,
         resources::{Instance, InstanceState, Resource},
@@ -200,7 +363,12 @@ mod tests {
             migrations: TypedStore::new(raw.clone(), "cell-1", "migrations"),
             raw: raw.clone(),
         };
-        let controller = MigrationController::new(f.instances.clone(), "cell-1");
+        let controller = MigrationController::new(
+            f.instances.clone(),
+            f.migrations.clone(),
+            TypedStore::new(raw.clone(), "cell-1", "nodes"),
+            "cell-1",
+        );
         (f, controller)
     }
 
@@ -272,6 +440,23 @@ mod tests {
             self.reload_migration().await
         }
 
+        /// Let the controller do everything it has to do about it.
+        async fn settle(&self, controller: &MigrationController) {
+            for _ in 0..4 {
+                let m = self.migrations.get(MIGRATION).await.unwrap();
+                controller.reconcile(MIGRATION, m.as_ref()).await.unwrap();
+            }
+        }
+
+        async fn cancel(&self) {
+            let mut m = self.reload_migration().await;
+            m.meta.deleted_at = Some(Timestamp::now());
+            self.migrations
+                .update(&m, &Writer::controller("api"))
+                .await
+                .unwrap();
+        }
+
         async fn reload_migration(&self) -> Migration {
             self.migrations.get(MIGRATION).await.unwrap().unwrap()
         }
@@ -305,6 +490,37 @@ mod tests {
                 .expect("the assignee claiming an object nobody holds");
         }
 
+        /// A node that was last heard at `heard`, and what an operator has put on
+        /// it since.
+        async fn node(&self, id: &str, heard: u64, confirmed: Option<&str>) {
+            let nodes: TypedStore<NodeSpec, NodeStatus> =
+                TypedStore::new(self.raw.clone(), "cell-1", "nodes");
+            let name = format!("nodes/{id}");
+            let test = Writer::controller("test");
+            let mut node = match nodes.get(&name).await.unwrap() {
+                Some(node) => node,
+                None => {
+                    let meta = Meta::new(
+                        ResourceName::parse(&name).unwrap(),
+                        Placement::new("eu", "cell-1"),
+                    );
+                    let status = NodeStatus {
+                        last_heartbeat: Timestamp(heard),
+                        ..Default::default()
+                    };
+                    let node = Resource::new(meta, NodeSpec::default(), status);
+                    nodes.create(&node, &test).await.unwrap();
+                    nodes.get(&name).await.unwrap().unwrap()
+                }
+            };
+            node.meta.labels.remove(FENCED_HEARTBEAT_LABEL);
+            if let Some(confirmed) = confirmed {
+                let label = FENCED_HEARTBEAT_LABEL.to_string();
+                node.meta.labels.insert(label, confirmed.to_string());
+            }
+            nodes.update(&node, &test).await.unwrap();
+        }
+
         async fn revision(&self) -> Revision {
             self.raw.revision().await.unwrap()
         }
@@ -317,9 +533,9 @@ mod tests {
         // source, and for a moment two hypervisors believe they have it.
         let (f, controller) = fixture();
         f.instance("node-a").await;
-        let m = f.migration("node-a", "node-b").await;
+        f.migration("node-a", "node-b").await;
 
-        controller.reconcile(MIGRATION, Some(&m)).await.unwrap();
+        f.settle(&controller).await;
         assert_eq!(
             f.reload_instance().await.spec.node.as_deref(),
             Some("node-a"),
@@ -346,10 +562,7 @@ mod tests {
         f.instance("node-a").await;
         f.migration("node-a", "node-b").await;
         f.source_lets_go().await;
-        controller
-            .reconcile(MIGRATION, Some(&f.reload_migration().await))
-            .await
-            .unwrap();
+        f.settle(&controller).await;
 
         let generation = f.reload_instance().await.meta.generation;
         controller
@@ -407,6 +620,7 @@ mod tests {
             .update(&m, &Writer::controller("test"))
             .await
             .unwrap();
+        f.settle(&controller).await;
 
         let revision = f.revision().await;
         controller
@@ -426,33 +640,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_controller_never_writes_a_migration_at_all() {
-        // Invariant 1, at the one place in the system where it was genuinely
-        // tempting to break it. The destination owns this object's status from
-        // the moment it claims it; the controller has one job on the *instance*
-        // and no business here, claimed or not.
+    async fn the_guard_is_all_the_controller_writes_on_a_migration() {
+        // The destination owns this object's status from the moment it claims
+        // it. The controller puts the guard on, once, before anything is sent.
         let (f, controller) = fixture();
         f.instance("node-a").await;
         f.migration("node-a", "node-b").await;
+        f.settle(&controller).await;
+        assert!(
+            f.reload_migration()
+                .await
+                .meta
+                .has_finalizer(MIGRATION_FINALIZER)
+        );
         f.destination_claims("node-b").await;
 
         let revision = f.revision().await;
-        controller
-            .reconcile(MIGRATION, Some(&f.reload_migration().await))
-            .await
-            .expect("a claimed migration is an ordinary object, not an error");
+        f.settle(&controller).await;
         assert_eq!(
             f.revision().await,
             revision,
             "the controller wrote a status the destination agent owns"
         );
 
-        // …and the spec write it *does* own still happens.
+        // ...and the spec write it *does* own still happens.
         f.source_lets_go().await;
-        controller
-            .reconcile(MIGRATION, Some(&f.reload_migration().await))
-            .await
-            .unwrap();
+        f.settle(&controller).await;
         assert_eq!(
             f.reload_instance().await.spec.node.as_deref(),
             Some("node-b"),
@@ -460,36 +673,88 @@ mod tests {
         );
     }
 
+    /// A node nobody hears may run the guest. Its answer is only done without once
+    /// an operator has said, for exactly its last heartbeat, that it is off.
     #[tokio::test]
-    async fn a_cancelled_migration_leaves_the_instance_where_it_is() {
-        // Deleting a migration is how an operator abandons one, and pre-copy
-        // makes that free: the source still has the guest. The handover must
-        // not happen on the way out.
+    async fn a_silent_node_is_waited_for_until_it_is_confirmed_to_be_off() {
+        const HEARD: u64 = 1_800_000_000_000;
+        let fenced = [
+            ("node-a", handover::SOURCE_FENCED_LABEL),
+            ("node-b", handover::DESTINATION_FENCED_LABEL),
+        ];
+        for (silent, label) in fenced {
+            let (f, controller) = fixture();
+            f.instance("node-a").await;
+            f.migration("node-a", "node-b").await;
+            f.settle(&controller).await;
+            f.destination_claims("node-b").await;
+            let earlier = (HEARD - 1).to_string();
+            for confirmed in [None, Some(earlier.as_str()), Some("yes")] {
+                f.node(silent, HEARD, confirmed).await;
+                f.settle(&controller).await;
+                let labels = f.reload_migration().await.meta.labels;
+                assert!(!labels.contains_key(label), "{silent}: {confirmed:?}");
+                let guest = f.reload_instance().await;
+                assert_eq!(guest.spec.node.as_deref(), Some("node-a"));
+                assert_eq!(ha::fenced_from(&guest.meta.labels).count(), 0);
+            }
+
+            f.node(silent, HEARD, Some(&HEARD.to_string())).await;
+            f.settle(&controller).await;
+            let labels = f.reload_migration().await.meta.labels;
+            assert!(labels.contains_key(label), "{silent} is confirmed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_migration_cancelled_before_anything_was_sent_goes_when_the_source_says_so() {
         let (f, controller) = fixture();
         f.instance("node-a").await;
         f.migration("node-a", "node-b").await;
-        f.source_lets_go().await;
-
-        let mut m = f.reload_migration().await;
-        m.meta.deleted_at = Some(Timestamp::now());
-        f.migrations
-            .update(&m, &Writer::controller("api"))
-            .await
-            .unwrap();
-
-        let revision = f.revision().await;
-        controller
-            .reconcile(MIGRATION, Some(&f.reload_migration().await))
-            .await
-            .unwrap();
-        assert_eq!(
-            f.revision().await,
-            revision,
-            "a migration on its way out was still acted on"
+        f.settle(&controller).await;
+        f.cancel().await;
+        f.settle(&controller).await;
+        assert!(
+            f.migrations.get(MIGRATION).await.unwrap().is_some(),
+            "the source may be about to begin, and has not said that it will not"
         );
+
+        let mut i = f.reload_instance().await;
+        i.status.transfer = Some(handover::GuestTransfer {
+            migration: f.reload_migration().await.meta.uid,
+            state: handover::TransferState::Stayed,
+            since: Timestamp::now(),
+        });
+        f.instances
+            .update(&i, &Writer::agent("node-a"))
+            .await
+            .unwrap();
+        f.settle(&controller).await;
+
+        assert!(f.migrations.get(MIGRATION).await.unwrap().is_none());
         assert_eq!(
             f.reload_instance().await.spec.node.as_deref(),
             Some("node-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_migration_that_had_landed_still_moves_the_assignment() {
+        // The source lets go only of a guest the destination has said it holds.
+        // Forgetting the migration then would leave the guest assigned to the
+        // node it left, and that node would start it a second time.
+        let (f, controller) = fixture();
+        f.instance("node-a").await;
+        f.migration("node-a", "node-b").await;
+        f.settle(&controller).await;
+        f.destination_claims("node-b").await;
+        f.source_lets_go().await;
+        f.cancel().await;
+        f.settle(&controller).await;
+
+        assert_eq!(
+            f.reload_instance().await.spec.node.as_deref(),
+            Some("node-b")
         );
     }
 
@@ -500,9 +765,10 @@ mod tests {
         // read path's job — `migration_condition` answers `NoSuchInstance` —
         // and backing this object off would only delay the pass that finds it.
         let (f, controller) = fixture();
-        let m = f.migration("node-a", "node-b").await;
+        f.migration("node-a", "node-b").await;
+        f.settle(&controller).await;
         let revision = f.revision().await;
-        controller.reconcile(MIGRATION, Some(&m)).await.unwrap();
+        f.settle(&controller).await;
         assert_eq!(f.revision().await, revision);
     }
 

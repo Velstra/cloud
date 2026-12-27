@@ -903,6 +903,12 @@ async function maintenanceInto(host, r) {
       parts.push(el("p.muted", going.length + " will move: " +
         going.map((g) => shortName(g.instance) + " → " + g.to).join(", ")));
     }
+    // Each with what it says about itself: one that does not go on holds up the
+    // drain, and this is where somebody waits for it.
+    for (const m of answer.moving || []) {
+      parts.push(el("p.muted", shortName(m.instance) + " is moving to " + m.to + ": " +
+        m.detail));
+    }
     if (stuck.length) {
       // Named one per line with every node's verdict, not counted: the remedy
       // for "a generation too old" and the remedy for "it holds a GPU" are

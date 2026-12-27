@@ -34,6 +34,10 @@ use velstra_cloud_store::{Entry, Event, Expect, MemoryStore, Store, StoreError, 
 pub const REGION: &str = "eu-central";
 pub const CELL: &str = "cell-1";
 pub const IMAGE: &str = "projects/p1/images/sha256-abc";
+/// A real-length digest: the bytes are filed on a node under `sha256-<64 hex>`, so a
+/// short one names nothing.
+pub const IMAGE_DIGEST: &str =
+    "sha256:a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913";
 /// What the node files that image's bytes under — its digest, not its name.
 pub const IMAGE_STORED: &str =
     "sha256-a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913";
@@ -112,7 +116,7 @@ pub async fn create_migration(
     mode: velstra_cloud_model::migration::MigrationMode,
     status: MigrationStatus,
 ) -> Migration {
-    let migration = Resource::new(
+    let mut migration = Resource::new(
         meta(name),
         MigrationSpec {
             instance: instance.to_string(),
@@ -123,6 +127,10 @@ pub async fn create_migration(
         },
         status,
     );
+    // The controller's first act, without which nothing is sent.
+    migration
+        .meta
+        .add_finalizer(velstra_cloud_model::handover::MIGRATION_FINALIZER);
     migrations(store)
         .create(
             &migration,
@@ -158,9 +166,12 @@ pub fn node_agent(
     vmm: &FakeVmm,
     datapath: &FakeDatapath,
 ) -> Agent {
+    let mut config = AgentConfig::new(node, REGION, CELL);
+    // Passes follow one another here without any time going by.
+    config.resend_after = std::time::Duration::ZERO;
     Agent::new(
         store,
-        AgentConfig::new(node, REGION, CELL),
+        config,
         Arc::new(vmm.clone()),
         Arc::new(datapath.clone()),
     )
@@ -265,21 +276,27 @@ pub async fn create_instance(
 /// carried on the wire, shown in the console, and read by nothing until the
 /// agent learned to resolve it.
 pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
+    register_image_with(store, name, |_| ()).await;
+}
+
+/// The same with something else in it.
+pub async fn register_image_with(
+    store: &Arc<dyn Store>,
+    name: &str,
+    change: impl FnOnce(&mut ImageSpec),
+) {
     let images: TypedStore<ImageSpec, ImageStatus> = TypedStore::new(store.clone(), CELL, "images");
     if images.get(name).await.ok().flatten().is_some() {
         return;
     }
-    let image = Resource::new(
+    let mut image = Resource::new(
         meta(name),
         ImageSpec {
             from: String::new(),
             family: "debian-13".into(),
             version: "20260815".into(),
             source_instance: None,
-            // A real-length digest: the bytes are filed on a node under
-            // `sha256-<64 hex>`, so a short one names nothing.
-            digest: "sha256:a563f72f58d859571895f7b2777cada5baf5c39c00560a285ad546a899833913"
-                .into(),
+            digest: IMAGE_DIGEST.into(),
             format: ImageFormat::Raw,
             size_bytes: 1024,
             source_url: "file:///var/lib/velstra/images/abc.raw".into(),
@@ -290,6 +307,10 @@ pub async fn register_image(store: &Arc<dyn Store>, name: &str) {
         },
         ImageStatus::default(),
     );
+    change(&mut image.spec);
+    image
+        .status
+        .was_verified(&image.spec, image.spec.size_bytes);
     let _ = images
         .create(
             &image,
@@ -651,6 +672,12 @@ pub struct Brittle {
     /// Objects a list leaves out though they are there, as one answered from a
     /// copy that is behind does.
     behind_on: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Objects a list has as they once were, by key.
+    frozen: std::sync::Mutex<std::collections::BTreeMap<String, Entry>>,
+    /// Objects that are in every list and do not answer when asked by name.
+    refused: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What somebody else writes just before this agent writes its node.
+    meanwhile: std::sync::Mutex<Option<(String, Vec<u8>)>>,
 }
 
 impl Brittle {
@@ -660,6 +687,9 @@ impl Brittle {
             dead: AtomicBool::new(false),
             unanswered: Default::default(),
             behind_on: Default::default(),
+            frozen: Default::default(),
+            refused: Default::default(),
+            meanwhile: Default::default(),
         })
     }
 
@@ -683,8 +713,39 @@ impl Brittle {
         self.behind_on.lock().unwrap().insert(name.to_string());
     }
 
+    /// Lists have this object as it is now from here on; asked for by name, it
+    /// is what it has become since.
+    pub async fn freeze(&self, kind: &str, name: &str) {
+        let key = velstra_cloud_store::key_for(CELL, kind, name);
+        let entry = self.inner.get(&key).await.unwrap().expect(name);
+        self.frozen.lock().unwrap().insert(key, entry);
+    }
+
+    /// The same with an object as it once was.
+    pub fn list_as(&self, earlier: Entry) {
+        let key = earlier.key.clone();
+        self.frozen.lock().unwrap().insert(key, earlier);
+    }
+
     pub fn catch_up(&self) {
         self.behind_on.lock().unwrap().clear();
+        self.frozen.lock().unwrap().clear();
+    }
+
+    /// Asked for by name, this object does not answer.
+    pub fn refuse(&self, name: &str) {
+        self.refused.lock().unwrap().insert(name.to_string());
+    }
+
+    /// Somebody else writes this after the agent has read it, and before its
+    /// next heartbeat.
+    pub fn meanwhile(&self, kind: &str, name: &str, value: Vec<u8>) {
+        let key = velstra_cloud_store::key_for(CELL, kind, name);
+        *self.meanwhile.lock().unwrap() = Some((key, value));
+    }
+
+    pub fn refuse_nothing(&self) {
+        self.refused.lock().unwrap().clear();
     }
 
     fn read(&self, key: &str) -> Result<(), StoreError> {
@@ -704,6 +765,13 @@ impl Brittle {
 impl Store for Brittle {
     async fn get(&self, key: &str) -> Result<Option<Entry>, StoreError> {
         self.read(key)?;
+        let refused = self.refused.lock().unwrap().clone();
+        if refused
+            .iter()
+            .any(|name| key.ends_with(&format!("/{name}")))
+        {
+            return Err(StoreError::Backend(format!("{key} does not answer")));
+        }
         self.inner.get(key).await
     }
 
@@ -716,6 +784,12 @@ impl Store for Brittle {
                 .iter()
                 .any(|name| e.key.ends_with(&format!("/{name}")))
         });
+        let frozen = self.frozen.lock().unwrap();
+        for entry in &mut entries {
+            if let Some(once) = frozen.get(&entry.key) {
+                *entry = once.clone();
+            }
+        }
         Ok(entries)
     }
 
@@ -737,6 +811,12 @@ impl Store for Brittle {
     async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision, StoreError> {
         if self.dead.load(Ordering::SeqCst) {
             return Err(StoreError::Backend("the agent stopped existing".into()));
+        }
+        if key.contains("/nodes/") {
+            let other = self.meanwhile.lock().unwrap().take();
+            if let Some((key, value)) = other {
+                self.inner.put(&key, value, Expect::Any).await?;
+            }
         }
         self.inner.put(key, value, expect).await
     }
