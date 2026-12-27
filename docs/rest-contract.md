@@ -3415,6 +3415,8 @@ node*, and the API enforces what it may do:
 A guest on its way to a node or from it counts as one of its guests until a minute
 after the move is over. In addition:
 
+- A list of `attachments` in one project that names no node also has what is attached
+  to such a guest. Every other list has only the node's own.
 - A node with a BGP session of its own is a gateway: it is told the external
   networks, their subnets, and every floating IP that has a port.
 - A network that is older than one of these and has the same `spec.vni` is told in
