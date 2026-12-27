@@ -658,6 +658,27 @@ fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
         })
 }
 
+/// Where Debian's package puts it, which is not in everybody's `PATH`.
+const NFT_BINARY: &str = "/usr/sbin/nft";
+
+/// The one of the package, or the one the node agent would find.
+fn nft_binary() -> &'static str {
+    if Path::new(NFT_BINARY).exists() {
+        NFT_BINARY
+    } else {
+        "nft"
+    }
+}
+
+/// Refuse a seed whose node could not keep its guests apart.
+fn refuse_an_old_nftables(m: &Machine, binary: &str) -> Result<()> {
+    if !m.roles.contains(&Role::Hypervisor) || m.vmm == "fake" {
+        return Ok(());
+    }
+    velstra_cloud_wire::nftables::check_nftables(binary, m.local_network)
+        .map_err(|why| anyhow::anyhow!("{why}. Nothing was written"))
+}
+
 /// Ask — or read a file — then write, then say what happens next.
 pub fn run_with(
     dir: Option<PathBuf>,
@@ -733,6 +754,7 @@ pub fn run_with(
     // one this machine will run may not have been built yet.
     if !nixos {
         refuse_an_unsafe_hypervisor(&machine, CLOUD_HYPERVISOR_BINARY)?;
+        refuse_an_old_nftables(&machine, nft_binary())?;
     }
     let from = if config.is_some() && join.is_none() {
         Answers::File
@@ -2705,6 +2727,36 @@ mod join_tests {
         assert!(refuse_an_unsafe_hypervisor(&with("qemu", hypervisor()), "echo").is_ok());
         let pool_only = with("cloud-hypervisor", vec![Role::Pool]);
         assert!(refuse_an_unsafe_hypervisor(&pool_only, "echo").is_ok());
+    }
+
+    #[test]
+    fn a_seed_is_refused_when_its_node_has_no_nftables_it_can_use() {
+        let dir = scratch("old-nft");
+        let node = from_join(&token(false), &dir).expect("a machine");
+        let with = |local_network| Machine {
+            local_network,
+            ..node.clone()
+        };
+        for local_network in [true, false] {
+            let why = refuse_an_old_nftables(&with(local_network), "/nowhere/nft")
+                .expect_err("accepted")
+                .to_string();
+            assert!(why.contains("Nothing was written"), "{why}");
+        }
+
+        // One that is there and does not know the rule. Only a gateway writes it.
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("nft");
+        fs::write(&old, "#!/bin/sh\necho 'syntax error' >&2\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        let old = old.to_str().unwrap();
+        assert!(refuse_an_old_nftables(&with(true), old).is_err());
+        assert!(refuse_an_old_nftables(&with(false), old).is_ok());
+
+        // A machine without guests writes no such rules.
+        let roles = vec![Role::Pool];
+        let pool_only = Machine { roles, ..node };
+        assert!(refuse_an_old_nftables(&pool_only, "/nowhere/nft").is_ok());
     }
 
     /// One string in, a machine out: every fact the six routes used to carry,

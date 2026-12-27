@@ -37,6 +37,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
+- **`setup` and the node agent say when nftables is missing, or too old** for a node that is
+  the gateway for its guests. Such a node needs one that knows `icmpv6 taddr`, as the one of
+  Debian 13 does. `setup` writes nothing then.
 - **Nodes that share their state directory are updated independently of each other.** Each
   notes its update in a directory of its own, `updates/<node>/`. *Upgrading:* with
   `--shared-state`, an update that failed or was interrupted under the earlier agent is

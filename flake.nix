@@ -2706,7 +2706,8 @@
         # operator actually types.
         #   nix build .#checks.x86_64-linux.setup -L
         setup =
-          pkgs.runCommand "velstra-cloud-setup-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          # nftables because setup asks the one it finds: a node with guests needs it.
+          pkgs.runCommand "velstra-cloud-setup-check" { nativeBuildInputs = with pkgs; [ nftables python3 ]; } ''
             PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 -m unittest discover \
               -s ${self}/deploy/control-plane -p 'test_register_nodes.py'
             mkdir -p seed
@@ -2747,14 +2748,14 @@
             correcthorsebattery
             correcthorsebattery
             n
-            y
+            $2
             y
             ANSWERS
             }
 
             # Cloud Hypervisor first, which this sandbox does not have: the
             # wizard says so and writes nothing.
-            if answers 2 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1; then
+            if answers 2 y | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1; then
               cat out
               echo "a node was set up without the hypervisor it is to use" >&2
               exit 1
@@ -2762,8 +2763,20 @@
             grep -q "Nothing was written" out || { cat out; exit 1; }
             test -z "$(ls -A seed)"
 
-            # The same answers with QEMU.
-            answers 1 | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1 \
+            # With QEMU, on a machine without nftables: whether or not the node is
+            # the gateway for its guests, setup says so and writes nothing.
+            for gateway in y n; do
+              if answers 1 $gateway | PATH=/nowhere ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1; then
+                cat out
+                echo "a node was set up without nftables" >&2
+                exit 1
+              fi
+              grep -q "needs nftables. Nothing was written" out || { cat out; exit 1; }
+              test -z "$(ls -A seed)"
+            done
+
+            # The same answers with nftables.
+            answers 1 y | ${velstra-cloud}/bin/velstra-cloud-node setup --dir "$PWD/seed" --nixos false > out 2>&1 \
               || { cat out; exit 1; }
 
             seed=$(cat seed/node.env)
