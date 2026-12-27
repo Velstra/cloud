@@ -293,7 +293,7 @@ impl Api {
         }
     }
 
-    /// A message without a mask carries every field there is. A tenant is not
+    /// A message carries every field there is. A tenant is not
     /// shown which machine it is, so an empty one there is one nobody named.
     pub(crate) fn leave_out_a_machine_not_named(
         &self,

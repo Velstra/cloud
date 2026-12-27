@@ -278,7 +278,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 - The labels `velstra.io/fenced-from` and `velstra.io/handed-over` name machines, and a
   project neither reads them nor narrows a list by them. *Upgrading:* nothing to do.
 - A project reads and changes its attachments over gRPC as over REST. `node` and `at` are
-  empty there. *Upgrading:* nothing to do.
+  empty there. It may name all of `spec` or `*` in `update_mask`, for every kind.
+  *Upgrading:* nothing to do.
 - **A field that names an object by its id takes nothing but an id.** That holds for
   `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
   cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
