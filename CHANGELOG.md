@@ -267,7 +267,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   `NoValidHost` says what the machines of the cell lack for the guest. An image has no
   `cachedOn` and `fetchingOn` for a project, a backup no `agent`, and `:explainRecovery`
   no `node`. A refused delete names the objects the caller may read and counts the
-  others. Operators and agents read everything as before. *Upgrading:* a script that
+  others. Both consoles leave the columns about machines out for a project. Operators and
+  agents read everything as before. *Upgrading:* a script that
   reads one of these with an account of a project needs one of a cell operator; `reason`
   is what to branch on, not the sentence.
 - **A field that names an object by its id takes nothing but an id.** That holds for

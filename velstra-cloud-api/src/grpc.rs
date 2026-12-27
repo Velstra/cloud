@@ -117,8 +117,14 @@ impl Service {
     /// A client that read an object and is sending it back carries the status
     /// it read, and that is not an attempt to write it — so only a *difference*
     /// is refused, and a message with no status at all says nothing and is
-    /// left alone.
-    async fn refuse_status_change<S, T>(&self, name: &ResourceName, sent: T) -> ApiResult<()>
+    /// left alone. What was read is what this caller is told, which for a project
+    /// is less than what is stored.
+    async fn refuse_status_change<S, T>(
+        &self,
+        name: &ResourceName,
+        sent: T,
+        who: &Identity,
+    ) -> ApiResult<()>
     where
         S: DeserializeOwned,
         T: DeserializeOwned + Default + PartialEq + Serialize,
@@ -127,7 +133,11 @@ impl Service {
             return Ok(());
         }
         let stored: Resource<S, T> = self.api.typed(name).await?;
-        if sent != stored.status {
+        if sent == stored.status {
+            return Ok(());
+        }
+        let told: Resource<S, T> = self.read(&name.to_string(), who).await?;
+        if sent != told.status {
             return Err(ApiError::invalid(
                 "status is written by the agent that owns the object, and this update would change it",
             )
@@ -358,7 +368,7 @@ macro_rules! service {
                     let meta = sent.meta.unwrap_or_default();
                     let name = ResourceName::parse(&meta.name).map_err(ApiError::from)?;
                     if let Some(status) = sent.status.as_ref() {
-                        self.refuse_status_change::<$spec, $status>(&name, <$status>::from(status))
+                        self.refuse_status_change::<$spec, $status>(&name, <$status>::from(status), &who)
                             .await?;
                     }
                     let spec = <$spec>::from(&sent.spec.unwrap_or_default());

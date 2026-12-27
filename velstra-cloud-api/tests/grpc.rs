@@ -899,3 +899,73 @@ async fn both_transports_refuse_a_name_of_another_project() {
     let (status, said) = both.http("PATCH", "projects/p1/ports/a", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
 }
+
+/// Whoever sends back an object as they read it writes no status, also where a
+/// project reads less of it than is stored.
+#[tokio::test]
+async fn a_project_sends_a_guest_back_as_it_read_it() {
+    use velstra_cloud_api::Identity;
+    use velstra_cloud_model::{
+        Condition,
+        access::Writer,
+        meta::ConditionStatus,
+        resources::{InstanceSpec, InstanceStatus},
+    };
+    use velstra_cloud_proto::v1::GetRequest;
+    use velstra_cloud_store::TypedStore;
+
+    const GUEST: &str = "projects/p1/instances/web";
+    let store: Arc<dyn velstra_cloud_store::Store> = Arc::new(MemoryStore::new());
+    let verifier = Arc::new(StaticTokenVerifier::new([(
+        TOKEN.to_string(),
+        Identity::new("ada"),
+    )]));
+    let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+        .with_cell_admins(vec!["operator".into()]);
+    let operator = Identity::new("operator");
+    let hers = json!([{"role": "admin", "members": ["ada"]}]);
+    let project = json!({"id": "p1", "spec": {"bindings": hers}});
+    let guest = json!({"id": "web", "spec": {"vcpus": 1, "memory_mib": 512, "node": "hv-1"}});
+    for (parent, kind, body) in [
+        ("", "projects", project),
+        ("projects/p1", "instances", guest),
+    ] {
+        api.create(parent, kind, &body, &operator).await.unwrap();
+    }
+    let guests: TypedStore<InstanceSpec, InstanceStatus> =
+        TypedStore::new(store, "cell-1", "instances");
+    let mut stored = guests.get(GUEST).await.unwrap().unwrap();
+    stored.status.node = Some("hv-1".into());
+    stored.status.conditions = vec![Condition::new(
+        "HostActions",
+        ConditionStatus::False,
+        "ActionFailed",
+        "hv-1 did not answer",
+        1,
+    )];
+    guests
+        .update(&stored, &Writer::agent("hv-1"))
+        .await
+        .unwrap();
+
+    let grpc = Service::new(api);
+    let get = GetRequest { name: GUEST.into() };
+    let mut read = grpc.get_instance(signed(get)).await.unwrap().into_inner();
+    let update = |instance: &v1::Instance| {
+        signed(UpdateInstanceRequest {
+            instance: Some(instance.clone()),
+            ..Default::default()
+        })
+    };
+    read.spec.as_mut().unwrap().vcpus = 2;
+    grpc.update_instance(update(&read)).await.unwrap();
+    let after = guests.get(GUEST).await.unwrap().unwrap();
+    assert_eq!(after.spec.vcpus, 2);
+    assert_eq!(after.spec.node.as_deref(), Some("hv-1"));
+    assert_eq!(after.status, stored.status, "the status is as it was");
+
+    // Anything else in it is still an attempt to write it.
+    read.status.as_mut().unwrap().console_bytes = 7;
+    let refused = grpc.update_instance(update(&read)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+}

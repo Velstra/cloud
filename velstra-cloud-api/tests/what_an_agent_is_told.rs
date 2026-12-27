@@ -1142,3 +1142,70 @@ async fn a_node_is_told_the_names_on_the_subnets_of_its_guests() {
         assert_eq!(refused, Some(Code::PermissionDenied));
     }
 }
+
+/// An agent acts on what it reads and writes it back. What a project does not read of
+/// its objects, the agent of the node and that of the pool do.
+#[tokio::test]
+async fn an_agent_reads_its_objects_as_they_are_stored() {
+    let cell = Cell::new().await;
+    let said = json!([{
+        "kind": "HostActions", "status": "False", "reason": "ActionFailed",
+        "message": "node-a: see nodes/node-a and projects/b/instances/web",
+        "observed_generation": 1, "last_transition": 1,
+    }]);
+    let on = |half: Value| {
+        let mut half = half;
+        half["conditions"] = said.clone();
+        half
+    };
+    let node = json!({ "node": "node-a" });
+    cell.put::<InstanceSpec, InstanceStatus>(
+        "projects/a/instances/web",
+        node.clone(),
+        on(node.clone()),
+    )
+    .await;
+    cell.put::<PortSpec, PortStatus>("projects/a/ports/web", node.clone(), on(node))
+        .await;
+    cell.put::<BackupSpec, BackupStatus>(
+        "projects/a/backups/x",
+        json!({ "pool": "pool-a", "volume": "projects/a/volumes/v" }),
+        on(json!({ "agent": "pool-a", "verify_error": "/srv/x on node-a" })),
+    )
+    .await;
+    for (who, kind, object) in [
+        (&cell.node, "instances", "projects/a/instances/web"),
+        (&cell.node, "ports", "projects/a/ports/web"),
+        (&cell.pool, "backups", "projects/a/backups/x"),
+    ] {
+        let key = key_for(CELL, kind, object);
+        let entry = cell.store.get(&key).await.unwrap().unwrap();
+        let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+        let is_whole = |read: &Value, at: &str| {
+            for half in ["spec", "status"] {
+                for (field, value) in stored[half].as_object().unwrap() {
+                    let read = &read[half][field];
+                    assert!(
+                        read == value || (value.is_null() && read.is_null()),
+                        "{at} {kind}: {half}.{field} is {read}, and {value} is stored"
+                    );
+                }
+            }
+        };
+        is_whole(&cell.get(who, object).await.unwrap(), "a read of");
+        let listed = cell.list(who, kind).await;
+        let one = listed.iter().find(|o| {
+            let name = velstra_cloud_api::json::joined(&o["meta"]["name"]);
+            name.as_deref() == Some(object)
+        });
+        is_whole(one.expect("it is in the list"), "a list of");
+        let watched = cell.api.watch_for("", kind, None, Filter::none(), who);
+        let mut events = Box::pin(watched.await.unwrap());
+        cell.put_bytes(kind, object, entry.value.clone()).await;
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        let Ok(Some(WatchEvent::Put(document))) = event else {
+            panic!("no event of {object}: {event:?}")
+        };
+        is_whole(&document, "a watch of");
+    }
+}

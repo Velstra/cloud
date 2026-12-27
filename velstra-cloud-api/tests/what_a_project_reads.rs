@@ -570,3 +570,42 @@ async fn a_machine_without_a_console_is_not_named() {
     assert!(why.contains("serves no console"), "{why}");
     assert!(!why.contains(NODE), "{why}");
 }
+
+/// What is not told is not cleared by whoever sends back what they read.
+#[tokio::test]
+async fn sending_back_what_was_read_keeps_what_was_not() {
+    let cell = Cell::new().await;
+    for (kind, node, agent) in [("instances", "node", "node"), ("backups", "", "agent")] {
+        let object = match kind {
+            "instances" => a_guest(&cell, json!([])).await.to_string(),
+            _ => {
+                let object = "projects/p1/backups/x";
+                let mut status = stored("backups", "status");
+                status["agent"] = json!(NODE);
+                cell.put(object, stored("backups", "spec"), status).await;
+                object.to_string()
+            }
+        };
+        let read = cell.api.get(&name(&object), &who(ADA)).await.unwrap();
+        let labels = json!({ "tier": "front" });
+        let mut body = json!({ "meta": { "labels": labels } });
+        if kind == "instances" {
+            body["spec"] = read["spec"].clone();
+            body["spec"]["vcpus"] = json!(2);
+        }
+        let changed = cell.api.patch(&name(&object), &body, None, &who(ADA)).await;
+        changed.unwrap_or_else(|why| panic!("{kind}: {why}"));
+        let whole = cell.api.get(&name(&object), &who(OPERATOR)).await.unwrap();
+        assert_eq!(whole["meta"]["labels"], labels, "{kind}");
+        assert_eq!(whole["status"][agent], NODE, "{kind}");
+        if !node.is_empty() {
+            assert_eq!(whole["spec"][node], NODE, "{kind}");
+            assert_eq!(whole["spec"]["vcpus"], 2, "{kind}");
+        }
+        // And the status is nobody's to send over REST, whatever is in it.
+        let body = json!({ "status": read["status"] });
+        let refused = cell.api.patch(&name(&object), &body, None, &who(ADA)).await;
+        let refused = refused.map(|_| ()).unwrap_err();
+        assert_eq!(refused.code, Code::InvalidArgument, "{kind}");
+    }
+}
