@@ -3366,6 +3366,8 @@ before the change is stored, the change is refused with `FAILED_PRECONDITION`, a
 of it is stored. The same holds for a project in `sharedWith` of an image. While a delete is
 not finished, a list with its name in it is refused as well, also when the name was in it
 before. A name that nobody has can be given a role or an image in advance.
+So an old list that is sent once the delete has gone through counts as such a grant: read
+the object again before you change its list, and send its revision as `If-Match`.
 
 ### Node agents, and the two ways they write
 
