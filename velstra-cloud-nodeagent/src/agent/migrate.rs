@@ -1047,6 +1047,7 @@ impl Agent {
             .lock()
             .unwrap()
             .retain(|uid, _| mine.iter().any(|m| m.meta.uid == *uid));
+        self.arrivals.keep(&mine);
         if mine.is_empty() {
             return;
         }
@@ -1179,6 +1180,20 @@ impl Agent {
                 }
             };
             let receiver = fresh.receivers.get(&name);
+            match (step, &instance) {
+                // Nothing that is ended here takes anything along any more.
+                (DestinationStep::Close | DestinationStep::Abandon | DestinationStep::Kill, _) => {
+                    self.arrivals.forget(migration)
+                }
+                // Also when it runs already: an agent that was replaced in that
+                // moment has watched nothing.
+                (DestinationStep::Listen | DestinationStep::Nothing, Some(instance))
+                    if transfer && (receiver.is_some() || fresh.runs(&name)) =>
+                {
+                    self.watch_for_arrival(migration, instance, cell);
+                }
+                _ => {}
+            }
 
             let mut next = migration.clone();
             next.status.node = Some(self.config.node.clone());

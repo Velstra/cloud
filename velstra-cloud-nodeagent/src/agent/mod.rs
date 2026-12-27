@@ -65,6 +65,7 @@ use crate::{
     progress::{self, Progress},
 };
 
+mod arrival;
 mod asked;
 mod ceph;
 mod deadline;
@@ -148,6 +149,9 @@ pub struct AgentConfig {
     pub shared_state: bool,
     /// How often to look at a live transfer that involves this node.
     pub transfer_poll: Duration,
+    /// How often to ask whether a guest that is on its way here runs by now.
+    /// This is how long it may have no network after it moved, so it is short.
+    pub arrival_poll: Duration,
     /// How long after beginning a transfer it may be begun again.
     pub resend_after: Duration,
     pub disk_transfer: Option<crate::disk_transfer::Config>,
@@ -205,6 +209,7 @@ impl AgentConfig {
             console_tls: false,
             shared_state: false,
             transfer_poll: Duration::from_secs(2),
+            arrival_poll: Duration::from_millis(50),
             resend_after: Duration::from_secs(30),
             disk_transfer: None,
             image_signing_keys: Vec::new(),
@@ -604,6 +609,8 @@ pub struct Agent {
     /// Whether a live transfer involves this node, and the next pass should not
     /// wait for an event: a hypervisor that is done does not write to the cell.
     transfer_open: AtomicBool,
+    /// The guests on their way here, watched between the passes. See [`arrival`].
+    arrivals: arrival::Arrivals,
     /// Which guests it is over for, and what ends them.
     deadline: Arc<Deadline>,
     /// The half of the host that speaks BGP, when it has one. `None` — the
@@ -684,6 +691,7 @@ impl Agent {
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
             sent_at: std::sync::Mutex::new(BTreeMap::new()),
             transfer_open: AtomicBool::new(false),
+            arrivals: arrival::Arrivals::default(),
             lease: deadline.lease(),
             try_again: AtomicBool::new(false),
             progress: Progress::default(),
@@ -943,6 +951,7 @@ impl Agent {
                     if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
                 _ = tokio::time::sleep(TRY_AGAIN_AFTER),
                     if self.try_again.load(Ordering::Relaxed) => Next::Woken,
+                _ = self.arrivals.landed() => Next::Woken,
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
                 }

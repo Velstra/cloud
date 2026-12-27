@@ -473,6 +473,16 @@ pub trait Vmm: Send + Sync + 'static {
     /// whatever supervises the process and never concluded from a socket.
     async fn holds_process(&self, instance: &str) -> Result<bool>;
 
+    /// Returns once a guest that is being sent to this machine runs here.
+    ///
+    /// It looks every `poll`, many times a second, so an implementation asks that
+    /// guest's hypervisor and nothing else. No answer is a no: it looks again.
+    async fn arrival(&self, instance: &str, poll: std::time::Duration) {
+        while !self.observe().await.is_ok_and(|host| host.runs(instance)) {
+            tokio::time::sleep(poll).await;
+        }
+    }
+
     /// Open a volume for a guest and return the device the guest sees.
     /// Plug a volume into a running guest.
     ///

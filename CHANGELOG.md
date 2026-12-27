@@ -44,6 +44,8 @@ is. A tag makes that revision a real one instead of `dirty`.
   the lost node is confirmed off. That node takes neither back when it returns, and no
   open migration gives the guest back to it. The guest can be moved back later.
 - **A port is created together with its security groups.**
+- **The port of a guest that is moved live follows as soon as the guest runs on the
+  destination,** also with Fabric. When a move fails, the port stays where it is.
 - **Recovery waits for every migration that names the guest.** `:explainRecovery` goes by
   the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
   `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered

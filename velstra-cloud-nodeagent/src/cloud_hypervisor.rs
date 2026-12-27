@@ -998,6 +998,38 @@ impl Vmm for CloudHypervisorVmm {
         Ok(false)
     }
 
+    async fn arrival(&self, instance: &str, poll: Duration) {
+        let unit = self.incoming_unit(instance);
+        let mut pid = None;
+        loop {
+            if pid.is_none() {
+                pid = hostfs::main_pid(self.layout.scope, &unit).await;
+            }
+            let url = self.receiver_url(instance).await;
+            let port = url.as_deref().and_then(hostfs::port_of);
+            // It answers nothing while it waits for a guest or takes one in, so
+            // its own sockets are looked at first, as in `incoming`.
+            let is_receiving = match (pid, port) {
+                (Some(pid), Some(port)) => {
+                    let sockets = tokio::task::spawn_blocking(move || hostfs::port_use(pid, port));
+                    sockets.await.is_ok_and(|s| s.connected || s.listening)
+                }
+                _ => false,
+            };
+            if !is_receiving {
+                let socket = self.incoming_socket(instance).await;
+                if let Answer::Guest(body) = self.ask(&socket).await
+                    && state_of(&body) == InstanceState::Running
+                {
+                    return;
+                }
+                // It may be another process by now.
+                pid = None;
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
     async fn delete(&self, instance: &str) -> Result<()> {
         // Either socket: a guest that arrived by migration answers on the
         // incoming one, and asking the absent one would skip the shutdown.

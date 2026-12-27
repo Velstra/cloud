@@ -1359,6 +1359,64 @@ impl TwoNodes {
     }
 }
 
+/// A guest runs on its new node before anybody has written that down. Its port
+/// comes with it then, as it is, and the source has not let go of anything.
+#[tokio::test]
+async fn a_port_moves_with_its_guest_and_keeps_its_rules() {
+    let Some(cell) = TwoNodes::new(20931, "vm", "10.20.0.17").await else {
+        return;
+    };
+    let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
+    let tap = cell
+        .source
+        .program(PORT, spec, network, rules)
+        .await
+        .expect("programming the port on the source");
+    let before = cell.ports().await;
+    cell.destination
+        .prepare_incoming(PORT, spec, network, rules)
+        .await
+        .expect("a wire for the receiver");
+    assert_eq!(cell.ports().await, before, "moved before the guest arrived");
+
+    let mut configs = every_config_of(&cell.fabric, "node-b").await;
+    cell.destination
+        .take_over(PORT, spec, network, &["node-a"])
+        .await
+        .expect("taking the port over");
+    comes_with_its_rules(&mut configs, &tap).await;
+
+    let after = cell.ports().await;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0].host, "node-b");
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].mac, before[0].mac);
+    assert_eq!(after[0].rate_limit_mbit, Some(250));
+
+    // Asked again, as after a restart of the agent.
+    cell.destination
+        .take_over(PORT, spec, network, &["node-a"])
+        .await
+        .expect("it is here already");
+    // The source lets go afterwards, and takes nothing with it.
+    cell.source.unprogram(PORT).await.expect("letting go");
+    assert_eq!(cell.ports().await, after);
+    let served = cell.fabric.served_with("node-b", &tap).await;
+    let policy = served
+        .interfaces
+        .iter()
+        .find(|i| i.name == tap)
+        .unwrap()
+        .policy;
+    assert!(
+        served
+            .policies
+            .iter()
+            .any(|p| p.id == policy && p.egress_default_drop)
+    );
+    let _ = cell.destination.unprogram(PORT).await;
+}
+
 /// Only the port that is meant. A tap's name is short, and two ports can come to
 /// the same one.
 #[tokio::test]
