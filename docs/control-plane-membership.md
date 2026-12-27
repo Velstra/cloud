@@ -182,8 +182,12 @@ Debian may start a standalone etcd during package installation; stop it and
 back up/verify its database before preparing the joining node. The reconciler
 refuses an existing data directory on a node absent from the current membership,
 and never erases it. etcd identities are owned by the `etcd` service account;
-the deployment runner uses root for client-key access. Configuration changes
-restart etcd before readiness is checked.
+the deployment runner uses root for client-key access.
+
+A run restarts etcd on the members whose settings, certificate or CA changed since
+their etcd started, and on one that does not answer. The others go on running. While
+members are restarted, a request can take 7 seconds and end with `503`, and a write
+with that answer may have been made.
 
 Set `VELSTRA_DEPLOY_KNOWN_HOSTS` to a deployment-specific SSH known-hosts file.
 Populate it using fingerprints verified through the provisioner's trusted
