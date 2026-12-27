@@ -2495,6 +2495,22 @@ impl Agent {
                         }
                         Err(why) => return Err(format!("{port} gets no wire yet: {why}").into()),
                     };
+                    // Its last node was fenced and cannot give the port back. From
+                    // every node the cell has written on the guest: the last one may
+                    // have been lost before it had taken the port from the one before.
+                    let fenced: Vec<&str> =
+                        velstra_cloud_model::ha::fenced_from(&instance.meta.labels)
+                            .filter(|node| *node != self.config.node)
+                            .collect();
+                    if !fenced.is_empty()
+                        && let Err(why) = self
+                            .datapath
+                            .take_over(port, &p.spec, network, &fenced)
+                            .await
+                    {
+                        // It may have given it back before it was.
+                        tracing::debug!(%port, ?fenced, "nothing taken over: {why}");
+                    }
                     match self.datapath.program(port, &p.spec, network, &rules).await {
                         Ok(_) => return Ok(self.far_end(cell, port).await?),
                         Err(e) => Err(e),

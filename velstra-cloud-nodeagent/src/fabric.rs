@@ -898,6 +898,64 @@ impl Datapath for FabricDatapath {
         Ok(tap)
     }
 
+    /// The port as the fabric has it, moved to this host. It keeps its id, and
+    /// with it its addresses, its ceiling and its rules.
+    async fn take_over(
+        &self,
+        port: &str,
+        spec: &PortSpec,
+        network: &NetworkSpec,
+        from: &[&str],
+    ) -> Result<()> {
+        let tap = self.taps.tap_for(port);
+        let address = spec.address.as_deref().and_then(Self::guest_v4);
+        let mut client = self.client().await?;
+        let ports = client
+            .list_ports(pb::ListPortsRequest {})
+            .await
+            .map_err(|e| HostError::failed(format!("asking the fabric for {port}: {e}")))?
+            .into_inner()
+            .ports;
+        // Not by the tap alone: its name is short, and two ports can come to
+        // the same one on two nodes.
+        let there = ports
+            .iter()
+            .find(|p| p.tap == tap && p.vni == network.vni && Self::guest_v4(&p.ip) == address)
+            .ok_or_else(|| {
+                HostError::failed(format!("the fabric has no port to take over for {port}"))
+            })?;
+        if there.host != self.host {
+            if !from.contains(&there.host.as_str()) {
+                return Err(HostError::failed(format!(
+                    "{port} is on {} and not on {}; it stays there",
+                    there.host,
+                    from.join(" or ")
+                )));
+            }
+            self.declare_host(&mut client).await?;
+            // Its security groups first, as with a port that is created.
+            client
+                .bind_port_security_group(pb::BindPortSecurityGroupRequest {
+                    port_id: there.id.clone(),
+                    group: Some(Self::group_for(port)),
+                })
+                .await
+                .map_err(|e| HostError::failed(format!("binding the rules for {port}: {e}")))?;
+            client
+                .migrate_port(pb::MigratePortRequest {
+                    id: there.id.clone(),
+                    host: self.host.clone(),
+                    tap: tap.clone(),
+                })
+                .await
+                .map_err(|e| HostError::failed(format!("moving {port} to this host: {e}")))?;
+        }
+        if let Some(ip) = address {
+            Self::ensure_metadata_route(ip, &tap).await?;
+        }
+        Ok(())
+    }
+
     async fn program(
         &self,
         port: &str,

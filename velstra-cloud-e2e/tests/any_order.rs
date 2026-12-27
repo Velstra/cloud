@@ -36,12 +36,12 @@ use velstra_cloud_model::{
     reconcile::NODE_SILENT_AFTER_MS,
     resources::{
         DesiredState, Image, ImageFormat, ImageSpec, ImageStatus, Instance, InstanceSpec,
-        InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, Node, NodeSpec, NodeStatus,
-        Resource,
+        InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Node,
+        NodeSpec, NodeStatus, PortSpec, PortStatus, Resource,
     },
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Fault, Layout,
+    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Fault, Layout, fake::FakeFabric,
 };
 use velstra_cloud_store::{Expect, MemoryStore, Store, TypedStore};
 
@@ -54,6 +54,9 @@ const GUESTS: [(&str, OnNodeLoss); 2] = [
     ("projects/p1/instances/restarts", OnNodeLoss::Restart),
     ("projects/p1/instances/stays", OnNodeLoss::Leave),
 ];
+/// The port of the guest with the same number.
+const PORTS: [&str; 2] = ["projects/p1/ports/restarts", "projects/p1/ports/stays"];
+const NETWORK: &str = "projects/p1/networks/n1";
 const IMAGE: &str = "projects/p1/images/sha256-abc";
 const DIGEST: &str = "sha256:17bfebfb2d61335a30fb1119cc9894ed15605293c627cf8428f28864a832bf5a";
 const FENCE_AFTER_S: u64 = 60;
@@ -152,6 +155,7 @@ struct Walk {
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
     machines: Vec<Machine>,
+    fabric: FakeFabric,
     dice: Dice,
     /// Keys of objects nobody can read, with the field that makes them so and
     /// what it was.
@@ -201,7 +205,7 @@ impl Walk {
         image.status.was_verified(&image.spec, 1024);
         images.create(&image, &test).await.unwrap();
 
-        let network = FakeNetwork::new();
+        let (network, fabric) = (FakeNetwork::new(), FakeFabric::new());
         let shared = Arc::new(tempfile::tempdir().unwrap());
         let machines = NODES
             .into_iter()
@@ -212,7 +216,7 @@ impl Walk {
                 let mut machine = Machine {
                     id,
                     vmm,
-                    datapath: Arc::new(FakeDatapath::new()),
+                    datapath: Arc::new(fabric.datapath(id)),
                     line: Arc::new(Line::to(&store)),
                     run: tempfile::tempdir().unwrap(),
                     shared: shared.clone(),
@@ -232,6 +236,7 @@ impl Walk {
             nodes: TypedStore::new(store.clone(), CELL, "nodes"),
             store,
             machines,
+            fabric,
             dice: Dice(seed),
             unreadable: BTreeMap::new(),
             moves: 0,
@@ -253,6 +258,35 @@ impl Walk {
             );
             walk.nodes.create(&node, &test).await.unwrap();
         }
+        let network = Resource::new(
+            meta(NETWORK),
+            NetworkSpec {
+                vni: 100,
+                mtu: 1450,
+                ..Default::default()
+            },
+            NetworkStatus::default(),
+        );
+        TypedStore::<NetworkSpec, NetworkStatus>::new(walk.store.clone(), CELL, "networks")
+            .create(&network, &test)
+            .await
+            .unwrap();
+        for (at, name) in PORTS.into_iter().enumerate() {
+            let port = Resource::new(
+                meta(name),
+                PortSpec {
+                    network: NETWORK.into(),
+                    node: Some(NODES[at].into()),
+                    address: Some(format!("10.0.0.{}/24", at + 5)),
+                    ..Default::default()
+                },
+                PortStatus::default(),
+            );
+            TypedStore::<PortSpec, PortStatus>::new(walk.store.clone(), CELL, "ports")
+                .create(&port, &test)
+                .await
+                .unwrap();
+        }
         for (at, (name, on_node_loss)) in GUESTS.into_iter().enumerate() {
             let mut guest: Instance = Resource::new(
                 meta(name),
@@ -264,6 +298,7 @@ impl Walk {
                     desired_state: DesiredState::Running,
                     on_node_loss,
                     node: Some(NODES[at].into()),
+                    ports: vec![PORTS[at].into()],
                     ..Default::default()
                 },
                 InstanceStatus::default(),
@@ -969,6 +1004,9 @@ impl Walk {
             );
             let guest = self.instances.get(name).await.unwrap().unwrap();
             let on = Some(running[0]);
+            let port = name.replace("/instances/", "/ports/");
+            let host = self.fabric.host_of(&port);
+            assert_eq!(host.as_deref(), on, "{port}\n{}", self.story());
             assert_eq!(guest.spec.node.as_deref(), on, "{}", self.story());
             assert_eq!(guest.status.node.as_deref(), on, "{}", self.story());
             assert_eq!(

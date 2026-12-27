@@ -648,6 +648,14 @@ pub trait Datapath: Send + Sync + 'static {
     /// the VNI — and its MTU, and neither is derivable from a resource name. The
     /// fake and the tap-only datapath ignore it; the one that programs an
     /// overlay cannot.
+    async fn program(
+        &self,
+        port: &str,
+        spec: &PortSpec,
+        network: &NetworkSpec,
+        rules: &[ResolvedRule],
+    ) -> Result<String>;
+
     /// Prepare the receiver's wire without taking the source's network identity.
     async fn prepare_incoming(
         &self,
@@ -659,13 +667,25 @@ pub trait Datapath: Send + Sync + 'static {
         self.program(port, spec, network, rules).await
     }
 
-    async fn program(
+    /// The guest that uses this port has arrived here: what is left of
+    /// [`Datapath::prepare_incoming`] until its traffic comes here too.
+    ///
+    /// Asked for the moment the guest runs, long before the cell has written
+    /// down that it moved, and while the source still has its half. The port is
+    /// *moved*, never made again, so it keeps its address, its rules and its
+    /// ceiling. An error leaves it where it is.
+    ///
+    /// Only from `from`, the nodes the guest came from. A port that is on any
+    /// other one is there for a reason this node does not know.
+    async fn take_over(
         &self,
-        port: &str,
-        spec: &PortSpec,
-        network: &NetworkSpec,
-        rules: &[ResolvedRule],
-    ) -> Result<String>;
+        _port: &str,
+        _spec: &PortSpec,
+        _network: &NetworkSpec,
+        _from: &[&str],
+    ) -> Result<()> {
+        Ok(())
+    }
 
     async fn unprogram(&self, port: &str) -> Result<()>;
 }

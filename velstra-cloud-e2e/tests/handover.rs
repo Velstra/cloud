@@ -31,12 +31,13 @@ use velstra_cloud_model::{
     migration::{Migration, MigrationMode, MigrationSpec, MigrationStatus},
     resources::{
         DesiredState, Image, ImageFormat, ImageSpec, ImageStatus, Instance, InstanceSpec,
-        InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, Node, NodeSpec, NodeStatus,
-        Resource,
+        InstanceState, InstanceStatus, NODE_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Node,
+        NodeSpec, NodeStatus, PortSpec, PortStatus, Resource,
     },
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, fake::Fault,
+    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm,
+    fake::{FakeFabric, Fault},
 };
 use velstra_cloud_store::{Expect, MemoryStore, Store, TypedStore};
 
@@ -46,6 +47,8 @@ const TOKEN: &str = "e2e-token";
 const GUEST: &str = "projects/p1/instances/i1";
 const MOVE: &str = "projects/p1/migrations/m1";
 const MOVE_AGAIN: &str = "projects/p1/migrations/m2";
+const PORT: &str = "projects/p1/ports/web";
+const NETWORK: &str = "projects/p1/networks/n1";
 const IMAGE: &str = "projects/p1/images/sha256-abc";
 const DIGEST: &str = "sha256:17bfebfb2d61335a30fb1119cc9894ed15605293c627cf8428f28864a832bf5a";
 
@@ -65,10 +68,15 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(id: &'static str, store: &Arc<dyn Store>, network: &FakeNetwork) -> Self {
+    fn new(
+        id: &'static str,
+        store: &Arc<dyn Store>,
+        network: &FakeNetwork,
+        fabric: &FakeFabric,
+    ) -> Self {
         let vmm = Arc::new(network.host(id));
         vmm.drive_transfers();
-        let datapath = Arc::new(FakeDatapath::new());
+        let datapath = Arc::new(fabric.datapath(id));
         let line = Arc::new(Line::to(store));
         let agent = agent(id, &line, &vmm, &datapath);
         Self {
@@ -196,6 +204,7 @@ struct Cell {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
+    fabric: FakeFabric,
     source: Machine,
     destination: Machine,
     /// A node that has nothing to do with it.
@@ -313,16 +322,49 @@ impl Cell {
         image.status.was_verified(&image.spec, 1024);
         images.create(&image, &test).await.unwrap();
 
-        let network = FakeNetwork::new();
+        TypedStore::<NetworkSpec, NetworkStatus>::new(store.clone(), CELL, "networks")
+            .create(
+                &Resource::new(
+                    meta(NETWORK),
+                    NetworkSpec {
+                        vni: 100,
+                        mtu: 1450,
+                        ..Default::default()
+                    },
+                    NetworkStatus::default(),
+                ),
+                &test,
+            )
+            .await
+            .unwrap();
+        TypedStore::<PortSpec, PortStatus>::new(store.clone(), CELL, "ports")
+            .create(
+                &Resource::new(
+                    meta(PORT),
+                    PortSpec {
+                        network: NETWORK.into(),
+                        node: Some(node.into()),
+                        address: Some("10.0.0.5/24".into()),
+                        ..Default::default()
+                    },
+                    PortStatus::default(),
+                ),
+                &test,
+            )
+            .await
+            .unwrap();
+
+        let (network, fabric) = (FakeNetwork::new(), FakeFabric::new());
         let cell = Cell {
             address,
             server,
             instances: TypedStore::new(store.clone(), CELL, "instances"),
             migrations: TypedStore::new(store.clone(), CELL, "migrations"),
             nodes: TypedStore::new(store.clone(), CELL, "nodes"),
-            source: Machine::new("node-a", &store, &network),
-            destination: Machine::new("node-b", &store, &network),
-            bystander: Machine::new("node-c", &store, &network),
+            source: Machine::new("node-a", &store, &network, &fabric),
+            destination: Machine::new("node-b", &store, &network, &fabric),
+            bystander: Machine::new("node-c", &store, &network, &fabric),
+            fabric,
             dark: None,
             step: 0,
             away: None,
@@ -348,6 +390,7 @@ impl Cell {
                 desired_state: DesiredState::Running,
                 on_node_loss: OnNodeLoss::Restart,
                 node: Some(node.into()),
+                ports: vec![PORT.into()],
                 ..Default::default()
             },
             InstanceStatus::default(),
@@ -548,6 +591,14 @@ impl Cell {
 
     /// Recovery, an hour later, and a scheduler that has one node to choose.
     async fn recover(&mut self) {
+        let left = match self.dark {
+            Some(Actor::Source) => "node-b",
+            _ => "node-a",
+        };
+        self.recover_on(left).await;
+    }
+
+    async fn recover_on(&mut self, left: &str) {
         let recovery = RecoveryController::new(
             self.instances.clone(),
             self.nodes.clone(),
@@ -557,10 +608,6 @@ impl Cell {
         sweep(&recovery, &self.instances).await.unwrap();
         let mut guest = self.instances.get(GUEST).await.unwrap().unwrap();
         if guest.spec.node.is_none() {
-            let left = match self.dark {
-                Some(Actor::Source) => "node-b",
-                _ => "node-a",
-            };
             guest.spec.node = Some(left.into());
             guest.meta.generation += 1;
             self.instances
@@ -778,6 +825,11 @@ impl Cell {
         assert_eq!(instance.spec.node.as_deref(), Some(running[0]), "{story}");
         assert_eq!(instance.status.node.as_deref(), Some(running[0]), "{story}");
         assert_eq!(instance.status.state, InstanceState::Running, "{story}");
+        assert_eq!(
+            self.fabric.host_of(PORT).as_deref(),
+            Some(running[0]),
+            "its traffic goes to another node\n{story}"
+        );
         // A restart from disk loses everything the guest had not written, so it
         // does not pass for a guest that was saved.
         if !self.memory_lost {
@@ -1455,4 +1507,28 @@ async fn a_guest_that_arrived_is_not_ended_because_of_what_an_old_list_says() {
         })
         .collect())
     .await;
+}
+
+/// Its node is lost, and then the one it was to be started on instead, before that
+/// one had done anything. The port is still on the first one.
+#[tokio::test]
+async fn a_guest_that_loses_two_nodes_in_a_row_has_its_network_on_the_third() {
+    let mut cell = Cell::with_a_guest_on("node-b").await;
+    cell.register_nodes().await;
+    for (lost, next) in [(Actor::Destination, "node-a"), (Actor::Source, "node-c")] {
+        cell.lose_power(lost);
+        cell.confirm_fencing(lost).await;
+        for _ in 0..4 {
+            cell.controllers().await;
+            cell.recover_on(next).await;
+        }
+        let guest = cell.instances.get(GUEST).await.unwrap().unwrap();
+        assert_eq!(guest.spec.node.as_deref(), Some(next));
+    }
+    assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
+    for _ in 0..4 {
+        cell.bystander.agent.resync().await;
+    }
+    assert!(cell.bystander.vmm.is_running(GUEST));
+    assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-c"));
 }

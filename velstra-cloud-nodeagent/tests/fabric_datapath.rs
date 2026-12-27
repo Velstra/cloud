@@ -1217,3 +1217,166 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
     assert!(config.srv6_routes.is_empty());
     assert!(config.srv6_floods.is_empty());
 }
+
+/// Two nodes of one cell, and a port with a rule and a ceiling.
+struct TwoNodes {
+    fabric: Fabric,
+    source: FabricDatapath,
+    destination: FabricDatapath,
+    spec: PortSpec,
+    network: NetworkSpec,
+    rules: Vec<ResolvedRule>,
+}
+
+impl TwoNodes {
+    async fn new(base: u16, prefix: &str, address: &str) -> Option<Self> {
+        let Some(binary) = controller_binary() else {
+            eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+            return None;
+        };
+        if !may_make_a_tap() {
+            eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+            return None;
+        }
+        let Some(fabric) = Fabric::start_on(&binary, base).await else {
+            eprintln!("skipped: the fabric controller would not start on its ports");
+            return None;
+        };
+        fabric
+            .client()
+            .await
+            .expect("a client")
+            .add_network(pb::NetworkSpec {
+                vni: VNI,
+                name: "blue".into(),
+                subnet: "10.20.0.0/24".into(),
+                default_action: pb::Action::Drop as i32,
+                drop_icmp: false,
+            })
+            .await
+            .expect("declaring the network");
+        let node = |name: &str, last: u8| {
+            FabricDatapath::new(
+                TapDatapath::new(prefix, None),
+                &fabric.admin,
+                name,
+                Underlay {
+                    vtep: format!("127.0.0.{last}"),
+                    iface: "lo".into(),
+                    mac: format!("02:00:00:00:00:{last:02x}"),
+                    mtu: 1450,
+                    srv6_locator: None,
+                },
+            )
+        };
+        Some(Self {
+            source: node("node-a", 1),
+            destination: node("node-b", 2),
+            fabric,
+            spec: PortSpec {
+                network: "projects/p1/networks/n1".into(),
+                subnet: "projects/p1/subnets/s1".into(),
+                node: Some("node-a".into()),
+                address: Some(address.into()),
+                mac: Some("02:ab:cd:ef:00:07".into()),
+                security_groups: vec!["projects/p1/security-groups/web".into()],
+                rate_limit_mbit: Some(250),
+            },
+            network: NetworkSpec {
+                host_bridge: String::new(),
+                vni: VNI,
+                mtu: 1450,
+                external: false,
+                announce: Default::default(),
+            },
+            rules: vec![rule(Protocol::Tcp, 443, 443)],
+        })
+    }
+
+    async fn ports(&self) -> Vec<pb::PortInfo> {
+        self.fabric
+            .client()
+            .await
+            .expect("a client")
+            .list_ports(pb::ListPortsRequest {})
+            .await
+            .expect("listing ports")
+            .into_inner()
+            .ports
+    }
+}
+
+/// Only the port that is meant. A tap's name is short, and two ports can come to
+/// the same one.
+#[tokio::test]
+async fn a_port_that_is_not_the_guests_is_not_taken_over() {
+    let Some(cell) = TwoNodes::new(20951, "vn", "10.20.0.27").await else {
+        return;
+    };
+    let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
+    assert!(
+        cell.destination
+            .take_over(PORT, spec, network, &["node-a"])
+            .await
+            .is_err(),
+        "there is nothing to take over yet"
+    );
+    assert!(cell.ports().await.is_empty());
+
+    cell.source
+        .program(PORT, spec, network, rules)
+        .await
+        .expect("programming the port on the source");
+    let another = PortSpec {
+        address: Some("10.20.0.28".into()),
+        ..spec.clone()
+    };
+    assert!(
+        cell.destination
+            .take_over(PORT, &another, network, &["node-a"])
+            .await
+            .is_err()
+    );
+    assert!(
+        cell.destination
+            .take_over(PORT, spec, network, &["node-c"])
+            .await
+            .is_err(),
+        "taken from a node the guest did not come from"
+    );
+    assert_eq!(cell.ports().await[0].host, "node-a");
+    let _ = cell.source.unprogram(PORT).await;
+}
+
+/// A node that lost its power gives nothing back. The guest is started on
+/// another one, and its address with it.
+#[tokio::test]
+async fn a_port_is_taken_from_a_node_that_was_fenced() {
+    let Some(cell) = TwoNodes::new(20991, "vp", "10.20.0.47").await else {
+        return;
+    };
+    let (spec, network, rules) = (&cell.spec, &cell.network, &cell.rules);
+    cell.source
+        .program(PORT, spec, network, rules)
+        .await
+        .expect("programming the port on the node that will be lost");
+    assert!(
+        cell.destination
+            .program(PORT, spec, network, rules)
+            .await
+            .is_err(),
+        "an address on two nodes"
+    );
+    cell.destination
+        .take_over(PORT, spec, network, &["node-a"])
+        .await
+        .expect("taking it from the fenced node");
+    cell.destination
+        .program(PORT, spec, network, rules)
+        .await
+        .expect("and going on as with any port");
+    let ports = cell.ports().await;
+    assert_eq!(ports.len(), 1, "{ports:?}");
+    assert_eq!(ports[0].host, "node-b");
+    let _ = cell.destination.unprogram(PORT).await;
+}

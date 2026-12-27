@@ -1516,11 +1516,80 @@ struct Fabric {
 #[derive(Clone, Default)]
 pub struct FakeDatapath {
     fabric: Arc<Mutex<Fabric>>,
+    /// What this machine shares with the others, and its name there.
+    cell: Option<(FakeFabric, String)>,
+}
+
+/// What the machines of one cell have in common when they are on a fabric: a
+/// port has one address, so it is on one of them at a time. It has to go from
+/// one before another one can make it, or be moved.
+#[derive(Clone, Default)]
+pub struct FakeFabric {
+    ports: Arc<Mutex<BTreeMap<String, Bound>>>,
+}
+
+struct Bound {
+    host: String,
+    rules: Vec<ResolvedRule>,
+}
+
+impl FakeFabric {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn datapath(&self, host: &str) -> FakeDatapath {
+        FakeDatapath {
+            cell: Some((self.clone(), host.to_string())),
+            ..Default::default()
+        }
+    }
+
+    /// Where this port's traffic goes.
+    pub fn host_of(&self, port: &str) -> Option<String> {
+        self.ports.lock().unwrap().get(port).map(|p| p.host.clone())
+    }
+
+    /// The rules it is in force with there.
+    pub fn rules_of(&self, port: &str) -> Option<Vec<ResolvedRule>> {
+        self.ports
+            .lock()
+            .unwrap()
+            .get(port)
+            .map(|p| p.rules.clone())
+    }
+
+    fn make(&self, host: &str, port: &str, rules: &[ResolvedRule]) -> Result<()> {
+        let mut ports = self.ports.lock().unwrap();
+        if let Some(there) = ports.get(port).filter(|p| p.host != host) {
+            return Err(HostError::failed(format!(
+                "the address of {port} is already allocated on {}",
+                there.host
+            )));
+        }
+        let bound = Bound {
+            host: host.to_string(),
+            rules: rules.to_vec(),
+        };
+        ports.insert(port.to_string(), bound);
+        Ok(())
+    }
+}
+
+fn tap_of(port: &str) -> String {
+    format!("vt-{}", port.rsplit('/').next().unwrap_or(port))
 }
 
 impl FakeDatapath {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether this port is on this machine, which a tap alone does not say.
+    fn is_mine(&self, port: &str) -> bool {
+        self.cell
+            .as_ref()
+            .is_none_or(|(fabric, host)| fabric.host_of(port).as_ref() == Some(host))
     }
 
     /// Make reading the whole datapath fail, until healed.
@@ -1605,6 +1674,7 @@ impl Datapath for FakeDatapath {
         let hidden = f.holds_rules_elsewhere;
         Ok(f.taps
             .iter()
+            .filter(|(port, _)| self.is_mine(port))
             .map(|(port, tap)| {
                 (
                     port.clone(),
@@ -1640,15 +1710,65 @@ impl Datapath for FakeDatapath {
         if let Some(why) = f.faults.get(port) {
             return Err(HostError::failed(why));
         }
-        let tap = format!("vt-{}", port.rsplit('/').next().unwrap_or(port));
+        if let Some((fabric, host)) = &self.cell {
+            fabric.make(host, port, rules)?;
+        }
+        let tap = tap_of(port);
         f.taps.insert(port.to_string(), tap.clone());
         f.rules.insert(port.to_string(), rules.to_vec());
         Ok(tap)
     }
 
+    async fn prepare_incoming(
+        &self,
+        port: &str,
+        spec: &PortSpec,
+        network: &NetworkSpec,
+        rules: &[ResolvedRule],
+    ) -> Result<String> {
+        if self.cell.is_none() {
+            return self.program(port, spec, network, rules).await;
+        }
+        let tap = tap_of(port);
+        let mut f = self.fabric.lock().unwrap();
+        f.taps.insert(port.to_string(), tap.clone());
+        Ok(tap)
+    }
+
+    async fn take_over(
+        &self,
+        port: &str,
+        _spec: &PortSpec,
+        _network: &NetworkSpec,
+        from: &[&str],
+    ) -> Result<()> {
+        let Some((fabric, host)) = &self.cell else {
+            return Ok(());
+        };
+        let mut f = self.fabric.lock().unwrap();
+        if let Some(why) = f.faults.get(port) {
+            return Err(HostError::failed(why));
+        }
+        let mut ports = fabric.ports.lock().unwrap();
+        let Some(bound) = ports.get_mut(port) else {
+            return Err(HostError::failed("there is no such port to take over"));
+        };
+        if bound.host != *host && !from.contains(&bound.host.as_str()) {
+            return Err(HostError::failed(format!("{port} is on {}", bound.host)));
+        }
+        bound.host = host.clone();
+        f.rules.insert(port.to_string(), bound.rules.clone());
+        Ok(())
+    }
+
     async fn unprogram(&self, port: &str) -> Result<()> {
         let mut f = self.fabric.lock().unwrap();
         *f.unprograms.entry(port.to_string()).or_default() += 1;
+        if let Some((fabric, _)) = &self.cell
+            && self.is_mine(port)
+        {
+            fabric.ports.lock().unwrap().remove(port);
+        }
         f.taps.remove(port);
         f.rules.remove(port);
         // After the tap, deliberately: a real teardown removes the device first
