@@ -97,15 +97,15 @@ fn decide(phase: &Phase, wanted: Option<&Wanted>, installed: &Installed) -> Deci
 
 pub struct Updater {
     /// Where the fetched file lands and the attempt is noted. Of this node alone.
-    dir: PathBuf,
+    place: Place,
     phase: Arc<Mutex<Phase>>,
 }
 
 impl Updater {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(place: Place) -> Self {
         Self {
-            phase: Arc::new(Mutex::new(read_attempt(&dir))),
-            dir,
+            phase: Arc::new(Mutex::new(place.attempt())),
+            place,
         }
     }
 
@@ -124,7 +124,7 @@ impl Updater {
         match decide(&current, wanted, installed) {
             Decision::Nothing => {
                 if !matches!(current, Phase::Working { .. }) {
-                    if let Err(message) = clear_attempt(&self.dir) {
+                    if let Err(message) = self.place.clear() {
                         return Some(Condition::new(
                             UPDATING,
                             ConditionStatus::False,
@@ -139,7 +139,7 @@ impl Updater {
             }
             Decision::Say(status, reason, message) => {
                 if reason == "UpToDate" {
-                    if let Err(message) = clear_attempt(&self.dir) {
+                    if let Err(message) = self.place.clear() {
                         return Some(Condition::new(
                             UPDATING,
                             ConditionStatus::False,
@@ -165,7 +165,7 @@ impl Updater {
                 };
                 drop(held);
                 let phase = self.phase.clone();
-                let dir = self.dir.clone();
+                let dir = self.place.own.clone();
                 let kind = installed.kind;
                 tokio::spawn(async move {
                     let outcome = run(&dir, &wanted, kind, cell, &phase).await;
@@ -198,19 +198,37 @@ impl Updater {
 
 /// Where this node keeps its updates: in a directory of its own, because the state
 /// directory can be on storage that all nodes mount.
-///
-/// An earlier agent noted its attempt in `updates` itself. On a machine's own disk
-/// that is this node's, and it is taken along. On shared storage nobody can say
-/// whose it is, so it is left there and nobody goes by it.
-pub fn dir_of(updates: &Path, node: &str, is_shared: bool) -> std::io::Result<PathBuf> {
-    let own = updates.join(node);
-    let (earlier, now) = (updates.join("attempt.json"), own.join("attempt.json"));
-    if !is_shared && earlier.exists() && !now.exists() {
-        std::fs::create_dir_all(&own)?;
-        std::fs::rename(&earlier, &now)?;
-        std::fs::File::open(&own)?.sync_all()?;
+#[derive(Clone, Debug)]
+pub struct Place {
+    own: PathBuf,
+    /// The directory where an earlier agent noted its attempt, if that can only
+    /// be this node's. It is read and cleared, and not moved: a machine that
+    /// falls back to that agent has to find it.
+    earlier: Option<PathBuf>,
+}
+
+impl Place {
+    /// On shared storage nobody can say whose an earlier note is, so it is left
+    /// there and nobody goes by it.
+    pub fn new(updates: &Path, node: &str, is_shared: bool) -> Self {
+        Self {
+            own: updates.join(node),
+            earlier: (!is_shared).then(|| updates.to_path_buf()),
+        }
     }
-    Ok(own)
+
+    /// What was attempted last, by whichever agent.
+    fn attempt(&self) -> Phase {
+        match (read_attempt(&self.own), &self.earlier) {
+            (Phase::Idle, Some(earlier)) => read_attempt(earlier),
+            (own, _) => own,
+        }
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        clear_attempt(&self.own)?;
+        self.earlier.as_deref().map_or(Ok(()), clear_attempt)
+    }
 }
 
 /// An unfinished attempt must never be replayed on boot: the machine may
@@ -601,17 +619,34 @@ mod tests {
         ));
     }
 
+    /// Other tests spawn processes in parallel. A released lock may remain
+    /// transiently busy while an inherited descriptor is still closing;
+    /// the required invariant is that it becomes clear, not that one
+    /// nonblocking attempt succeeds at a particular instant.
+    fn soon<T>(attempt: impl Fn() -> Result<T, String>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match attempt() {
+                Ok(done) => return done,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("the released lock stayed blocked: {error}"),
+            }
+        }
+    }
+
     /// Two nodes whose state directory is the same storage.
     #[test]
     fn an_update_of_one_node_says_nothing_about_another() {
         let updates = tempfile::tempdir().unwrap();
-        let of = |node: &str| dir_of(updates.path(), node, true).unwrap();
-        let _running = record_attempt(&of("node-a"), &wanted()).unwrap();
-        assert_eq!(read_attempt(&of("node-b")), Phase::Idle);
-        clear_attempt(&of("node-b")).unwrap();
-        let _at_once = record_attempt(&of("node-b"), &wanted()).unwrap();
+        let of = |node: &str| Place::new(updates.path(), node, true);
+        let _running = record_attempt(&of("node-a").own, &wanted()).unwrap();
+        assert_eq!(of("node-b").attempt(), Phase::Idle);
+        of("node-b").clear().unwrap();
+        let _at_once = record_attempt(&of("node-b").own, &wanted()).unwrap();
         assert!(matches!(
-            read_attempt(&of("node-a")),
+            of("node-a").attempt(),
             Phase::Failed { version, .. } if version == wanted().version
         ));
     }
@@ -620,20 +655,40 @@ mod tests {
     fn an_attempt_of_an_earlier_agent_counts_where_it_can_only_be_this_nodes() {
         for (is_shared, counts) in [(false, true), (true, false)] {
             let updates = tempfile::tempdir().unwrap();
+            let note = updates.path().join("attempt.json");
             drop(record_attempt(updates.path(), &wanted()).unwrap());
-            // Asked at every start of the agent.
-            for _ in 0..2 {
-                let own = dir_of(updates.path(), "node-a", is_shared).unwrap();
-                assert_eq!(read_attempt(&own) != Phase::Idle, counts, "{is_shared}");
-            }
-            assert_eq!(updates.path().join("attempt.json").exists(), is_shared);
+            let place = Place::new(updates.path(), "node-a", is_shared);
+            assert_eq!(place.attempt() != Phase::Idle, counts, "{is_shared}");
+            // The machine can fall back to that agent, which looks only there.
+            assert!(note.exists());
+
+            soon(|| place.clear());
+            assert_eq!(note.exists(), is_shared);
+            assert_eq!(place.attempt(), Phase::Idle);
         }
+    }
+
+    /// The note of an earlier agent is about another build by then.
+    #[test]
+    fn the_nodes_own_attempt_counts_before_an_earlier_one() {
+        let updates = tempfile::tempdir().unwrap();
+        drop(record_attempt(updates.path(), &wanted()).unwrap());
+        let place = Place::new(updates.path(), "node-a", false);
+        let next = Wanted {
+            version: "next".into(),
+            ..wanted()
+        };
+        drop(record_attempt(&place.own, &next).unwrap());
+        assert!(matches!(place.attempt(), Phase::Failed { version, .. } if version == "next"));
+        soon(|| place.clear());
+        assert_eq!(place.attempt(), Phase::Idle);
     }
 
     #[test]
     fn an_interrupted_update_is_not_replayed_and_attempts_are_exclusive() {
         let scratch = tempfile::tempdir().unwrap();
-        let dir = scratch.path().join("restart");
+        let place = Place::new(scratch.path(), "restart", true);
+        let dir = place.own.clone();
         let w = wanted();
         let lock = record_attempt(&dir, &w).unwrap();
         let other = Wanted {
@@ -644,7 +699,7 @@ mod tests {
         assert!(clear_attempt(&dir).is_err());
         assert!(dir.join("attempt.json").exists());
         drop(lock);
-        let restarted = Updater::new(dir.clone());
+        let restarted = Updater::new(place);
         let phase = restarted.phase.lock().unwrap();
         assert!(matches!(
             decide(&phase, Some(&w), &running("old")),
@@ -655,22 +710,6 @@ mod tests {
             Decision::Say(ConditionStatus::False, "UpToDate", _)
         ));
         assert!(record_attempt(&dir, &w).is_err());
-        // Other tests spawn processes in parallel. A released lock may remain
-        // transiently busy while an inherited descriptor is still closing;
-        // the required invariant is that it becomes clear, not that one
-        // nonblocking attempt succeeds at a particular instant.
-        fn soon<T>(attempt: impl Fn() -> Result<T, String>) -> T {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                match attempt() {
-                    Ok(done) => return done,
-                    Err(_) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("the released lock stayed blocked: {error}"),
-                }
-            }
-        }
         soon(|| clear_attempt(&dir));
         assert_eq!(read_attempt(&dir), Phase::Idle);
         drop(soon(|| record_attempt(&dir, &w)));

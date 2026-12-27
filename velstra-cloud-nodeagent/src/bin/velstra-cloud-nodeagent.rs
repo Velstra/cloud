@@ -56,7 +56,7 @@ struct Args {
     store: String,
     /// This node's id. It must match the id in the node object, because that
     /// is what every assignment is written against.
-    #[arg(long)]
+    #[arg(long, value_parser = node_id)]
     node: String,
 
     #[arg(long)]
@@ -683,9 +683,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The same place the VMM is told to look (see `Layout.ceph` above).
     config.ceph_client_dir = Some(args.state_dir.join("ceph"));
     let updates = args.state_dir.join("updates");
-    config.updates_dir =
-        velstra_cloud_nodeagent::update::dir_of(&updates, &args.node, args.shared_state)
-            .map_err(|e| format!("taking over the update noted in {}: {e}", updates.display()))?;
+    config.updates =
+        velstra_cloud_nodeagent::update::Place::new(&updates, &args.node, args.shared_state);
     config.image_signing_keys = args
         .image_signing_key
         .iter()
@@ -1011,9 +1010,27 @@ mod seed_spellings {
     }
 }
 
+/// It names an object in the cell, and a directory on this machine.
+fn node_id(raw: &str) -> std::result::Result<String, String> {
+    if matches!(raw, "" | "." | "..") || raw.contains('/') {
+        return Err("a node's id is a name, without a slash".into());
+    }
+    Ok(raw.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nodes_id_is_a_name_and_no_path() {
+        for refused in ["", ".", "..", "/", "a/b", "../node-a"] {
+            assert!(node_id(refused).is_err(), "{refused:?}");
+        }
+        for taken in ["node-a", "hv1.example", "Node_1"] {
+            assert_eq!(node_id(taken).as_deref(), Ok(taken));
+        }
+    }
 
     #[test]
     fn ranges_named_here_and_by_the_module_are_both_reserved() {
