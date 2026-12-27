@@ -1231,14 +1231,6 @@ impl Api {
         if self.may_see_machines(who) {
             return;
         }
-        // The client keyring is published on the cluster's status so every
-        // hypervisor can read it; it is still a credential, and nobody who is
-        // not an operator has a use for it.
-        if kind == "ceph-clusters"
-            && let Some(status) = document.get_mut("status").and_then(Value::as_object_mut)
-        {
-            status.remove("client_keyring");
-        }
         told::to_a_project(kind, document);
     }
 

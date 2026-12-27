@@ -237,18 +237,25 @@ const NOT_DONE: Phrases = &[
     ),
 ];
 
-/// The fields of `spec` and `status` that name a machine or a place on one.
-const OF_THE_CELL: &[(&str, &[&str])] = &[
-    ("backups", &["agent"]),
-    ("images", &["cached_on", "fetching_on"]),
+/// The fields that are the cell's: a machine, a place on one or in Ceph, or what opens
+/// it. `node` is one of them in both halves of every kind.
+const OF_THE_CELL: &[(&str, &str, &[&str])] = &[
+    ("attachments", "spec", &["at"]),
+    ("backups", "status", &["agent"]),
+    // Every hypervisor reads it there, and it is a credential.
+    ("ceph-clusters", "status", &["client_keyring"]),
+    ("images", "status", &["cached_on", "fetching_on"]),
+    // Which classes a guest asks for, and how many of each, is in its `spec`.
+    ("instances", "status", &["devices"]),
+    ("volumes", "status", &["at"]),
 ];
 
 /// Take off an object what is for the operators of the cell.
 pub(super) fn to_a_project(kind: &str, document: &mut Value) {
-    let machines = take_machines(kind, document);
+    let taken = take_what_is_the_cells(kind, document);
     let target = document["spec"]["target"].as_str().unwrap_or_default();
     let target = kind_of(target).to_string();
-    let reader = Reader::of(document, machines);
+    let reader = Reader::of(document, taken);
     let Some(status) = document.get_mut("status") else {
         return;
     };
@@ -273,39 +280,40 @@ pub(super) fn to_a_project(kind: &str, document: &mut Value) {
     }
 }
 
-/// Remove the fields that name a machine, and answer with the names.
-fn take_machines(kind: &str, document: &mut Value) -> Vec<String> {
-    let more = OF_THE_CELL.iter().find(|(of, _)| *of == kind);
-    let more = more.map_or(&[][..], |(_, fields)| *fields);
-    let mut machines = Vec::new();
+/// Remove the fields that are the cell's, and answer with what was in them.
+fn take_what_is_the_cells(kind: &str, document: &mut Value) -> Vec<String> {
+    let mut taken = Vec::new();
     for half in ["spec", "status"] {
         let Some(part) = document.get_mut(half).and_then(Value::as_object_mut) else {
             continue;
         };
+        let more = OF_THE_CELL.iter();
+        let more = more.filter(|(of, its, _)| *of == kind && *its == half);
+        let more = more.flat_map(|(_, _, fields)| fields.iter());
         for field in ["node"].iter().chain(more) {
             match part.remove(*field) {
-                Some(Value::String(name)) => machines.push(name),
-                Some(Value::Array(names)) => {
-                    let names = names.iter().filter_map(Value::as_str);
-                    machines.extend(names.map(str::to_string));
+                Some(Value::String(one)) => taken.push(one),
+                Some(Value::Array(several)) => {
+                    let several = several.iter().filter_map(Value::as_str);
+                    taken.extend(several.map(str::to_string));
                 }
                 _ => {}
             }
         }
     }
-    machines.retain(|name| !name.is_empty());
-    machines
+    taken.retain(|one| !one.is_empty());
+    taken
 }
 
-/// Whose object it is, what it names itself, and the machines it was named with.
+/// Whose object it is, what it names itself, and what was taken off it.
 struct Reader {
     project: String,
     spec: String,
-    machines: Vec<String>,
+    taken: Vec<String>,
 }
 
 impl Reader {
-    fn of(document: &Value, machines: Vec<String>) -> Self {
+    fn of(document: &Value, taken: Vec<String>) -> Self {
         let name = joined(&document["meta"]["name"]).unwrap_or_default();
         let mut parts = name.split('/');
         let project = match (parts.next(), parts.next()) {
@@ -315,7 +323,7 @@ impl Reader {
         Self {
             project,
             spec: document["spec"].to_string(),
-            machines,
+            taken,
         }
     }
 
@@ -381,11 +389,15 @@ impl Reader {
                     && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             };
             word.starts_with("nodes/")
-                || self.machines.iter().any(|machine| machine == word)
+                || self.taken.iter().any(|taken| taken == word)
                 || (word.starts_with("projects/") && !is_its_own() && !self.spec.contains(word))
         };
         let between = |c: char| c.is_whitespace() || "\"'`,;:()[]".contains(c);
-        match message.split(between).any(is_strange) {
+        // A place is more than one word.
+        let is_place = |taken: &&String| taken.contains([':', '/']);
+        let mut places = self.taken.iter().filter(is_place);
+        let names_a_place = places.any(|place| message.contains(place.as_str()));
+        match names_a_place || message.split(between).any(is_strange) {
             true => ASK.to_string(),
             false => message.to_string(),
         }
@@ -551,10 +563,13 @@ impl Api {
 mod tests {
     use serde_json::json;
     use velstra_cloud_model::{
+        backup::BackupStatus,
+        ceph::CephClusterStatus,
         cpu::{CpuLevel, CpuMismatch},
         filtering::CannotFilter,
         pci::{NotOfferable, Shortfall},
         reconcile::{Explanation, Rejected, unschedulable_condition},
+        resources::{AttachmentSpec, InstanceStatus, VolumeStatus},
     };
 
     use super::*;
@@ -687,6 +702,71 @@ mod tests {
         let said = &document["status"]["conditions"][0];
         assert_eq!(said["reason"], json!(condition.reason));
         said["message"].as_str().unwrap().to_string()
+    }
+
+    /// Written with the types of the model: a field that gets another name there does
+    /// not build here, or is still in what is told.
+    #[test]
+    fn what_stays_with_the_cell_goes_by_the_names_of_the_model() {
+        const KEPT: &str = "kept-by-the-cell";
+        let kept = || KEPT.to_string();
+        let of = |status: Value| json!({ "status": status });
+        let ceph = CephClusterStatus {
+            client_keyring: kept(),
+            ..Default::default()
+        };
+        let volume = VolumeStatus {
+            at: Some(kept()),
+            ..Default::default()
+        };
+        let guest = InstanceStatus {
+            devices: vec![kept()],
+            ..Default::default()
+        };
+        let backup = BackupStatus {
+            agent: Some(kept()),
+            ..Default::default()
+        };
+        let disk = AttachmentSpec {
+            at: kept(),
+            ..Default::default()
+        };
+        for (kind, mut document) in [
+            ("ceph-clusters", of(json!(ceph))),
+            ("volumes", of(json!(volume))),
+            ("instances", of(json!(guest))),
+            ("backups", of(json!(backup))),
+            ("attachments", json!({ "spec": disk })),
+        ] {
+            assert!(document.to_string().contains(KEPT), "{kind}");
+            to_a_project(kind, &mut document);
+            assert!(!document.to_string().contains(KEPT), "{kind}: {document}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_that_repeats_a_place_is_not_told() {
+        for (kind, status, message) in [
+            (
+                "volumes",
+                json!({ "at": "rbd:pool-7/v-1" }),
+                "rbd:pool-7/v-1 is there",
+            ),
+            (
+                "instances",
+                json!({ "devices": ["0000:41:00.0"] }),
+                "holds 0000:41:00.0.",
+            ),
+        ] {
+            let mut document = json!({ "status": status });
+            document["status"]["conditions"] =
+                json!([{ "status": "False", "reason": "Working", "message": message }]);
+            to_a_project(kind, &mut document);
+            assert_eq!(
+                document["status"]["conditions"][0]["message"], ASK,
+                "{kind}"
+            );
+        }
     }
 
     #[test]

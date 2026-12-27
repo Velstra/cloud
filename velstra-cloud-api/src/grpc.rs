@@ -104,12 +104,11 @@ impl Service {
 
     async fn read<S, T>(&self, name: &str, who: &Identity) -> ApiResult<Resource<S, T>>
     where
-        S: DeserializeOwned,
+        S: DeserializeOwned + Default + Serialize,
         T: DeserializeOwned,
     {
         let name = ResourceName::parse(name)?;
-        let document = self.api.get(&name, who).await?;
-        Ok(serde_json::from_value(document)?)
+        typed(self.api.get(&name, who).await?)
     }
 
     /// Refuse an update that would move `status`.
@@ -126,7 +125,7 @@ impl Service {
         who: &Identity,
     ) -> ApiResult<()>
     where
-        S: DeserializeOwned,
+        S: DeserializeOwned + Default + Serialize,
         T: DeserializeOwned + Default + PartialEq + Serialize,
     {
         if sent == T::default() {
@@ -257,11 +256,19 @@ fn expect(revision: &str) -> ApiResult<Option<Revision>> {
         .map_err(|_| ApiError::invalid("a revision is one this API handed out").at("revision"))
 }
 
-fn typed<S, T>(document: Value) -> ApiResult<Resource<S, T>>
+/// An answer as the message of its kind is made from it. A project is not told which
+/// machine an object is on, and a message has a field for that: it stays empty.
+fn typed<S, T>(mut document: Value) -> ApiResult<Resource<S, T>>
 where
-    S: DeserializeOwned,
+    S: DeserializeOwned + Default + Serialize,
     T: DeserializeOwned,
 {
+    if let Some(spec) = document.get_mut("spec").and_then(Value::as_object_mut)
+        && !spec.contains_key("node")
+        && let Some(unsaid) = json!(S::default()).get("node")
+    {
+        spec.insert("node".into(), unsaid.clone());
+    }
     Ok(serde_json::from_value(document)?)
 }
 

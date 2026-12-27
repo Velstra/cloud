@@ -20,6 +20,10 @@ const OPERATOR: &str = "ops";
 const ADA: &str = "ada";
 /// The machine everything here is on.
 const NODE: &str = "rack7-hv3";
+/// Where a volume is, on the machine of its pool or in Ceph.
+const PLACE: &str = "rbd:cell-pool-7/v-0001";
+/// Where a device is in the machine.
+const DEVICE: &str = "0000:41:00.0";
 /// The other project.
 const OTHER: &str = "projects/p2";
 
@@ -175,6 +179,9 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
         "projects" => spec["bindings"] = json!([{ "role": "admin", "members": [ADA] }]),
         "audit" => spec["target"] = json!("projects/p1/instances/x"),
         "usage" => spec["project"] = json!("projects/p1"),
+        "volumes" => status["at"] = json!(PLACE),
+        "attachments" => spec["at"] = json!(PLACE),
+        "instances" => status["devices"] = json!([DEVICE]),
         "backups" => {
             status["agent"] = json!(NODE);
             status["verify_error"] = json!(format!("{NODE}: /srv/x is not there"));
@@ -192,7 +199,7 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
 
 fn assert_own(document: &Value, at: &str) {
     let text = document.to_string();
-    for strange in [NODE, OTHER, "nodes/", "ticket-4711"] {
+    for strange in [NODE, PLACE, DEVICE, OTHER, "nodes/", "ticket-4711"] {
         if let Some(found) = text.find(strange) {
             let from = text[..found].char_indices().rev().nth(120);
             let from = from.map_or(0, |(i, _)| i);
@@ -241,8 +248,12 @@ async fn nothing_a_project_reads_names_a_machine_or_another_project() {
         let read = cell.api.get(&name(&object), &who(ADA)).await;
         let whole = cell.api.get(&name(&object), &who(OPERATOR)).await.unwrap();
         assert!(whole.to_string().contains(NODE), "{kind}: the operator");
-        if kind == "images" {
-            assert_eq!(whole["status"]["cached_on"], json!([NODE]));
+        match kind {
+            "images" => assert_eq!(whole["status"]["cached_on"], json!([NODE])),
+            "volumes" => assert_eq!(whole["status"]["at"], PLACE),
+            "attachments" => assert_eq!(whole["spec"]["at"], PLACE),
+            "instances" => assert_eq!(whole["status"]["devices"], json!([DEVICE])),
+            _ => {}
         }
         let read = match read {
             Err(refused) => {
@@ -608,4 +619,18 @@ async fn sending_back_what_was_read_keeps_what_was_not() {
         let refused = refused.map(|_| ()).unwrap_err();
         assert_eq!(refused.code, Code::InvalidArgument, "{kind}");
     }
+}
+
+/// Which class a guest asks for, and how many, is the project's own and stays.
+#[tokio::test]
+async fn a_project_reads_the_classes_of_its_devices() {
+    let cell = Cell::new().await;
+    let guest = "projects/p1/instances/web";
+    let (mut spec, mut status) = (stored("instances", "spec"), stored("instances", "status"));
+    spec["devices"] = json!(["gpu", "gpu"]);
+    status["devices"] = json!([DEVICE, "0000:42:00.0"]);
+    cell.put(guest, spec, status).await;
+    let read = cell.api.get(&name(guest), &who(ADA)).await.unwrap();
+    assert_eq!(read["spec"]["devices"], json!(["gpu", "gpu"]));
+    assert_eq!(read["status"].get("devices"), None);
 }

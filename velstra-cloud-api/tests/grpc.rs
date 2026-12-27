@@ -969,3 +969,102 @@ async fn a_project_sends_a_guest_back_as_it_read_it() {
     let refused = grpc.update_instance(update(&read)).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
 }
+
+/// The place of a disk is not told either, and a client that sends the object back
+/// does not say anything about it.
+#[tokio::test]
+async fn a_project_sends_a_disk_back_as_it_read_it() {
+    use velstra_cloud_api::Identity;
+    use velstra_cloud_model::{
+        access::Writer,
+        meta::{Meta, Placement, ResourceName},
+        resources::{
+            Attachment, AttachmentSpec, AttachmentStatus, Volume, VolumeSpec, VolumeStatus,
+        },
+    };
+    use velstra_cloud_proto::v1::{UpdateAttachmentRequest, UpdateVolumeRequest};
+    use velstra_cloud_store::TypedStore;
+
+    const PLACE: &str = "rbd:pool-7/v-1";
+    const VOLUME: &str = "projects/p1/volumes/v";
+    const DISK: &str = "projects/p1/attachments/d";
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let ada = [(TOKEN.to_string(), Identity::new("ada"))];
+    let verifier = Arc::new(StaticTokenVerifier::new(ada));
+    let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
+        .with_cell_admins(vec!["operator".into()]);
+    let hers = json!([{"role": "admin", "members": ["ada"]}]);
+    let project = json!({"id": "p1", "spec": {"bindings": hers}});
+    let operator = Identity::new("operator");
+    let made = api.create("", "projects", &project, &operator).await;
+    made.unwrap();
+
+    let meta = |name| {
+        let name = ResourceName::parse(name).unwrap();
+        Meta::new(name, Placement::new("eu-central", "cell-1"))
+    };
+    let volumes: TypedStore<VolumeSpec, VolumeStatus> =
+        TypedStore::new(store.clone(), "cell-1", "volumes");
+    let spec = VolumeSpec {
+        size_gib: 1,
+        pool: "nvme".into(),
+        ..Default::default()
+    };
+    let status = VolumeStatus {
+        provisioned: true,
+        at: Some(PLACE.into()),
+        ..Default::default()
+    };
+    let volume = Volume::new(meta(VOLUME), spec, status);
+    volumes
+        .create(&volume, &Writer::controller("test"))
+        .await
+        .unwrap();
+    let disks: TypedStore<AttachmentSpec, AttachmentStatus> =
+        TypedStore::new(store, "cell-1", "attachments");
+    let spec = AttachmentSpec {
+        volume: VOLUME.into(),
+        instance: "projects/p1/instances/web".into(),
+        node: "hv-1".into(),
+        at: PLACE.into(),
+        ..Default::default()
+    };
+    let disk = Attachment::new(meta(DISK), spec, Default::default());
+    disks
+        .create(&disk, &Writer::controller("test"))
+        .await
+        .unwrap();
+
+    let grpc = Service::new(api);
+    let get = |name: &str| signed(GetRequest { name: name.into() });
+    let mut read = grpc.get_volume(get(VOLUME)).await.unwrap().into_inner();
+    assert_eq!(read.status.as_ref().unwrap().at, None);
+    read.spec.as_mut().unwrap().size_gib = 2;
+    let update = UpdateVolumeRequest {
+        volume: Some(read),
+        ..Default::default()
+    };
+    grpc.update_volume(signed(update)).await.unwrap();
+    let after = volumes.get(VOLUME).await.unwrap().unwrap();
+    assert_eq!(after.spec.size_gib, 2);
+    assert_eq!(after.status, volume.status);
+
+    let all = ListRequest {
+        parent: "projects/p1".into(),
+        ..Default::default()
+    };
+    let listed = grpc.list_attachments(signed(all)).await.unwrap();
+    let mut read = grpc.get_attachment(get(DISK)).await.unwrap().into_inner();
+    assert_eq!(listed.into_inner().attachments, [read.clone()]);
+    assert_eq!(read.spec.as_ref().unwrap().node, "");
+    assert_eq!(read.spec.as_ref().unwrap().at, "");
+    read.spec.as_mut().unwrap().read_only = true;
+    let update = UpdateAttachmentRequest {
+        attachment: Some(read),
+        ..Default::default()
+    };
+    grpc.update_attachment(signed(update)).await.unwrap();
+    let after = disks.get(DISK).await.unwrap().unwrap();
+    assert!(after.spec.read_only);
+    assert_eq!((&*after.spec.at, &*after.spec.node), (PLACE, "hv-1"));
+}

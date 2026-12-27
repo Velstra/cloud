@@ -1162,7 +1162,21 @@ async fn an_agent_reads_its_objects_as_they_are_stored() {
     cell.put::<InstanceSpec, InstanceStatus>(
         "projects/a/instances/web",
         node.clone(),
+        on(json!({ "node": "node-a", "devices": ["0000:41:00.0"] })),
+    )
+    .await;
+    let place = "rbd:cell-pool-7/v-0001";
+    cell.put::<AttachmentSpec, AttachmentStatus>(
+        "projects/a/attachments/d",
+        json!({ "node": "node-a", "at": place, "instance": "projects/a/instances/web",
+                "volume": "projects/a/volumes/d" }),
         on(node.clone()),
+    )
+    .await;
+    cell.put::<VolumeSpec, VolumeStatus>(
+        "projects/a/volumes/d",
+        json!({ "pool": "pool-a" }),
+        on(json!({ "pool": "pool-a", "at": place })),
     )
     .await;
     cell.put::<PortSpec, PortStatus>("projects/a/ports/web", node.clone(), on(node))
@@ -1176,6 +1190,8 @@ async fn an_agent_reads_its_objects_as_they_are_stored() {
     for (who, kind, object) in [
         (&cell.node, "instances", "projects/a/instances/web"),
         (&cell.node, "ports", "projects/a/ports/web"),
+        (&cell.node, "attachments", "projects/a/attachments/d"),
+        (&cell.pool, "volumes", "projects/a/volumes/d"),
         (&cell.pool, "backups", "projects/a/backups/x"),
     ] {
         let key = key_for(CELL, kind, object);

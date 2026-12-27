@@ -7,8 +7,8 @@
 //!
 //! What is judged is the value a document would leave behind and never that it
 //! mentions a field, because a client may send an object back as it read it. The
-//! exception is a field that names a machine: a tenant does not see those, and to
-//! accept the right value would be to say which it is.
+//! exception is a field that names a machine or a place on one: a tenant does not see
+//! those, and to accept the right value would be to say which it is.
 
 use serde_json::Value;
 use velstra_cloud_model::{meta::ResourceName, resources::SHARED_WITH_EVERY_PROJECT};
@@ -62,7 +62,7 @@ const FIELDS: &[(&str, Fields)] = &[
         ("instance", Maker(ANOTHER_ATTACHMENT)),
         ("read_only", Project),
         ("node", Hidden(WHICH_MACHINE)),
-        ("at", Cell(FROM_THE_VOLUME)),
+        ("at", Hidden(FROM_THE_VOLUME)),
         ("limits", Cell(FROM_THE_VOLUME)),
     ]),
     ("backup-schedules", &[
