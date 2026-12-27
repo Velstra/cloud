@@ -2301,6 +2301,10 @@ POST /api/v1/projects/p1/migrations → 202
 `connections` may be given; omitted, they are the model's defaults — live
 pre-copy, a 300 ms final pause, an hour, one stream — never zeroes.
 
+`downtimeMs` is the pause of the guest itself. Its network follows after that: on a
+cell with Fabric the new node gets the port once the guest has arrived, and the guest
+cannot be reached for some seconds. Connections go on afterwards if they wait that long.
+
 `PostCopy` is a known mode and is refused. There the guest runs on the
 destination while part of its memory is still only on the source, and both nodes
 have to stay up until the end.
