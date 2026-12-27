@@ -80,6 +80,30 @@ pub(super) fn name_is_kept(error: ApiError, name: &ResourceName) -> ApiError {
     )
 }
 
+/// The same, when nothing is left but the note that keeps the name.
+pub(super) fn name_is_not_released(error: ApiError, name: &ResourceName) -> ApiError {
+    ApiError::new(
+        error.code,
+        format!(
+            "{name} cannot be made yet: another one had that name. What it was given is taken \
+             away, and the name could not be released. {}",
+            error.message
+        ),
+    )
+}
+
+/// To a create that found the name kept by one delete after the other.
+pub(super) fn name_is_kept_again(name: &ResourceName) -> ApiError {
+    ApiError::new(
+        Code::Aborted,
+        format!(
+            "{name} cannot be made yet: it was deleted again each time that what was left of \
+             the one before was taken away. Send this again."
+        ),
+    )
+    .retry_after(1000)
+}
+
 /// To whoever asks for a project whose name an image may still be shared with.
 pub(super) fn still_shared(unread: &[String], name: &ResourceName) -> ApiError {
     ApiError::new(

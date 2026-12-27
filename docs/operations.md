@@ -79,7 +79,7 @@ velstra get nodes node-a --json | jq '.status.lastHeartbeat'
 velstra --project p1 explain instances web-1 recovery
 ```
 
-Only then may a cell operator record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding. A recovery can take some minutes after the confirmation: the controller looks at lost nodes in its regular round, every 300 seconds unless `--resync-interval` says otherwise, and a guest that was being moved can need a second round.
+Only then may a cell operator record the millisecond heartbeat as string label `velstra.io/fenced-heartbeat` on that node. A newer heartbeat invalidates the confirmation. Recovery also requires a configured fence deadline, elapsed margin, an instance with restart-on-loss policy and accessible storage. Investigate `FenceNotConfirmed` before proceeding. It begins as soon as the confirmation is there and the node has been silent for `spec.fenceAfterS` and 60 seconds more. A guest that was being moved waits for its migration as well.
 
 **If you cannot switch the machine off from afar, do not confirm anything.** Its guests stay down, or run on where nobody sees them, until somebody has been at the machine or its power supply. Nothing else in the cell waits for that.
 
@@ -117,8 +117,6 @@ If the named node will not come back, switch it off and record its heartbeat as 
 If the migration object itself is missing, for example after a restore, an instance can be left `Unknown` with a message that says so. Check on both hosts that no hypervisor runs the guest. Then stop the instance and start it again.
 
 **What this does not prevent.** The hypervisors do the last step of a transfer between themselves. If the connection breaks after the destination has resumed the guest and before the source has heard of it, the source's hypervisor resumes its copy on its own. Both copies can then write to the same disk until the source's agent reads the destination's report and ends the copy there, which it logs as an error. The same can happen if a transfer is cancelled in the moment the guest is switched over. Check the guest's filesystems if you find that message.
-
-Cloud Hypervisor before v54 has no command to cancel a transfer. After a cancel the copying continues until the guest has moved or `timeoutS` has passed, and the migration stays until then.
 
 A completed migration whose `Moved` message says that the guest was started again from its disk did not keep the guest running: it arrived, its hypervisor ended, and it booted on the destination.
 

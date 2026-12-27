@@ -19,6 +19,7 @@ use velstra_cloud_model::{
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{Meta, Placement, ResourceName, Revision, Timestamp},
     migration::{MigrationSpec, MigrationStatus},
+    pci::DeviceClassSpec,
     resources::*,
     security::{Direction, Protocol, Remote, SecurityGroupSpec, SecurityGroupStatus, SecurityRule},
 };
@@ -114,8 +115,14 @@ impl Cell {
         self.put::<InstanceSpec, InstanceStatus>(
             its("instances/web"),
             json!({ "node": node, "image": its("images/os"), "ports": [its("ports/web")],
-                    "user_data": "secret" }),
+                    "user_data": "secret", "devices": [format!("gpu-{of}")] }),
             held.clone(),
+        )
+        .await;
+        self.put::<DeviceClassSpec, DeviceClassStatus>(
+            format!("device-classes/gpu-{of}"),
+            json!({ "matches": ["10de:20b0"] }),
+            json!({}),
         )
         .await;
         self.put::<PortSpec, PortStatus>(
@@ -269,7 +276,7 @@ fn name_of(object: &Value) -> String {
     wire["meta"]["name"].as_str().unwrap().to_string()
 }
 
-const OF_A_NODE: [(&str, &[&str]); 12] = [
+const OF_A_NODE: [(&str, &[&str]); 13] = [
     ("instances", &["projects/a/instances/web"]),
     ("ports", &["projects/a/ports/web"]),
     ("attachments", &["projects/a/attachments/disk"]),
@@ -285,6 +292,7 @@ const OF_A_NODE: [(&str, &[&str]); 12] = [
     ("load-balancers", &["projects/a/load-balancers/lb"]),
     ("floatingips", &["projects/a/floatingips/f"]),
     ("images", &["projects/a/images/os"]),
+    ("device-classes", &["device-classes/gpu-a"]),
     ("captures", &["projects/a/captures/c"]),
     ("backup-targets", &["backup-targets/a"]),
     ("migrations", &[]),
@@ -371,7 +379,10 @@ async fn what_an_agent_has_no_use_for_is_refused_it() {
     let cell = Cell::new().await;
     for (who, kinds) in [
         (&cell.node, &["volumes", "backups", "pools"][..]),
-        (&cell.pool, &["instances", "nodes", "ports", "bgp-peers"]),
+        (
+            &cell.pool,
+            &["instances", "nodes", "ports", "bgp-peers", "device-classes"],
+        ),
     ] {
         for kind in
             kinds
@@ -395,6 +406,7 @@ async fn what_an_agent_has_no_use_for_is_refused_it() {
         "projects/b/images/os",
         "projects/b/captures/c",
         "backup-targets/b",
+        "device-classes/gpu-b",
     ] {
         let refused = cell.get(&cell.node, name).await;
         assert_eq!(refused, Err(Code::PermissionDenied), "{name}");
@@ -418,6 +430,48 @@ async fn a_token_does_not_ask_for_the_share_of_another() {
             .watch_for("", "instances", None, filter, &cell.node);
         assert_eq!(watched.await.err().map(|e| e.code), answer);
     }
+}
+
+/// A class is asked for when a guest starts, so a guest that only comes here needs
+/// none yet, and one that nobody can read does not start.
+#[tokio::test]
+async fn a_node_is_told_the_device_classes_of_the_guests_assigned_to_it() {
+    let cell = Cell::new().await;
+    let (mine, theirs) = ("device-classes/gpu-a", "device-classes/gpu-b");
+    let told = cell.get(&cell.node, mine).await.unwrap();
+    assert_eq!(told["spec"]["matches"], json!(["10de:20b0"]));
+
+    cell.move_here(Value::Null).await;
+    let guests = cell.get(&cell.node, "projects/b/instances/web").await;
+    assert_eq!(guests.unwrap()["spec"]["user_data"], "secret");
+    assert_eq!(cell.names(&cell.node, "device-classes").await, [mine]);
+    let refused = cell.get(&cell.node, theirs).await;
+    assert_eq!(refused, Err(Code::PermissionDenied));
+
+    let name = "projects/a/instances/web";
+    let guest = json!({ "spec": { "node": "node-a" }, "status": 7 });
+    cell.put_bytes("instances", name, guest.to_string().into_bytes())
+        .await;
+    assert!(cell.names(&cell.node, "device-classes").await.is_empty());
+}
+
+/// Nothing of a class is a node's to write, one of its own guests' included.
+#[tokio::test]
+async fn a_node_writes_nothing_of_a_device_class() {
+    let cell = Cell::new().await;
+    let name = ResourceName::parse("device-classes/gpu-a").unwrap();
+    let document = cell.get(&cell.node, "device-classes/gpu-a").await.unwrap();
+    let written = cell
+        .api
+        .report_status(&name, &document, None, &cell.node)
+        .await
+        .map_err(|e| e.code);
+    assert_eq!(written.err(), Some(Code::PermissionDenied));
+    let spec = json!({ "spec": { "matches": [] } });
+    let patched = cell.api.patch(&name, &spec, None, &cell.node).await;
+    assert_eq!(patched.err().map(|e| e.code), Some(Code::PermissionDenied));
+    let deleted = cell.api.delete(&name, None, &cell.node).await;
+    assert_eq!(deleted.err().map(|e| e.code), Some(Code::PermissionDenied));
 }
 
 /// By name, a node has to tell apart what is gone from what is another's.
@@ -1086,5 +1140,89 @@ async fn a_node_is_told_the_names_on_the_subnets_of_its_guests() {
     for who in [&cell.pool, &Identity::new("somebody")] {
         let refused = cell.api.directory(who).await.err().map(|e| e.code);
         assert_eq!(refused, Some(Code::PermissionDenied));
+    }
+}
+
+/// An agent acts on what it reads and writes it back. What a project does not read of
+/// its objects, the agent of the node and that of the pool do.
+#[tokio::test]
+async fn an_agent_reads_its_objects_as_they_are_stored() {
+    let cell = Cell::new().await;
+    let said = json!([{
+        "kind": "HostActions", "status": "False", "reason": "ActionFailed",
+        "message": "node-a: see nodes/node-a and projects/b/instances/web",
+        "observed_generation": 1, "last_transition": 1,
+    }]);
+    let on = |half: Value| {
+        let mut half = half;
+        half["conditions"] = said.clone();
+        half
+    };
+    let node = json!({ "node": "node-a" });
+    cell.put::<InstanceSpec, InstanceStatus>(
+        "projects/a/instances/web",
+        node.clone(),
+        on(json!({ "node": "node-a", "devices": ["0000:41:00.0"], "vmm_pid": 4711 })),
+    )
+    .await;
+    let place = "rbd:cell-pool-7/v-0001";
+    let tap = json!({ "node": "node-a", "tap_device": "vt0a1b2c3d" });
+    cell.put::<AttachmentSpec, AttachmentStatus>(
+        "projects/a/attachments/d",
+        json!({ "node": "node-a", "at": place, "instance": "projects/a/instances/web",
+                "volume": "projects/a/volumes/d" }),
+        on(node.clone()),
+    )
+    .await;
+    cell.put::<VolumeSpec, VolumeStatus>(
+        "projects/a/volumes/d",
+        json!({ "pool": "pool-a" }),
+        on(json!({ "pool": "pool-a", "at": place })),
+    )
+    .await;
+    cell.put::<PortSpec, PortStatus>("projects/a/ports/web", node, on(tap))
+        .await;
+    cell.put::<BackupSpec, BackupStatus>(
+        "projects/a/backups/x",
+        json!({ "pool": "pool-a", "volume": "projects/a/volumes/v" }),
+        on(json!({ "agent": "pool-a", "verify_error": "/srv/x on node-a" })),
+    )
+    .await;
+    for (who, kind, object) in [
+        (&cell.node, "instances", "projects/a/instances/web"),
+        (&cell.node, "ports", "projects/a/ports/web"),
+        (&cell.node, "attachments", "projects/a/attachments/d"),
+        (&cell.pool, "volumes", "projects/a/volumes/d"),
+        (&cell.pool, "backups", "projects/a/backups/x"),
+    ] {
+        let key = key_for(CELL, kind, object);
+        let entry = cell.store.get(&key).await.unwrap().unwrap();
+        let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+        let is_whole = |read: &Value, at: &str| {
+            for half in ["spec", "status"] {
+                for (field, value) in stored[half].as_object().unwrap() {
+                    let read = &read[half][field];
+                    assert!(
+                        read == value || (value.is_null() && read.is_null()),
+                        "{at} {kind}: {half}.{field} is {read}, and {value} is stored"
+                    );
+                }
+            }
+        };
+        is_whole(&cell.get(who, object).await.unwrap(), "a read of");
+        let listed = cell.list(who, kind).await;
+        let one = listed.iter().find(|o| {
+            let name = velstra_cloud_api::json::joined(&o["meta"]["name"]);
+            name.as_deref() == Some(object)
+        });
+        is_whole(one.expect("it is in the list"), "a list of");
+        let watched = cell.api.watch_for("", kind, None, Filter::none(), who);
+        let mut events = Box::pin(watched.await.unwrap());
+        cell.put_bytes(kind, object, entry.value.clone()).await;
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        let Ok(Some(WatchEvent::Put(document))) = event else {
+            panic!("no event of {object}: {event:?}")
+        };
+        is_whole(&document, "a watch of");
     }
 }

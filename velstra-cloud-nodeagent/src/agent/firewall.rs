@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     members::Members,
+    meta::ResourceName,
     network::{format_mac, host_address, parse_mac, self_made},
     public::Delivery,
     resources::{FloatingIp, Port, PortSpec},
@@ -179,6 +180,34 @@ impl Rulebook {
 /// Why a port keeps what it had although this node can read all there is.
 const NOT_LISTED: &str = "a guest here names it, and there is no such port";
 
+/// A port whose rules nobody can tell, so that no table can be written at all.
+#[derive(Debug)]
+pub(super) struct Unjudged {
+    port: String,
+    why: String,
+}
+
+impl Unjudged {
+    /// What another port is told that has to wait for this one. Its project reads it,
+    /// so this one is named only to its own; the log of this node names it always.
+    fn told_to(&self, port: &str) -> String {
+        let is_beside = match (ResourceName::parse(&self.port), ResourceName::parse(port)) {
+            (Ok(this), Ok(other)) => this.is_beside(&other),
+            _ => false,
+        };
+        if is_beside {
+            return self.to_string();
+        }
+        "this machine cannot say at the moment what every port on it is allowed".to_string()
+    }
+}
+
+impl std::fmt::Display for Unjudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.port, self.why)
+    }
+}
+
 /// Every wire on this machine and what may cross it.
 #[derive(Debug, Default)]
 pub(super) struct Judged {
@@ -212,7 +241,7 @@ pub(super) fn made_out(unread: &Unread) -> Option<FloatingIp> {
     };
     let mut fip = FloatingIp::new(
         velstra_cloud_model::meta::Meta::new(
-            velstra_cloud_model::meta::ResourceName::parse(&unread.name).ok()?,
+            ResourceName::parse(&unread.name).ok()?,
             velstra_cloud_model::meta::Placement::new("", ""),
         ),
         Default::default(),
@@ -387,7 +416,7 @@ impl Agent {
         &self,
         cell: &CellView,
         taps: &BTreeMap<String, String>,
-    ) -> Result<Judged, String> {
+    ) -> Result<Judged, Unjudged> {
         let recorded = self.localnet.as_ref().and_then(|l| l.recorded());
         let mut judged = Judged::default();
         for (name, tap) in taps {
@@ -423,7 +452,8 @@ impl Agent {
                 }
                 Err(why) => {
                     let Some(recorded) = &recorded else {
-                        return Err(format!("{name}: {why}"));
+                        let port = name.clone();
+                        return Err(Unjudged { port, why });
                     };
                     judged.held.push(match recorded.guarded(name) {
                         Some(before) => Guarded {
@@ -471,6 +501,7 @@ impl Agent {
         }
         // The rest of the table has to be one that can be written, too.
         self.guarded(cell, taps)
+            .map_err(|unjudged| unjudged.told_to(port))
             .and_then(|_| judge(cell, &self.config.node, port, "").map(|_| ()))
             .map_err(|why| {
                 format!(

@@ -55,6 +55,15 @@ pub fn networks(setting: &str, named: &[String]) -> Result<Vec<Cidr>, String> {
         .collect()
 }
 
+/// The ranges a machine is told that no guest may have: those somebody named on it, and
+/// those of its NixOS module. Neither list stands in for the other, so that a range is
+/// not given to guests because another one was named elsewhere.
+pub fn reserved_networks(named: &[String], module: &[String]) -> Result<Vec<Cidr>, String> {
+    let named = networks("--reserved-network", named)?;
+    let module = networks("--module-reserved-network", module)?;
+    Ok(named.into_iter().chain(module).collect())
+}
+
 /// Each server of a setting that names one or several of them with commas: the stores
 /// or the Fabric controllers of a cell. An empty name is one too, for its reader to
 /// refuse or to leave out.
@@ -401,6 +410,21 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// And one that cannot be read is an error that says where it is from.
+    #[test]
+    fn a_range_is_reserved_whoever_names_it() {
+        let read = |named: &str, module: &str| {
+            let reserved = reserved_networks(&[named.into()], &[module.into()])?;
+            Ok(reserved.iter().map(|range| range.to_string()).collect())
+        };
+        let both: Result<Vec<String>, String> = read("10.20.0.0/16", "fd00:20::/32");
+        assert_eq!(both.unwrap(), ["10.20.0.0/16", "fd00:20::/32"]);
+        assert_eq!(read("", "10.20.0.0/16").unwrap(), ["10.20.0.0/16"]);
+        assert_eq!(read("10.20.0.0/16", "").unwrap(), ["10.20.0.0/16"]);
+        let wrong = read("10.20.0.0/16", "10.30").unwrap_err();
+        assert!(wrong.contains("--module-reserved-network"), "{wrong}");
     }
 
     #[test]

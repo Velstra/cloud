@@ -177,6 +177,16 @@ pub struct HostState {
     /// that a volume of theirs is not in `volumes`. One that has ended is not here:
     /// it has nothing open.
     pub silent_on_disks: BTreeSet<String>,
+    /// Guests whose hypervisor runs, or may run, and of which nobody can say which PCI
+    /// devices they hold.
+    pub silent_on_devices: BTreeSet<String>,
+    /// PCI devices that are a guest's although its entry in `vms` does not say so, or it
+    /// has none: its hypervisor may run and does not show it, or this node has just
+    /// given them.
+    pub also_held: BTreeMap<String, Vec<String>>,
+    /// Whether the machine did not say who runs on it. A guest that is not in `vms`
+    /// may run all the same.
+    pub may_run_others: bool,
     /// Receivers listening on this machine right now, keyed by the instance
     /// each one is waiting for. A guest that has arrived is in `vms` and no
     /// longer here: the receiver was the thing that took delivery, and once it
@@ -207,6 +217,30 @@ impl HostState {
             && self.vms.get(instance).is_some_and(|vm| {
                 vm.state == velstra_cloud_model::resources::InstanceState::Running
             })
+    }
+}
+
+impl HostState {
+    /// The PCI devices of this guest, as far as anything here says so.
+    pub fn devices_of(&self, guest: &str) -> Vec<String> {
+        let running = self.vms.get(guest).map(|vm| &vm.devices);
+        let mut held: Vec<String> = Vec::new();
+        for address in running
+            .into_iter()
+            .chain(self.also_held.get(guest))
+            .flatten()
+        {
+            if !held.contains(address) {
+                held.push(address.clone());
+            }
+        }
+        held
+    }
+
+    /// Whether this guest may hold devices that nothing here names.
+    pub fn is_silent_on_devices(&self, guest: &str) -> bool {
+        self.silent_on_devices.contains(guest)
+            || (self.may_run_others && !self.vms.contains_key(guest))
     }
 }
 

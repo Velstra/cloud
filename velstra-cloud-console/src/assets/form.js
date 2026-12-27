@@ -176,8 +176,13 @@ const DERIVE = {
       // attachment without one cannot exist — the node is what has to open the
       // volume. Saying so where the choice was made beats a required field the
       // operator is left staring at with nothing legal to put in it.
-      missing: (obj) => shortName(nameOf(obj)) +
-        " has not been placed on a node yet, so there is nothing to attach it to.",
+      //
+      // Only an operator is told where a guest is. For anybody else a missing
+      // node says nothing, and the API fills it in or says that there is none.
+      missing: (obj) => session.who && session.who.cellAdmin
+        ? shortName(nameOf(obj)) +
+          " has not been placed on a node yet, so there is nothing to attach it to."
+        : "",
     },
   },
   // A flavor *is* the size, and the field's own help has always said so:

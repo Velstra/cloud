@@ -290,6 +290,8 @@ async fn a_name_is_given_again_once_nothing_of_the_one_before_is_left() {
         project["spec"]["bindings"].clone()
     };
     let hers = bindings().await;
+    let p1 = "/cell-1/projects/projects/p1";
+    let with_hers = store.get(p1).await.unwrap().unwrap().value;
     let grant = async || {
         let patch = json!({ "spec": { "bindings": hers } });
         let project = name("projects/p1");
@@ -315,7 +317,8 @@ async fn a_name_is_given_again_once_nothing_of_the_one_before_is_left() {
 
     // It can be read again, and what is left elsewhere goes with the create.
     store.delete(key, Expect::Any).await.unwrap();
-    grant().await;
+    store.put(p1, with_hers, Expect::Any).await.unwrap();
+    assert_eq!(bindings().await, hers);
     make(&api, "users", "ada", json!({})).await;
     assert_eq!(bindings().await, Value::Null, "nobody is left");
 

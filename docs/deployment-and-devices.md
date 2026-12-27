@@ -13,10 +13,14 @@ For an installable artifact and first boot, see [Installation](install.md).
 
 ## Assess a PCI request
 
+> We have not tried passing a real PCI device through to a guest yet. The tests cover which device a guest gets and what QEMU is started with, not a guest that uses one. Try it on a host and a guest that you can do without.
+
 1. In **Nodes**, open the host's hardware inventory. Identify the requested function and every other device in its IOMMU group. Group assignment can affect devices used by the host.
-2. Use the device class and an available assignable unit that meets the VM's requirements. The host needs IOMMU and the selected devices available for passthrough.
+2. Use the device class and an available assignable unit that meets the VM's requirements. The host needs IOMMU and the selected devices available for passthrough, and it has to run QEMU: a machine that runs Cloud Hypervisor gives guests no devices.
 3. Request the device on a test instance. Check the placement report and the assigned hardware before scheduling a real workload.
 4. Before draining the host, inspect the migration report. Treat a VM with a host-bound device as requiring explicit migration planning.
+
+A device is a guest's from the moment the node gives it until the guest's hypervisor has ended. If a hypervisor does not answer, its devices stay taken. While nobody can say what such a guest holds, no other guest on that node gets a device. The one that waits says that the machine cannot tell which devices are free, and the log of its node agent says which guest is the reason. A guest that is started again keeps its device as long as the device still is of the class it asks for and no other guest has it.
 
 ![Node inventory showing devices grouped by hardware isolation](images/node-hardware.png)
 

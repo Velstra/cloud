@@ -46,13 +46,17 @@ pub(crate) fn refuse_labels_of_the_cell(
         if velstra_cloud_model::handover::is_kept_by_the_cell(label)
             && value.as_str() != stored.get(label).map(String::as_str)
         {
-            return Err(ApiError::invalid(format!(
-                "{label} is written by the cell alone: it says which node may run a guest"
-            ))
-            .at("meta.labels"));
+            return Err(written_by_the_cell(label));
         }
     }
     Ok(())
+}
+
+pub(crate) fn written_by_the_cell(label: &str) -> ApiError {
+    ApiError::invalid(format!(
+        "{label} is written by the cell alone: it says which node may run a guest"
+    ))
+    .at("meta.labels")
 }
 
 /// The identity every write from this API is made under.
