@@ -79,6 +79,8 @@ check_etcd_sources() {
 # replace until confirm_etcd_ports.
 limit_etcd_ports() {
   local rules
+  # A run that was killed leaves its copy. What this one puts back is its own.
+  remote "$1" "${root}rm -f $ports_file.before" || return 1
   rules=$(mktemp)
   etcd_ports_rules >"$rules"
   put "$1" "$rules" "$ports_file.new" root 0644 || { rm -f "$rules"; return 1; }
@@ -88,7 +90,12 @@ limit_etcd_ports() {
 set -euo pipefail
 file=$1
 /usr/sbin/nft -c -f "$file.new"
-if [[ -e "$file" ]]; then cp -a "$file" "$file.before"; else : >"$file.before"; fi
+if [[ -e "$file" ]]; then
+  cp -a "$file" "$file.copy"
+  mv "$file.copy" "$file.before"
+else
+  : >"$file.before"
+fi
 mv "$file.new" "$file"
 /usr/sbin/nft -f "$file"
 mkdir -p /etc/systemd/system/etcd.service.d /etc/systemd/system/nftables.service.d
@@ -96,11 +103,12 @@ cat >/etc/systemd/system/etcd.service.d/velstra-ports.conf <<UNIT
 [Service]
 ExecStartPre=+/bin/sh -c 'test ! -e $file || exec /usr/sbin/nft -f $file'
 UNIT
-# That service begins with an empty ruleset whenever it is started or reloaded.
+# That service empties the whole ruleset when it is started, reloaded or stopped.
 cat >/etc/systemd/system/nftables.service.d/velstra-etcd-ports.conf <<UNIT
 [Service]
 ExecStartPost=-/bin/sh -c 'test ! -e $file || exec /usr/sbin/nft -f $file'
 ExecReload=-/bin/sh -c 'test ! -e $file || exec /usr/sbin/nft -f $file'
+ExecStopPost=-/bin/sh -c 'test ! -e $file || exec /usr/sbin/nft -f $file'
 UNIT
 systemctl daemon-reload
 EOF_LIMIT
@@ -118,11 +126,14 @@ confirm_etcd_ports() {
 # replaced at all.
 put_ports_back() {
   local node
+  # To the end, also when the terminal is gone.
+  set +e
+  trap '' HUP INT TERM PIPE
   for node in "${ports_unconfirmed[@]}"; do
     echo "putting the previous etcd port rules of $node back" >&2
     remote_stdin "$node" "${root}bash -s -- $ports_file" <<'EOF_BACK' || echo "could not; run this again once $node is in reach" >&2
 file=$1
-rm -f "$file.new"
+rm -f "$file.new" "$file.copy"
 [[ -e "$file.before" ]] || exit 0
 if [[ -s "$file.before" ]]; then
   mv "$file.before" "$file" && /usr/sbin/nft -f "$file"
@@ -146,7 +157,10 @@ healthy_members() {
 limit_all_etcd_ports() {
   local node before missing
   check_etcd_sources || return 1
-  before=$(healthy_members)
+  before=$(healthy_members) && [[ -n "$before" ]] || {
+    echo "no etcd member says that it is healthy, so nothing would show that one is cut off" >&2
+    return 1
+  }
   while IFS= read -r node; do
     limit_etcd_ports "$node" || { echo "could not limit the etcd ports of $node" >&2; return 1; }
   done < <(jq -r '.controlPlanes[].name' "$inventory")

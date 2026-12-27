@@ -46,6 +46,10 @@ check() { # TEXT COMMAND...
   fi
 }
 not() { ! "$@"; }
+instead_of() { # MACHINE PROGRAM SCRIPT : until as_before
+  on "$1" sh -c 'mv "$1" "$1.real" && printf "#!/bin/sh\n%s\n" "$2" >"$1" && chmod 755 "$1"' - "$2" "$3"
+}
+as_before() { on "$1" mv "$2.real" "$2"; }
 
 reaches() { # FROM TO PORT [FAMILY]
   on "$1" timeout 3 bash -c "</dev/tcp/$(address "$2" "${4:-$family}")/$3" 2>/dev/null
@@ -227,12 +231,40 @@ check "and has changed no member" members_are cp1 cp2 cp3
 check "and no rule" test "$was" = "$(rules)"
 
 echo "== one that fails half-way =="
-on cp3 sh -c 'mv /usr/sbin/nft /usr/sbin/nft.real; printf "#!/bin/sh\necho no >&2\nexit 1\n" >/usr/sbin/nft; chmod 755 /usr/sbin/nft'
+instead_of cp3 /usr/sbin/nft 'echo no >&2; exit 1'
 check "reconcile.sh stops" not reconcile five
 check "and has changed no member" members_are cp1 cp2 cp3
 check "all members are healthy" all_healthy
-on cp3 mv /usr/sbin/nft.real /usr/sbin/nft
+as_before cp3 /usr/sbin/nft
 check "and every rule is what it was" test "$was" = "$(rules)"
+
+echo "== one that fails after one that was killed =="
+on cp3 sh -c 'nft delete table inet velstra-etcd-ports; rm -f /etc/velstra/etcd-ports.nft'
+# shellcheck disable=SC2016  # these scripts expand on the machine
+instead_of cp3 /usr/sbin/nft '/usr/sbin/nft.real "$@" || exit; case "$1" in -f) sleep 8 ;; esac'
+bash "$deploy/reconcile.sh" "$work/three" >/dev/null 2>&1 &
+killed=$!
+check "the first one sets the rules on cp3" soon on cp3 nft.real list table inet velstra-etcd-ports
+kill -9 "$killed"
+wait "$killed" 2>/dev/null || true
+sleep 9
+as_before cp3 /usr/sbin/nft
+# shellcheck disable=SC2016
+instead_of cp3 /usr/sbin/nft '[ "$1" != -c ] || exit 1; exec /usr/sbin/nft.real "$@"'
+check "the second one stops" not reconcile three
+as_before cp3 /usr/sbin/nft
+check "and cp3 is limited as it was before that one" etcd_shut_to "$outsider" cp3
+check "also after its etcd was restarted" sh -c "docker exec '$name-cp3' systemctl restart etcd && docker exec '$name-cp3' nft list table inet velstra-etcd-ports"
+soon all_healthy >/dev/null 2>&1 || true
+check "one that is left alone goes through" reconcile three
+
+echo "== no answer about the members =="
+was=$(rules)
+jq --arg outsider "$(address "$outsider")" '.etcd.allowFrom = [$outsider]' "$work/three" >"$work/three-and-other"
+instead_of cp1 /usr/bin/etcdctl 'case "$*" in *"endpoint health"*) exit 1 ;; esac; exec /usr/bin/etcdctl.real "$@"'
+check "reconcile.sh stops" not reconcile three-and-other
+as_before cp1 /usr/bin/etcdctl
+check "and has changed no rule" test "$was" = "$(rules)"
 
 echo "== one that comes from an address nobody named =="
 other=$([ "$family" = 6 ] && echo "$net6:77" || echo "$net4.77")
@@ -282,6 +314,8 @@ on cp3 systemctl restart nftables
 check "they are there after nftables was restarted" etcd_shut_to "$outsider" cp3
 on cp3 systemctl reload nftables
 check "and after it was reloaded" etcd_shut_to "$outsider" cp3
+on cp3 systemctl stop nftables
+check "and after it was stopped" etcd_shut_to "$outsider" cp3
 check "the machine's own rules are untouched" test "$before" = "$(operators_table cp1)"
 
 echo "== the way out =="

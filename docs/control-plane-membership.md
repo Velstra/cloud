@@ -79,8 +79,8 @@ planes of the inventory and the machine itself. The rules are an nftables table 
 their own, `inet velstra-etcd-ports`, for IPv4 and IPv6. No other rule of the
 machine is changed, and what drops a packet elsewhere still drops it. etcd loads the
 table before it opens its ports, at boot and at every start. It is loaded again when
-`nftables.service` is started or reloaded. After `nft flush ruleset` by hand, restart
-etcd or run the reconciler.
+`nftables.service` is started, reloaded or stopped. After `nft flush ruleset` by
+hand, restart etcd or run the reconciler.
 
 To let another machine in, for example one that monitors etcd, name its address or
 range in the inventory and run the reconciler:
