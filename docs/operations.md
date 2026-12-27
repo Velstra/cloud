@@ -93,7 +93,7 @@ At any moment at most one node may run a guest. During a live migration two hype
 - If the guest is gone from the source and the destination has not reported it, it is started nowhere. The instance is `Unknown` and names the node that has to answer.
 - A deleted migration stays until both nodes agree. Deleting it cancels the transfer if it is still possible; a guest that has already arrived stays on the destination.
 
-Under QEMU a guest cannot be moved live while a volume is attached to it. `HostActions` on the instance names the volume, and the guest runs on where it is. Detach the volume, or create the migration with the mode `Reboot`. A volume the guest boots from is no obstacle.
+Under QEMU a guest cannot be moved live while a volume is attached to it. `HostActions` on the instance names the volume, and the guest runs on where it is. Detach the volume, or delete that migration and create one with the mode `Reboot` as soon as it is gone; that works on a node that is being emptied as well. A volume the guest boots from is no obstacle.
 
 A migration cannot be changed once it is created: both nodes act on what they agreed to when it began. To move a guest somewhere else, delete the migration and create a new one.
 
