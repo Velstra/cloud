@@ -229,6 +229,16 @@ impl NotRecoverable {
             None => self.to_string(),
         }
     }
+
+    /// How long until time alone changes the answer, in whole seconds, if it does.
+    pub fn remaining(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::NotQuietLongEnough {
+                quiet_s, need_s, ..
+            } => Some(std::time::Duration::from_secs(need_s - quiet_s)),
+            _ => None,
+        }
+    }
 }
 
 /// One node, as this decision sees it.
