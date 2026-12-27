@@ -1345,11 +1345,24 @@ async fn a_receiver_is_ready_with_the_volumes_and_the_limits_of_the_guest() {
     assert_eq!(received[DATA].limits, limits);
     assert_eq!(received[DATA].device_options["logical_block_size"], "4096");
 
+    // The source looks first, and sees another device than the receiver has.
+    source.is_plugged_in_with(DATA, "serial", "another");
+    cell.source_sends().await;
+    assert_eq!(source.count(Fault::Send, I1), 0);
+    let guest = read_instance(&cell.store, I1).await;
+    let why = condition(&guest.status.conditions, "HostActions");
+    assert!(why.message.contains("its serial is another"), "{why:?}");
+    cell.destination_listens().await;
+    assert_eq!(
+        destination.received(I1)[DATA].device_options["serial"],
+        "another"
+    );
+
     // One is on its way out: neither node goes on before it is closed.
     let mut logs = read_attachment(&cell.store, &name(LOGS)).await;
     logs.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
     all.update(&logs, &test).await.unwrap();
-    cell.source.resync().await;
+    cell.source_sends().await;
     assert_eq!(source.count(Fault::Send, I1), 0);
     cell.destination.resync().await;
     let moving = read_migration(&cell.store, M1).await;
@@ -1365,7 +1378,23 @@ async fn a_receiver_is_ready_with_the_volumes_and_the_limits_of_the_guest() {
     cell.destination.resync().await;
     let received = destination.received(I1);
     assert_eq!(received.keys().collect::<Vec<_>>(), [DATA]);
-    cell.source_sends().await;
+
+    // The source has written down that it sends. What is changed now changes nothing
+    // about the receiver any more.
+    cell.source.resync().await;
+    let mut data = read_attachment(&cell.store, &name(DATA)).await;
+    data.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    data.spec.limits.iops += 1;
+    data.meta.generation += 1;
+    all.update(&data, &test).await.unwrap();
+    let ended = destination.count(Fault::TearDownReceiver, I1);
+    cell.destination.resync().await;
+    assert_eq!(destination.count(Fault::TearDownReceiver, I1), ended);
+    assert!(destination.is_receiving(I1));
+    cell.source.resync().await;
+    let data = read_attachment(&cell.store, &name(DATA)).await;
+    let released = condition(&data.status.conditions, "Released");
+    assert_eq!(released.status, ConditionStatus::False, "{released:?}");
     cell.destination.resync().await;
     assert!(destination.is_running(I1));
     assert_eq!(destination.throttle_on(DATA), Some(limits));
