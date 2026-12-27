@@ -103,6 +103,9 @@ pub struct PciDevice {
 }
 
 /// Why a device is not on offer.
+///
+/// Its text reaches the guest that asked for one, whose project reads it. So it says
+/// that another guest has the device and not which; that is on the node, for operators.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotOfferable {
     /// The machine cannot isolate it: no IOMMU group.
@@ -132,8 +135,8 @@ impl std::fmt::Display for NotOfferable {
                 by: DeviceUse::HostDriver { driver },
             } => write!(f, "it is bound to the host driver {driver}"),
             NotOfferable::InUse {
-                by: DeviceUse::Guest { instance },
-            } => write!(f, "{instance} is using it"),
+                by: DeviceUse::Guest { .. },
+            } => f.write_str("another guest is using it"),
             NotOfferable::InUse {
                 by: DeviceUse::Free,
             } => {
@@ -143,7 +146,7 @@ impl std::fmt::Display for NotOfferable {
             NotOfferable::GroupInUse { group, other, by } => {
                 let held = match by {
                     DeviceUse::HostDriver { driver } => format!("bound to {driver}"),
-                    DeviceUse::Guest { instance } => format!("held by {instance}"),
+                    DeviceUse::Guest { .. } => "held by another guest".to_string(),
                     DeviceUse::Free => "in use".to_string(),
                 };
                 write!(

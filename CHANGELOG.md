@@ -257,6 +257,9 @@ is. A tag makes that revision a real one instead of `dirty`.
   start there and says so. We have not tried a real device yet. *Upgrading:* upgrade
   the control planes before the nodes. A guest whose device class could not be read
   starts by itself then.
+- For a device, a port or an interface that is taken, a guest that waits says
+  that it is taken, and not by whom. Operators find that in the status of the node or in
+  the log of its agent. *Upgrading:* nothing to do.
 - **A field that names an object by its id takes nothing but an id.** That holds for
   `spec.devices` of an instance, `spec.monitors` and `spec.osds[].node` of a Ceph
   cluster, and `spec.node` wherever there is one. *Upgrading:* a guest whose
