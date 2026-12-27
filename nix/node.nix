@@ -529,7 +529,8 @@ in
       # `node.env` is read after this, and wins.
       environment = addresses.environment cfg;
       # `systemd-run`/`systemctl` (guest units), `ip` (taps), `qemu-img`
-      # (disks), `lsblk`/`df` (inventory) — all resolved by name.
+      # (disks), `lsblk`/`df` (inventory), `genisoimage` (what a QEMU guest with a
+      # port is told at its first start) — all resolved by name.
       path = [
         cfg.qemu
         cfg.cloudHypervisor
@@ -538,6 +539,7 @@ in
         pkgs.kmod
         pkgs.ethtool
         pkgs.util-linux
+        pkgs.cdrkit
         pkgs.coreutils
         pkgs.systemd
       ];

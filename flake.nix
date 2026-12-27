@@ -1851,6 +1851,24 @@
                     f" {api}/projects"
                 )
                 publish_zero_image(cell, "p1", auth, ct, api)
+                # With a port, as nearly every guest has one. It is what a guest is
+                # told its address by, and that needs a tool of its own.
+                for kind, document in (
+                    ("networks", {"id": "n1", "spec": {}}),
+                    ("subnets", {"id": "s1", "spec": {
+                        "network": "projects/p1/networks/n1",
+                        "cidr": "10.44.0.0/24",
+                        "gateway": "10.44.0.1",
+                    }}),
+                    ("ports", {"id": "g1", "spec": {
+                        "network": "projects/p1/networks/n1",
+                        "subnet": "projects/p1/subnets/s1",
+                    }}),
+                ):
+                    cell.succeed(
+                        f"curl -fsS -X POST {auth} {ct}"
+                        f" -d '{json.dumps(document)}' {api}/projects/p1/{kind}"
+                    )
                 cell.succeed(
                     f"curl -fsS -X POST {auth} {ct}"
                     f" -d @${pkgs.writeText "instance.json" (builtins.toJSON {
@@ -1861,7 +1879,7 @@
                         image = "projects/p1/images/sha256-2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74";
                         rootDiskGib = 1;
                         desiredState = "Running";
-                        ports = [ ];
+                        ports = [ "projects/p1/ports/g1" ];
                       };
                     })}"
                     f" {api}/projects/p1/instances"
