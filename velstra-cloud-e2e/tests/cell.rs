@@ -1376,6 +1376,29 @@ async fn a_volume_of_one_guest_is_refused_to_another_at_the_door() {
     assert_eq!(body["error"]["code"], "FAILED_PRECONDITION", "{body}");
 }
 
+/// What is stored may name a guest of another project. It is refused the same, unnamed.
+#[tokio::test]
+async fn the_guest_of_another_project_is_not_named() {
+    let cell = two_guests_and_a_volume().await;
+    let mut held = cell.attachments().list().await.unwrap().remove(0);
+    held.spec.instance = "projects/p2/instances/theirs".into();
+    held.meta.generation += 1;
+    let test = Writer::controller("test");
+    cell.attachments().update(&held, &test).await.unwrap();
+    let mut web = cell.instances.get(WEB).await.unwrap().unwrap();
+    web.spec.volumes.clear();
+    web.meta.generation += 1;
+    cell.instances.update(&web, &test).await.unwrap();
+    let body = cell
+        .patched(DB, serde_json::json!({ "volumes": [DATA] }))
+        .await;
+    let said = body["error"]["message"].as_str().unwrap();
+    assert!(
+        said.starts_with(&format!("{DATA} is already attached to another guest")),
+        "{said}"
+    );
+}
+
 /// Two guests ask at the same moment, over HTTP. One is let in and gets the volume, and
 /// the other one is refused: whoever is second is judged by what the first one wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

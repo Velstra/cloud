@@ -6623,6 +6623,9 @@ impl Api {
             if let Some((_, field)) = wanted.iter().find(|(wanted, _)| wanted == volume)
                 && other != guest
             {
+                // Something stored may name a guest of another project. That one is not named.
+                let beside = ResourceName::parse(volume).map_err(ApiError::from)?;
+                let other = told::name_or(&other, &beside, "another guest");
                 return Err(already_attached(volume, &other).at(*field));
             }
         }
