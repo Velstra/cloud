@@ -34,6 +34,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
+- **Nodes that share their state directory are updated independently of each other.** Each
+  notes its update in a directory of its own, `updates/<node>/`.
 - **A guest whose live migration fails in its last step is started again** from its disk
   on the node it was on.
 - **The label `velstra.io/fenced-heartbeat` means that the machine is off, and nothing

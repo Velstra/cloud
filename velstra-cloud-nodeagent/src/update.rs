@@ -96,7 +96,7 @@ fn decide(phase: &Phase, wanted: Option<&Wanted>, installed: &Installed) -> Deci
 }
 
 pub struct Updater {
-    /// Where the fetched file lands: `<state>/updates/`.
+    /// Where the fetched file lands and the attempt is noted. Of this node alone.
     dir: PathBuf,
     phase: Arc<Mutex<Phase>>,
 }
@@ -194,6 +194,23 @@ impl Updater {
             }
         }
     }
+}
+
+/// Where this node keeps its updates: in a directory of its own, because the state
+/// directory can be on storage that all nodes mount.
+///
+/// An earlier agent noted its attempt in `updates` itself. On a machine's own disk
+/// that is this node's, and it is taken along. On shared storage nobody can say
+/// whose it is, so it is left there and nobody goes by it.
+pub fn dir_of(updates: &Path, node: &str, is_shared: bool) -> std::io::Result<PathBuf> {
+    let own = updates.join(node);
+    let (earlier, now) = (updates.join("attempt.json"), own.join("attempt.json"));
+    if !is_shared && earlier.exists() && !now.exists() {
+        std::fs::create_dir_all(&own)?;
+        std::fs::rename(&earlier, &now)?;
+        std::fs::File::open(&own)?.sync_all()?;
+    }
+    Ok(own)
 }
 
 /// An unfinished attempt must never be replayed on boot: the machine may
@@ -582,6 +599,35 @@ mod tests {
             decide(&applied, Some(&next), &running("old")),
             Decision::Say(..)
         ));
+    }
+
+    /// Two nodes whose state directory is the same storage.
+    #[test]
+    fn an_update_of_one_node_says_nothing_about_another() {
+        let updates = tempfile::tempdir().unwrap();
+        let of = |node: &str| dir_of(updates.path(), node, true).unwrap();
+        let _running = record_attempt(&of("node-a"), &wanted()).unwrap();
+        assert_eq!(read_attempt(&of("node-b")), Phase::Idle);
+        clear_attempt(&of("node-b")).unwrap();
+        let _at_once = record_attempt(&of("node-b"), &wanted()).unwrap();
+        assert!(matches!(
+            read_attempt(&of("node-a")),
+            Phase::Failed { version, .. } if version == wanted().version
+        ));
+    }
+
+    #[test]
+    fn an_attempt_of_an_earlier_agent_counts_where_it_can_only_be_this_nodes() {
+        for (is_shared, counts) in [(false, true), (true, false)] {
+            let updates = tempfile::tempdir().unwrap();
+            drop(record_attempt(updates.path(), &wanted()).unwrap());
+            // Asked at every start of the agent.
+            for _ in 0..2 {
+                let own = dir_of(updates.path(), "node-a", is_shared).unwrap();
+                assert_eq!(read_attempt(&own) != Phase::Idle, counts, "{is_shared}");
+            }
+            assert_eq!(updates.path().join("attempt.json").exists(), is_shared);
+        }
     }
 
     #[test]
