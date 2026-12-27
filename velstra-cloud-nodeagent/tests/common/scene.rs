@@ -73,7 +73,7 @@ impl Cell {
 
     /// An agent on this node, as if just started.
     pub fn agent(&self) -> Agent {
-        node_agent(self.flaky.clone(), NODE, &self.vmm, &self.datapath)
+        node_agent(self.flaky.clone(), NODE, &self.vmm, &self.datapath).pretend_no_networks()
     }
 
     /// The same, with a disk: it knows what an earlier agent knew.
@@ -86,6 +86,7 @@ impl Cell {
             Arc::new(self.vmm.clone()),
             Arc::new(self.datapath.clone()),
         )
+        .pretend_no_networks()
     }
 
     /// Recovery starts this guest on another node if this one is lost.

@@ -532,6 +532,8 @@ pub struct Agent {
     /// The objects whose address this node does not carry, and why. For the log, which
     /// says it once.
     turned_away: std::sync::Mutex<BTreeMap<String, String>>,
+    /// What this machine is said to be instead of looking. For tests.
+    pretended: Option<crate::localnet::Itself>,
     guests: GuestRegistry,
     /// How this node runs Ceph's own tools. A field so a test can point it at
     /// something that is not `cephadm`, and so the pass does not construct one
@@ -668,6 +670,7 @@ impl Agent {
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
             host_networks: std::sync::Mutex::new(Vec::new()),
             turned_away: std::sync::Mutex::new(BTreeMap::new()),
+            pretended: None,
             guests: GuestRegistry::new(),
             cephadm: crate::cephadm::CephAdmin::default(),
             warned_about_ceph_reads: AtomicBool::new(false),
@@ -1128,6 +1131,14 @@ impl Agent {
         }
         self.returned.pretend_time_passed(by);
         self.progress.pretend_time_passed(by);
+    }
+
+    /// Pretend that this machine is on no network at all. For tests that go
+    /// through so many passes that asking it each time is most of what they do.
+    #[doc(hidden)]
+    pub fn pretend_no_networks(mut self) -> Self {
+        self.pretended = Some(Default::default());
+        self
     }
 
     /// How long ago this node was last heard from, as it counts it. For tests.

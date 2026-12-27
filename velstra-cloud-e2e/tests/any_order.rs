@@ -131,12 +131,9 @@ impl Machine {
         config.shared_state = true;
         config.resend_after = Duration::ZERO;
         config.guests_file = Some(self.guests_file());
-        self.agent = Some(Agent::new(
-            self.line.clone(),
-            config,
-            self.vmm.clone(),
-            self.datapath.clone(),
-        ));
+        let (line, vmm) = (self.line.clone(), self.vmm.clone());
+        let agent = Agent::new(line, config, vmm, self.datapath.clone());
+        self.agent = Some(agent.pretend_no_networks());
     }
 
     fn runs(&self) -> BTreeSet<&'static str> {
