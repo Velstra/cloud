@@ -189,6 +189,10 @@ their etcd started, and on one that does not answer. The others go on running. W
 members are restarted, a request can take 7 seconds and end with `503`, and a write
 with that answer may have been made.
 
+A new etcd program, or a changed command line in the unit, is not compared: restart
+etcd by hand for it, one member after the other, each once
+`etcdctl endpoint health` is good for all of them.
+
 Set `VELSTRA_DEPLOY_KNOWN_HOSTS` to a deployment-specific SSH known-hosts file.
 Populate it using fingerprints verified through the provisioner's trusted
 console. This enables strict host-key checking; without this setting, the
