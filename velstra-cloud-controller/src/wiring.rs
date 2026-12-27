@@ -520,6 +520,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
         velstra_cloud_model::backup::BackupTargetStatus,
     > = TypedStore::new(store.clone(), id, "backup-targets");
     let scanned_targets = backup_targets.clone();
+    let scanned_attachments = attachments.clone();
     let (scanned_store, scanned_cell) = (store.clone(), id.to_string());
     out.push((
         "drift",
@@ -567,9 +568,10 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                             scanned_projects.list_accounted(),
                             scanned_ceph.list(),
                             backup_targets.list(),
+                            scanned_attachments.list(),
                         );
                         match listed {
-                            Ok((nodes, pools, projects, ceph, targets)) => {
+                            Ok((nodes, pools, projects, ceph, targets, attachments)) => {
                                 // A read that fails means no window is
                                 // honoured this pass, which is the safe
                                 // direction: a missed suppression is a page
@@ -594,6 +596,9 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                                     now,
                                 );
                                 alerts.extend(crate::alerts::for_unreadable(&scanned.unreadable));
+                                alerts.extend(crate::alerts::for_volumes_attached_twice(
+                                    &attachments,
+                                ));
                                 // A lost lease won back before this pass reads
                                 // `true` both times; only the change says that
                                 // this process stood down in between.

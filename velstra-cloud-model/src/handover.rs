@@ -114,6 +114,12 @@ pub fn is_kept_by_the_cell(label: &str) -> bool {
     .contains(&label)
 }
 
+/// Every label only controllers write. Beside [those](is_kept_by_the_cell) the one
+/// that says which attachment has a volume, which its project may read.
+pub fn is_written_by_the_cell(label: &str) -> bool {
+    is_kept_by_the_cell(label) || label == crate::resources::HELD_BY
+}
+
 /// How long a destination waits for a guest that was arriving when the source's
 /// hypervisor ended. What was on the wire takes seconds to load; what never
 /// comes would hold the guest's memory for ever.

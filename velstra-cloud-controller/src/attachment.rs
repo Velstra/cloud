@@ -11,17 +11,17 @@
 //! express "asked to let go, has not yet"; a finalizer can, and it is the node
 //! itself that removes it.
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     meta::{ConditionStatus, condition},
     reconcile::{FinalizerStep, finalizer_step},
     references::stranger_in,
     resources::{
-        Attachment, AttachmentSpec, AttachmentStatus, InstanceSpec, InstanceStatus,
-        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus,
+        Attachment, AttachmentSpec, AttachmentStatus, HELD_BY, InstanceSpec, InstanceStatus,
+        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Volume, holds,
     },
-    unread::Told,
+    unread::{Told, Unread},
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
@@ -122,12 +122,32 @@ impl AttachmentController {
     /// a node could read every project's volumes to learn one string would be a
     /// large hole for a small fact. The fact comes to the node instead, on an
     /// object it already holds — the same move the node field itself makes.
+    ///
+    /// Only the attachment that holds the volume gets it. See [`Self::holder_of`].
     async fn mirror_the_place(&self, attachment: &Attachment) -> Result<bool> {
         // What is behind the volume of somebody else is not for this node.
         if attachment.meta.is_deleting() || stranger_in(attachment).is_some() {
             return Ok(false);
         }
         let volume = self.volumes.get(&attachment.spec.volume).await?;
+        let holder = match &volume {
+            Some(volume) => self.holder_of(volume, attachment).await?,
+            None => None,
+        };
+        if let Some(holder) = &holder {
+            let name = attachment.meta.name.to_string();
+            if attachment.spec.at.is_empty() {
+                // No node was ever told where the volume is, and only this controller
+                // tells it: the revision says that it has not in the meantime.
+                let who = Writer::controller("attachment");
+                let revision = attachment.meta.revision;
+                self.attachments.delete(&name, revision, &who).await?;
+                info!(attachment = name, %holder, "another attachment has the volume");
+                return Ok(true);
+            }
+            // Both may be open, so none is taken from its guest. An alert names them.
+            warn!(attachment = name, %holder, "two attachments have one volume");
+        }
         let at = volume
             .as_ref()
             .and_then(|v| v.status.at.clone())
@@ -171,7 +191,7 @@ impl AttachmentController {
         // the next pass refuse to close what it can no longer name. The limits
         // have no such rule — they are a computation over two specs, and both
         // directions are meaningful.
-        let place_moved = !at.is_empty() && at != attachment.spec.at;
+        let place_moved = holder.is_none() && !at.is_empty() && at != attachment.spec.at;
         let limits_moved = limits != attachment.spec.limits;
         if !place_moved && !limits_moved {
             return Ok(false);
@@ -193,6 +213,57 @@ impl AttachmentController {
             .update(&next, &Writer::controller("attachment"))
             .await?;
         Ok(true)
+    }
+}
+
+impl AttachmentController {
+    /// The other attachment that has this volume, or `None` when it is this one's.
+    ///
+    /// The volume names its holder, and that is written against the revision that was
+    /// read, so of two that ask at the same moment one gets it, whoever asks for them.
+    /// It stays the holder until it is no longer stored, and a place can only be
+    /// written on an attachment that is.
+    async fn holder_of(&self, volume: &Volume, attachment: &Attachment) -> Result<Option<String>> {
+        let mine = holds(&attachment.meta);
+        if let Some(said) = volume.meta.labels.get(HELD_BY) {
+            if *said == mine {
+                return Ok(None);
+            }
+            let name = said.split_once('@').map_or(said.as_str(), |(name, _)| name);
+            // One that is stored and cannot be read is there all the same.
+            if self.attachments.exists(name).await? {
+                let holder = self.attachments.get(name).await?;
+                if holder.is_none_or(|holder| holds(&holder.meta) == *said) {
+                    return Ok(Some(name.to_string()));
+                }
+            }
+        }
+        // Nobody is named, or somebody who is gone. That includes a volume that was
+        // attached before volumes said so.
+        let found = self.attachments.list_accounted().await?;
+        let its = &attachment.spec.volume;
+        let is_other = |a: &&Attachment| {
+            a.spec.volume == *its && a.meta.uid != attachment.meta.uid && !a.spec.at.is_empty()
+        };
+        if let Some(other) = found.objects.iter().find(is_other) {
+            return Ok(Some(other.meta.name.to_string()));
+        }
+        let names_another = |u: &&Unread| match u.part::<String>("spec/volume") {
+            Told::Is(volume) => volume == *its,
+            Told::Nothing => false,
+            Told::Unknown => u.is_beside(its),
+        };
+        if let Some(unread) = found.unreadable.iter().find(names_another) {
+            return Err(Error::Refused(format!(
+                "{unread} cannot be read, so it is not known whether it has {its}"
+            )));
+        }
+        let mut next = volume.clone();
+        next.meta.labels.insert(HELD_BY.to_string(), mine);
+        self.volumes
+            .update(&next, &Writer::controller("attachment"))
+            .await?;
+        Ok(None)
     }
 }
 
@@ -401,6 +472,71 @@ mod tests {
         controller.reconcile(name, Some(&a)).await.unwrap();
         let a = reload(&store).await.unwrap();
         assert!(!a.spec.at.is_empty() && a.meta.has_finalizer(NODE_RELEASE_FINALIZER));
+    }
+
+    /// The holder is decided by one write on the volume. Whoever is named keeps it over
+    /// every pause, until it is no longer stored; one of the same name is another one.
+    #[tokio::test]
+    async fn a_volume_is_given_to_one_attachment() {
+        let (raw, store, controller) = fixture().await;
+        let volumes = TypedStore::new(raw, "cell-1", "volumes");
+        let test = Writer::controller("test");
+        let volume = "projects/p1/volumes/v1";
+        let mut made = Volume::new(
+            Meta::new(
+                ResourceName::parse(volume).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        made.status.at = Some("/srv/pool/v1.qcow2".into());
+        volumes.create(&made, &test).await.unwrap();
+        let (first, second) = ("projects/p1/attachments/a1", "projects/p1/attachments/a2");
+        let make = async || {
+            let mut other = store.get(first).await.unwrap().unwrap();
+            let name = ResourceName::parse(second).unwrap();
+            other.meta = Meta::new(name, Placement::new("eu", "cell-1"));
+            other.spec.at = String::new();
+            store.create(&other, &test).await.unwrap();
+        };
+        make().await;
+        // Named, and stopped before it wrote the place.
+        let a = store.get(first).await.unwrap().unwrap();
+        let before = volumes.get(volume).await.unwrap().unwrap();
+        assert_eq!(controller.holder_of(&before, &a).await.unwrap(), None);
+        // The other one comes with what it read before that, and then anew.
+        let b = store.get(second).await.unwrap().unwrap();
+        assert!(controller.holder_of(&before, &b).await.is_err());
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        // Back, the first one gets its place.
+        controller.reconcile(first, Some(&a)).await.unwrap();
+        let a = store.get(first).await.unwrap().unwrap();
+        assert!(!a.spec.at.is_empty());
+        // On its way out it still has it.
+        let mut leaves = a.clone();
+        leaves.meta.deleted_at = Some(Timestamp::now());
+        store.update(&leaves, &test).await.unwrap();
+        make().await;
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        // Gone, it has not, also when there is another one of its name.
+        let a = store.get(first).await.unwrap().unwrap();
+        store.delete(first, a.meta.revision, &test).await.unwrap();
+        let mut namesake = a.clone();
+        let name = ResourceName::parse(first).unwrap();
+        namesake.meta = Meta::new(name, Placement::new("eu", "cell-1"));
+        namesake.spec.at = String::new();
+        store.create(&namesake, &test).await.unwrap();
+        make().await;
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(!store.get(second).await.unwrap().unwrap().spec.at.is_empty());
+        let namesake = store.get(first).await.unwrap().unwrap();
+        controller.reconcile(first, Some(&namesake)).await.unwrap();
+        assert!(store.get(first).await.unwrap().is_none());
     }
 
     #[tokio::test]

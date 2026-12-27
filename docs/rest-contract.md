@@ -1831,9 +1831,16 @@ rather than attachments made by hand. Unlike `networks` it is **kept**, not
 consumed — taking an entry out is how you detach, and a field that emptied itself
 could not express that.
 
+A volume has one guest at a time. Naming one in `spec.volumes`, in `spec.bootVolume` or in
+an attachment is refused with `FAILED_PRECONDITION` while another guest has it, lists it
+or boots from it. Of two requests at the same moment the second is refused.
+
+If two guests list one volume already, one of them has it. The other one runs without it
+and says so in the condition `VolumesAttached`, with the reason `WaitingForVolumes`. It
+gets the volume once that is free. A guest that waits for the volume it boots from does not start.
+
 A volume is free only once its node has closed it. Its attachment is shown with a
-`meta.deletedAt` until then, and attaching the volume to another guest is refused with
-`FAILED_PRECONDITION`.
+`meta.deletedAt` until then.
 
 ## Networking, from the guest's side
 

@@ -26,11 +26,11 @@
 //! [`MINTED_FOR`] and touches nothing else, for ever.
 
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
@@ -57,9 +57,10 @@ pub struct DiskController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     /// Read to answer whether a node that still holds an attachment is off for good.
     nodes: Option<TypedStore<NodeSpec, NodeStatus>>,
-    /// Attachments on their way out whose guest wants the volume again, and that
-    /// guest: it is looked at once more when the attachment is gone.
-    wanted_again: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Attachments that have a volume some guest waits for, and the guests: they are
+    /// looked at again when the attachment is gone. Of the guest's own as well, for as
+    /// long as another one may still be given the volume.
+    waited_for: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
 }
 
 impl DiskController {
@@ -71,7 +72,7 @@ impl DiskController {
             attachments,
             instances,
             nodes: None,
-            wanted_again: Arc::default(),
+            waited_for: Arc::default(),
         }
     }
 
@@ -229,24 +230,44 @@ impl DiskController {
         }
     }
 
-    /// Whether this volume is still being detached from the guest that asks for it.
-    ///
-    /// The detach is finished first, and then the volume is attached anew: half way
-    /// through, nobody knows whether its node has closed it already.
-    async fn is_still_on_its_way_out(&self, attachment: &str, guest: &str) -> Result<bool> {
-        self.wanted_again
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(attachment.to_string(), guest.to_string());
-        // Asked after that was noted. One that went before is not announced again.
-        Ok(self.attachments.exists(attachment).await?)
+    /// Look at this guest again when this attachment is gone.
+    fn wait_for(&self, attachment: &str, guest: &str) {
+        let mut waited_for = self.lock();
+        let guests = waited_for.entry(attachment.to_string()).or_default();
+        guests.insert(guest.to_string());
     }
 
-    fn forget_what_is_wanted(&self, is_done: impl Fn(&str, &str) -> bool) {
-        self.wanted_again
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
+        self.waited_for
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|attachment, guest| !is_done(attachment, guest));
+    }
+
+    fn forget(&self, is_done: impl Fn(&str, &str) -> bool) {
+        self.lock().retain(|attachment, guests| {
+            guests.retain(|guest| !is_done(attachment, guest));
+            !guests.is_empty()
+        });
+    }
+
+    /// The attachment that has this volume, if there is one: of another guest, or this
+    /// guest's own that is still being detached.
+    ///
+    /// A detach is finished first, and then the volume is attached anew: half way
+    /// through, nobody knows whether its node has closed it already.
+    async fn has_it(&self, volume: &str, guest: &str) -> Result<Option<String>> {
+        loop {
+            let all = self.attachments.list().await?;
+            let Some(holder) = all.iter().find(|a| a.spec.volume == volume) else {
+                return Ok(None);
+            };
+            let holder = holder.meta.name.to_string();
+            self.wait_for(&holder, guest);
+            // Asked after that was noted. One that went before is not announced again.
+            if self.attachments.exists(&holder).await? {
+                return Ok(Some(holder));
+            }
+        }
     }
 
     /// Have a volume closed, and its attachment go once that is done.
@@ -299,12 +320,17 @@ impl Reconciler for DiskController {
     }
 
     fn related(&self) -> Vec<Related> {
-        let wanted = self.wanted_again.clone();
+        let waited_for = self.waited_for.clone();
         vec![Related::named(
             self.attachments.prefix(),
             move |attachment| {
-                let wanted = wanted.lock().unwrap_or_else(PoisonError::into_inner);
-                wanted.get(attachment).cloned().into_iter().collect()
+                let waited_for = waited_for.lock().unwrap_or_else(PoisonError::into_inner);
+                waited_for
+                    .get(attachment)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect()
             },
         )]
     }
@@ -327,7 +353,7 @@ impl Reconciler for DiskController {
             // yet — leaves an attachment nothing will ever enqueue again, since
             // a resync walks the objects that *exist*. The sweep below is what
             // catches those.
-            self.forget_what_is_wanted(|_, guest| guest == name);
+            self.forget(|_, guest| guest == name);
             return self.detach_all(name).await;
         };
         // A guest on its way out takes its disks with it, now rather than once
@@ -384,12 +410,22 @@ impl Reconciler for DiskController {
                 continue;
             };
             if let Some(its) = mine.iter().find(|a| a.meta.name.to_string() == attachment)
-                && (!its.meta.is_deleting()
-                    || self.is_still_on_its_way_out(&attachment, name).await?)
+                && !its.meta.is_deleting()
             {
+                // With a place it has the volume, and nobody else is given it.
+                if !its.spec.at.is_empty() {
+                    self.forget(|waited_for, guest| waited_for == attachment && guest == name);
+                }
                 continue;
             }
-            self.forget_what_is_wanted(|wanted, _| wanted == attachment);
+            // One volume, one guest. Which of two that ask at the same moment gets it is
+            // not decided here: see `AttachmentController::holder_of`.
+            if let Some(holder) = self.has_it(volume, name).await? {
+                debug!(instance = name, %volume, %holder, "waiting for a volume");
+                continue;
+            }
+            // The other one may be faster, and then this one goes again.
+            self.wait_for(&attachment, name);
             let Ok(parsed) = ResourceName::parse(&attachment) else {
                 continue;
             };

@@ -262,6 +262,16 @@ is. A tag makes that revision a real one instead of `dirty`.
 
 ### Fixed
 
+- **A volume has one guest at a time, also in `spec.volumes`.** The API refuses a volume
+  that another guest has, lists or boots from, with `FAILED_PRECONDITION`, when a guest is
+  created or changed. If two guests list one volume already, one of them gets it.
+  The volume names its attachment in the label `volume.velstra.io/held-by`, which only the
+  cell writes. A guest that waits for a volume runs without it, says so in the condition
+  `VolumesAttached`, and gets the volume as soon as it is free.
+  *Upgrading:* a volume that already has two attachments stays with both guests, and the
+  new alert `volume-attached-twice` names them. Stop one of the guests and take the volume
+  off its list. `VolumesAttached` needs the new node agent; the rest needs only the new
+  control plane.
 - **A volume is free only once its node has closed it.** That holds when it is taken off a
   guest's `spec.volumes` and when the guest is deleted: the attachment stays until the node
   that has the guest has closed the volume, and no other guest gets the volume before.

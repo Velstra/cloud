@@ -2828,6 +2828,19 @@ pub const NODE_RELEASE_FINALIZER: &str = "node.velstra.io/release";
 /// destructive one. Unmarked attachments are left alone for ever.
 pub const MINTED_FOR: &str = "attachment.velstra.io/for";
 
+/// On a volume: the one attachment that may open it, as [`holds`] writes it.
+///
+/// An attachment gets the place of its volume only while it is named here, and a
+/// node opens nothing without a place. Another one is named only once this one is
+/// no longer stored.
+pub const HELD_BY: &str = "volume.velstra.io/held-by";
+
+/// What [`HELD_BY`] says for this attachment. With its uid, because one made later
+/// under the same name is another one.
+pub fn holds(attachment: &Meta) -> String {
+    format!("{}@{}", attachment.name, attachment.uid)
+}
+
 /// Which image source published this image.
 ///
 /// Provenance is the one thing about an image that cannot be derived from the
