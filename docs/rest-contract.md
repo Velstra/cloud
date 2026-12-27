@@ -2275,7 +2275,11 @@ lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which
 is each machine's own and readable by root alone. `--sockets-dir` names another
 place; it must not be on shared storage.
 
-Both ends have to say it. A migration between machines that do not is refused
+In the shared directory the guests' disks (`instances/`) and the images (`images/`)
+are for all nodes. What a node notes about its own update is in `updates/<node>/`.
+A node's seed and token belong to one machine: on Debian they are in `/etc/velstra`, not here.
+
+Both ends of a migration have to say `--shared-state`. One between machines that do not is refused
 before anything is started:
 
 ```
