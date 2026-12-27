@@ -26,7 +26,10 @@
 //! rather than a sentence — and it asks the *hypervisor*, because the store
 //! agreeing with itself was never the thing in doubt.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use velstra_cloud_api::{Api, StaticTokenVerifier};
 use velstra_cloud_controller::{
@@ -35,7 +38,7 @@ use velstra_cloud_controller::{
 };
 use velstra_cloud_model::{
     Writer,
-    meta::{Condition, ConditionStatus, Meta, Placement, ResourceName, set_condition},
+    meta::{Condition, ConditionStatus, Meta, Placement, ResourceName, Revision, set_condition},
     migration::{MigrationSpec, MigrationStatus},
     resources::{
         AttachmentSpec, AttachmentStatus, Capacity, Image, ImageFormat, ImageSpec, ImageStatus,
@@ -44,7 +47,9 @@ use velstra_cloud_model::{
     },
 };
 use velstra_cloud_nodeagent::{Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Fault};
-use velstra_cloud_store::{MemoryStore, Store, TypedStore};
+use velstra_cloud_store::{
+    Admission, Entry, Event, Expect, MemoryStore, Page, Store, StoreError, TypedStore,
+};
 
 const REGION: &str = "eu-central";
 const CELL: &str = "cell-1";
@@ -72,8 +77,68 @@ fn shared(node_id: &str) -> AgentConfig {
     config
 }
 
+/// The store of a cell. While `is_slow`, what it read arrives a moment later, as it does
+/// from another machine, so that two who ask at once both judge by what was before.
+struct Distant {
+    inner: MemoryStore,
+    is_slow: Arc<AtomicBool>,
+}
+
+impl Distant {
+    async fn travels<T>(&self, answer: T) -> T {
+        if self.is_slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        answer
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Distant {
+    async fn get(&self, key: &str) -> Result<Option<Entry>, StoreError> {
+        self.travels(self.inner.get(key).await).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<Entry>, StoreError> {
+        self.travels(self.inner.list(prefix).await).await
+    }
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision), StoreError> {
+        self.travels(self.inner.list_at(prefix).await).await
+    }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Page, StoreError> {
+        self.travels(self.inner.list_page(prefix, after, limit).await)
+            .await
+    }
+    async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision, StoreError> {
+        self.inner.put(key, value, expect).await
+    }
+    async fn put_admitted(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        expect: Expect,
+        admission: &Admission,
+    ) -> Result<Revision, StoreError> {
+        self.inner.put_admitted(key, value, expect, admission).await
+    }
+    async fn delete(&self, key: &str, expect: Expect) -> Result<Revision, StoreError> {
+        self.inner.delete(key, expect).await
+    }
+    fn watch(&self, prefix: &str, from: Option<Revision>) -> tokio::sync::mpsc::Receiver<Event> {
+        self.inner.watch(prefix, from)
+    }
+    async fn revision(&self) -> Result<Revision, StoreError> {
+        self.inner.revision().await
+    }
+}
+
 struct Cell {
     store: Arc<dyn Store>,
+    is_slow: Arc<AtomicBool>,
     address: String,
     agent: Agent,
     vmm: Arc<FakeVmm>,
@@ -93,7 +158,11 @@ struct Cell {
 
 impl Cell {
     async fn start(node_id: &str) -> Cell {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let is_slow = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn Store> = Arc::new(Distant {
+            inner: MemoryStore::new(),
+            is_slow: is_slow.clone(),
+        });
         // An operator: this cell registers its own nodes and creates its own
         // project, which are the cell's rather than any tenant's. What a
         // *tenant* may do is exercised on purpose in `api/tests/authz.rs`.
@@ -132,6 +201,7 @@ impl Cell {
             windows: TypedStore::new(store.clone(), CELL, "maintenance-windows"),
             images: TypedStore::new(store.clone(), CELL, "images"),
             store,
+            is_slow,
             address,
             agent,
             vmm,
@@ -1010,6 +1080,21 @@ impl Cell {
         sweep(&guards, attachments).await.unwrap();
     }
 
+    /// The disk and attachment controllers of a process that may have been overtaken: a
+    /// write that comes too late is refused, and the next look decides anew.
+    async fn tries_to_lead(&self) {
+        let (instances, attachments) = (&self.instances, &self.attachments());
+        let disks = DiskController::new(attachments.clone(), instances.clone())
+            .with_nodes(self.nodes.clone());
+        let guards = AttachmentController::new(attachments.clone(), self.volumes())
+            .with_guests(instances.clone(), self.nodes.clone());
+        for _ in 0..3 {
+            let _ = sweep(&disks, instances).await;
+            tokio::task::yield_now().await;
+            let _ = sweep(&guards, attachments).await;
+        }
+    }
+
     async fn turns(&self, many: usize) {
         for _ in 0..many {
             self.control_plane().await;
@@ -1180,4 +1265,245 @@ async fn a_guest_that_never_started_leaves_no_attachment_behind() {
         assert!(cell.instances.get(WEB).await.unwrap().is_none());
         assert!(cell.attachments().list().await.unwrap().is_empty());
     }
+}
+
+const DB: &str = "projects/p1/instances/db";
+
+impl Cell {
+    async fn guest_with(&self, id: &str, volumes: &[&str]) -> (u16, serde_json::Value) {
+        let spec = serde_json::json!({
+            "vcpus": 1, "memoryMib": 512, "image": IMAGE, "rootDiskGib": 1, "volumes": volumes,
+        });
+        let body = serde_json::json!({ "id": id, "spec": spec });
+        self.post("/api/v1/projects/p1/instances", body).await
+    }
+
+    async fn patched(&self, name: &str, spec: serde_json::Value) -> serde_json::Value {
+        let request = reqwest::Client::new()
+            .patch(format!("{}/api/v1/{name}", self.address))
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({ "spec": spec }));
+        request.send().await.unwrap().json().await.unwrap()
+    }
+
+    /// Put the volume on a guest's list past the API, as a cell can have it from before
+    /// the API asked about it.
+    async fn lists_data(&self, name: &str) {
+        let mut guest = self.instances.get(name).await.unwrap().unwrap();
+        guest.spec.volumes = vec![DATA.into()];
+        guest.meta.generation += 1;
+        let api = Writer::controller("api");
+        self.instances.update(&guest, &api).await.unwrap();
+    }
+
+    /// The one attachment of the volume that has its place, and no more than that one.
+    async fn holder(&self) -> Option<String> {
+        let all = self.attachments().list().await.unwrap();
+        let mut placed = all.iter().filter(|a| !a.spec.at.is_empty());
+        let first = placed.next().map(|a| a.spec.instance.clone());
+        assert!(placed.next().is_none(), "{all:#?}");
+        assert!(!(self.has_data_open(WEB) && self.has_data_open(DB)));
+        first
+    }
+
+    async fn says_of_its_volumes(&self, id: &str) -> Condition {
+        let guest = self.instance(id).await;
+        let said =
+            velstra_cloud_model::meta::condition(&guest.status.conditions, "VolumesAttached");
+        said.cloned()
+            .unwrap_or_else(|| panic!("{:?}", guest.status))
+    }
+}
+
+/// `web` and `db` run without a volume, and there is one.
+async fn a_volume_for_two_guests() -> Cell {
+    let cell = two_guests_and_a_volume().await;
+    cell.asks_for(&[]).await;
+    cell.turns(6).await;
+    assert!(cell.attachments().list().await.unwrap().is_empty());
+    cell
+}
+
+/// The API refuses it to a second guest, however that one asks for it, with the words it
+/// has for an attachment.
+#[tokio::test]
+async fn a_volume_of_one_guest_is_refused_to_another_at_the_door() {
+    let cell = two_guests_and_a_volume().await;
+    let refused = |body: serde_json::Value, field: &str| {
+        assert_eq!(body["error"]["code"], "FAILED_PRECONDITION", "{body}");
+        assert_eq!(body["error"]["field"], field, "{body}");
+        let said = body["error"]["message"].as_str().unwrap().to_string();
+        assert!(
+            said.starts_with(&format!("{DATA} is already attached to {WEB}")),
+            "{said}"
+        );
+    };
+    let one = serde_json::json!({ "volumes": [DATA] });
+    refused(cell.attach_to_db().await.1, "spec.volume");
+    refused(cell.guest_with("third", &[DATA]).await.1, "spec.volumes");
+    refused(cell.patched(DB, one).await, "spec.volumes");
+    let boots = serde_json::json!({ "bootVolume": DATA });
+    refused(cell.patched(DB, boots).await, "spec.bootVolume");
+
+    // Who has it is not for a client to say, and not to unsay.
+    for said in [
+        serde_json::json!("projects/p1/attachments/x@1"),
+        serde_json::Value::Null,
+    ] {
+        let label = velstra_cloud_model::resources::HELD_BY;
+        let request = reqwest::Client::new()
+            .patch(format!("{}/api/v1/{DATA}", cell.address))
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({ "meta": { "labels": { label: said } } }));
+        assert_eq!(request.send().await.unwrap().status(), 400);
+    }
+
+    // Its own guest goes on being changed, with the list as it is.
+    let same = serde_json::json!({ "volumes": [DATA], "vcpus": 1 });
+    let body = cell.patched(WEB, same).await;
+    assert!(body.get("error").is_none(), "{body}");
+
+    // While it is being detached it is still the first guest's, and then it is free.
+    cell.asks_for(&[]).await;
+    cell.control_plane().await;
+    let one = serde_json::json!({ "volumes": [DATA] });
+    refused(cell.patched(DB, one.clone()).await, "spec.volumes");
+    cell.turns(6).await;
+    let body = cell.patched(DB, one).await;
+    assert!(body.get("error").is_none(), "{body}");
+    // On a list it is taken, before anything is attached.
+    let (_, body) = cell.guest_with("third", &[DATA]).await;
+    assert_eq!(body["error"]["code"], "FAILED_PRECONDITION", "{body}");
+}
+
+/// Two guests ask at the same moment, over HTTP. One is let in and gets the volume, and
+/// the other one is refused: whoever is second is judged by what the first one wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_guests_that_ask_at_once_one_gets_the_volume() {
+    for _ in 0..6 {
+        let cell = a_volume_for_two_guests().await;
+        let one = serde_json::json!({ "volumes": [DATA] });
+        cell.is_slow.store(true, Ordering::SeqCst);
+        let (a, b) = tokio::join!(cell.patched(WEB, one.clone()), cell.patched(DB, one));
+        cell.is_slow.store(false, Ordering::SeqCst);
+        let (first, refused) = match a.get("error").is_none() {
+            true => (WEB, &b),
+            false => (DB, &a),
+        };
+        assert_eq!(refused["error"]["code"], "FAILED_PRECONDITION", "{a} {b}");
+        assert!(
+            a.get("error").is_none() || b.get("error").is_none(),
+            "{a} {b}"
+        );
+        cell.turns(6).await;
+        assert_eq!(cell.holder().await.as_deref(), Some(first));
+        assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
+    }
+}
+
+/// Both lists are stored. Two control planes act on them at once, as after a leader that
+/// did not notice in time that it no longer is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_leaders_give_a_volume_to_one_guest() {
+    for _ in 0..4 {
+        let cell = a_volume_for_two_guests().await;
+        cell.lists_data(WEB).await;
+        cell.lists_data(DB).await;
+        for _ in 0..4 {
+            cell.is_slow.store(true, Ordering::SeqCst);
+            tokio::join!(cell.tries_to_lead(), cell.tries_to_lead());
+            cell.is_slow.store(false, Ordering::SeqCst);
+            cell.holder().await;
+            cell.agent.resync().await;
+        }
+        cell.turns(4).await;
+        assert!(cell.holder().await.is_some());
+        assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
+    }
+}
+
+/// The guest that comes second runs without the volume, says so, and gets it when the
+/// first one's node has closed it.
+#[tokio::test]
+async fn a_guest_that_waits_for_a_volume_says_so_and_gets_it() {
+    let cell = two_guests_and_a_volume().await;
+    assert_eq!(
+        cell.says_of_its_volumes("web").await.status,
+        ConditionStatus::True
+    );
+    cell.lists_data(DB).await;
+    cell.turns(6).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(WEB));
+    assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
+    let said = cell.says_of_its_volumes("db").await;
+    assert_eq!(said.status, ConditionStatus::False);
+    assert_eq!(said.reason, "WaitingForVolumes");
+    assert!(said.message.contains(DATA), "{said:?}");
+    assert!(cell.vmm.is_running(DB));
+
+    cell.vmm.fail(Fault::CloseVolume, DATA, "not now");
+    cell.asks_for(&[]).await;
+    cell.turns(4).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(WEB));
+    cell.vmm.heal(Fault::CloseVolume, DATA);
+    cell.turns(8).await;
+    assert_eq!(cell.holder().await.as_deref(), Some(DB));
+    assert!(cell.has_data_open(DB));
+    assert_eq!(
+        cell.says_of_its_volumes("db").await.status,
+        ConditionStatus::True
+    );
+    // Nothing on its list, nothing to say.
+    let guest = cell.instance("web").await;
+    assert!(
+        guest
+            .status
+            .conditions
+            .iter()
+            .all(|c| c.kind != "VolumesAttached")
+    );
+}
+
+/// Two guests that had one volume before volumes named their holder keep it, both.
+#[tokio::test]
+async fn a_volume_that_two_guests_have_already_is_taken_from_neither() {
+    let cell = two_guests_and_a_volume().await;
+    let mut volume = cell.volumes().get(DATA).await.unwrap().unwrap();
+    volume.meta.labels.clear();
+    let test = Writer::controller("test");
+    cell.volumes().update(&volume, &test).await.unwrap();
+    let first = cell.attachments().list().await.unwrap().remove(0);
+    let mut second = first.clone();
+    let name = ResourceName::parse("projects/p1/attachments/db-data").unwrap();
+    second.meta = Meta::new(name, Placement::new(REGION, CELL));
+    let label = velstra_cloud_model::resources::MINTED_FOR;
+    second.meta.labels.insert(label.into(), DB.into());
+    second.spec.instance = DB.into();
+    second.status = AttachmentStatus::default();
+    cell.attachments().create(&second, &test).await.unwrap();
+    cell.lists_data(DB).await;
+
+    cell.turns(6).await;
+    let all = cell.attachments().list().await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .all(|a| !a.meta.is_deleting() && !a.spec.at.is_empty())
+    );
+    let alerts = velstra_cloud_controller::alerts::for_volumes_attached_twice(&all);
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].message.contains(WEB) && alerts[0].message.contains(DB));
+
+    // One of them lets go, and the other one has the volume to itself.
+    cell.asks_for(&[]).await;
+    cell.turns(6).await;
+    let all = cell.attachments().list().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].spec.instance, DB);
+    let volume = cell.volumes().get(DATA).await.unwrap().unwrap();
+    let holder = velstra_cloud_model::resources::holds(&all[0].meta);
+    assert_eq!(
+        volume.meta.labels[velstra_cloud_model::resources::HELD_BY],
+        holder
+    );
 }
