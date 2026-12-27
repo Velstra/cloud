@@ -118,8 +118,6 @@ If the migration object itself is missing, for example after a restore, an insta
 
 **What this does not prevent.** The hypervisors do the last step of a transfer between themselves. If the connection breaks after the destination has resumed the guest and before the source has heard of it, the source's hypervisor resumes its copy on its own. Both copies can then write to the same disk until the source's agent reads the destination's report and ends the copy there, which it logs as an error. The same can happen if a transfer is cancelled in the moment the guest is switched over. Check the guest's filesystems if you find that message.
 
-Cloud Hypervisor before v54 has no command to cancel a transfer. After a cancel the copying continues until the guest has moved or `timeoutS` has passed, and the migration stays until then.
-
 A completed migration whose `Moved` message says that the guest was started again from its disk did not keep the guest running: it arrived, its hypervisor ended, and it booted on the destination.
 
 ### Upgrade the agents first

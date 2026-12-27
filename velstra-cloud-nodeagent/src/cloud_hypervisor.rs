@@ -1191,15 +1191,21 @@ impl Vmm for CloudHypervisorVmm {
         .await
     }
 
-    /// **Untested:** needs systemd.
-    ///
-    /// This ends the client that asked for the transfer, and not the transfer:
-    /// before v54 Cloud Hypervisor has no command for that. It runs on until the
-    /// guest has moved or its `timeout_s` is up, whichever is first, and either
-    /// way both nodes agree afterwards on where the guest is.
+    /// Asked of the VMM itself. It says yes to that as long as it is sending, and
+    /// does not heed it any more once it hands the guest over. How it ended, the
+    /// next `observe` says.
     async fn cancel_send(&self, instance: &str) -> Result<()> {
+        // The client first, so that it does not begin one after this.
         hostfs::stop_unit(self.layout.scope, &self.send_unit(instance)).await;
-        Ok(())
+        let (_, socket) = self.live(instance).await;
+        let asked = self
+            .api_at(&socket, "PUT", "/api/v1/vm.cancel-migration", "")
+            .await;
+        match asked {
+            // Without a transfer it is an error as well, and nothing is left to do.
+            Err(why) if self.is_sending(&socket).await => Err(why),
+            _ => Ok(()),
+        }
     }
 }
 
