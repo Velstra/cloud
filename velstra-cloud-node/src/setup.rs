@@ -661,6 +661,15 @@ fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
 /// Where Debian's package puts it, which is not in everybody's `PATH`.
 const NFT_BINARY: &str = "/usr/sbin/nft";
 
+/// The one of the package, or the one the node agent would find.
+fn nft_binary() -> &'static str {
+    if Path::new(NFT_BINARY).exists() {
+        NFT_BINARY
+    } else {
+        "nft"
+    }
+}
+
 /// Refuse a seed whose node could not keep its guests apart.
 fn refuse_an_old_nftables(m: &Machine, binary: &str) -> Result<()> {
     if !m.roles.contains(&Role::Hypervisor) || m.vmm == "fake" {
@@ -745,7 +754,7 @@ pub fn run_with(
     // one this machine will run may not have been built yet.
     if !nixos {
         refuse_an_unsafe_hypervisor(&machine, CLOUD_HYPERVISOR_BINARY)?;
-        refuse_an_old_nftables(&machine, NFT_BINARY)?;
+        refuse_an_old_nftables(&machine, nft_binary())?;
     }
     let from = if config.is_some() && join.is_none() {
         Answers::File
