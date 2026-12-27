@@ -472,6 +472,103 @@ async fn a_project_still_reads_why() {
     }
 }
 
+/// The sentences of a node about a guest that moves, and about a disk it cannot sync.
+#[tokio::test]
+async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
+    const MOVES: &str = "it is being moved to another machine, and nothing is done until it is \
+                         clear where it runs";
+    const ATTACHED: &str = "a volume that is attached to it keeps it from being moved while it \
+                            runs, and it runs on where it is. Detach the volume to let it move";
+    const ANY: &str = "its machine could not do what is asked; the operators of this cell can \
+                       read why";
+    let cell = Cell::new().await;
+    let m = "projects/p2/migrations/m";
+    for (message, said) in [
+        (
+            format!(
+                "this guest is being moved to {NODE} and is not stopped before {NODE} has said \
+                 whether it arrived. If {NODE} is gone for good, turn it off and confirm that on \
+                 the node; see {m}"
+            ),
+            MOVES,
+        ),
+        (
+            format!(
+                "the hypervisor of this guest does not answer while it is being moved to {NODE}; \
+                 nothing is done until it does, or {NODE} says where the guest is"
+            ),
+            MOVES,
+        ),
+        (
+            format!(
+                "this guest stopped running here while it was being moved to {NODE}; it is not \
+                 started again until {NODE} says whether it arrived"
+            ),
+            MOVES,
+        ),
+        (
+            format!("this guest runs on {NODE} and could not be ended here: no answer"),
+            ANY,
+        ),
+        (
+            format!(
+                "{NODE} was fenced after this guest had arrived there; the copy here has to end \
+                 before the guest is started again: no answer"
+            ),
+            ANY,
+        ),
+        (
+            format!(
+                "3 transfers to {NODE} failed, and no further one is begun; delete {m} and look \
+                 at the hypervisors' logs on both nodes"
+            ),
+            ANY,
+        ),
+        (
+            "projects/p1/volumes/v cannot be moved live with this guest by QEMU. Detach what is \
+             attached, or create the migration with the mode Reboot"
+                .to_string(),
+            ATTACHED,
+        ),
+        (
+            "/var/lib/cell/web/root.raw cannot be synced, so no guest is given it: \
+             Input/output error (os error 5)"
+                .to_string(),
+            ANY,
+        ),
+        (
+            "projects/p1/instances/x is on its way in; it is not started from its disk now"
+                .to_string(),
+            MOVES,
+        ),
+        (
+            "guest-in-x.service is still here from an earlier move and may run this guest, so it \
+             gets no other receiver"
+                .to_string(),
+            ANY,
+        ),
+        ("guest-x.service did not stop".to_string(), ANY),
+        (
+            "no gpu here".to_string(),
+            "its machine has no device of the class it asks for",
+        ),
+        (
+            "no further gpu here".to_string(),
+            "its machine has fewer devices of the class than it asks for",
+        ),
+        (
+            "no free gpu here — 0000:41:00.0: another guest is using it".to_string(),
+            "no device of the class it asks for is free on its machine",
+        ),
+    ] {
+        let read = told(&cell, "instances", "ActionFailed", &message).await;
+        assert_eq!(read, said, "{message}");
+    }
+    let disk = "/var/lib/cell/v.raw cannot be read, so no guest is given it: No such device";
+    let read = told(&cell, "attachments", "ActionFailed", disk).await;
+    assert_eq!(read, ANY);
+}
+
 #[tokio::test]
 async fn a_failed_operation_says_what_its_target_says() {
     let cell = Cell::new().await;

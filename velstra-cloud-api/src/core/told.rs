@@ -167,6 +167,9 @@ const NOT_PLACED: Phrases = &[
     ),
 ];
 
+const MOVES: &str = "it is being moved to another machine, and nothing is done until it is clear \
+                     where it runs";
+
 /// Why the machine of an object did not do what is asked of it.
 const NOT_DONE: Phrases = &[
     ("there is no device class ", "there is no such device class"),
@@ -186,17 +189,14 @@ const NOT_DONE: Phrases = &[
         "which devices are free",
         "its machine cannot say at the moment which devices are free",
     ),
+    ("this guest is being moved to ", MOVES),
+    (" while it is being moved to ", MOVES),
+    (" while it was being moved to ", MOVES),
+    (" is on its way in; it is not started ", MOVES),
     (
-        "no free ",
-        "no device of the class it asks for is free on its machine",
-    ),
-    (
-        "no further ",
-        "its machine has fewer devices of the class than it asks for",
-    ),
-    (
-        " here",
-        "its machine has no device of the class it asks for",
+        " cannot be moved live with this guest ",
+        "a volume that is attached to it keeps it from being moved while it runs, and it runs \
+         on where it is. Detach the volume to let it move",
     ),
     ("of memory left", "its machine has not enough memory left"),
     (
@@ -373,9 +373,10 @@ impl Reader {
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",
             (_, "ActionFailed") => {
                 let first = NOT_DONE.iter().find(|(part, _)| message.contains(part));
-                return first.map_or_else(
+                let known = short_of_devices(message).or(first.map(|(_, said)| *said));
+                return known.map_or_else(
                     || format!("its machine could not do what is asked; {ASK}"),
-                    |(_, said)| said.to_string(),
+                    str::to_string,
                 );
             }
             ("instances", "HandedOver") => {
@@ -428,6 +429,19 @@ impl Reader {
             true => ASK.to_string(),
             false => message.to_string(),
         }
+    }
+}
+
+/// What a `pci::Shortfall` says, if the sentence is one. Taken as a whole: each word of it
+/// is in other sentences too.
+fn short_of_devices(message: &str) -> Option<&'static str> {
+    let (said, _which) = message.split_once(" — ").unwrap_or((message, ""));
+    let what = said.strip_prefix("no ")?.strip_suffix(" here")?;
+    match what.split(' ').collect::<Vec<_>>()[..] {
+        ["free", _] => Some("no device of the class it asks for is free on its machine"),
+        ["further", _] => Some("its machine has fewer devices of the class than it asks for"),
+        [_] => Some("its machine has no device of the class it asks for"),
+        _ => None,
     }
 }
 
@@ -828,6 +842,32 @@ mod tests {
                 document["status"]["conditions"][0]["message"], ASK,
                 "{kind}"
             );
+        }
+    }
+
+    /// Asked of the type itself, so that another wording there is noticed here.
+    #[test]
+    fn every_shortfall_of_devices_is_told_apart() {
+        let short = |blocked, already_taken| Shortfall::None {
+            class: "gpu".into(),
+            blocked,
+            already_taken,
+        };
+        let taken = vec![("0000:41:00.0".to_string(), NotOfferable::NoIommu)];
+        for (why, part) in [
+            (short(vec![], 0), "has no device"),
+            (short(vec![], 1), "fewer devices"),
+            (short(taken, 0), "is free on"),
+        ] {
+            let said = short_of_devices(&why.to_string()).unwrap();
+            assert!(said.contains(part), "{why}: {said}");
+        }
+        for other in [
+            "no answer here at all",
+            "no such unit is here",
+            "it is here",
+        ] {
+            assert_eq!(short_of_devices(other), None);
         }
     }
 
