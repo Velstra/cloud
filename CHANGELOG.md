@@ -65,6 +65,8 @@ is. A tag makes that revision a real one instead of `dirty`.
 - **A hypervisor that does not answer is a state of its own.** Nothing is ended, given up or
   started because of it before its time is over. A disk that does not answer holds up only
   its own guest.
+- **A guest gets a disk only once its node can sync it.** A write of an earlier guest that
+  failed on that node is logged there and does not reach the next guest.
 - **Cancelling a live migration under Cloud Hypervisor stops the transfer.** That needs
   Cloud Hypervisor v54. With an older one the migration stays until the transfer has ended.
 - **`:explainMaintenance` names the guests that are on their way** under `moving`, and what
