@@ -2471,6 +2471,7 @@ impl Api {
         if let Some(me) = crate::sessions::agent(who) {
             return self.list_told(&me, parent, kind, filter, paging).await;
         }
+        self.refuse_to_narrow_by_what_is_not_told(filter, who)?;
         if kind == velstra_cloud_model::resources::FAMILIES {
             return self.list_families(parent, who).await;
         }
@@ -4839,6 +4840,9 @@ impl Api {
             labels: body.get("meta").and_then(|m| m.get("labels")).cloned(),
             status: None,
         };
+        if let Some(labels) = &patch.labels {
+            self.refuse_a_label_not_told(labels, who)?;
+        }
         if let Some(spec) = &mut patch.spec {
             if name.collection() == "bgp-peers" && spec.get("node").is_some() {
                 self.refuse_a_bgp_peer_on_non_gateway(spec).await?;
@@ -5729,6 +5733,7 @@ impl Api {
             let told = self.watch_told(&me, parent, kind, from, filter).await?;
             return Ok(told.boxed());
         }
+        self.refuse_to_narrow_by_what_is_not_told(&filter, who)?;
         // The same refusal the equivalent list gives, and for the same reason.
         // `GET /api/v1/nodes` answers "these are the cell's own, and reading
         // them is a cell operator's — this is not an empty list"; the same

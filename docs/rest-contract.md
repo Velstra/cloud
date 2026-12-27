@@ -166,6 +166,10 @@ say which node may run a guest. Setting, changing or removing one is refused
 with `INVALID_ARGUMENT` at `meta.labels`. One that is sent back exactly as it is
 stored is accepted, so reading an object and writing all of it back works.
 
+They name machines, so a project does not read them. For a project, a change that
+mentions one is refused whatever it says, and so is a list or a watch that is
+narrowed by one.
+
 `velstra.io/fenced-from` names every node the guest was taken from after that node
 was fenced, separated by commas, the last one at the end. A name goes when the
 guest returns to that node: before a live migration sends anything there, and once

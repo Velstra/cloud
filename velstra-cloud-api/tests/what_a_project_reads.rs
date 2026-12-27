@@ -11,6 +11,8 @@ use velstra_cloud_api::{
     Api, Code, Filter, Identity, StaticTokenVerifier, TokenVerifier, WatchEvent,
 };
 use velstra_cloud_model::{
+    ha::FENCED_FROM_LABEL,
+    handover::HANDED_OVER_LABEL,
     meta::{Meta, Placement, ResourceName},
     place::{KINDS, Place},
 };
@@ -66,6 +68,20 @@ impl Cell {
         let meta = Meta::new(name(object), Placement::new("eu-central", "cell-1"));
         let document = json!({ "meta": meta, "spec": spec, "status": status });
         let key = format!("/cell-1/{kind}/{object}");
+        let bytes = document.to_string().into_bytes();
+        self.store.put(&key, bytes, Expect::Any).await.unwrap();
+    }
+
+    /// Give an object the labels with which the cell notes where a guest was, and one
+    /// of its project.
+    async fn label(&self, object: &str) {
+        let key = format!("/cell-1/{}/{object}", name(object).collection());
+        let entry = self.store.get(&key).await.unwrap().unwrap();
+        let mut document: Value = serde_json::from_slice(&entry.value).unwrap();
+        document["meta"]["labels"] = json!({
+            FENCED_FROM_LABEL: format!("other-hv,{NODE}"), HANDED_OVER_LABEL: NODE,
+            "tier": "front",
+        });
         let bytes = document.to_string().into_bytes();
         self.store.put(&key, bytes, Expect::Any).await.unwrap();
     }
@@ -201,6 +217,7 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
         _ => {}
     }
     cell.put(&object, spec, status).await;
+    cell.label(&object).await;
     object
 }
 
@@ -285,6 +302,8 @@ async fn nothing_a_project_reads_names_a_machine_or_another_project() {
             Ok(read) => read,
         };
         assert_own(&read, &format!("a read of {kind}"));
+        assert_eq!(read["meta"]["labels"], json!({ "tier": "front" }), "{kind}");
+        assert_eq!(whole["meta"]["labels"][HANDED_OVER_LABEL], NODE, "{kind}");
         // Status and reason stay: they are the project's to know.
         let said = read["status"]["conditions"].as_array().unwrap();
         for before in strange_conditions(kind) {
@@ -429,6 +448,18 @@ async fn a_project_still_reads_why() {
             "PoolFailed",
             "lvcreate on hv-1: no space",
             "the operators of this cell can read why",
+        ),
+        (
+            "instances",
+            "HandedOver",
+            "hv-1 has let go of this guest for a migration",
+            "it was handed over to another machine, and is ready when that one has taken it over",
+        ),
+        (
+            "instances",
+            "OwnershipUnknown",
+            "hv-1 cannot read projects/p2/migrations/m",
+            "its machine cannot tell at the moment whether it may run the guest",
         ),
         (
             "volumes",
@@ -654,4 +685,57 @@ async fn a_project_reads_the_classes_of_its_devices() {
     let read = cell.api.get(&name(guest), &who(ADA)).await.unwrap();
     assert_eq!(read["spec"]["devices"], json!(["gpu", "gpu"]));
     assert_eq!(read["status"].get("devices"), None);
+}
+
+/// Where a guest was is not told, so neither is whether a guess at it is right: not by a
+/// change, and not by a list or a watch that is narrowed by it.
+#[tokio::test]
+async fn the_labels_of_the_cell_are_not_confirmed() {
+    let cell = Cell::new().await;
+    let guest = a_guest(&cell, json!([])).await;
+    cell.label(guest).await;
+    for label in [FENCED_FROM_LABEL, HANDED_OVER_LABEL] {
+        let mut answers = BTreeSet::new();
+        let stored = format!("other-hv,{NODE}");
+        for guess in [json!(stored), json!(NODE), json!("hv-9"), Value::Null] {
+            let body = json!({ "meta": { "labels": { label: guess } } });
+            let asked = cell.api.patch(&name(guest), &body, None, &who(ADA)).await;
+            let refused = asked.map(|_| ()).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument, "{label}");
+            answers.insert(refused.to_string());
+        }
+        assert_eq!(answers.len(), 1, "{answers:?}");
+
+        for text in [label.to_string(), format!("{label}={NODE}")] {
+            let narrowed = Filter {
+                labels: velstra_cloud_model::meta::parse_selector(&text),
+                ..Filter::none()
+            };
+            for parent in ["", "projects/p1"] {
+                let list = |subject| {
+                    let (api, narrowed) = (cell.api.clone(), narrowed.clone());
+                    async move {
+                        let who = who(subject);
+                        api.list_for(parent, "instances", &narrowed, &who).await
+                    }
+                };
+                let refused = list(ADA).await.map(|_| ()).unwrap_err();
+                assert_eq!(refused.code, Code::InvalidArgument, "{text}");
+                assert!(list(OPERATOR).await.is_ok(), "{text}");
+                let watched = cell
+                    .api
+                    .watch_for(parent, "instances", None, narrowed.clone(), &who(ADA))
+                    .await;
+                let refused = watched.map(|_| ()).unwrap_err();
+                assert_eq!(refused.code, Code::InvalidArgument, "{text}");
+            }
+        }
+    }
+    // Its own label is changed as ever, and the others stay.
+    let body = json!({ "meta": { "labels": { "tier": "back" } } });
+    let changed = cell.api.patch(&name(guest), &body, None, &who(ADA)).await;
+    assert_own(&changed.unwrap().resource, "a change");
+    let whole = cell.api.get(&name(guest), &who(OPERATOR)).await.unwrap();
+    assert_eq!(whole["meta"]["labels"]["tier"], "back");
+    assert_eq!(whole["meta"]["labels"][HANDED_OVER_LABEL], NODE);
 }

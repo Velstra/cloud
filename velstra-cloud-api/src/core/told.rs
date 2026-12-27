@@ -14,13 +14,15 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use velstra_cloud_model::{
-    authz::Verb, ha::NotRecoverable, meta::ResourceName, reconcile::kind_of,
+    authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell, meta::ResourceName,
+    reconcile::kind_of,
 };
 
-use super::{Api, governing_project, joined, ranges};
+use super::{Api, Filter, governing_project, joined, ranges};
 use crate::{
     auth::Identity,
-    error::{ApiResult, Code},
+    collection::written_by_the_cell,
+    error::{ApiError, ApiResult, Code},
 };
 
 /// Said where nothing else fits.
@@ -283,7 +285,7 @@ pub(super) fn to_a_project(kind: &str, document: &mut Value) {
 
 /// Remove the fields that are the cell's, and answer with what was in them.
 fn take_what_is_the_cells(kind: &str, document: &mut Value) -> Vec<String> {
-    let mut taken = Vec::new();
+    let mut taken = take_the_labels_of_the_cell(document);
     for half in ["spec", "status"] {
         let Some(part) = document.get_mut(half).and_then(Value::as_object_mut) else {
             continue;
@@ -303,6 +305,23 @@ fn take_what_is_the_cells(kind: &str, document: &mut Value) -> Vec<String> {
         }
     }
     taken.retain(|one| !one.is_empty());
+    taken
+}
+
+/// The labels with which the cell notes on which machines a guest was.
+fn take_the_labels_of_the_cell(document: &mut Value) -> Vec<String> {
+    let mut taken = Vec::new();
+    let labels = document.get_mut("meta").and_then(|m| m.get_mut("labels"));
+    if let Some(labels) = labels.and_then(Value::as_object_mut) {
+        labels.retain(|label, machines| {
+            let is_kept = is_kept_by_the_cell(label);
+            if is_kept {
+                let machines = machines.as_str().unwrap_or_default().split(',');
+                taken.extend(machines.map(str::to_string));
+            }
+            !is_kept
+        });
+    }
     taken
 }
 
@@ -358,6 +377,13 @@ impl Reader {
                     || format!("its machine could not do what is asked; {ASK}"),
                     |(_, said)| said.to_string(),
                 );
+            }
+            ("instances", "HandedOver") => {
+                "it was handed over to another machine, and is ready when that one has taken it \
+                 over"
+            }
+            ("instances", "OwnershipUnknown") => {
+                "its machine cannot tell at the moment whether it may run the guest"
             }
             (_, "FetchingImage") => "the image is being fetched",
             (_, "CopyingDisk") => "the disk is being copied",
@@ -509,6 +535,32 @@ impl Holder {
 const NAMED: usize = 5;
 
 impl Api {
+    /// Refuse a change that says anything of a label its sender is not told. The answer is
+    /// the same for the right value, for another one and for none.
+    pub(super) fn refuse_a_label_not_told(&self, labels: &Value, who: &Identity) -> ApiResult<()> {
+        let mut said = labels.as_object().into_iter().flat_map(|l| l.keys());
+        match said.find(|label| is_kept_by_the_cell(label)) {
+            Some(label) if !self.may_see_machines(who) => Err(written_by_the_cell(label)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for a list or a watch that is narrowed by one.
+    pub(super) fn refuse_to_narrow_by_what_is_not_told(
+        &self,
+        filter: &Filter,
+        who: &Identity,
+    ) -> ApiResult<()> {
+        let mut terms = filter.labels.iter().map(|term| &term.key);
+        match terms.find(|label| is_kept_by_the_cell(label)) {
+            Some(label) if !self.may_see_machines(who) => Err(ApiError::invalid(format!(
+                "{label} is for the operators of this cell, and narrows nothing for a project"
+            ))
+            .at("labels")),
+            _ => Ok(()),
+        }
+    }
+
     /// These objects for `who`: by name those that they may read, and the rest as a
     /// number.
     pub(super) async fn named_to(&self, who: &Identity, held_by: &[Holder]) -> ApiResult<String> {
