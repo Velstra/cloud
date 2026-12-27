@@ -408,10 +408,13 @@ async fn a_guest_that_failed_while_it_was_sent_away_is_gone() {
     node.until(InstanceState::Running).await;
     node.kill_it().await;
     let started = Instant::now();
-    while !node.vmm.observe().await.unwrap().vms.is_empty() {
+    let is_here = async || !node.vmm.observe().await.unwrap().vms.is_empty();
+    while is_here().await {
         assert!(started.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // And stays so, for whoever looks again.
+    assert!(!is_here().await);
     node.vmm.delete(node.instance()).await.unwrap();
     assert_forgotten(node.instance());
 }
