@@ -140,6 +140,20 @@ pub struct MigrationStatus {
     /// Retained requests must not move the guest again after a later migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<crate::meta::Timestamp>,
+    /// The volumes its receiver has, by name, and what each is plugged in as. Asked
+    /// of the receiver. `None` when there is none, when the volumes come with the
+    /// guest by themselves, and from an agent that does not know this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_volumes: Option<std::collections::BTreeMap<String, ReceiverVolume>>,
+}
+
+/// A volume that a receiver was started with. See [`crate::carried`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverVolume {
+    /// The uid of the attachment it was opened for. Another one of the same name
+    /// can be about another file.
+    pub attachment: String,
+    pub device_options: std::collections::BTreeMap<String, String>,
 }
 
 impl Observed for MigrationStatus {

@@ -787,8 +787,9 @@ survives_the_wire!(
         attached: true,
         device: Some("/dev/vdb".into()),
         node: Some("node-a".into()),
+        device_options: [("addr".to_string(), "05.0".to_string())].into(),
     },
-    { observed_generation, conditions, attached, device, node }
+    { observed_generation, conditions, attached, device, node, device_options }
 );
 
 // ---- networking -----------------------------------------------------------
@@ -951,8 +952,18 @@ survives_the_wire!(
         receiver_state: velstra_cloud_model::handover::ReceiverState::Holding,
         transferred_mib: 2048,
         completed_at: Some(meta::Timestamp(42)),
+        receiver_volumes: Some(
+            [(
+                "projects/p1/volumes/v1".to_string(),
+                migration::ReceiverVolume {
+                    attachment: "uid-1".into(),
+                    device_options: [("addr".to_string(), "05.0".to_string())].into(),
+                },
+            )]
+            .into(),
+        ),
     },
-    { observed_generation, conditions, node, taken_up, receiver_url, receiver_ready, receiver_state, transferred_mib, completed_at }
+    { observed_generation, conditions, node, taken_up, receiver_url, receiver_ready, receiver_state, transferred_mib, completed_at, receiver_volumes }
 );
 
 // ---- the whole objects ----------------------------------------------------
@@ -1181,6 +1192,7 @@ whole_object_survives!(
         attached: true,
         device: Some("/dev/vdb".into()),
         node: Some("node-a".into()),
+        device_options: [("addr".to_string(), "05.0".to_string())].into(),
     }
 );
 
@@ -1389,6 +1401,16 @@ whole_object_survives!(
         receiver_state: velstra_cloud_model::handover::ReceiverState::Holding,
         transferred_mib: 2048,
         completed_at: Some(meta::Timestamp(42)),
+        receiver_volumes: Some(
+            [(
+                "projects/p1/volumes/v1".to_string(),
+                migration::ReceiverVolume {
+                    attachment: "uid-1".into(),
+                    device_options: [("addr".to_string(), "05.0".to_string())].into(),
+                },
+            )]
+            .into(),
+        ),
     }
 );
 

@@ -14,6 +14,7 @@ pub mod audit;
 pub mod authz;
 pub mod backup;
 pub mod capture;
+pub mod carried;
 pub mod ceph;
 pub mod console;
 pub mod cpu;

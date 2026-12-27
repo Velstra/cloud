@@ -1549,6 +1549,7 @@ impl From<&resources::AttachmentStatus> for v1::AttachmentStatus {
             attached: s.attached,
             device: s.device.clone(),
             node: s.node.clone(),
+            device_options: s.device_options.clone().into_iter().collect(),
         }
     }
 }
@@ -1561,6 +1562,7 @@ impl From<&v1::AttachmentStatus> for resources::AttachmentStatus {
             attached: s.attached,
             device: s.device.clone(),
             node: s.node.clone(),
+            device_options: s.device_options.clone().into_iter().collect(),
         }
     }
 }
@@ -1963,6 +1965,18 @@ impl From<&migration::MigrationStatus> for v1::MigrationStatus {
                 handover::ReceiverState::Unreported => String::new(),
                 state => format!("{state:?}"),
             },
+            receiver_volumes: s.receiver_volumes.as_ref().map(|volumes| {
+                let volumes = volumes.iter().map(|(name, volume)| {
+                    let volume = v1::ReceiverVolume {
+                        attachment: volume.attachment.clone(),
+                        device_options: volume.device_options.clone().into_iter().collect(),
+                    };
+                    (name.clone(), volume)
+                });
+                v1::ReceiverVolumes {
+                    volumes: volumes.collect(),
+                }
+            }),
         }
     }
 }
@@ -1994,6 +2008,16 @@ impl From<&v1::MigrationStatus> for migration::MigrationStatus {
                     _ => ReceiverState::Unreported,
                 }
             },
+            receiver_volumes: s.receiver_volumes.as_ref().map(|all| {
+                let volumes = all.volumes.iter().map(|(name, volume)| {
+                    let volume = migration::ReceiverVolume {
+                        attachment: volume.attachment.clone(),
+                        device_options: volume.device_options.clone().into_iter().collect(),
+                    };
+                    (name.clone(), volume)
+                });
+                volumes.collect()
+            }),
         }
     }
 }
