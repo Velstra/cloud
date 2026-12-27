@@ -1091,18 +1091,29 @@ impl Vmm for QemuVmm {
         let node = block_node_name(volume);
         self.layout.ceph.probe(at, &self.layout.binary).await?;
         old_errors::hear(at).await?;
+        // The guest may have it since the machine was last looked at: it boots from it.
+        let devices = self.block_devices(instance).await.unwrap_or_default();
+        if disk_of(&devices, volume).is_some() {
+            self.limit_volume(instance, volume, limits).await?;
+            return Ok(id);
+        }
+        // Left open by a try that ended halfway.
+        self.remove_volume_block_node(instance, volume).await?;
         self.qmp(
             instance,
             "blockdev-add",
             volume_blockdev(&self.layout.ceph, at, &node, read_only)?,
         )
         .await?;
-        self.qmp(
-            instance,
-            "device_add",
-            json!({ "driver": "virtio-blk-pci", "drive": node, "id": id }),
-        )
-        .await?;
+        let device = json!({ "driver": "virtio-blk-pci", "drive": node, "id": id });
+        if let Err(e) = self.qmp(instance, "device_add", device).await {
+            // Without its device the volume is open for nothing, and the next try
+            // would find its name taken.
+            if let Err(left) = self.remove_volume_block_node(instance, volume).await {
+                tracing::warn!(%left, %volume, "a volume that was not attached is still open");
+            }
+            return Err(e);
+        }
         // The ceiling, if there is one. The same call as for a disk that is
         // open already, so a changed ceiling has one path to take rather than
         // two.

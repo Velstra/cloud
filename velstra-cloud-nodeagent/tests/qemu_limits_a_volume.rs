@@ -27,6 +27,7 @@ use velstra_cloud_store::Store;
 const GUEST: &str = "projects/p1/instances/qlimit1";
 const ROOT: &str = "projects/p1/volumes/root";
 const DATA: &str = "projects/p1/volumes/data";
+const LATE: &str = "projects/p1/volumes/late";
 const PATIENCE: Duration = Duration::from_secs(40);
 
 fn can_start(guest: &Path) -> bool {
@@ -261,4 +262,58 @@ async fn a_volume_has_its_limits_for_as_long_as_it_is_open() {
     agent.resync().await;
     assert_eq!(machine.has(DATA), Some([100, 0, 3 * MIB]));
     assert_eq!(machine.has(ROOT), Some([0, 6 * MIB, 0]));
+
+    a_raw_volume_somebody_else_has_is_opened_once_it_is_free(&machine).await;
+}
+
+struct Loop(String);
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        let detach = ["--detach", &self.0];
+        let _ = std::process::Command::new("losetup").args(detach).status();
+    }
+}
+
+/// QEMU opens a raw volume first and then refuses it to the device, so what it
+/// opened has to go again before the next try.
+async fn a_raw_volume_somebody_else_has_is_opened_once_it_is_free(machine: &Machine) {
+    // A volume that is raw is a device, as with LVM.
+    let file = machine.root.join("late");
+    std::fs::write(&file, vec![0; 8 << 20]).unwrap();
+    let made = std::process::Command::new("losetup")
+        .args(["--find", "--show"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let at = String::from_utf8_lossy(&made.stdout).trim().to_string();
+    if at.is_empty() {
+        eprintln!("skipped the raw volume: no loop device");
+        return;
+    }
+    let _ends = Loop(at.clone());
+    let mut other = std::process::Command::new("qemu-system-x86_64")
+        .args(["-nodefaults", "-display", "none", "-S", "-m", "64"])
+        .args(["-drive", &format!("file={at},format=raw,if=virtio")])
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let vmm = QemuVmm::new(machine.layout.clone());
+    let open = || vmm.open_volume(GUEST, LATE, &at, false, limits(40, 0, 0));
+    let mut refused = Vec::new();
+    for _ in 0..2 {
+        refused.push(open().await.map_err(|e| e.to_string()));
+        let nodes = machine.qmp("query-named-block-nodes", json!({}));
+        refused.push(match nodes.to_string().contains(&at) {
+            true => Ok("QEMU has it open".into()),
+            false => Err("lock".into()),
+        });
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let is_refused = |it: &Result<String, String>| it.as_ref().is_err_and(|e| e.contains("lock"));
+    assert!(refused.iter().all(is_refused), "{refused:?}");
+    open().await.unwrap();
+    let host = vmm.observe().await.unwrap();
+    assert_eq!(host.limits.get(LATE), Some(&limits(40, 0, 0)));
 }
