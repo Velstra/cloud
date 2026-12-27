@@ -2055,6 +2055,37 @@ async fn a_cached_image_nothing_needs_any_more_is_removed() {
     );
 }
 
+/// Nodes that share their state directory see each other's images, and a node is
+/// told only of those it needs or has reported. So one that is on the disk and not
+/// in the list is another node's until this node has said that it is there.
+#[tokio::test]
+async fn an_image_this_node_has_not_reported_yet_is_left() {
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    assert_eq!(agent.resync().await.failures, 0);
+
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let before = vmm.cached_images();
+    vmm.cache_image(&digest);
+    let arrived = vmm.cached_images();
+    let another: Vec<_> = arrived.difference(&before).collect();
+    assert_eq!(another.len(), 1, "{another:?}");
+
+    // The pass that sees it for the first time reports it.
+    agent.resync().await;
+    assert!(
+        vmm.cached_images().contains(another[0]),
+        "an image was removed that this node had not reported"
+    );
+
+    // Reported and still not in the list: the cell does not have it.
+    agent.resync().await;
+    assert!(
+        !vmm.cached_images().contains(another[0]),
+        "an image the cell does not have was kept"
+    );
+}
+
 /// A guest starts with ports whose MAC is one, and with no others. One that
 /// already runs with such a port runs on.
 #[tokio::test]

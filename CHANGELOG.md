@@ -296,6 +296,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   while the guest runs. A guest whose volume or pool has a limit can become slower then.
   Check `spec.limits` of the volumes and `spec.volumeCeiling` of the pools before you
   upgrade a node.
+- **Nodes that share their state directory keep each other's images.** A node removes an
+  image as one the cell no longer has only when it had reported it before. So a guest can
+  be moved live to a node that has none from the same image yet.
 - A volume that a running QEMU guest could not get is closed again, and attaching it
   works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in
