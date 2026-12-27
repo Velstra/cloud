@@ -1577,3 +1577,115 @@ async fn a_port_leaves_its_node_after_a_confirmed_fencing_and_for_good() {
     assert!(cell.source.vmm.is_running(GUEST));
     assert!(cell.source.datapath.is_programmed(PORT));
 }
+
+/// How long a guest may be without its network after it moved. Whoever writes
+/// down that it did takes longer.
+const WITHOUT_NETWORK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The guest runs on its new node, and nobody has looked since: no agent has had
+/// a turn, and no controller.
+#[tokio::test]
+async fn a_guest_has_its_network_when_it_arrives_and_not_when_that_is_written_down() {
+    let mut cell = Cell::moving().await;
+    while !cell.has_landed() {
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-a"));
+        cell.take_step().await;
+        assert!(cell.step < 100, "{}", cell.said.join("\n"));
+    }
+    let landed = std::time::Instant::now();
+    while cell.fabric.host_of(PORT).as_deref() != Some("node-b") {
+        assert!(
+            landed.elapsed() < WITHOUT_NETWORK,
+            "its traffic goes to the old node"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // And it stays there while the two nodes agree.
+    while !cell.is_over().await {
+        cell.take_step().await;
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
+        assert!(cell.step < 100, "{}", cell.said.join("\n"));
+    }
+    cell.check_the_end(false).await;
+}
+
+/// The guest has arrived and its port with it, and then the machine it came to is
+/// switched off and on again, before it had said that it has the guest. Nothing is
+/// left there that could give the port back. The guest is started on the source,
+/// also when the move was cancelled and nobody can read any more where it went.
+#[tokio::test]
+async fn a_guest_that_is_started_again_on_the_source_has_its_network_there() {
+    for (cancelled, unheard) in [(false, false), (true, false), (true, true)] {
+        let mut cell = Cell::moving().await;
+        // The source ends its copy, or resumes it because it never hears of it. If
+        // nobody cancels, it sends that one again.
+        cell.lose_acknowledgement = unheard;
+        while !cell.has_landed() {
+            cell.take_step().await;
+            assert!(cell.step < 100, "{}", cell.said.join("\n"));
+        }
+        while cell.fabric.host_of(PORT).as_deref() != Some("node-b") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        cell.wire();
+        assert!(!cell.source.vmm.is_sending(GUEST));
+        cell.lose_power(Actor::Destination);
+        cell.destination.datapath.lose_the_wires();
+        if cancelled {
+            cell.cancel().await;
+        }
+        // The source asks where the guest is, and is answered that it is nowhere.
+        cell.source.agent.resync().await;
+        cell.destination.replace_agent();
+        cell.dark = None;
+        // As long as the fabric does not answer, the source does not say that the
+        // guest stayed. The name of the other node would be gone with the move.
+        cell.source
+            .datapath
+            .fail(PORT, "the fabric does not answer");
+        for _ in 0..TURN.len() * 6 {
+            cell.take_step().await;
+        }
+        assert!(cell.migrations.get(MOVE).await.unwrap().is_some());
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-b"));
+        cell.source.datapath.heal(PORT);
+        cell.come_to_rest().await;
+        cell.check_the_end(cancelled).await;
+        let story = cell.said.join("\n");
+        assert!(cell.source.vmm.is_running(GUEST), "{story}");
+    }
+}
+
+/// A move that fails costs the guest nothing, its network included.
+#[tokio::test]
+async fn a_guest_that_does_not_arrive_keeps_its_network() {
+    for cancelled in [true, false] {
+        let mut cell = Cell::moving().await;
+        while !cell.source.vmm.is_sending(GUEST) {
+            cell.take_step().await;
+            assert!(cell.step < 100, "{}", cell.said.join("\n"));
+        }
+        if cancelled {
+            cell.cancel().await;
+        } else {
+            cell.destination.vmm.kill_hypervisor(GUEST);
+        }
+        for _ in 0..TURN.len() * 4 {
+            if !cell.has_landed() {
+                assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-a"));
+            }
+            if TURN[cell.step % TURN.len()] == Actor::Wire {
+                cell.step += 1;
+                continue;
+            }
+            cell.take_step().await;
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+        assert!(
+            cell.source.vmm.is_running(GUEST),
+            "cancelled: {cancelled}\n{}",
+            cell.said.join("\n")
+        );
+        assert_eq!(cell.fabric.host_of(PORT).as_deref(), Some("node-a"));
+    }
+}

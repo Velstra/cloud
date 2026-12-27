@@ -1048,6 +1048,16 @@ impl Vmm for QemuVmm {
         Ok(false)
     }
 
+    async fn arrival(&self, instance: &str, poll: std::time::Duration) {
+        loop {
+            let monitor = self.incoming_monitor(instance).await;
+            if monitor.exists() && self.run_state_at(&monitor).await.as_deref() == Some("running") {
+                return;
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
     async fn delete(&self, instance: &str) -> Result<()> {
         if self.live(instance).await.1.exists() {
             let _ = self.qmp(instance, "quit", json!({})).await;
