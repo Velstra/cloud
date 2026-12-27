@@ -2530,6 +2530,47 @@ mod tests {
         );
     }
 
+    /// The one that asks may be of another project, and reads this.
+    #[test]
+    fn who_has_a_device_is_not_said_to_the_guest_that_finds_no_node() {
+        use crate::pci::{DeviceClassSpec, DeviceUse, PciDevice};
+
+        let holder = "projects/p2/instances/holder";
+        let device = |address: &str, vendor_device: &str, state: DeviceUse| PciDevice {
+            address: address.into(),
+            vendor_device: vendor_device.into(),
+            iommu_group: Some(17),
+            state,
+            ..PciDevice::default()
+        };
+        let class = |card: &str| DeviceClassSpec {
+            matches: vec![card.into()],
+            ..DeviceClassSpec::default()
+        };
+        let classes = std::collections::BTreeMap::from([
+            ("gpu".to_string(), class("10de:2204")),
+            ("sound".to_string(), class("10de:1aef")),
+        ]);
+        let held = DeviceUse::Guest {
+            instance: holder.into(),
+        };
+        let mut busy = node("busy", 8, 16384);
+        busy.status.pci_devices = vec![
+            device("0000:41:00.0", "10de:2204", held),
+            device("0000:41:00.1", "10de:1aef", DeviceUse::Free),
+        ];
+        for wanted in ["gpu", "sound"] {
+            let mut i = super::tests::inst("projects/p1/instances/i1");
+            i.spec.devices = vec![wanted.into()];
+            let nodes = [busy.clone()];
+            let nobody = Footprint::default();
+            let why = place(&i, &nodes, &[], &[], &classes, &[], now(), &nobody).unwrap_err();
+            let said = unschedulable_condition(&why, 1).message;
+            assert!(said.contains("another guest"), "{wanted}: {said}");
+            assert!(!said.contains(holder), "{wanted}: {said}");
+        }
+    }
+
     /// An instance asking for a class nobody defined is refused by name.
     #[test]
     fn an_instance_asking_for_an_undefined_class_is_told_so() {

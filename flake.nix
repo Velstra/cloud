@@ -963,11 +963,13 @@
               enable = true;
               package = velstra-cloud;
               imageServers = [ testImageServer ];
+              reservedNetworks = [ "192.0.2.0/24" ];
             };
             velstra.cloud.pool = {
               enable = true;
               package = velstra-cloud;
               imageServers = [ testImageServer ];
+              reservedNetworks = [ "192.0.2.0/24" ];
               id = "local";
               # The cell's own etcd — the one the control plane on this very
               # machine brought up. `memory` would give the pool agent a store
@@ -976,6 +978,7 @@
               resyncSeconds = 2;
             };
             velstra.cloud.controlPlane.resyncSeconds = 5;
+            velstra.cloud.controlPlane.reservedNetworks = [ "192.0.2.0/24" ];
             # Deliberately modest. A machine somebody has at home is not a
             # rack, and a cell that needs a rack to hold its own control plane
             # would not be the thing this claims to be.
@@ -1021,7 +1024,8 @@
                     "VELSTRA_NODE=home-1\nVELSTRA_CELL=cell-1\n"
                     "VELSTRA_REGION=eu-central\nVELSTRA_API_URL=http://127.0.0.1:8443\n"
                     "VELSTRA_VMM=fake\nVELSTRA_POOL=local\n"
-                    "VELSTRA_POOL_BACKEND=directory\nVELSTRA_HOSTNAME=home\n'"
+                    "VELSTRA_POOL_BACKEND=directory\nVELSTRA_HOSTNAME=home\n"
+                    "VELSTRA_RESERVED_NETWORKS=198.51.100.0/24\n'"
                     " > /var/lib/velstra/node.env"
                 )
                 home.succeed("systemctl start velstra-cloud-nodeagent")
@@ -1060,6 +1064,25 @@
                         f"systemctl show -p Environment velstra-cloud-{unit}"
                         " | grep -qF VELSTRA_IMAGE_SERVERS=${testImageServer}"
                     )
+
+            with subtest("ranges of the module and of node.env are both reserved"):
+                pid = home.succeed(
+                    "systemctl show -p MainPID --value velstra-cloud-nodeagent"
+                ).strip()
+                told = home.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ").splitlines()
+                assert "VELSTRA_MODULE_RESERVED_NETWORKS=192.0.2.0/24" in told, told
+                assert "VELSTRA_RESERVED_NETWORKS=198.51.100.0/24" in told, told
+                home.succeed(
+                    f"curl -fsS -X POST {auth} {ct} -d '{{\"id\": \"lan\","
+                    f" \"spec\": {{}}}}' {api}/projects/home/networks"
+                )
+                refused = home.succeed(
+                    f"curl -sS -X POST {auth} {ct} -d '{{\"id\": \"lan\", \"spec\":"
+                    f" {{\"network\": \"projects/home/networks/lan\","
+                    f" \"cidr\": \"192.0.2.0/25\", \"gateway\": \"192.0.2.1\","
+                    f" \"dns\": [], \"reserved\": []}}}}' {api}/projects/home/subnets"
+                )
+                assert "gives to no guest" in refused, refused
 
             with subtest("a guest is placed on the only node there is"):
                 slug = publish_zero_image(home, "home", auth, ct, api)

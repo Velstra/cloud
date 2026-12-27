@@ -103,6 +103,9 @@ pub struct PciDevice {
 }
 
 /// Why a device is not on offer.
+///
+/// Its text reaches the guest that asked for one, whose project reads it. So it says
+/// that another guest has the device and not which; that is on the node, for operators.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotOfferable {
     /// The machine cannot isolate it: no IOMMU group.
@@ -132,8 +135,8 @@ impl std::fmt::Display for NotOfferable {
                 by: DeviceUse::HostDriver { driver },
             } => write!(f, "it is bound to the host driver {driver}"),
             NotOfferable::InUse {
-                by: DeviceUse::Guest { instance },
-            } => write!(f, "{instance} is using it"),
+                by: DeviceUse::Guest { .. },
+            } => f.write_str("another guest is using it"),
             NotOfferable::InUse {
                 by: DeviceUse::Free,
             } => {
@@ -143,7 +146,7 @@ impl std::fmt::Display for NotOfferable {
             NotOfferable::GroupInUse { group, other, by } => {
                 let held = match by {
                     DeviceUse::HostDriver { driver } => format!("bound to {driver}"),
-                    DeviceUse::Guest { instance } => format!("held by {instance}"),
+                    DeviceUse::Guest { .. } => "held by another guest".to_string(),
                     DeviceUse::Free => "in use".to_string(),
                 };
                 write!(
@@ -385,6 +388,26 @@ pub fn assign(
     Ok(out)
 }
 
+/// Whether devices a guest was given before still are what it asks for: one of each
+/// class, in the order of the request, each on offer and none twice.
+///
+/// `devices` are the machine's without a mark of the guest itself: what it holds
+/// is on offer to it.
+pub fn still_fit(
+    given: &[String],
+    wanted: &[String],
+    classes: &BTreeMap<String, DeviceClassSpec>,
+    devices: &[PciDevice],
+) -> bool {
+    let fits = |(address, name): (&String, &String)| {
+        let class = classes.get(name);
+        class.is_some_and(|class| availability(class, devices).free.contains(address))
+    };
+    given.len() == wanted.len()
+        && given.iter().collect::<BTreeSet<_>>().len() == given.len()
+        && given.iter().zip(wanted).all(fits)
+}
+
 /// Why a request could not be satisfied on a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shortfall {
@@ -574,6 +597,40 @@ mod tests {
         )
         .expect("two free GPUs satisfy a request for two");
         assert_eq!(picked, ["0000:41:00.0", "0000:81:00.0"]);
+    }
+
+    /// What a guest had may be somebody else's by now, or not what it asks for now.
+    #[test]
+    fn devices_given_before_are_judged_again() {
+        let taken = DeviceUse::Guest {
+            instance: "projects/p1/instances/other".into(),
+        };
+        let all = [
+            gpu("0000:41:00.0", 17, DeviceUse::Free),
+            gpu("0000:81:00.0", 25, taken),
+            gpu("0000:91:00.0", 26, DeviceUse::Free),
+            audio("0000:a1:00.0", 27, DeviceUse::Free),
+        ];
+        let sound = DeviceClassSpec {
+            matches: vec!["10de:1aef".into()],
+            ..Default::default()
+        };
+        let classes = BTreeMap::from([("gpu".into(), a100()), ("sound".into(), sound)]);
+        let fit = |given: &[&str], wanted: &[&str]| {
+            let [given, wanted] = [given, wanted].map(|l| l.iter().map(|s| s.to_string()));
+            let (given, wanted): (Vec<_>, Vec<_>) = (given.collect(), wanted.collect());
+            still_fit(&given, &wanted, &classes, &all)
+        };
+        let (first, third, sound) = ("0000:41:00.0", "0000:91:00.0", "0000:a1:00.0");
+        assert!(fit(&[third], &["gpu"]));
+        assert!(fit(&[third, sound, first], &["gpu", "sound", "gpu"]));
+        assert!(!fit(&["0000:81:00.0"], &["gpu"]), "it is another guest's");
+        assert!(!fit(&["0000:b1:00.0"], &["gpu"]), "it is not there");
+        assert!(!fit(&[first], &["sound"]), "it is of another class");
+        assert!(!fit(&[first], &["gone"]), "there is no such class");
+        assert!(!fit(&[first], &["gpu", "gpu"]), "one is missing");
+        assert!(!fit(&[first, third], &["gpu"]), "one is too many");
+        assert!(!fit(&[first, first], &["gpu", "gpu"]), "one is there twice");
     }
 
     /// Asking for more than exist is refused, and the message distinguishes

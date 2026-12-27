@@ -15,7 +15,7 @@ import { toast } from "sonner";
 import { call } from "@/api/transport";
 import { collectionChanged, fetchOne } from "@/hooks/useCollection";
 import { ago, cellText, disagreements, idOf, nameOf, verdict, type Resource } from "@/lib/model";
-import { at, pathOf, projectOf, type Collection } from "@/lib/schema";
+import { at, columnsFor, pathOf, projectOf, type Collection } from "@/lib/schema";
 import { entry, objectActions, type Action } from "@/registry";
 import { remember, useStore } from "@/app/store";
 import { useCan } from "@/lib/iam";
@@ -280,12 +280,13 @@ export function Detail({ coll, id, mode, onChanged, refreshed = 0 }: {
  *  old it is, and whether the controller has seen the latest request. */
 function Summary({ r, coll }: { r: Resource; coll: Collection }) {
   const custom = entry(coll.id);
+  const cellAdmin = useStore((s) => !!s.who?.cellAdmin);
   const project = coll.scope === "project" ? projectOf(nameOf(r)) : undefined;
   const gen = r.meta.generation;
   const obs = r.status?.observedGeneration;
   return <>
     {project && <Fact label="Project" mono>{project}</Fact>}
-    {coll.columns.slice(0, SUMMARY_COLUMNS).map((c) => (
+    {columnsFor(coll, cellAdmin).slice(0, SUMMARY_COLUMNS).map((c) => (
       <Fact key={c.path} label={c.label} mono={c.cell === "mono"}>{custom.cells?.[c.path]?.(r) ?? cellText(c, at(r, c.path))}</Fact>
     ))}
     {r.meta.createdAt ? <Fact label="Created"><span title={exactTime(r.meta.createdAt)}>{ago(r.meta.createdAt)}</span></Fact> : null}

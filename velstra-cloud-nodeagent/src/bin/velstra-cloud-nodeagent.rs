@@ -9,7 +9,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, ValueEnum};
 use velstra_cloud_fetch::Fetcher;
-use velstra_cloud_model::network::networks;
+use velstra_cloud_model::network::{networks, reserved_networks};
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, Boot, Datapath, Deadline, FakeDatapath, FakeVmm, Layout, Scope, Vmm,
     api_cell::ApiCell,
@@ -405,6 +405,14 @@ struct Args {
     /// machine of the cell: the API refuses to make such a subnet.
     #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
     reserved_network: Vec<String>,
+    /// The same from the NixOS module, which counts beside the ones above.
+    #[arg(
+        long,
+        env = "VELSTRA_MODULE_RESERVED_NETWORKS",
+        value_delimiter = ',',
+        hide = true
+    )]
+    module_reserved_network: Vec<String>,
 
     /// Networks guests may be forwarded to although this machine is on them,
     /// separated by commas.
@@ -959,7 +967,7 @@ fn kept_free(args: &Args) -> Result<keeping::Told, String> {
                 PathBuf::from("/etc/ceph/ceph.conf"),
             ])
             .collect(),
-        reserved: networks("--reserved-network", &args.reserved_network)?,
+        reserved: reserved_networks(&args.reserved_network, &args.module_reserved_network)?,
     })
 }
 
@@ -1006,6 +1014,19 @@ mod seed_spellings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_named_here_and_by_the_module_are_both_reserved() {
+        let named = ["agent", "--node", "a", "--cell", "c", "--region", "r"];
+        let ranges = [
+            ["--reserved-network", "10.20.0.0/16,10.30.0.0/16"],
+            ["--module-reserved-network", "fd00:20::/32"],
+        ];
+        let args = Args::parse_from(named.into_iter().chain(ranges.into_iter().flatten()));
+        let reserved = kept_free(&args).unwrap().reserved;
+        let reserved: Vec<String> = reserved.iter().map(|range| range.to_string()).collect();
+        assert_eq!(reserved, ["10.20.0.0/16", "10.30.0.0/16", "fd00:20::/32"]);
+    }
 
     #[test]
     fn each_fabric_controller_is_kept_free_of_guests() {

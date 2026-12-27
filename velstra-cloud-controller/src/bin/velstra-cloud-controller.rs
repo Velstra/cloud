@@ -130,6 +130,14 @@ struct Args {
     /// from there. The API and the node agents have the same list.
     #[arg(long, env = "VELSTRA_RESERVED_NETWORKS", value_delimiter = ',')]
     reserved_network: Vec<String>,
+    /// The same from the NixOS module, which counts beside the ones above.
+    #[arg(
+        long,
+        env = "VELSTRA_MODULE_RESERVED_NETWORKS",
+        value_delimiter = ',',
+        hide = true
+    )]
+    module_reserved_network: Vec<String>,
 
     /// The largest image this cell takes, in GiB.
     #[arg(long, env = "VELSTRA_LARGEST_IMAGE_GIB", default_value_t = 100)]
@@ -194,9 +202,9 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let reserved = match velstra_cloud_model::network::networks(
-        "--reserved-network",
+    let reserved = match velstra_cloud_model::network::reserved_networks(
         &args.reserved_network,
+        &args.module_reserved_network,
     ) {
         Ok(ranges) => ranges,
         Err(error) => {

@@ -5,8 +5,6 @@
 //! somebody else. That includes a guest nobody can read: what can still be made
 //! out of it is counted, and the hypervisor knows the size of what it runs.
 
-use std::collections::BTreeMap;
-
 use velstra_cloud_model::{
     handover::is_open,
     resources::{Capacity, Instance},
@@ -80,7 +78,7 @@ impl Agent {
 
 /// The guests nobody could read that are on this machine: they say so, or they
 /// do not say where they are and run here.
-fn unread_here<'a>(
+pub(super) fn unread_here<'a>(
     cell: &'a CellView,
     node: &'a str,
     host: &'a HostState,
@@ -113,42 +111,4 @@ fn of_the_unread(cell: &CellView, node: &str, host: &HostState) -> Capacity {
             ..room
         }
     })
-}
-
-/// Mark the devices this node's guests are holding.
-///
-/// The VMM reports sysfs, which cannot tell a device passed to a guest from a
-/// free one — both are bound to `vfio-pci`. Only the instance objects know, and
-/// only this node's own instances matter, because a device is a piece of this
-/// machine.
-///
-/// Before the first guest is started, so that none is given a device another
-/// one holds, and again before the machine is reported on.
-pub(super) fn mark_held_devices(host: &mut HostState, cell: &CellView, node: &str) {
-    let mut held: BTreeMap<String, String> = cell
-        .instances
-        .iter()
-        .filter(|i: &&Instance| i.status.node.as_deref() == Some(node))
-        .flat_map(|i| {
-            let name = i.meta.name.to_string();
-            let addresses = i.status.devices.iter();
-            addresses.map(move |address| (address.clone(), name.clone()))
-        })
-        .collect();
-    for guest in unread_here(cell, node, host) {
-        if let Told::Is(addresses) = guest.texts("status/devices") {
-            held.extend(
-                addresses
-                    .into_iter()
-                    .map(|address| (address.to_string(), guest.name.clone())),
-            );
-        }
-    }
-    for device in &mut host.pci_devices {
-        if let Some(instance) = held.get(&device.address) {
-            device.state = velstra_cloud_model::pci::DeviceUse::Guest {
-                instance: instance.clone(),
-            };
-        }
-    }
 }

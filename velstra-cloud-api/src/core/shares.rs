@@ -220,7 +220,9 @@ impl Api {
     async fn share_for(&self, me: &Assignee, kind: &str) -> ApiResult<Arc<Share>> {
         let mut share = match kind {
             "networks" | "subnets" | "security-groups" | "load-balancers" | "floatingips"
-            | "images" | "backups" | "backup-targets" => self.share_of(me).await?,
+            | "images" | "device-classes" | "backups" | "backup-targets" => {
+                self.share_of(me).await?
+            }
             _ => Arc::new(Share::empty(me.clone())),
         };
         match (kind, me) {

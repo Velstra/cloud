@@ -58,6 +58,7 @@ use crate::{
 mod addresses;
 mod consoles;
 mod fields;
+mod grants;
 mod half_done;
 mod image_servers;
 mod maintenance;
@@ -68,6 +69,7 @@ mod ranges;
 mod references;
 mod segments;
 mod shares;
+mod told;
 
 /// The collections this API serves, in the order `docs/rest-contract.md` lists
 /// them. A name that is not here is a 404 rather than an empty list: an
@@ -1211,79 +1213,25 @@ impl Api {
     /// documents can catch. A tenant told "runs on peter" in an error has
     /// learned precisely what the redaction exists to withhold, so the two
     /// halves now ask the same question in the same place.
-    fn may_see_machines(&self, who: &Identity) -> bool {
+    pub(crate) fn may_see_machines(&self, who: &Identity) -> bool {
         self.is_operator(who) || crate::sessions::is_agent(who)
     }
 
     /// Take the cell's machine names off an answer that is leaving for a tenant.
     ///
-    /// Hosts are not part of a project's view — a tenant cannot list them, and a
-    /// migration is refused to them whole — yet `status.node` on every instance
-    /// and attachment named the machine anyway, so the console dutifully showed
-    /// a customer which hypervisor runs their guest. What a tenant needs from
-    /// those fields is nothing: placement is the cell's business, and where the
-    /// guest is running is not something they can act on.
+    /// Hosts are not part of a project's view: a tenant cannot list them, and a
+    /// migration is refused to them whole. Placement is the cell's business, and
+    /// where a guest is running is not something its owner can act on.
     ///
-    /// Removed rather than blanked (`skip_serializing_if` keeps an absent field
-    /// absent), on the way *out* only: agents and operators read the same
-    /// objects unredacted, and nothing stored changes.
+    /// On the way *out* only, and at every door: a read, a list, a watch, and the
+    /// object that a change or a delete answers with. Agents and operators read the
+    /// same objects unredacted, and nothing stored changes. What goes is in
+    /// [`told`].
     fn redact_for(&self, who: &Identity, kind: &str, document: &mut Value) {
         if self.may_see_machines(who) {
             return;
         }
-        // The client keyring is published on the cluster's status so every
-        // hypervisor can read it; it is still a credential, and nobody who is
-        // not an operator has a use for it.
-        if kind == "ceph-clusters"
-            && let Some(status) = document.get_mut("status").and_then(Value::as_object_mut)
-        {
-            status.remove("clientKeyring");
-        }
-        // `captures` is the sixth door: the API itself writes the guest's
-        // machine onto `spec.node` (it is the assignee — only the machine with
-        // the disk can copy it), and the agent claims `status.node`. Both
-        // right, both the cell's, and both were served to the tenant who asked
-        // for the template.
-        if !matches!(
-            kind,
-            "instances" | "attachments" | "console-sessions" | "ports" | "captures"
-        ) {
-            return;
-        }
-        for half in ["spec", "status"] {
-            if let Some(part) = document.get_mut(half).and_then(Value::as_object_mut) {
-                part.remove("node");
-            }
-        }
-        // The fifth door, found live in a tenant's own list after the other
-        // four were shut: a port carries the machine's name twice — the two
-        // `node` fields above, and again in the words of the computed Ready
-        // condition ("carried by horst"). The fields go the same way as an
-        // instance's; the sentence is rewritten without the name, keeping the
-        // status and reason a tenant legitimately reads.
-        if kind == "ports" {
-            if let Some(conditions) = document
-                .pointer_mut("/status/conditions")
-                .and_then(Value::as_array_mut)
-            {
-                for c in conditions.iter_mut() {
-                    if c.get("kind").and_then(Value::as_str) != Some("Ready") {
-                        continue;
-                    }
-                    let message = match c.get("reason").and_then(Value::as_str) {
-                        Some("Programmed") => "programmed and carried",
-                        Some("NotProgrammed") => "the guest that uses it is not up yet",
-                        // The node's own networks, and what it reaches where.
-                        Some("AddressRangeOnNode") => ranges::ON_NODE,
-                        Some("AddressRangeReserved") => ranges::RESERVED,
-                        Some("AddressRangeInUse") => ranges::IN_USE,
-                        Some("NodeNetworksUnknown") => ranges::UNKNOWN,
-                        _ => continue,
-                    };
-                    c["message"] = json!(message);
-                }
-            }
-        }
+        told::to_a_project(kind, document);
     }
 
     /// Everything in a collection under `parent`, plus the revision the list is
@@ -2259,10 +2207,11 @@ impl Api {
                     return Err(ApiError::new(
                         Code::FailedPrecondition,
                         format!(
-                            "{port} is already {theirs}'s. A port is one guest's NIC — two \
+                            "{port} is already {}'s. A port is one guest's NIC — two \
                              guests holding it would share a MAC on one wire, and this node \
                              would answer DHCP for neither, so both would come up with no \
-                             address at all. Give this guest its own port."
+                             address at all. Give this guest its own port.",
+                            told::name_or(&theirs, name, "another guest")
                         ),
                     )
                     .at("spec.ports"));
@@ -2522,6 +2471,7 @@ impl Api {
         if let Some(me) = crate::sessions::agent(who) {
             return self.list_told(&me, parent, kind, filter, paging).await;
         }
+        self.refuse_to_narrow_by_what_is_not_told(filter, who)?;
         if kind == velstra_cloud_model::resources::FAMILIES {
             return self.list_families(parent, who).await;
         }
@@ -3271,9 +3221,10 @@ impl Api {
         // moment they slow down.
         self.may_write_now(who)?;
         let begun = std::sync::Mutex::new(begun);
+        let meant = grants::Meant::default();
         self.inner
             .turns
-            .judged(|| self.create_once(parent, kind, body, who, &begun))
+            .judged(|| self.create_once(parent, kind, body, who, &begun, &meant))
             .await
     }
 
@@ -3326,6 +3277,7 @@ impl Api {
         body: &Value,
         who: &Identity,
         begun: &std::sync::Mutex<Begun>,
+        meant: &grants::Meant,
     ) -> ApiResult<Created> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
@@ -3659,6 +3611,9 @@ impl Api {
         let meta = serde_json::to_value(&meta).expect("meta always serialises");
         let turn = self.finish_with_the_name(&name).await;
         if let Some(turn) = turn.map_err(|e| taken(e, kind, &name))? {
+            admission = admission.and(turn);
+        }
+        if let Some(turn) = self.whom_it_lets_in(&spec, meant).await? {
             admission = admission.and(turn);
         }
         let created = collection
@@ -4819,9 +4774,10 @@ impl Api {
         who: &Identity,
     ) -> ApiResult<Changed> {
         self.may_write_now(who)?;
+        let meant = grants::Meant::default();
         self.inner
             .turns
-            .judged(|| self.patch_once(name, body, expect, who))
+            .judged(|| self.patch_once(name, body, expect, who, &meant))
             .await
     }
 
@@ -4832,6 +4788,7 @@ impl Api {
         body: &Value,
         expect: Option<Revision>,
         who: &Identity,
+        meant: &grants::Meant,
     ) -> ApiResult<Changed> {
         let mut admission = velstra_cloud_store::Admission::read(
             self.inner.store.as_ref(),
@@ -4883,6 +4840,9 @@ impl Api {
             labels: body.get("meta").and_then(|m| m.get("labels")).cloned(),
             status: None,
         };
+        if let Some(labels) = &patch.labels {
+            self.refuse_a_label_not_told(labels, who)?;
+        }
         if let Some(spec) = &mut patch.spec {
             if name.collection() == "bgp-peers" && spec.get("node").is_some() {
                 self.refuse_a_bgp_peer_on_non_gateway(spec).await?;
@@ -5211,6 +5171,11 @@ impl Api {
         if name.collection() == "images" {
             patch.status = self.verified_again(name, &patch, who).await?;
         }
+        if let Some(spec) = &patch.spec
+            && let Some(turn) = self.whom_it_lets_in(spec, meant).await?
+        {
+            admission = admission.and(turn);
+        }
         let mut document = collection
             .patch_admitted(&name.to_string(), &patch, expect, admission)
             .await?;
@@ -5236,6 +5201,7 @@ impl Api {
         } else {
             None
         };
+        self.redact_for(who, name.collection(), &mut document);
         Ok(Changed {
             resource: document,
             operation,
@@ -5435,10 +5401,10 @@ impl Api {
         let Holders { known, possible } = self.holders(name, unread).await?;
         // Force helps where nothing that can be read stands in the way.
         let force_would_do = unread && known.is_empty();
-        let mut held_by = known;
+        let mut held_by: Vec<told::Holder> = known.into_iter().map(told::Holder::read).collect();
         if !forced {
             let unreadable = possible.iter();
-            held_by.extend(unreadable.map(|name| format!("{name} (which cannot be read)")));
+            held_by.extend(unreadable.map(|name| told::Holder::unread(name)));
         }
         if !held_by.is_empty() {
             let way_out = match force_would_do {
@@ -5448,22 +5414,12 @@ impl Api {
                 }
                 false => "",
             };
+            let by = self.named_to(who, &held_by).await?;
             return Err(ApiError::new(
                 Code::FailedPrecondition,
                 format!(
-                    "{name} is still named by {}{}. Delete those first, or change what they \
-                     point at.{way_out}",
-                    held_by
-                        .iter()
-                        .take(5)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if held_by.len() > 5 {
-                        format!(" and {} more", held_by.len() - 5)
-                    } else {
-                        String::new()
-                    }
+                    "{name} is still named by {by}. Delete those first, or change what they \
+                     point at.{way_out}"
                 ),
             ));
         }
@@ -5474,16 +5430,18 @@ impl Api {
             // ways in and the roles with it. This one does.
             Err(e) if e.code == Code::NotFound && name.collection() == "users" => {
                 let user = places::of_the_cell("users", name)?;
+                let left = |error| half_done::account_left(error, &user);
+                let kept = self.keep_the_name(name).await.map_err(left)?;
                 self.offboard(&user).await?;
                 if let Some(kept) = &kept {
-                    self.release_the_name(name, kept).await;
+                    self.release_or_leave(name, kept).await;
                 }
                 return Err(e);
             }
             // There was no project, and no delete of one that has left something.
             Err(e) if e.code == Code::NotFound => {
                 if let Some(kept) = kept.as_ref().filter(|kept| !kept.was_there) {
-                    self.release_the_name(name, kept).await;
+                    self.release_or_leave(name, kept).await;
                 }
                 return Err(e);
             }
@@ -5496,26 +5454,32 @@ impl Api {
         // After the delete, not before: an object that could not be deleted —
         // because something still names it, or because the revision moved — must
         // not have had its credential destroyed on the way to finding out.
+        //
+        // The name is kept once more first. What was given to it while it was still
+        // somebody's is stored by now and taken away here, or comes too late.
         if let Some(user) = CellName::of("users", name) {
-            if let Err(e) = self.offboard(&user).await {
-                tracing::error!(
-                    user = user.id(),
-                    "deleted the user but could not remove everything of theirs: {e}"
-                );
-                left = Some(e);
-            } else if let Some(kept) = &kept {
-                self.release_the_name(name, kept).await;
+            let kept = self.keep_the_name(name).await;
+            let kept = kept.map_err(|e| half_done::account_left(e, &user));
+            match self.offboard(&user).await.and(kept) {
+                Err(e) => {
+                    tracing::error!(
+                        user = user.id(),
+                        "deleted the user but could not remove everything of theirs: {e}"
+                    );
+                    left = Some(e);
+                }
+                Ok(Some(kept)) => self.release_or_leave(name, &kept).await,
+                Ok(None) => {}
             }
         }
         // The images that others shared with a deleted project are shared with it no
         // more. Not an error here: the project is gone, and nobody gets its name
         // before this is done.
-        if name.collection() == "projects"
-            && deleted.gone
-            && let Some(kept) = &kept
-        {
-            match self.unshare_everywhere(name).await {
-                Ok(()) => self.release_the_name(name, kept).await,
+        if name.collection() == "projects" && deleted.gone {
+            let kept = self.keep_the_name(name).await;
+            match self.unshare_everywhere(name).await.and(kept) {
+                Ok(Some(kept)) => self.release_or_leave(name, &kept).await,
+                Ok(None) => {}
                 Err(e) => tracing::error!(%name, "an image is still shared with it: {e}"),
             }
         }
@@ -5566,6 +5530,7 @@ impl Api {
                 .ok()
                 .and_then(|op| op["meta"]["name"].as_str().map(str::to_string));
         }
+        self.redact_for(who, name.collection(), &mut deleted.resource);
         Ok(deleted)
     }
 
@@ -5768,6 +5733,7 @@ impl Api {
             let told = self.watch_told(&me, parent, kind, from, filter).await?;
             return Ok(told.boxed());
         }
+        self.refuse_to_narrow_by_what_is_not_told(&filter, who)?;
         // The same refusal the equivalent list gives, and for the same reason.
         // `GET /api/v1/nodes` answers "these are the cell's own, and reading
         // them is a cell operator's — this is not an empty list"; the same
@@ -7704,12 +7670,10 @@ impl Api {
         if node.status.console_endpoint.is_empty() {
             return Err(ApiError::new(
                 Code::FailedPrecondition,
-                format!(
-                    "{} runs this guest and serves no console to other machines. It does once \
-                     VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and VELSTRA_CONSOLE_TLS_KEY \
-                     are set there; if they are, its agent's journal says why it could not.",
-                    session.spec.node
-                ),
+                "the machine that runs this guest serves no console to other machines. It does \
+                 once an operator has set VELSTRA_CONSOLE_LISTEN, VELSTRA_CONSOLE_TLS_CERT and \
+                 VELSTRA_CONSOLE_TLS_KEY there; if they are set, its agent's journal says why it \
+                 could not.",
             )
             .at("status.consoleEndpoint"));
         }
@@ -8505,8 +8469,9 @@ impl Api {
                 return Err(ApiError::new(
                     Code::FailedPrecondition,
                     format!(
-                        "`{asked}` is attached by {by}, and a root disk is opened read-write for \
-                         as long as the guest runs. Detach it first, or boot from another volume."
+                        "`{asked}` is attached by {}, and a root disk is opened read-write for \
+                         as long as the guest runs. Detach it first, or boot from another volume.",
+                        told::name_or(by, instance, "something else")
                     ),
                 )
                 .at("spec.bootVolume"));
@@ -8534,8 +8499,9 @@ impl Api {
                 return Err(ApiError::new(
                     Code::FailedPrecondition,
                     format!(
-                        "{by} already boots from `{asked}`. Two machines with the same root disk \
-                         open is the way to lose what is on it."
+                        "{} already boots from `{asked}`. Two machines with the same root disk \
+                         open is the way to lose what is on it.",
+                        told::name_or(by, instance, "another guest")
                     ),
                 )
                 .at("spec.bootVolume"));
@@ -10357,7 +10323,7 @@ impl Api {
             Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
-        Ok(match verdict {
+        let mut answer = match verdict {
             Ok(()) => json!({
                 "node": node_name,
                 "recoverable": true,
@@ -10380,32 +10346,21 @@ impl Api {
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",
                     N::MigrationUnreadable { .. } => "MigrationUnreadable",
                 };
-                let detail = match why.migration() {
-                    Some(migration) if !self.may_see_migration(who, migration).await? => {
-                        why.without_the_migration()
-                    }
-                    _ => why.to_string(),
-                };
                 json!({
                     "node": node_name,
                     "recoverable": false,
                     "why": token,
-                    "detail": detail,
+                    "detail": match self.is_operator(who) {
+                        true => why.to_string(),
+                        false => told::not_recoverable(&why),
+                    },
                 })
             }
-        })
-    }
-
-    /// Whether this caller may read the migration of that name.
-    async fn may_see_migration(&self, who: &Identity, migration: &str) -> ApiResult<bool> {
-        let Ok(name) = ResourceName::parse(migration) else {
-            return Ok(self.is_operator(who));
         };
-        match self.judge(who, Verb::Read, &name, "migrations").await {
-            Ok(()) => Ok(true),
-            Err(error) if error.code == Code::PermissionDenied => Ok(false),
-            Err(error) => Err(error),
+        if !self.is_operator(who) {
+            answer.as_object_mut().unwrap().remove("node");
         }
+        Ok(answer)
     }
 
     /// Where this guest could go, with a verdict for **every** node.

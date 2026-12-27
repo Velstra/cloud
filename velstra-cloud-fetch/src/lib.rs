@@ -39,6 +39,9 @@ use velstra_cloud_model::{
 };
 
 const MOST_REDIRECTS: usize = 5;
+/// All that comes before the first byte of the file: names, connections, redirects and
+/// the head of the answer. Each has a limit of its own, and they add up.
+const BEGINS_WITHIN: Duration = Duration::from_secs(60);
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 /// Between two pieces, and not for the whole: a large image on a slow line is not
 /// a fault, and a server that has gone quiet is.
@@ -114,6 +117,7 @@ pub struct Fetcher {
     looks: Vec<kept::Look>,
     is_own: fn(IpAddr) -> bool,
     resolve: Resolve,
+    begins_within: Duration,
 }
 
 impl fmt::Debug for Fetcher {
@@ -158,6 +162,7 @@ impl Fetcher {
             looks: Vec::new(),
             is_own: kept::is_of_this_machine,
             resolve: Arc::new(resolve),
+            begins_within: BEGINS_WITHIN,
         }
     }
 
@@ -259,12 +264,23 @@ impl Fetcher {
         url: &str,
         most: u64,
     ) -> Result<impl Stream<Item = Result<Bytes, Failed>> + Send + use<>, Failed> {
-        let answer = self.answer(url).await?;
-        if answer.content_length().is_some_and(|length| length > most) {
-            let detail = format!("{} announces more than {most} bytes", answer.url());
-            return Err(Failed::new(Why::TooLarge(most), detail));
-        }
-        Ok(no_more_than(most, answer))
+        let limit = self.begins_within;
+        let begun = tokio::time::timeout(limit, async {
+            let answer = self.answer(url).await?;
+            if answer.content_length().is_some_and(|length| length > most) {
+                let detail = format!("{} announces more than {most} bytes", answer.url());
+                return Err(Failed::new(Why::TooLarge(most), detail));
+            }
+            let from = answer.url().clone();
+            let mut pieces = Box::pin(answer.bytes_stream().fuse());
+            let first = pieces.next().await;
+            Ok((from, stream::iter(first).chain(pieces)))
+        });
+        let (from, pieces) = begun.await.unwrap_or_else(|_| {
+            let detail = format!("nothing of {url} came within {limit:?}");
+            Err(Failed::not_fetched(detail))
+        })?;
+        Ok(no_more_than(most, from, pieces))
     }
 
     async fn answer(&self, url: &str) -> Result<Response, Failed> {
@@ -360,12 +376,14 @@ fn next(at: &Url, to: &str) -> Result<Url, Failed> {
     Ok(next)
 }
 
-fn no_more_than(
+fn no_more_than<S>(
     most: u64,
-    answer: Response,
-) -> impl Stream<Item = Result<Bytes, Failed>> + Send + use<> {
-    let from = answer.url().clone();
-    let pieces = Box::pin(answer.bytes_stream());
+    from: Url,
+    pieces: S,
+) -> impl Stream<Item = Result<Bytes, Failed>> + Send + use<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + Unpin,
+{
     stream::try_unfold(
         (pieces, most, from, Pace::default()),
         move |(mut pieces, left, from, pace)| async move {
