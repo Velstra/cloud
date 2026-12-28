@@ -308,6 +308,8 @@ pub fn bootstrap(dir: &Path) -> Result<()> {
             .status();
     }
 
+    // Said last: the cell is there, and the rest of this machine works without it.
+    setup::refuse_ceph_on_nixos(&m, Path::new("/etc/NIXOS").exists())?;
     if !m.bootstrap_ceph_osds.is_empty() {
         ensure_ceph(&api, &token, &m)?;
     }

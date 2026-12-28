@@ -1712,15 +1712,12 @@
 
             # The door the first machine of a cell takes — the one that used to
             # need a separately-managed Debian box. It asks for an administrator
-            # and storage, and everything else it can decide it decides.
-            with subtest("the first machine seeds a whole cell, born with Ceph on its spare disk"):
+            # and where the API listens, and everything else it can decide it decides.
+            with subtest("the first machine seeds a whole cell, with its volumes in a directory"):
                 machine.succeed("umount /mnt")
-                m = re.search(r"\[(\d+)\] /dev/vdc ", listing)
-                assert m, "the candidate listing does not offer /dev/vdc:\n" + listing
-                osd_pick = m.group(1)
                 password = "correcthorsebattery"
                 status, _ = machine.execute(
-                    f"PICK={pick} DOOR=1 OSD_PICK={osd_pick} ADMIN_PASSWORD={password}"
+                    f"PICK={pick} DOOR=1 ADMIN_PASSWORD={password}"
                     f" JOIN= ROLES= API_URL= TOKEN="
                     f" expect ${./nix/node-wizard.exp} >/tmp/transcript3 2>&1"
                 )
@@ -1735,14 +1732,13 @@
                     "VELSTRA_NODE=node-t1",
                     "VELSTRA_BOOTSTRAP_ADMIN=admin",
                     "VELSTRA_LISTEN=0.0.0.0:8443",
-                    "VELSTRA_POOL=ceph",
-                    "VELSTRA_POOL_BACKEND=ceph",
-                    "VELSTRA_BOOTSTRAP_CEPH_OSDS=vdc",
-                    "VELSTRA_CEPH_CONF=/var/lib/velstra/ceph/ceph.conf",
-                    "VELSTRA_CEPH_USER=velstra",
+                    "VELSTRA_POOL=local",
+                    "VELSTRA_POOL_BACKEND=directory",
                     "VELSTRA_VMM=qemu",
                 ]:
                     assert line in env, f"node.env is missing {line}:\n{env}"
+                # A Ceph cluster is deployed on Debian nodes only.
+                assert "CEPH" not in env, env
                 # No credential nothing has issued: the objects are made at
                 # first boot, and their tokens with them.
                 machine.fail("test -e /mnt/node-token")

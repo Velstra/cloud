@@ -63,14 +63,12 @@ answer "Install as"        "$env(DOOR)"
 if {$env(DOOR) == 2} {
     answer "Join token"    "$env(JOIN)"
 } elseif {$env(DOOR) == 1} {
-    # The first machine: an administrator, storage, where the API listens.
+    # The first machine: an administrator, and where the API listens.
     # The password is typed twice and never echoed; the check greps the
     # transcript for it afterwards.
     answer "Administrator"       ""
     answer "Password (not echoed)" "$env(ADMIN_PASSWORD)"
     answer "Again"               "$env(ADMIN_PASSWORD)"
-    answer "Storage "            "2"
-    answer "Disk numbers"        "$env(OSD_PICK)"
     answer "API listen address"  ""
     answer "Cell "               ""
     answer "Region "             ""

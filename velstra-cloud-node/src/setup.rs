@@ -658,6 +658,18 @@ fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
         })
 }
 
+/// Refuse to make a Ceph cluster on a machine that cannot have one: `cephadm` needs a
+/// distribution it knows, and that is Debian here.
+pub(crate) fn refuse_ceph_on_nixos(m: &Machine, nixos: bool) -> Result<()> {
+    if nixos && !m.bootstrap_ceph_osds.is_empty() {
+        bail!(
+            "a Ceph cluster is deployed on Debian nodes only, so take \
+             VELSTRA_BOOTSTRAP_CEPH_OSDS out of what this machine is told"
+        );
+    }
+    Ok(())
+}
+
 /// Refuse a seed whose hypervisor would have nothing to boot a guest with.
 fn refuse_missing_firmware(m: &Machine, place: &Path) -> Result<()> {
     if !m.roles.contains(&Role::Hypervisor) || m.vmm != "cloud-hypervisor" {
@@ -776,6 +788,7 @@ pub fn run_with(
         println!("Nothing was written.");
         return Ok(());
     };
+    refuse_ceph_on_nixos(&machine, nixos)?;
     // Not on NixOS: the hypervisor is part of the declaration there, and the
     // one this machine will run may not have been built yet.
     if !nixos {
@@ -2755,6 +2768,19 @@ mod join_tests {
         assert!(refuse_an_unsafe_hypervisor(&with("qemu", hypervisor()), "echo").is_ok());
         let pool_only = with("cloud-hypervisor", vec![Role::Pool]);
         assert!(refuse_an_unsafe_hypervisor(&pool_only, "echo").is_ok());
+    }
+
+    #[test]
+    fn a_ceph_cluster_is_asked_for_on_debian_only() {
+        let seed = "VELSTRA_ROLES=control-plane,hypervisor\nVELSTRA_NODE=node-1\n";
+        let without = parse(seed).unwrap();
+        let with = parse(&format!("{seed}VELSTRA_BOOTSTRAP_CEPH_OSDS=vdb\n")).unwrap();
+
+        assert!(refuse_ceph_on_nixos(&without, true).is_ok());
+        assert!(refuse_ceph_on_nixos(&with, false).is_ok());
+        let why = refuse_ceph_on_nixos(&with, true).unwrap_err().to_string();
+        assert!(why.contains("VELSTRA_BOOTSTRAP_CEPH_OSDS"), "{why}");
+        assert!(why.contains("Debian"), "{why}");
     }
 
     #[test]

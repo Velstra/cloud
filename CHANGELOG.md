@@ -328,7 +328,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   another node (`ssh`, `rsync`), and a controller goes by the name of its machine.
   `nix/programs.json` lists the programs, and a check looks for each of them. The Debian
   package suggests `lvm2`, `rsync`, `openssh-client` and `frr`.
-- The docs say that a Ceph cluster is deployed on Debian nodes only.
+- **A Ceph cluster is deployed on Debian nodes only.** The docs say so, the installer of
+  the appliance does not offer one for its spare disks any more, and
+  `VELSTRA_BOOTSTRAP_CEPH_OSDS` is refused on NixOS.
 - **A node with Cloud Hypervisor has a firmware to boot guests with.** The NixOS module
   brings it, and `docs/install.md` says where Debian gets it. Without one the node reports
   `GuestsCanStart=False`, and `setup` writes nothing. *Upgrading:* put it on every Debian

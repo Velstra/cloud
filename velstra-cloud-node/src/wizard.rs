@@ -89,9 +89,6 @@ pub struct Answers {
     /// The API's certificate, PEM, when it arrived inside a join token.
     /// Written beside the seed as `api-ca.pem`; see `seed::seed`.
     pub api_ca_pem: String,
-    /// Disks the first machine gives to Ceph, as kernel names (`sdb`). Empty
-    /// is "no Ceph now" — it can still be added from the console later.
-    pub ceph_osds: Vec<String>,
     /// An SSH public key that may log in as root, and a root password for the
     /// console. Both empty is the sealed default; see `ask_for_access`.
     pub ssh_key: String,
@@ -290,73 +287,10 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
         (String::new(), String::new())
     };
 
-    // Storage for the first machine: a directory on its own disk, or Ceph on
-    // the disks it did not install onto. Ceph now is a real choice — a
-    // one-node cluster on a USB stick is a lab, and `quorum_advice` will say
-    // so on the console — and it is also not the only chance: a cell can
-    // grow a cluster later, from the console, once it has the machines.
-    let ceph_osds: Vec<String> = if door == 1 {
-        let spare: Vec<(usize, &Disk)> = disks
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !picks.contains(i))
-            .collect();
-        if spare.is_empty() {
-            println!("\nNo other disk here, so storage is a directory on the install disk.");
-            println!("Ceph can be added from the console once the cell has disks for it.");
-            Vec::new()
-        } else {
-            println!("\nStorage:");
-            println!("  [1] a directory on the install disk   simplest; guests cannot move");
-            println!("  [2] Ceph, on other disks here          every node reaches every volume;");
-            println!("                                         one node and one disk is a lab");
-            let ceph = loop {
-                match prompt("Storage [1]: ")?.trim() {
-                    "" | "1" => break false,
-                    "2" => break true,
-                    other => println!("  {other:?} is not an option — pick 1 or 2."),
-                }
-            };
-            if ceph {
-                println!("\nDisks for Ceph — they are ERASED when the cluster is made:");
-                for (i, d) in &spare {
-                    println!(
-                        "  [{}] {} {} {}",
-                        i + 1,
-                        d.dev_path(),
-                        human_size(d.size),
-                        d.model
-                    );
-                }
-                loop {
-                    let got = prompt("Disk numbers, comma-separated: ")?;
-                    let mut names = Vec::new();
-                    let mut bad = false;
-                    for part in got.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                        match part.parse::<usize>() {
-                            Ok(n) if n >= 1 && spare.iter().any(|(i, _)| *i == n - 1) => {
-                                names.push(disks[n - 1].name.clone());
-                            }
-                            _ => {
-                                println!("  {part:?} is not one of the disks above");
-                                bad = true;
-                            }
-                        }
-                    }
-                    if !bad && !names.is_empty() {
-                        break names;
-                    }
-                    if !bad {
-                        println!("  at least one disk, or go back and pick a directory");
-                    }
-                }
-            } else {
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+    if door == 1 {
+        println!("\nStorage is a directory on the install disk.");
+        println!("A Ceph cluster is made from the console, once the cell has Debian nodes for it.");
+    }
 
     let roles = if door == 1 {
         vec![
@@ -465,38 +399,12 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
     };
 
     let vmm = if is_hypervisor {
-        // The default follows the storage: a machine born with Ceph, or
-        // joining a cell that may grow it, opens its volumes only with QEMU.
-        // Cloud Hypervisor takes a path and nothing else, so offering it as
-        // the default beside a Ceph answer would be a wizard that builds a
-        // machine unable to boot the guests it was installed for.
-        let qemu_default = !ceph_osds.is_empty();
         println!("\nVMM:");
-        if qemu_default {
-            println!("  [1] cloud-hypervisor");
-            println!(
-                "  [2] qemu (default) — the only one that can open the Ceph volumes just chosen"
-            );
-        } else {
-            println!("  [1] cloud-hypervisor (default)");
-            println!("  [2] qemu — the only one that can open a Ceph volume");
-        }
-        let ask = if qemu_default {
-            "VMM [2]: "
-        } else {
-            "VMM [1]: "
-        };
+        println!("  [1] cloud-hypervisor (default)");
+        println!("  [2] qemu — the only one that can open a Ceph volume");
         loop {
-            match prompt(ask)?.trim() {
-                "" => {
-                    break if qemu_default {
-                        "qemu"
-                    } else {
-                        "cloud-hypervisor"
-                    }
-                    .to_string();
-                }
-                "1" => break "cloud-hypervisor".to_string(),
+            match prompt("VMM [1]: ")?.trim() {
+                "" | "1" => break "cloud-hypervisor".to_string(),
                 "2" => break "qemu".to_string(),
                 other => println!("  {other:?} is not an option — pick 1 or 2."),
             }
@@ -506,14 +414,8 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
     };
 
     let (pool, pool_backend, pool_token) = if door == 1 {
-        // The first machine's own pool, created at first boot: Ceph on the
-        // disks just named, or a directory called `local`. Either way the
-        // cell can grow a Ceph cluster later, from the console.
-        if ceph_osds.is_empty() {
-            ("local".to_string(), "directory".to_string(), String::new())
-        } else {
-            ("ceph".to_string(), "ceph".to_string(), String::new())
-        }
+        // The first machine's own pool, created at first boot.
+        ("local".to_string(), "directory".to_string(), String::new())
     } else if is_pool {
         let id = ask_valid(
             "Pool id (e.g. local): ",
@@ -595,12 +497,6 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
     print_access(&ssh_key, &root_password);
     if is_pool {
         println!("  pool:          {pool} ({pool_backend})");
-        if !ceph_osds.is_empty() {
-            println!(
-                "  ceph osds:     {} — ERASED at first boot",
-                ceph_osds.join(", ")
-            );
-        }
         if !pool_token.is_empty() {
             println!("  pool token:    (64 hex chars — not echoed)");
         }
@@ -631,7 +527,6 @@ pub fn collect(disks: &[Disk]) -> Result<Option<Answers>> {
         admin,
         admin_password,
         api_ca_pem: String::new(),
-        ceph_osds,
         ssh_key,
         root_password,
     }))
@@ -928,7 +823,6 @@ fn from_token(
         admin: String::new(),
         admin_password: String::new(),
         api_ca_pem: token.ca,
-        ceph_osds: Vec::new(),
         ssh_key,
         root_password,
     }))
