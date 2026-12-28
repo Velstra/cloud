@@ -26,6 +26,22 @@
 let
   cfg = config.velstra.cloud.node;
   addresses = import ./addresses.nix { inherit lib; };
+
+  # Who may send a guest here: each interface or address that was named, or with
+  # both what matches both. Nobody if neither is.
+  migrationRules =
+    let
+      set = entries: "{ ${lib.concatStringsSep ", " entries} }";
+      from = lib.optionalString (cfg.migrationInterfaces != [ ]) (
+        "iifname " + set (map builtins.toJSON cfg.migrationInterfaces) + " "
+      );
+      byFamily = lib.partition (lib.hasInfix ":") cfg.migrationPeers;
+      sources =
+        lib.optional (byFamily.wrong != [ ]) "ip saddr ${set byFamily.wrong} "
+        ++ lib.optional (byFamily.right != [ ]) "ip6 saddr ${set byFamily.right} "
+        ++ lib.optional (cfg.migrationPeers == [ ] && from != "") "";
+    in
+    map (source: "${from}${source}tcp dport 4900-4950 accept") sources;
 in
 {
   options.velstra.cloud.node = addresses.options // {
@@ -73,6 +89,63 @@ in
         The node agent starts no guest with a release older than the one that
         is the default here, so `pkgs.cloud-hypervisor` from an older nixpkgs
         is a node that runs nothing new.
+      '';
+    };
+
+    cloudHypervisorFirmware = lib.mkOption {
+      type = lib.types.path;
+      default = "${pkgs.callPackage ./cloud-hypervisor-firmware.nix { }}/CLOUDHV.fd";
+      defaultText = lib.literalMD "the release in `nix/cloud-hypervisor-firmware.nix`";
+      description = ''
+        UEFI firmware that guests of Cloud Hypervisor boot with. It is linked to
+        `/usr/share/cloud-hypervisor/CLOUDHV.fd`, where a node on Debian has it
+        too: a guest that is moved keeps the path and opens the file again when
+        it reboots.
+      '';
+    };
+
+    sharedState = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether the directory of the guests, `instances` in `stateDir`, is storage
+        that other nodes of the cell have mounted at the same path. Guests can
+        then be moved between them without their disks being copied.
+
+        Share that directory and not all of `stateDir`, which holds this machine's
+        own seed and token. The node agent starts after its mount.
+        `VELSTRA_SHARED_STATE=1` in `node.env` says the same, and `0` there says
+        that it is not, whatever this option is.
+      '';
+    };
+
+    migrationInterfaces = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9._-]+");
+      default = [ ];
+      example = [ "migration0" ];
+      description = ''
+        Interfaces on which this node takes guests from other nodes, on ports 4900
+        to 4950. Name one that only the nodes of the cell are on. With
+        `migrationPeers` as well, a connection has to match both.
+
+        The firewall is all that this opens. A node takes guests once `node.env`
+        has `VELSTRA_MIGRATION_ADDRESS` and `VELSTRA_MIGRATION_TLS_DIR`.
+      '';
+    };
+
+    migrationPeers = lib.mkOption {
+      # Everybody (`/0`) is nobody's peer.
+      type = lib.types.listOf (
+        lib.types.strMatching "([0-9]+([.][0-9]+){3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]*)(/[1-9][0-9]*)?"
+      );
+      default = [ ];
+      example = [
+        "10.0.20.12"
+        "fd00:20::/64"
+      ];
+      description = ''
+        Addresses or networks of the other nodes, from which this one takes guests
+        on ports 4900 to 4950. See `migrationInterfaces`.
       '';
     };
 
@@ -225,7 +298,9 @@ in
         ''
           iifname ${builtins.toJSON pattern} ip daddr 169.254.169.254 tcp dport 80 accept
         ''
-      ) cfg.metadataInterfaces;
+      ) cfg.metadataInterfaces
+      + "\n"
+      + lib.concatStringsSep "\n" migrationRules;
 
     boot.kernelModules = [
       "kvm-intel"
@@ -359,7 +434,10 @@ in
       };
     };
     systemd.services.sshd.wantedBy = lib.mkForce [ ];
-    systemd.tmpfiles.rules = [ "d ${cfg.stateDir}/ssh 0700 root root -" ];
+    systemd.tmpfiles.rules = [
+      "d ${cfg.stateDir}/ssh 0700 root root -"
+      "L+ /usr/share/cloud-hypervisor/CLOUDHV.fd - - - - ${cfg.cloudHypervisorFirmware}"
+    ];
 
     # Who may log in, from the seed, every boot — `/etc` here is a tmpfs, so a
     # password set last week is gone by morning and the seed is the only
@@ -523,10 +601,15 @@ in
           "${cfg.stateDir}/node.env"
           "${cfg.stateDir}/node-token"
         ];
-        RequiresMountsFor = [ cfg.stateDir ];
+        RequiresMountsFor = [
+          cfg.stateDir
+        ]
+        ++ lib.optional cfg.sharedState "${cfg.stateDir}/instances";
       };
       # `node.env` is read after this, and wins.
-      environment = addresses.environment cfg;
+      environment =
+        addresses.environment cfg
+        // lib.optionalAttrs cfg.sharedState { VELSTRA_SHARED_STATE = "1"; };
       # All resolved by name. Which programs these are, and who else has to have
       # them, is in ./programs.json; the `programs` check looks for each of them.
       path = [
@@ -603,7 +686,8 @@ in
         # refuses anything that would need quoting.
         # Image signing is read from the seed as well: VELSTRA_IMAGE_SIGNING_KEYS
         # (base64 keys, comma-separated) and VELSTRA_REQUIRE_SIGNED_IMAGES=true
-        # are the agent's own variables, so they need no flag here.
+        # are the agent's own variables, so they need no flag here. So is
+        # VELSTRA_SHARED_STATE.
         exec ${cfg.package}/bin/velstra-cloud-nodeagent \
           --node "$VELSTRA_NODE" \
           --cell "$VELSTRA_CELL" \

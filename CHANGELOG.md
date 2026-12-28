@@ -203,6 +203,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Added
 
+- **Moving guests between NixOS nodes is set in the module:** `sharedState`, and
+  `migrationPeers` or `migrationInterfaces` for who may reach ports 4900 to 4950. All are
+  off by default. See `docs/local-disk-migration.md`.
 - **A QEMU guest keeps its machine type.** The scheduler gives a new guest the newest
   one that every node has, in `spec.machineType`. It stays over restarts and
   upgrades, and an operator can raise it. `status.hypervisor` says on a node which
@@ -347,7 +350,17 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   another node (`ssh`, `rsync`), and a controller goes by the name of its machine.
   `nix/programs.json` lists the programs, and a check looks for each of them. The Debian
   package suggests `lvm2`, `rsync`, `openssh-client` and `frr`.
-- The docs say that a Ceph cluster is deployed on Debian nodes only.
+- **A Ceph cluster is deployed on Debian nodes only.** The docs say so, the installer of
+  the appliance does not offer one for its spare disks any more, and
+  `VELSTRA_BOOTSTRAP_CEPH_OSDS` is refused on NixOS.
+- **`VELSTRA_SHARED_STATE` means what it says.** `1` and `true` turn it on, `0`, `false` and
+  an empty value leave it off, and the node agent does not start with anything else.
+  *Upgrading:* a seed with another value, such as `yes`, has to say `1`.
+- The last port of `--migration-port-last` is used for guests that arrive, too: 4950.
+- **A node with Cloud Hypervisor has a firmware to boot guests with.** The NixOS module
+  brings it, and `docs/install.md` says where Debian gets it. Without one the node reports
+  `GuestsCanStart=False`, and `setup` writes nothing. *Upgrading:* put it on every Debian
+  node with Cloud Hypervisor that is not told to boot guests with a kernel.
 - A volume that a running QEMU guest could not get is closed again, and attaching it
   works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in

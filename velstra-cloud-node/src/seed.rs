@@ -183,7 +183,6 @@ fn machine_from(a: &Answers) -> crate::setup::Machine {
             String::new()
         },
         api_ca_pem: a.api_ca_pem.clone(),
-        bootstrap_ceph_osds: a.ceph_osds.clone(),
         ssh_key: a.ssh_key.clone(),
         root_password: a.root_password.clone(),
         // Not asked at install time. Which cards a machine holds back is a
@@ -192,19 +191,6 @@ fn machine_from(a: &Answers) -> crate::setup::Machine {
         // is reversible afterwards with one line in the seed, where an answer
         // given here would not have been. See `docs/setup-guide.md`.
         passthrough: String::new(),
-        // A machine born with Ceph opens the cluster with the files the node
-        // agent writes from the cell — the same files every hypervisor gets —
-        // as the client the cell minted for them.
-        ceph_conf: if a.ceph_osds.is_empty() {
-            String::new()
-        } else {
-            format!("{}/ceph/ceph.conf", crate::setup::SEED_DIR)
-        },
-        ceph_user: if a.ceph_osds.is_empty() {
-            String::new()
-        } else {
-            "velstra".into()
-        },
         // The seed names the file `write_seed` would have written; here the
         // data partition is the seed directory, so the path is its root.
         api_ca: if a.api_ca_pem.is_empty() {
@@ -265,7 +251,6 @@ mod tests {
             admin: String::new(),
             admin_password: String::new(),
             api_ca_pem: String::new(),
-            ceph_osds: Vec::new(),
             ssh_key: String::new(),
             root_password: String::new(),
         }
@@ -364,7 +349,6 @@ mod door_tests {
             admin: String::new(),
             admin_password: String::new(),
             api_ca_pem: String::new(),
-            ceph_osds: Vec::new(),
             ssh_key: String::new(),
             root_password: String::new(),
         }
@@ -521,14 +505,13 @@ mod door_tests {
 }
 
 #[cfg(test)]
-mod born_with_ceph {
+mod the_first_machine {
     use super::*;
     use crate::disks::Raid;
 
-    /// Born with Ceph: the disks travel in the seed for first boot, the pool
-    /// is the Ceph pool, and it is opened with the files the cell publishes.
+    /// Its pool is a directory. A Ceph cluster is deployed on Debian nodes only.
     #[test]
-    fn the_first_machine_may_be_born_with_ceph_on_its_spare_disks() {
+    fn it_keeps_its_volumes_in_a_directory() {
         let a = Answers {
             raid: Raid::None,
             picks: vec![0],
@@ -546,29 +529,20 @@ mod born_with_ceph {
                 crate::roles::Role::Hypervisor,
                 crate::roles::Role::Pool,
             ],
-            pool: "ceph".into(),
+            pool: "local".into(),
             pool_token: String::new(),
-            pool_backend: "ceph".into(),
+            pool_backend: "directory".into(),
             listen: "0.0.0.0:8443".into(),
             admin: "admin".into(),
             admin_password: "correcthorsebattery".into(),
             api_ca_pem: String::new(),
-            ceph_osds: vec!["sdb".into(), "sdc".into()],
             ssh_key: String::new(),
             root_password: String::new(),
         };
         let env = render_node_env(&a);
-        assert!(
-            env.contains("VELSTRA_BOOTSTRAP_CEPH_OSDS=sdb,sdc\n"),
-            "{env}"
-        );
-        assert!(env.contains("VELSTRA_POOL=ceph\n"), "{env}");
-        assert!(env.contains("VELSTRA_POOL_BACKEND=ceph\n"), "{env}");
-        assert!(
-            env.contains("VELSTRA_CEPH_CONF=/var/lib/velstra/ceph/ceph.conf\n"),
-            "{env}"
-        );
-        assert!(env.contains("VELSTRA_CEPH_USER=velstra\n"), "{env}");
+        assert!(env.contains("VELSTRA_POOL=local\n"), "{env}");
+        assert!(env.contains("VELSTRA_POOL_BACKEND=directory\n"), "{env}");
+        assert!(!env.contains("CEPH"), "{env}");
         assert!(!env.contains("correcthorsebattery"), "{env}");
     }
 }

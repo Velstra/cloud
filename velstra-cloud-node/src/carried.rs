@@ -114,6 +114,11 @@ fn pairs(text: &str) -> BTreeMap<&str, &str> {
         .collect()
 }
 
+/// What `text` says for `key`.
+pub(crate) fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    pairs(text).get(key).copied()
+}
+
 fn owned<'a>(kept: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
     kept.map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
