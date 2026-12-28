@@ -2300,6 +2300,38 @@
               }
               touch $out
             '';
+        # Every service of the appliance, and its installer, finds the programs
+        # that nix/programs.json says it runs.
+        #   nix build .#checks.x86_64-linux.programs -L
+        programs =
+          let
+            list = lib.importJSON ./nix/programs.json;
+            node = self.nixosConfigurations.node-image.config;
+            iso = self.nixosConfigurations.node-iso.config;
+            looks = lib.mapAttrs (service: programs: {
+              inherit programs;
+              path = node.systemd.services.${service}.environment.PATH;
+            }) list.services
+            // {
+              installer = {
+                programs = list.installer;
+                path = "${iso.system.path}/bin";
+              };
+            };
+          in
+          pkgs.runCommand "velstra-programs" { } ''
+            missing=
+            ${lib.concatStrings (
+              lib.mapAttrsToList (who: look: ''
+                for program in ${toString look.programs}; do
+                  PATH=${look.path} type -P "$program" >/dev/null || missing="$missing
+              ${who}: $program"
+                done
+              '') looks
+            )}
+            [ -z "$missing" ] || { echo "not in the path of$missing" >&2; exit 1; }
+            touch $out
+          '';
         # What is actually in the .deb, asked of the .deb.
         #
         # A package is a claim about a machine somebody else will run, and the

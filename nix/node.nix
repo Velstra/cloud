@@ -170,12 +170,11 @@ in
         # seed, and the machine itself is the only place that knows it.
         pkgs.pciutils
         pkgs.cdrkit
-        # `cephadm` and the `ceph` CLI, so an operator can add a Ceph cluster
-        # to a cell of flashed machines afterwards. The platform still installs
-        # nothing on its own — cephadm pulls the daemon containers only once
-        # somebody has asked for a cluster — but a machine with no package
-        # manager has nowhere to get cephadm from, and the image has to carry
-        # what it cannot fetch. Daemons run as containers, hence podman.
+        # The end of a root disk's way here, when this node is moved a guest.
+        pkgs.rsync
+        # The `ceph` and `rbd` CLI, for a cluster that is elsewhere. A cluster is
+        # not deployed on such a machine: cephadm puts its services into
+        # /etc/systemd/system, which is read-only here.
         pkgs.ceph
       ]
       ++ lib.optional (cfg.fabricAgent != null) cfg.fabricAgent;
@@ -496,7 +495,7 @@ in
         ConditionPathExists = "${cfg.stateDir}/node.env";
         RequiresMountsFor = [ cfg.stateDir ];
       };
-      path = [ pkgs.curl ];
+      path = [ pkgs.curl pkgs.iproute2 ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -528,9 +527,8 @@ in
       };
       # `node.env` is read after this, and wins.
       environment = addresses.environment cfg;
-      # `systemd-run`/`systemctl` (guest units), `ip` (taps), `qemu-img`
-      # (disks), `lsblk`/`df` (inventory), `genisoimage` (what a QEMU guest with a
-      # port is told at its first start) — all resolved by name.
+      # All resolved by name. Which programs these are, and who else has to have
+      # them, is in ./programs.json; the `programs` check looks for each of them.
       path = [
         cfg.qemu
         cfg.cloudHypervisor
@@ -539,7 +537,15 @@ in
         pkgs.kmod
         pkgs.ethtool
         pkgs.util-linux
+        # What a QEMU guest with a port is told at its first start.
         pkgs.cdrkit
+        # An update writes the other slot from inside this service.
+        pkgs.gptfdisk
+        pkgs.parted
+        pkgs.zstd
+        # A root disk on its way to another node.
+        pkgs.openssh
+        pkgs.rsync
         pkgs.coreutils
         pkgs.systemd
       ];

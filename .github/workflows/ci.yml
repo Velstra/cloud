@@ -523,7 +523,7 @@ jobs:
       - name: Sandbox checks
         run: |
           set -euo pipefail
-          for check in deb setup console dev-smoke hypervisor; do
+          for check in deb setup console dev-smoke hypervisor programs; do
             echo "::group::$check"
             nix build ".#checks.x86_64-linux.$check" --no-link -L
             echo "::endgroup::"

@@ -296,8 +296,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   while the guest runs. A guest whose volume or pool has a limit can become slower then.
   Check `spec.limits` of the volumes and `spec.volumeCeiling` of the pools before you
   upgrade a node.
-- **A QEMU guest with a port starts on NixOS.** The node agent's service finds
-  `genisoimage` there.
+- **The services on NixOS find every program they run.** So a QEMU guest with a port
+  starts there, a cell can update an appliance (`sgdisk`), a root disk can be copied to
+  another node (`ssh`, `rsync`), and a controller goes by the name of its machine.
+  `nix/programs.json` lists the programs, and a check looks for each of them. The Debian
+  package suggests `lvm2`, `rsync`, `openssh-client` and `frr`.
+- The docs say that a Ceph cluster is deployed on Debian nodes only.
 - A volume that a running QEMU guest could not get is closed again, and attaching it
   works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in

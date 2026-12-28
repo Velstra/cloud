@@ -207,6 +207,8 @@ Once `STORAGE VERSION` is 3.6 for all of them, put back the release you came fro
 
 ## Connect Ceph clients
 
+A cell can deploy a Ceph cluster on nodes that run Debian. A NixOS node or an appliance does not carry one: `cephadm` needs a writable `/etc/systemd/system`. Such a node reports that it has no Ceph tooling, and a cluster that names it waits and says so. It can still use the volumes of a cluster elsewhere.
+
 Put the `public_network` and `cluster_network` of the cluster into `VELSTRA_RESERVED_NETWORKS` on every machine of the cell, unless the nodes are on them. Nodes keep the monitors of their `ceph.conf` free of guests by themselves, but not the OSDs and managers. [Keep ranges from guests](operating.md#keep-ranges-from-guests)
 
 Ensure host-native `librbd` and the QEMU RBD driver support the network cluster's authentication format. A working CLI in a `cephadm` container does not verify that host QEMU can open the volume. Specify compatible Ceph and client versions before admitting workloads. Never reinitialize a disk containing useful data to satisfy OSD selection.
