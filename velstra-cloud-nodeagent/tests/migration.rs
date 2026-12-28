@@ -1964,3 +1964,65 @@ async fn a_cold_move_to_a_node_that_was_fenced_leaves_the_guest_where_it_is() {
         assert!(said.message.contains(DESTINATION), "{}", said.message);
     }
 }
+
+/// A list can be some seconds old. A guest that has gone to its new node since is still
+/// this node's in it, and is not started from it.
+#[tokio::test]
+async fn a_guest_that_was_handed_over_is_not_started_from_an_old_list() {
+    for (mode, old) in [
+        (MigrationMode::Reboot, &["instances", "migrations"][..]),
+        (MigrationMode::Reboot, &["instances"][..]),
+        (MigrationMode::Live, &["instances", "migrations"][..]),
+        (MigrationMode::Live, &["instances"][..]),
+    ] {
+        let cell = two_nodes_in(mode, MigrationStatus::default()).await;
+        let flaky = Brittle::wrapping(cell.store.clone());
+        let source = node_agent(
+            flaky.clone(),
+            SOURCE,
+            &cell.source_vmm,
+            &cell.source_datapath,
+        );
+        cell.destination_listens().await;
+        let earlier_instance = entry_of(&cell, "instances", I1).await;
+        let earlier_migration = entry_of(&cell, "migrations", M1).await;
+        for _ in 0..4 {
+            source.resync().await;
+            let mut now = read_instance(&cell.store, I1).await;
+            if now.status.node.is_none() && now.spec.node.as_deref() != Some(DESTINATION) {
+                now.spec.node = Some(DESTINATION.to_string());
+                now.meta.generation += 1;
+                instances(&cell.store)
+                    .update(
+                        &now,
+                        &velstra_cloud_model::access::Writer::controller("test"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            cell.destination.resync().await;
+        }
+        let landed = read_instance(&cell.store, I1).await;
+        assert_eq!(landed.status.node.as_deref(), Some(DESTINATION), "{mode:?}");
+        assert!(cell.destination_vmm.is_running(I1), "{mode:?}");
+        assert!(!cell.source_vmm.is_running(I1), "{mode:?}");
+        let boots = cell.source_vmm.boots(I1);
+
+        flaky.list_as(earlier_instance);
+        if old.contains(&"migrations") {
+            flaky.list_as(earlier_migration);
+        }
+        source.resync().await;
+        assert_eq!(
+            cell.source_vmm.boots(I1),
+            boots,
+            "{mode:?}: started a second time, from old {old:?}"
+        );
+        assert!(!cell.source_vmm.is_running(I1), "{mode:?}, old {old:?}");
+    }
+}
+
+async fn entry_of(cell: &Cell, kind: &str, name: &str) -> velstra_cloud_store::Entry {
+    let key = velstra_cloud_store::key_for(CELL, kind, name);
+    cell.store.get(&key).await.unwrap().expect(name)
+}

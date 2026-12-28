@@ -83,6 +83,7 @@ mod returned;
 mod room;
 mod status;
 mod volumes;
+mod whose;
 mod wiring;
 mod writing;
 
@@ -2549,6 +2550,7 @@ impl Agent {
                 if let Some(why) = self.returned.may_not_start(&instance.meta.name.to_string()) {
                     return Err(why.to_string().into());
                 }
+                self.still_holds(instance).await?;
                 self.all_filtered(cell, &instance.spec.ports, taps)?;
                 let devices = match self.devices_for(instance, cell).await {
                     Ok(devices) => devices,
