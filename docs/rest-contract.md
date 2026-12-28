@@ -42,7 +42,8 @@ UpdateInstanceRequest {
 Paths are relative to the resource — `spec.vcpus`, `meta.labels` — and both
 spellings of a step are accepted (`spec.memory_mib` and `spec.memoryMib`),
 because a generated client whose JSON mapping is lowerCamelCase hands its user
-the camel one and neither is a typo. A path that names a **branch** keeps the
+the camel one and neither is a typo. A label is no field but somebody's own name: what
+follows `meta.labels.` is that label, as it is written and with the dots it has. A path that names a **branch** keeps the
 whole branch, as AIP-134 says.
 
 **An empty mask means every field the message carries**, which is the
@@ -2296,7 +2297,12 @@ name into it, `instances/.state-id`, and every agent reports the name it finds a
 `node.status.sharedStateId`. A guest moves only between two nodes that report the same
 one. A node where the storage is not mounted finds another name, or none.
 Leave the file out when you copy such a directory: the copy is another one, and gets a name
-of its own.
+of its own. For the same reason a machine image must not contain it, just as it must not
+contain `/etc/machine-id`.
+
+Each move looks once more. The destination writes the move into the directory of the guest,
+beside its root disk, before it listens or, with `Reboot`, before the guest is stopped. The
+source leaves the guest where it is until it has read that there.
 
 What is shared is the disks, never the sockets. A guest's monitor, its console
 lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which
@@ -2912,9 +2918,12 @@ merged.
   `status.agent` of a backup. So are `status.at` of a volume, `spec.at` and
   `spec.onlyOn` of an attachment, `status.tapDevice` of a port, and `status.vmmPid` and
   `status.devices` of an instance, whose `spec.devices` says which classes it
-  asks for and how many of each. That holds for a read, a list, a watch, and the
-  object that a change or a delete answers with. Nothing stored changes;
-  operators and agents read the same objects whole.
+  asks for and how many of each. Where an image is a file that a capture wrote,
+  `spec.sourceUrl` and `status.verifiedSourceUrl` say `file:///` and the name of
+  the file, without its directory; sent back like that, they change nothing. That
+  holds for a read, a list, a watch, and the object that a change or a delete
+  answers with. Nothing stored changes; operators and agents read the same objects
+  whole.
 * **A condition keeps its `status` and `reason`, and its sentence says why
   without the machine.** `NoValidHost` says what the machines of the cell lack
   for this guest, each reason once: `no machine of this cell takes the guest

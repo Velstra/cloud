@@ -43,6 +43,17 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   The destination does not need the image any more, and makes no disk for a guest that
   arrives. *Upgrading:* such a guest can be moved again once the agents of both nodes are
   upgraded.
+- **A guest leaves its node only once the destination has found its root disk.** The
+  destination writes the move down beside the disk, and the source reads it there. A
+  machine image must not contain `instances/.state-id`, as with `/etc/machine-id`.
+  *Upgrading:* upgrade the node agents of both nodes first. An older one writes nothing
+  down, and the guest stays where it is.
+- **A share without hard links** can hold the state directory of several nodes.
+- **Two controllers may have the same name.** Each start adds something random to it in the
+  lease, so one of them leads, whatever the machines are called. A controller that is
+  stopped gives the lease back; after one that ended without that, the next one leads once
+  the lease has run out, 15 seconds by default. The controller does not need the program
+  `hostname` any more.
 - **Post-copy migration is refused.** The mode stays known, and a console does not offer
   it.
 - **Under QEMU a guest is moved live with the volumes attached to it.** Each one arrives in
@@ -363,6 +374,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **`VELSTRA_SHARED_STATE` means what it says.** `1` and `true` turn it on, `0`, `false` and
   an empty value leave it off, and the node agent does not start with anything else.
   *Upgrading:* a seed with another value, such as `yes`, has to say `1`.
+  `setup` refuses such a value too, before it writes anything.
+- **An `update_mask` that names a label changes that label.** What follows `meta.labels.` is
+  its name as it is written, with the dots it has. No other spelling of it is touched.
 - The last port of `--migration-port-last` is used for guests that arrive, too: 4950.
 - **A node with Cloud Hypervisor has a firmware to boot guests with.** The NixOS module
   brings it, and `docs/install.md` says where Debian gets it. Without one the node reports
@@ -398,6 +412,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   whatever is in it; leave it out.
 - The labels `velstra.io/fenced-from` and `velstra.io/handed-over` name machines, and a
   project neither reads them nor narrows a list by them. *Upgrading:* nothing to do.
+- Of an image that a capture wrote, a project reads the file: `spec.sourceUrl` and
+  `status.verifiedSourceUrl` say `file:///` and its name. Sent back like that they change
+  nothing. Operators and agents read the whole path. *Upgrading:* nothing to do.
 - `?node=` on a list or a watch, and `node` over gRPC, are for node agents and operators.
   A project gets `INVALID_ARGUMENT`. *Upgrading:* a script that narrows by it with an
   account of a project leaves it out.

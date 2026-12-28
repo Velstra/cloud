@@ -237,6 +237,50 @@ async fn a_guest_that_is_sent_back_over_grpc_keeps_them() {
     }
 }
 
+/// A mask changes the label it names, and none that is only spelled like it.
+#[tokio::test]
+async fn a_mask_changes_the_one_label_it_names() {
+    let cell = Cell::new().await;
+    let mut read = cell.read_over_grpc().await;
+    let mut own = BTreeMap::from([
+        ("cost_center", "7"),
+        ("costCenter", "8"),
+        ("app.example/tier", "front"),
+        ("tier", "front"),
+    ]);
+    let set = |own: &BTreeMap<&str, &str>| {
+        own.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    read.meta.as_mut().unwrap().labels = set(&own);
+    cell.update(&read, &["meta.labels"]).await.unwrap();
+
+    // Each is taken off with a message that does not have it any more, or not at all.
+    for label in ["costCenter", "app.example/tier", "tier"] {
+        own.remove(label);
+        for has_the_others in [true, false] {
+            let labels = &mut read.meta.as_mut().unwrap().labels;
+            *labels = if has_the_others {
+                set(&own)
+            } else {
+                set(&BTreeMap::new())
+            };
+            let mask = format!("meta.labels.{label}");
+            cell.update(&read, &[&mask]).await.unwrap();
+            let own: Vec<_> = own.iter().map(|(k, v)| (*k, *v)).collect();
+            cell.assert_kept(&own, &mask).await;
+        }
+    }
+    let labels = &mut read.meta.as_mut().unwrap().labels;
+    labels.insert("app.example/tier".into(), "back".into());
+    cell.update(&read, &["meta.labels.app.example/tier"])
+        .await
+        .unwrap();
+    let own = [("cost_center", "7"), ("app.example/tier", "back")];
+    cell.assert_kept(&own, "a label with a dot").await;
+}
+
 /// While a node may still have the guest, its name and its labels stay. The next guest
 /// of that name was nowhere yet and has neither.
 #[tokio::test]

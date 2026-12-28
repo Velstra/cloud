@@ -165,6 +165,8 @@ The bundled single-member etcd setup cannot tolerate losing its only voter. For 
 
 Mount the same durable `VELSTRA_RELEASES_DIR` on all API and controller replicas and back it up separately. A restored etcd record can say an artifact is ready while the bytes it references are missing on an individual replica.
 
+One controller acts at a time: the one that holds the lease `leases/controller`. The others stand by, also while they are of another version during an upgrade. A controller that is stopped gives the lease back. After a crash the next one, or the same one started again, waits until the lease has run out: up to about 15 seconds, or what `--lease-seconds` says. Guests go on running meanwhile, and nothing new is placed. This holds for a cell with one controller too.
+
 [Guest networking and security groups](rest-contract.md#security-groups) · [Release rollouts](upgrading.md)
 
 ## If etcd reports database space exceeded

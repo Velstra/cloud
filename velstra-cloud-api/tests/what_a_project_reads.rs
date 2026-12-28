@@ -29,6 +29,8 @@ const DEVICE: &str = "0000:41:00.0";
 /// The process of a guest, and the interface of a port, on the machine.
 const PID: u32 = 4_194_301;
 const TAP: &str = "vt0a1b2c3d";
+/// The directory in which a capture leaves an image, on the machines of the cell.
+const DIRECTORY: &str = "/srv/rack7/captures";
 /// The other project.
 const OTHER: &str = "projects/p2";
 
@@ -172,6 +174,11 @@ fn digest() -> String {
     format!("sha256:{}", "a".repeat(64))
 }
 
+/// Where a captured image of this digest is, in this directory.
+fn captured_at(directory: &str) -> String {
+    velstra_cloud_model::capture::image_url(directory, &digest())
+}
+
 fn stored(kind: &str, half: &str) -> Value {
     let path = format!(
         "{}/tests/stored/{kind}.{half}.json",
@@ -194,7 +201,19 @@ async fn put_one(cell: &Cell, kind: &str, place: Place) -> String {
     status["node"] = json!(NODE);
     status["conditions"] = json!(strange_conditions(kind));
     match kind {
-        "images" => spec["digest"] = json!(digest()),
+        "images" => {
+            spec["digest"] = json!(digest());
+            spec["source_url"] = json!(captured_at(DIRECTORY));
+            status["verified_source_url"] = json!(captured_at(DIRECTORY));
+            let unread = format!("could not read {DIRECTORY}/x: no such file");
+            for reason in ["NotCaptured", "VerificationFailed"] {
+                let said = json!({
+                    "kind": format!("{reason}Place"), "status": "False", "reason": reason,
+                    "message": unread, "observed_generation": 1, "last_transition": 1,
+                });
+                status["conditions"].as_array_mut().unwrap().push(said);
+            }
+        }
         "projects" => spec["bindings"] = json!([{ "role": "admin", "members": [ADA] }]),
         "audit" => spec["target"] = json!("projects/p1/instances/x"),
         "usage" => spec["project"] = json!("projects/p1"),
@@ -230,6 +249,7 @@ fn assert_own(document: &Value, at: &str) {
         DEVICE,
         &pid,
         TAP,
+        DIRECTORY,
         OTHER,
         "nodes/",
         "ticket-4711",
@@ -283,7 +303,10 @@ async fn nothing_a_project_reads_names_a_machine_or_another_project() {
         let whole = cell.api.get(&name(&object), &who(OPERATOR)).await.unwrap();
         assert!(whole.to_string().contains(NODE), "{kind}: the operator");
         match kind {
-            "images" => assert_eq!(whole["status"]["cached_on"], json!([NODE])),
+            "images" => {
+                assert_eq!(whole["status"]["cached_on"], json!([NODE]));
+                assert_eq!(whole["spec"]["source_url"], captured_at(DIRECTORY));
+            }
             "volumes" => assert_eq!(whole["status"]["at"], PLACE),
             "attachments" => assert_eq!(whole["spec"]["at"], PLACE),
             "instances" => {
@@ -385,6 +408,48 @@ async fn the_answer_to_a_change_is_what_a_read_says() {
     let deleted = cell.api.delete(&guest, None, &who(ADA)).await.unwrap();
     assert!(!deleted.gone, "something still holds it");
     assert_own(&deleted.resource, "a delete");
+}
+
+/// The file of a captured image is told without its directory. A client that sends the
+/// object back as it read it says nothing about the source, and one that names another
+/// file still may not.
+#[tokio::test]
+async fn a_project_sends_a_captured_image_back_as_it_read_it() {
+    let cell = Cell::new().await;
+    let image = name("projects/p1/images/x");
+    let mut spec = stored("images", "spec");
+    spec["digest"] = json!(digest());
+    spec["source_url"] = json!(captured_at(DIRECTORY));
+    let mut status = stored("images", "status");
+    status["verified_digest"] = json!(digest());
+    status["verified_source_url"] = json!(captured_at(DIRECTORY));
+    cell.put(&image.to_string(), spec, status).await;
+
+    let read = cell.api.get(&image, &who(ADA)).await.unwrap();
+    assert_eq!(read["spec"]["source_url"], captured_at(""));
+    assert_eq!(read["status"]["verified_source_url"], captured_at(""));
+
+    let mut sent = json!({ "spec": read["spec"] });
+    sent["spec"]["family"] = json!("golden");
+    let changed = cell.api.patch(&image, &sent, None, &who(ADA)).await;
+    let answered = changed.unwrap().resource;
+    assert_eq!(answered["spec"]["family"], "golden");
+    assert_eq!(answered["spec"]["source_url"], captured_at(""));
+    let whole = cell.api.get(&image, &who(OPERATOR)).await.unwrap();
+    assert_eq!(whole["spec"]["source_url"], captured_at(DIRECTORY));
+    assert_eq!(whole["spec"]["family"], "golden");
+    assert_eq!(
+        whole["status"]["conditions"],
+        json!([]),
+        "nothing to verify"
+    );
+
+    for other in [captured_at("/srv/other"), "file:///etc/passwd".to_string()] {
+        let sent = json!({ "spec": { "source_url": other } });
+        let refused = cell.api.patch(&image, &sent, None, &who(ADA)).await;
+        let refused = refused.map(|_| ()).expect_err(&other);
+        assert_eq!(refused.code, Code::PermissionDenied, "{other}");
+    }
 }
 
 /// What a project reads of a condition, and that the operators read what is stored.

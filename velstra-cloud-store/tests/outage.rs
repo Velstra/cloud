@@ -79,11 +79,12 @@ impl Member {
     ///
     /// That it answers does not show it. A member that was paused still has its
     /// leader and its log in memory and tells them as they were before the pause.
-    /// Until it notices, it also takes writes, which never reach the leader: each
-    /// one waits for seven seconds and then "may be done". When it has missed so
-    /// much that it is sent a snapshot, it refuses every client after that, until
-    /// somebody writes to another member (see [`keep_writing`]). A round that
-    /// starts in that time measures this member and not the one it takes away.
+    /// Until it notices, it also takes writes, and those may never reach the
+    /// leader: such a one ends after seven seconds as "request timed out". When it
+    /// has missed so much that it is sent a snapshot, it can refuse every client
+    /// after that, until somebody writes to another member (see [`keep_writing`]).
+    /// A round that starts in that time measures this member and not the one it
+    /// takes away.
     ///
     /// The answer to a write does show it: a member gives it when it has applied
     /// that write, and so everything before it.

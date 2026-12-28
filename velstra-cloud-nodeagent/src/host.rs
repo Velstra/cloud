@@ -427,6 +427,14 @@ pub trait Vmm: Send + Sync + 'static {
     /// one is told the same. An error when its storage does not say.
     async fn state_dir_id(&self) -> Result<String>;
 
+    /// Write down beside this guest's root disk that this node takes it with
+    /// `migration`. An error when the disk is not here.
+    async fn expect_guest(&self, instance: &str, migration: &str) -> Result<()>;
+
+    /// The move that is written down beside this guest's root disk. The source of it
+    /// asks: finding its own move there, it knows that the destination has the same disk.
+    async fn guest_expected(&self, instance: &str) -> Result<Option<String>>;
+
     /// Whether a receiver has to be started with the volumes that were attached to
     /// the guest. Otherwise the sender tells it about them.
     fn receives_with_volumes(&self) -> bool {
