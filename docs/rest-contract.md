@@ -2563,7 +2563,8 @@ on that node or not at all. Every other node is rejected with `VolumeOutOfReach`
 
 A guest whose volumes no single node reaches waits, and its `NoValidHost` names a volume
 and its pool for every node. While one of its attachments, volumes or pools cannot be
-read, it is not placed.
+read, it is not placed, and its `Ready` says `VolumesUnreadable` with the name of that
+object. An attachment that does not say whose it is counts for every guest of its project.
 
 Room that is spoken for is not free. A guest counts on the node that holds it, on
 the node it was just given to, and, while it is being moved, on the node it is going
@@ -2785,7 +2786,9 @@ GET /api/v1/projects/p1/instances/i1:explainRecovery
 `NotPlaced`, `MayRunAtTheDestination`, `MigrationNotSettled`,
 `MigrationUnreadable`, `VolumeOutOfReach`, `VolumesUnreadable` — because the reasons are
 different afternoons for whoever reads them. A guest with a volume in a pool that only the
-lost node reaches stays assigned to it and is started there once the node is back. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
+lost node reaches stays assigned to it and is started there once the node is back. When
+its pool, its volumes or its attachments change instead, recovery looks again at its next
+regular pass, within five minutes. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
 policy its node had read and goes by when it loses contact. Recovery itself is
 one write: the controller clears `spec.node`, and the scheduler then places the
 guest exactly as it would any unplaced one.
@@ -2915,9 +2918,12 @@ merged.
   `status.agent` of a backup. So are `status.at` of a volume, `spec.at` and
   `spec.onlyOn` of an attachment, `status.tapDevice` of a port, and `status.vmmPid` and
   `status.devices` of an instance, whose `spec.devices` says which classes it
-  asks for and how many of each. That holds for a read, a list, a watch, and the
-  object that a change or a delete answers with. Nothing stored changes;
-  operators and agents read the same objects whole.
+  asks for and how many of each. Where an image is a file that a capture wrote,
+  `spec.sourceUrl` and `status.verifiedSourceUrl` say `file:///` and the name of
+  the file, without its directory; sent back like that, they change nothing. That
+  holds for a read, a list, a watch, and the object that a change or a delete
+  answers with. Nothing stored changes; operators and agents read the same objects
+  whole.
 * **A condition keeps its `status` and `reason`, and its sentence says why
   without the machine.** `NoValidHost` says what the machines of the cell lack
   for this guest, each reason once: `no machine of this cell takes the guest

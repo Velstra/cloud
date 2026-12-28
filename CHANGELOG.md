@@ -61,9 +61,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   the controllers are of this version.
 - **A guest is placed only on a node that reaches all of its volumes.** Where none does or
   has room, it waits, and `NoValidHost` and `:explainPlacement` name the volume and the
-  pool (`VolumeOutOfReach`). A guest with a volume that only its lost node reaches is not
-  recovered to another one: it is started there once the node is back, and
-  `:explainRecovery` says so.
+  pool (`VolumeOutOfReach`). While an attachment, a volume or a pool cannot be read that
+  would say where, it waits with `VolumesUnreadable` and the name of that object. A guest
+  with a volume that only its lost node reaches is not recovered to another one: it is
+  started there once the node is back, and `:explainRecovery` says so.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
@@ -404,6 +405,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   whatever is in it; leave it out.
 - The labels `velstra.io/fenced-from` and `velstra.io/handed-over` name machines, and a
   project neither reads them nor narrows a list by them. *Upgrading:* nothing to do.
+- Of an image that a capture wrote, a project reads the file: `spec.sourceUrl` and
+  `status.verifiedSourceUrl` say `file:///` and its name. Sent back like that they change
+  nothing. Operators and agents read the whole path. *Upgrading:* nothing to do.
 - `?node=` on a list or a watch, and `node` over gRPC, are for node agents and operators.
   A project gets `INVALID_ARGUMENT`. *Upgrading:* a script that narrows by it with an
   account of a project leaves it out.

@@ -40,25 +40,60 @@ struct Member {
     log: PathBuf,
 }
 
+/// Ask until it is so, for twenty seconds, or what was wrong the last time.
+async fn in_time(ask: impl AsyncFn() -> Result<(), String>) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        last = match tokio::time::timeout(Duration::from_secs(2), ask()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(wrong)) => wrong,
+            Err(_) => "no answer".into(),
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(last)
+}
+
 impl Member {
+    /// A connection to this member alone.
+    async fn client(&self) -> Result<etcd_client::Client, String> {
+        etcd_client::Client::connect([&self.endpoint], None)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// Whether it comes up and knows a leader, or what it answered instead.
     async fn answers(&self) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut last = String::new();
-        while Instant::now() < deadline {
-            let asked = async {
-                let mut client = etcd_client::Client::connect([&self.endpoint], None).await?;
-                client.status().await
-            };
-            last = match tokio::time::timeout(Duration::from_secs(2), asked).await {
-                Ok(Ok(status)) if status.leader() != 0 => return Ok(()),
-                Ok(Ok(status)) => format!("it knows no leader: {status:?}"),
-                Ok(Err(e)) => format!("{e:?}"),
-                Err(_) => "no answer".into(),
-            };
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Err(last)
+        in_time(async || {
+            let status = self.client().await?.status().await;
+            match status.map_err(|e| format!("{e:?}"))? {
+                status if status.leader() != 0 => Ok(()),
+                status => Err(format!("it knows no leader: {status:?}")),
+            }
+        })
+        .await
+    }
+
+    /// Whether it is a part of the cluster again, or what it said to a write.
+    ///
+    /// That it answers does not show it. A member that was paused still has its
+    /// leader and its log in memory and tells them as they were before the pause.
+    /// Until it notices, it also takes writes, and those may never reach the
+    /// leader: such a one ends after seven seconds as "request timed out". When it
+    /// has missed so much that it is sent a snapshot, it can refuse every client
+    /// after that, until somebody writes to another member (see [`keep_writing`]).
+    /// A round that starts in that time measures this member and not the one it
+    /// takes away.
+    ///
+    /// The answer to a write does show it: a member gives it when it has applied
+    /// that write, and so everything before it.
+    async fn takes_a_write(&self) -> Result<(), String> {
+        in_time(async || {
+            let put = self.client().await?.put("/back", "", None).await;
+            put.map(|_| ()).map_err(|e| format!("{e:?}"))
+        })
+        .await
     }
 
     /// Whether its process is there, and what it said last.
@@ -245,7 +280,7 @@ impl Cluster {
         }
         let beside = self.running_beside(member);
         let back = tokio::select! {
-            back = self.members[member].answers() => back,
+            back = self.members[member].takes_a_write() => back,
             () = keep_writing(beside) => unreachable!("it writes until it is dropped"),
         };
         if let Err(last) = back {

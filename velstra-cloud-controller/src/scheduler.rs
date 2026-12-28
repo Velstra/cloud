@@ -16,12 +16,16 @@ use std::{
 
 use tracing::info;
 use velstra_cloud_model::{
+    Condition,
     access::Writer,
     holdings::{Read, groups_of_unread},
     hypervisor::{self, GuestHypervisor, board_version},
     meta::{condition, set_condition},
     migration::{MigrationSpec, MigrationStatus},
-    reconcile::{needs_placement, place, scheduled_condition, unschedulable_condition},
+    reconcile::{
+        needs_placement, place, scheduled_condition, unschedulable_condition,
+        volumes_unreadable_condition,
+    },
     resources::{Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus, Resource},
     room::with_promises,
     unread::{Told, Unread},
@@ -272,6 +276,14 @@ impl Scheduler {
         together
     }
 
+    /// Put on the guest why it has no node. The same words are written once.
+    async fn say(&self, instance: &Instance, why: Condition) -> Result<()> {
+        let mut next = instance.clone();
+        set_condition(&mut next.status.conditions, why);
+        self.status.write(instance, &next).await?;
+        Ok(())
+    }
+
     /// A guest that was put on its node by hand has no machine type until it
     /// runs. The one it got there is its own from then on.
     async fn keep_its_machine_type(&self, instance: &Instance) -> Result<()> {
@@ -355,7 +367,16 @@ impl Reconciler for Scheduler {
         let closed = self.closed_nodes().await;
         let wires = self.wires.read_for(&nodes).await?;
         let mut footprint = footprint_of(&wires.segments(&migrations, &all, &nodes), instance)?;
-        footprint.tied = self.disks.read().await?.tied(instance)?;
+        footprint.tied = match self.disks.read().await?.tied(instance) {
+            Ok(tied) => tied,
+            Err(unread) => {
+                let why = volumes_unreadable_condition(&unread.to_string(), generation);
+                self.say(instance, why).await?;
+                // It is asked again, which is how the guest gets its node once the
+                // object can be read.
+                return Err(unread);
+            }
+        };
         match place(
             instance,
             &nodes,
@@ -370,12 +391,8 @@ impl Reconciler for Scheduler {
                 // The rejection chain goes on the object, because an operator
                 // asking "why is this not running" should not have to find the
                 // scheduler's log on whichever machine happened to run it.
-                let mut next = instance.clone();
-                set_condition(
-                    &mut next.status.conditions,
-                    unschedulable_condition(&why, generation),
-                );
-                self.status.write(instance, &next).await?;
+                self.say(instance, unschedulable_condition(&why, generation))
+                    .await?;
                 self.pending.lock().unwrap().insert(name.to_string());
                 Ok(())
             }
@@ -423,7 +440,7 @@ mod tests {
     use std::sync::Arc;
 
     use velstra_cloud_model::{
-        Condition, ConditionStatus,
+        ConditionStatus,
         meta::{Meta, Placement, ResourceName},
         reconcile::LOCAL_NETWORK_DATAPATH,
         resources::{
@@ -932,21 +949,47 @@ mod tests {
         assert_eq!(scheduled(&f, &waiting).await.as_deref(), Some("b"));
     }
 
-    /// Not placed on a guess. The next pass asks again.
+    /// Not placed on a guess, and the guest says what is in the way. The attachment does
+    /// not say whose it is, so it may be this guest's. The next pass asks again.
     #[tokio::test]
-    async fn a_guest_is_not_placed_while_its_pool_cannot_be_read() {
-        let f = fixture();
-        f.node("a", 65536, true).await;
-        f.node("b", 8192, true).await;
-        let guest = with_a_volume_on(&f, "b").await;
-        let key = velstra_cloud_store::key_for("cell-1", "pools", "pools/local");
-        let any = velstra_cloud_store::Expect::Any;
-        f.raw.put(&key, b"{".to_vec(), any).await.unwrap();
-        let name = guest.meta.name.to_string();
-        let refused = f.scheduler().reconcile(&name, Some(&guest)).await;
-        let why = refused.unwrap_err().to_string();
-        assert!(why.contains("pools/local cannot be read"), "{why}");
-        assert_eq!(f.reload("i1").await.spec.node, None);
+    async fn a_guest_is_not_placed_while_it_is_unknown_where_its_volumes_are() {
+        for (kind, name) in [
+            ("pools", "pools/local"),
+            ("attachments", "projects/p1/attachments/a1"),
+        ] {
+            let f = fixture();
+            f.node("a", 65536, true).await;
+            f.node("b", 8192, true).await;
+            let guest = with_a_volume_on(&f, "b").await;
+            let key = velstra_cloud_store::key_for("cell-1", kind, name);
+            let any = velstra_cloud_store::Expect::Any;
+            let before = f.raw.get(&key).await.unwrap();
+            f.raw.put(&key, b"{".to_vec(), any).await.unwrap();
+            let its = guest.meta.name.to_string();
+            let refused = f.scheduler().reconcile(&its, Some(&guest)).await;
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains(&format!("{name} cannot be read")), "{why}");
+
+            let waiting = f.reload("i1").await;
+            assert_eq!(waiting.spec.node, None);
+            let ready = condition(&waiting.status.conditions, "Ready").unwrap();
+            assert_eq!(ready.status, ConditionStatus::False);
+            assert_eq!(ready.reason, "VolumesUnreadable");
+            assert_eq!(ready.message, why);
+            // Said once, however often it is asked again.
+            let revision = f.raw.revision().await.unwrap();
+            let again = f.scheduler().reconcile(&its, Some(&waiting)).await;
+            again.unwrap_err();
+            assert_eq!(f.raw.revision().await.unwrap(), revision);
+
+            match before {
+                Some(stored) => f.raw.put(&key, stored.value, any).await.map(drop).unwrap(),
+                None => f.raw.delete(&key, any).await.map(drop).unwrap(),
+            }
+            assert_eq!(scheduled(&f, &waiting).await.as_deref(), Some("b"));
+            let ready = f.reload("i1").await.status.conditions;
+            assert_eq!(condition(&ready, "Ready").unwrap().reason, "Scheduled");
+        }
     }
 
     #[tokio::test]

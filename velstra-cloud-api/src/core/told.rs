@@ -18,7 +18,7 @@ use velstra_cloud_model::{
     meta::ResourceName, reconcile::kind_of,
 };
 
-use super::{Api, Filter, governing_project, joined, ranges};
+use super::{Api, Filter, governing_project, is_local_source, joined, ranges};
 use crate::{
     auth::Identity,
     collection::written_by_the_cell,
@@ -27,6 +27,9 @@ use crate::{
 
 /// Said where nothing else fits.
 const ASK: &str = "the operators of this cell can read why";
+
+/// Said of a guest that is neither placed nor recovered on a guess.
+const WHERE_IS_UNKNOWN: &str = "it cannot be told at the moment where its volumes can be opened";
 
 /// Said of a copy that was read back and found wanting.
 const NOT_READ_BACK: &str = "the copy could not be read back as it was written; the operators of \
@@ -315,9 +318,40 @@ const OF_THE_CELL: &[(&str, &str, &[&str])] = &[
     ("volumes", "status", &["at"]),
 ];
 
+/// Where an image comes from that is a file on the machines of the cell, for a project:
+/// the file without its directory. Nothing for any other source.
+pub(super) fn local_source(url: &str) -> Option<String> {
+    let (_, file) = url.rsplit_once('/').unwrap_or_default();
+    is_local_source(url).then(|| format!("file:///{file}"))
+}
+
+/// Shorten the sources of an image, and answer with the directories.
+fn take_the_directories(image: &mut Value) -> Vec<String> {
+    let mut taken = Vec::new();
+    for field in ["/spec/source_url", "/status/verified_source_url"] {
+        let Some(url) = image.pointer_mut(field) else {
+            continue;
+        };
+        let source = url.as_str().unwrap_or_default();
+        let Some(told) = local_source(source) else {
+            continue;
+        };
+        let path = source.trim_start().get(5..).unwrap_or_default();
+        let path = path.strip_prefix("//").unwrap_or(path);
+        let (directory, _) = path.rsplit_once('/').unwrap_or_default();
+        taken.push(directory.to_string());
+        *url = told.into();
+    }
+    taken.retain(|directory| !directory.is_empty());
+    taken
+}
+
 /// Take off an object what is for the operators of the cell.
 pub(super) fn to_a_project(kind: &str, document: &mut Value) {
-    let taken = take_what_is_the_cells(kind, document);
+    let mut taken = take_what_is_the_cells(kind, document);
+    if kind == "images" {
+        taken.extend(take_the_directories(document));
+    }
     let target = document["spec"]["target"].as_str().unwrap_or_default();
     let target = kind_of(target).to_string();
     let reader = Reader::of(document, taken);
@@ -438,6 +472,7 @@ impl Reader {
             ("ports", "AddressRangeInUse") => ranges::IN_USE,
             ("ports", "NodeNetworksUnknown") => ranges::UNKNOWN,
             ("instances", "NoValidHost") => return not_placed(message),
+            ("instances", "VolumesUnreadable") => WHERE_IS_UNKNOWN,
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",
             (_, "ActionFailed") => {
                 let first = NOT_DONE.iter().find(|(part, _)| message.contains(part));
@@ -542,9 +577,7 @@ pub(super) fn not_recoverable(why: &NotRecoverable) -> String {
             "it has a volume in a pool that only its machine reaches. It is started there once \
              that is back"
         }
-        NotRecoverable::VolumesUnreadable { .. } => {
-            "it cannot be told at the moment where its volumes can be opened"
-        }
+        NotRecoverable::VolumesUnreadable { .. } => WHERE_IS_UNKNOWN,
     };
     said.to_string()
 }

@@ -1177,6 +1177,13 @@ pub fn unschedulable_condition(why: &[Explanation], at_generation: u64) -> Condi
     )
 }
 
+/// What a guest says that is given no node, because nobody can tell which ones reach its
+/// volumes. For an operator: `why` names the object that cannot be read.
+pub fn volumes_unreadable_condition(why: &str, at_generation: u64) -> Condition {
+    let (is, reason) = (ConditionStatus::False, "VolumesUnreadable");
+    Condition::new("Ready", is, reason, why, at_generation)
+}
+
 fn describe(why: &Rejected) -> String {
     match why {
         Rejected::Unschedulable => "draining".to_string(),
