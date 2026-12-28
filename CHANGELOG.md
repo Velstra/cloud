@@ -286,6 +286,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- **What expires is released before it is forgotten.** An expired snapshot or backup of a
+  schedule stays until its pool has removed the bytes, and the default port of a guest that
+  is gone stays until its node has taken it down. A copy that a volume is made from does
+  not expire, and the schedule says so. *Upgrading:* look once in your pools and backup
+  targets for files of scheduled copies that no longer exist, and remove them.
+- A volume is not made from a snapshot that is being deleted.
 - **A volume has one guest at a time, also in `spec.volumes`.** The API refuses a volume
   that another guest has, lists or boots from, with `FAILED_PRECONDITION`, when a guest is
   created or changed. If two guests list one volume already, one of them gets it.
