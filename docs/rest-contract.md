@@ -42,7 +42,8 @@ UpdateInstanceRequest {
 Paths are relative to the resource — `spec.vcpus`, `meta.labels` — and both
 spellings of a step are accepted (`spec.memory_mib` and `spec.memoryMib`),
 because a generated client whose JSON mapping is lowerCamelCase hands its user
-the camel one and neither is a typo. A path that names a **branch** keeps the
+the camel one and neither is a typo. A label is no field but somebody's own name: what
+follows `meta.labels.` is that label, as it is written and with the dots it has. A path that names a **branch** keeps the
 whole branch, as AIP-134 says.
 
 **An empty mask means every field the message carries**, which is the
