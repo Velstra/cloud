@@ -150,6 +150,7 @@ machine, with volumes in a directory. It needs `/dev/vhost-vsock` as well.
 
 `a_hypervisor_gives_a_volume_back` prints two `ok:` lines for each hypervisor: a volume goes to the next
 guest only when the first one's hypervisor has closed it, taken off the list or deleted.
+It is skipped on a machine that has guests already, so do not run it on a node in use.
 
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual
