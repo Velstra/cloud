@@ -124,6 +124,11 @@ impl Agent {
         if attachment.spec.node != me {
             return false;
         }
+        // Nobody knows how far a transfer has got that this node cannot read this time.
+        // The guest may be gone from here with the volume, or be about to go.
+        if cell.untouchable(guest).is_some() {
+            return true;
+        }
         // Let go of in this pass, too: what it has open was seen before that.
         if moving.transferring.contains(guest) || moving.released.contains(guest) {
             return true;

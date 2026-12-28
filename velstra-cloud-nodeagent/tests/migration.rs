@@ -1537,6 +1537,47 @@ async fn a_receiver_is_ready_with_the_volumes_and_the_limits_of_the_guest() {
     assert_eq!(destination.throttle_on(DATA), Some(limits));
 }
 
+/// The agent of the source cannot read the migration this time, its hypervisor has ended
+/// and the destination has the guest. That the volume is not open here any more is no
+/// reason to let go of it: the guest has it.
+#[tokio::test]
+async fn a_volume_is_not_let_go_of_while_its_guests_move_cannot_be_read() {
+    const DATA: &str = "projects/p1/volumes/data";
+    let name = "projects/p1/attachments/data";
+    let test = velstra_cloud_model::Writer::controller("test");
+    let cell = two_nodes(MigrationStatus::default()).await;
+    for vmm in [&cell.source_vmm, &cell.destination_vmm] {
+        vmm.receives_with_volumes(true);
+    }
+    create_attachment(&cell.store, name, DATA, I1, SOURCE).await;
+    cell.source_sends().await;
+    cell.destination_listens().await;
+    cell.source_sends().await;
+    assert_eq!(cell.source_vmm.count(Fault::Send, I1), 1);
+
+    let mut going = read_attachment(&cell.store, name).await;
+    going.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    let all = attachments(&cell.store);
+    all.update(&going, &test).await.unwrap();
+    let key = velstra_cloud_store::key_for("cell-1", "migrations", M1);
+    let stored = cell.store.get(&key).await.unwrap().unwrap();
+    let mut unreadable: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+    unreadable["spec"]["mode"] = "Teleport".into();
+    let expect = velstra_cloud_store::Expect::Revision(stored.revision);
+    let unreadable = serde_json::to_vec(&unreadable).unwrap();
+    cell.store.put(&key, unreadable, expect).await.unwrap();
+    cell.source_vmm.vanish(I1);
+    for _ in 0..3 {
+        cell.source.resync().await;
+    }
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+    let kept = read_attachment(&cell.store, name).await;
+    assert!(kept.status.attached, "{:?}", kept.status);
+    let released = condition(&kept.status.conditions, "Released");
+    assert_ne!(released.status, ConditionStatus::True, "{released:?}");
+}
+
 /// Its hypervisor does not say which volumes it has. That is not a guest without any.
 #[tokio::test]
 async fn a_guest_is_not_sent_while_nobody_knows_which_volumes_it_has() {
