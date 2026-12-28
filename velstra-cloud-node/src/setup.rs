@@ -42,6 +42,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use velstra_cloud_wire::shared_state::{SHARED_STATE_KEY, is_shared};
 
 use crate::{
     carried::{Answers, LOCAL_STORE},
@@ -670,6 +671,16 @@ pub(crate) fn refuse_ceph_on_nixos(m: &Machine, nixos: bool) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a seed with a line the node agent would not start with.
+fn refuse_an_unclear_shared_state(seed: &str) -> Result<()> {
+    let said = crate::carried::value(seed, SHARED_STATE_KEY).unwrap_or_default();
+    // systemd takes quotes off before the agent reads it.
+    let said = said.trim_matches(['"', '\'']);
+    is_shared(said).map(|_| ()).map_err(|why| {
+        anyhow::anyhow!("{SHARED_STATE_KEY} is {said:?}: {why}. Nothing was written")
+    })
+}
+
 /// Refuse a seed whose hypervisor would have nothing to boot a guest with.
 fn refuse_missing_firmware(m: &Machine, place: &Path) -> Result<()> {
     if !m.roles.contains(&Role::Hypervisor) || m.vmm != "cloud-hypervisor" {
@@ -920,13 +931,6 @@ pub(crate) fn write_seed(dir: &Path, m: &Machine) -> Result<()> {
 }
 
 pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    // The certificate first, so the seed that names its path never exists
-    // without it. World-readable: it is a certificate, not a secret, and the
-    // agents that verify against it do not all run as root.
-    if !m.api_ca_pem.trim().is_empty() {
-        write_with_mode(&dir.join("api-ca.pem"), &m.api_ca_pem, 0o644)?;
-    }
     // Over whatever is there: a second run answers its own questions again and
     // has no opinion on the rest of the file.
     let seed = dir.join("node.env");
@@ -947,6 +951,14 @@ pub(crate) fn write_answers(dir: &Path, m: &Machine, from: Answers) -> Result<()
         ..m.clone()
     };
     let text = render(&merged);
+    refuse_an_unclear_shared_state(&text)?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // The certificate first, so the seed that names its path never exists
+    // without it. World-readable: it is a certificate, not a secret, and the
+    // agents that verify against it do not all run as root.
+    if !m.api_ca_pem.trim().is_empty() {
+        write_with_mode(&dir.join("api-ca.pem"), &m.api_ca_pem, 0o644)?;
+    }
     let mode = seed_mode(&seed);
     write_with_mode(&seed, &text, mode)?;
     if m.roles.contains(&Role::Hypervisor) && !m.token.is_empty() {
@@ -2781,6 +2793,39 @@ mod join_tests {
         let why = refuse_ceph_on_nixos(&with, true).unwrap_err().to_string();
         assert!(why.contains("VELSTRA_BOOTSTRAP_CEPH_OSDS"), "{why}");
         assert!(why.contains("Debian"), "{why}");
+    }
+
+    /// Whether it is in the answers or in the seed that is there already.
+    #[test]
+    fn nothing_is_written_when_the_seed_does_not_say_clearly_whether_it_shares() {
+        let answers = "VELSTRA_ROLES=hypervisor\nVELSTRA_NODE=n\nVELSTRA_API_URL=https://a:8443\n";
+        let with = |said: &str| Machine {
+            api_ca_pem: "a certificate".into(),
+            ..parse(&format!("{answers}VELSTRA_SHARED_STATE={said}\n")).unwrap()
+        };
+        let dir = scratch("unclear-shared-state");
+        let why = write_answers(&dir, &with("yes"), Answers::File).unwrap_err();
+        assert!(why.to_string().contains("say 1 or true"), "{why}");
+        assert!(!dir.exists());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("node.env"), "VELSTRA_SHARED_STATE=yes\n").unwrap();
+        let why = write_answers(&dir, &parse(answers).unwrap(), Answers::Asked).unwrap_err();
+        assert!(
+            why.to_string().contains(r#"VELSTRA_SHARED_STATE is "yes""#),
+            "{why}"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        for said in ["1", "true", "0", "false", r#""1""#] {
+            write_answers(&dir, &with(said), Answers::File).unwrap();
+            let seed = fs::read_to_string(dir.join("node.env")).unwrap();
+            assert!(
+                seed.contains(&format!("VELSTRA_SHARED_STATE={said}\n")),
+                "{seed}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

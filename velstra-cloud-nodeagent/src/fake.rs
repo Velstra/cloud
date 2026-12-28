@@ -219,6 +219,8 @@ struct Machine {
     /// Which directory the disks are in. Machines with the same one see each
     /// other's.
     state_dir_id: String,
+    /// What this machine has written down beside a root disk: guest to move.
+    expects: BTreeMap<String, String>,
 }
 
 /// The name of the directory all machines on one [`FakeNetwork`] share.
@@ -372,8 +374,32 @@ impl FakeVmm {
     /// This machine without the storage the others share: it has a directory of its
     /// own at the same place.
     pub fn loses_the_shared_storage(&self) {
-        let mut m = self.machine.lock().unwrap();
-        m.state_dir_id = format!("only-on-{}", m.id);
+        let (network, shared, written) = {
+            let mut m = self.machine.lock().unwrap();
+            let own = format!("only-on-{}", m.id);
+            let shared = std::mem::replace(&mut m.state_dir_id, own);
+            (m.network.clone(), shared, std::mem::take(&mut m.expects))
+        };
+        // What it has written there stays there.
+        if let Some(other) = network.sharing(&shared).first() {
+            other.lock().unwrap().expects.extend(written);
+        }
+    }
+
+    /// This machine with a copy of the shared storage in its place: every disk is there,
+    /// and it is another one.
+    pub fn gets_a_copy_of_the_shared_storage(&self) {
+        let (network, id) = {
+            let m = self.machine.lock().unwrap();
+            (m.network.clone(), m.state_dir_id.clone())
+        };
+        let hosts = network.sharing(&id);
+        let disks: Vec<String> = hosts
+            .iter()
+            .flat_map(|host| host.lock().unwrap().disks.clone())
+            .collect();
+        self.loses_the_shared_storage();
+        self.machine.lock().unwrap().disks.extend(disks);
     }
 
     /// How large the disk of this guest is, in whichever machine's hands it was made.
@@ -1194,6 +1220,29 @@ impl Vmm for FakeVmm {
 
     async fn state_dir_id(&self) -> Result<String> {
         Ok(self.machine.lock().unwrap().state_dir_id.clone())
+    }
+
+    async fn expect_guest(&self, instance: &str, migration: &str) -> Result<()> {
+        if self.disk_in_reach(instance).is_none() {
+            return Err(HostError::failed(format!(
+                "no root disk of {instance} here"
+            )));
+        }
+        let mut m = self.machine.lock().unwrap();
+        m.expects.insert(instance.into(), migration.into());
+        Ok(())
+    }
+
+    async fn guest_expected(&self, instance: &str) -> Result<Option<String>> {
+        let (network, id) = {
+            let m = self.machine.lock().unwrap();
+            (m.network.clone(), m.state_dir_id.clone())
+        };
+        let hosts = network.sharing(&id);
+        let mut said = hosts
+            .iter()
+            .filter_map(|host| host.lock().unwrap().expects.get(instance).cloned());
+        Ok(said.next())
     }
 
     fn receives_with_volumes(&self) -> bool {

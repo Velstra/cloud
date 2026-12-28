@@ -442,8 +442,6 @@ in
       # requirement on a unit that legitimately did not run is how a hypervisor
       # would refuse to finish booting.
       requires = lib.optional cfg.store.bundledEtcd "etcd.service";
-      # `hostname`: what a controller calls itself when it asks for the lease.
-      path = [ pkgs.nettools ];
       serviceConfig = {
         Restart = "on-failure";
         RestartSec = 2;

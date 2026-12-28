@@ -55,7 +55,8 @@ pub struct NoSuchPath {
 /// `spec.memoryMib`. The proto declares fields in snake_case and AIP-134 says
 /// a mask uses those names, but a generated client in a language whose JSON
 /// mapping is lowerCamelCase will hand its user the camel spelling, and there
-/// is no reading under which one of the two is a typo.
+/// is no reading under which one of the two is a typo. A label is no field: what follows
+/// `meta.labels.` is its name, as it is written.
 pub fn apply(
     whole: &Value,
     paths: &[String],
@@ -67,15 +68,15 @@ pub fn apply(
     }
     let mut out = Value::Object(serde_json::Map::new());
     for path in paths {
-        let steps: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        if steps.is_empty() {
+        let Some(steps) = steps_of(path) else {
             return Err(NoSuchPath {
                 path: path.clone(),
                 kind: kind.to_string(),
             });
-        }
-        match pick(whole, &steps) {
-            Some(found) => graft(whole, &mut out, &steps, found),
+        };
+        let keys = keys_in(whole, &steps);
+        match pick(whole, &keys) {
+            Some(found) => graft(&mut out, &keys, found),
             // Not in the body — which is two different things, and reading them
             // as one made clearing a field impossible over a mask.
             //
@@ -90,7 +91,7 @@ pub fn apply(
             // `knows` asks the type instead of the body. When the type has the
             // field, the path selects it and the empty value is written: the
             // caller said to write it, so it is written.
-            None if knows(&steps) => graft(whole, &mut out, &steps, Value::Null),
+            None if knows(&steps) => graft(&mut out, &keys, Value::Null),
             None => {
                 return Err(NoSuchPath {
                     path: path.clone(),
@@ -102,15 +103,25 @@ pub fn apply(
     Ok(out)
 }
 
-fn pick(document: &Value, path: &[&str]) -> Option<Value> {
-    let mut at = document;
-    for step in path {
-        at = match at.get(step) {
-            Some(found) => found,
-            None => at.get(snake(step))?,
-        };
-    }
-    Some(at.clone())
+/// Where the labels are. What follows is the name of one, and the last step.
+const LABELS: [&str; 2] = ["meta", "labels"];
+
+/// The steps of a path, if it has any. A label is one step, with the dots it has.
+fn steps_of(path: &str) -> Option<Vec<&str>> {
+    let label = path
+        .strip_prefix("meta.labels.")
+        .map(|label| vec![LABELS[0], LABELS[1], label]);
+    let steps = label.unwrap_or_else(|| path.split('.').filter(|s| !s.is_empty()).collect());
+    steps
+        .last()
+        .is_some_and(|last| !last.is_empty())
+        .then_some(steps)
+}
+
+fn pick(document: &Value, keys: &[String]) -> Option<Value> {
+    keys.iter()
+        .try_fold(document, |at, key| at.get(key))
+        .cloned()
 }
 
 /// `memoryMib` as `memory_mib`. A step already in snake_case comes back
@@ -130,37 +141,44 @@ fn snake(step: &str) -> String {
     out
 }
 
-/// Put the leaf back under the *document's* own spelling, never the caller's.
+/// The path in the *document's* own spelling, never the caller's.
 ///
 /// The result of a mask is fed straight into the same patch a REST client
 /// writes, so a step spelled `memoryMib` has to land as `memory_mib` — keeping
 /// the caller's spelling would produce a patch naming a field the model does
 /// not have, and the change would be refused for a reason that is about the
 /// mask rather than about the update.
-fn graft(document: &Value, into: &mut Value, path: &[&str], leaf: Value) {
-    let Some((last, parents)) = path.split_last() else {
+///
+/// A label has one spelling, its own. Whether the document has it or not, no other one
+/// is meant.
+fn keys_in(document: &Value, steps: &[&str]) -> Vec<String> {
+    let mut at = document;
+    let mut keys = Vec::with_capacity(steps.len());
+    for (depth, step) in steps.iter().enumerate() {
+        let is_label = depth == LABELS.len() && steps.starts_with(&LABELS);
+        let key = match is_label || at.get(step).is_some() {
+            true => step.to_string(),
+            false => snake(step),
+        };
+        at = at.get(&key).unwrap_or(&Value::Null);
+        keys.push(key);
+    }
+    keys
+}
+
+/// Put `leaf` at `keys`, with the objects on the way there.
+fn graft(into: &mut Value, keys: &[String], leaf: Value) {
+    let Some((last, parents)) = keys.split_last() else {
         return;
     };
-    let mut source = document;
     let mut at = into;
-    for step in parents {
-        let key = key_in(source, step);
-        source = source.get(&key).unwrap_or(&Value::Null);
-        if !at.get(&key).map(Value::is_object).unwrap_or(false) {
-            at[&key] = Value::Object(serde_json::Map::new());
+    for key in parents {
+        if !at.get(key).map(Value::is_object).unwrap_or(false) {
+            at[key] = Value::Object(serde_json::Map::new());
         }
         at = &mut at[key];
     }
-    at[key_in(source, last)] = leaf;
-}
-
-/// The key this document actually uses for `step`, whichever way it is spelled.
-fn key_in(document: &Value, step: &str) -> String {
-    if document.get(step).is_some() {
-        step.to_string()
-    } else {
-        snake(step)
-    }
+    at[last] = leaf;
 }
 
 #[cfg(test)]
@@ -231,6 +249,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(masked, json!({ "spec": { "memory_mib": 2048 } }));
+    }
+
+    /// A label is somebody's own name and is taken as it is written: no other spelling
+    /// of it, and with the dots it has.
+    #[test]
+    fn a_path_to_a_label_names_that_label_and_no_other() {
+        let sent = json!({ "spec": {}, "meta": { "labels": {
+            "cost_center": "7",
+            "app.example/tier": "front",
+        } } });
+        let knows = |steps: &[&str]| steps[0] == "meta";
+        for (label, value) in [
+            ("cost_center", json!("7")),
+            ("app.example/tier", json!("front")),
+            // Not in the message, so it is to go. What is close to it stays.
+            ("costCenter", Value::Null),
+            ("app", Value::Null),
+            ("labels", Value::Null),
+        ] {
+            let path = format!("meta.labels.{label}");
+            let masked = apply(&sent, &[path], "instances", &knows).unwrap();
+            assert_eq!(masked, json!({ "meta": { "labels": { label: value } } }));
+        }
+        assert!(apply(&sent, &paths(&["meta.labels."]), "instances", &knows).is_err());
     }
 
     /// A parent path keeps the whole branch, which is what AIP-134 says and

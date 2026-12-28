@@ -40,6 +40,7 @@ use velstra_cloud_model::{
 use super::{
     Agent, Ownership, Pass,
     power_button::{self, AskedOf},
+    root_disk,
     status::host_condition,
     volumes::{self, Receives},
 };
@@ -363,6 +364,30 @@ impl Agent {
                 continue;
             }
 
+            // Nor its own disk, if the storage there is another one. That counts for one
+            // that is off as well, as long as this node has not let it go.
+            let is_ours = current.status.node.as_deref() == Some(self.config.node.as_str());
+            if (running_here || is_ours) && !migration.meta.is_deleting() {
+                match self.has_its_root_disk_there(migration, &current).await {
+                    Ok(true) => {}
+                    // Until the destination has looked, it is a guest like any other.
+                    Ok(false) if !root_disk::has_looked(migration) => continue,
+                    Ok(false) => {
+                        moving
+                            .trouble
+                            .insert(name, root_disk::is_another(migration));
+                        continue;
+                    }
+                    Err(why) => {
+                        if !running_here {
+                            moving.stalled.insert(name.clone());
+                        }
+                        moving.trouble.insert(name, why);
+                        continue;
+                    }
+                }
+            }
+
             // While a cold move is open, a guest that is not running here is one
             // this node has stopped for it, and not one to start again. An open
             // migration is proof that the guest ran here: `may_migrate` refuses
@@ -554,6 +579,13 @@ impl Agent {
             let has_begun = step == SourceStep::Send;
             let ready = self.has_its_volumes_there(migration, current, host, has_begun);
             tied = ready.await.err();
+        }
+        if step == SourceStep::Announce && tied.is_none() {
+            tied = match self.has_its_root_disk_there(migration, current).await {
+                Ok(true) => None,
+                Ok(false) => Some(root_disk::is_another(migration)),
+                Err(why) => Some(why),
+            };
         }
         if step == SourceStep::Announce
             && let Some(why) = tied
@@ -1165,8 +1197,13 @@ impl Agent {
             } else {
                 DestinationStep::Nothing
             };
+            let is_to_listen = step == DestinationStep::Listen;
+            let has_its_disk = self
+                .has_the_root_disk(migration, instance.as_ref(), is_to_listen)
+                .await;
             let outcome = match step {
-                DestinationStep::Nothing => Ok(false),
+                DestinationStep::Nothing => has_its_disk.map(|()| false),
+                DestinationStep::Listen if has_its_disk.is_err() => has_its_disk.map(|()| false),
                 DestinationStep::Listen => {
                     self.prepare_to_receive(
                         migration,
@@ -1433,24 +1470,6 @@ impl Agent {
             return Err(stranger.to_string());
         }
         self.has_memory_for(instance, host, cell).await?;
-
-        // On storage both machines mount. One that does not answer is an error here
-        // as well.
-        let has_disk = !instance.spec.boot_volume.is_empty()
-            || self
-                .vmm
-                .root_disk_gib(name)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some();
-        if !has_disk {
-            // None is made. The guest arrives with what it has in memory of the disk
-            // it runs from, and another one, new from its image, is not that.
-            return Err(format!(
-                "the root disk of {name} is not in this node's state directory; see that the \
-                 shared storage is mounted here"
-            ));
-        }
 
         // Node-scoped lists still assign these ports to the source; the pass
         // has asked for them by name.

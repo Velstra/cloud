@@ -18,10 +18,10 @@ use velstra_cloud_model::{
     handover::may_forget,
     meta::ConditionStatus,
     migration::{MigrationMode, MigrationStatus, migration_condition},
-    resources::{Capacity, InstanceState},
+    resources::{Capacity, DesiredState, InstanceState},
 };
 use velstra_cloud_nodeagent::{
-    Agent, FakeDatapath, FakeNetwork, FakeVmm, Fault, OpenDisk, Pass, VmRequest, Vmm,
+    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Fault, OpenDisk, Pass, VmRequest, Vmm,
 };
 
 const I1: &str = "projects/p1/instances/i1";
@@ -631,6 +631,130 @@ async fn a_destination_that_lost_the_storage_makes_no_disk() {
     assert!(said.message.contains("shared storage"), "{said:?}");
     assert_eq!(cell.source.resync().await, Pass::default());
     assert!(cell.source_vmm.is_running(I1));
+}
+
+/// A copy of the shared storage has every disk, and none of them is the guest's.
+#[tokio::test]
+async fn a_guest_is_not_sent_to_a_copy_of_its_disk() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.gets_a_copy_of_the_shared_storage();
+    cell.destination_listens().await;
+    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+
+    cell.source_sends().await;
+    assert!(cell.source_vmm.is_running(I1));
+    let instance = read_instance(&cell.store, I1).await;
+    assert_eq!(instance.status.transfer, None);
+    let said = condition(&instance.status.conditions, "HostActions");
+    assert!(said.message.contains("the same storage"), "{said:?}");
+}
+
+/// A destination that was ready may have to start its receiver again after the source has
+/// said that it sends. It looks once more, and it does not write the move down anew.
+#[tokio::test]
+async fn a_receiver_is_not_started_again_beside_a_copy() {
+    for is_a_copy in [true, false] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        cell.destination_listens().await;
+        cell.source.resync().await;
+        let sent = read_instance(&cell.store, I1).await.status.transfer;
+        assert!(sent.is_some(), "the source has not said that it sends");
+        cell.destination_vmm.kill_receiver(I1);
+        if is_a_copy {
+            cell.destination_vmm.gets_a_copy_of_the_shared_storage();
+        }
+        cell.destination.resync().await;
+        cell.destination.resync().await;
+        assert_eq!(cell.destination_vmm.is_receiving(I1), !is_a_copy);
+        let migration = read_migration(&cell.store, M1).await;
+        let said = condition(&migration.status.conditions, "HostActions");
+        let is_told = said.message.contains("shared storage");
+        assert_eq!(is_told, is_a_copy, "{said:?}");
+    }
+}
+
+/// Two nodes that say they share their state directory, and a cold move between them.
+async fn two_sharing_nodes() -> Cell {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let sharing = |node: &str, vmm: &FakeVmm, datapath: &FakeDatapath| {
+        let mut config = AgentConfig::new(node, REGION, CELL);
+        config.resend_after = std::time::Duration::ZERO;
+        config.shared_state = true;
+        let (vmm, datapath) = (vmm.clone(), datapath.clone());
+        Agent::new(
+            cell.store.clone(),
+            config,
+            std::sync::Arc::new(vmm),
+            std::sync::Arc::new(datapath),
+        )
+    };
+    Cell {
+        source: sharing(SOURCE, &cell.source_vmm, &cell.source_datapath),
+        destination: sharing(
+            DESTINATION,
+            &cell.destination_vmm,
+            &cell.destination_datapath,
+        ),
+        ..cell
+    }
+}
+
+/// A guest that stopped before the destination has looked is not let go either: it would
+/// be started there from whatever is at the place of its disk.
+#[tokio::test]
+async fn a_guest_that_is_off_is_let_go_once_its_disk_is_found_there() {
+    for is_a_copy in [true, false] {
+        let cell = two_sharing_nodes().await;
+        if is_a_copy {
+            cell.destination_vmm.gets_a_copy_of_the_shared_storage();
+        }
+        edit_instance(&cell.store, I1, |spec| {
+            spec.desired_state = DesiredState::Stopped
+        })
+        .await;
+        cell.source_vmm.vanish(I1);
+        for _ in 0..3 {
+            cell.source.resync().await;
+            let held_by = read_instance(&cell.store, I1).await.status.node;
+            assert_eq!(held_by.as_deref(), Some(SOURCE), "nobody has looked yet");
+        }
+        cell.destination_listens().await;
+        for _ in 0..3 {
+            cell.source.resync().await;
+        }
+        let instance = read_instance(&cell.store, I1).await;
+        let holder = is_a_copy.then_some(SOURCE);
+        assert_eq!(instance.status.node.as_deref(), holder);
+        if is_a_copy {
+            let said = condition(&instance.status.conditions, "HostActions");
+            assert!(said.message.contains("the same storage"), "{said:?}");
+        }
+    }
+}
+
+/// Nor stopped for it. A cold move has nobody who listens, so the destination says that
+/// it has the disk before the guest goes down.
+#[tokio::test]
+async fn a_guest_is_stopped_once_its_disk_is_found_there() {
+    for is_a_copy in [true, false] {
+        let cell = two_sharing_nodes().await;
+        if is_a_copy {
+            cell.destination_vmm.gets_a_copy_of_the_shared_storage();
+        }
+
+        cell.source.resync().await;
+        assert!(cell.source_vmm.is_running(I1), "nobody has looked yet");
+        let instance = read_instance(&cell.store, I1).await;
+        let said = condition(&instance.status.conditions, "HostActions");
+        assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+        cell.destination_listens().await;
+        cell.source.resync().await;
+        assert_eq!(cell.source_vmm.is_running(I1), is_a_copy);
+        let instance = read_instance(&cell.store, I1).await;
+        let said = condition(&instance.status.conditions, "HostActions");
+        let is_told = said.message.contains("the same storage");
+        assert_eq!(is_told, is_a_copy, "{said:?}");
+    }
 }
 
 /// It is judged when the guest is to arrive, not when it was asked for.

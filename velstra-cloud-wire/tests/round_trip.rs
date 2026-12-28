@@ -11,8 +11,10 @@
 //! since routers were added, and nothing noticed because no client sends a
 //! status.
 
+use std::collections::BTreeSet;
+
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use velstra_cloud_model::{
     ceph::{BlockDevice, CephClusterSpec, CephClusterStatus, DeviceUse, NodeCeph, OsdSpec},
     enrollment::{EnrollmentSpec, EnrollmentStatus, Reported},
@@ -25,9 +27,7 @@ use velstra_cloud_model::{
     resources::*,
     rollout::{NodePhase, NodeProgress, RolloutPhase, RolloutSpec, RolloutStatus},
 };
-
-/// The fields that are a map. Their keys are names somebody gave, not field names.
-const KEYED_BY_NAME: [&str; 3] = ["labels", "device_options", "receiver_volumes"];
+use velstra_cloud_wire::KEYED_BY_NAME;
 
 fn is_keyed_by_name(field: &str) -> bool {
     KEYED_BY_NAME
@@ -120,36 +120,149 @@ fn what_is_keyed_by_a_name_keeps_that_name() {
     assert_eq!(back["receiver_volumes"][volume]["attachment"], "7c9e");
 }
 
-/// A map that is added to the model has to be named in the wire, or its keys are
+/// Every map there is, with keys that would each be spelled anew if they were taken for
+/// the name of a field.
+#[test]
+fn no_map_has_its_keys_touched_in_either_direction() {
+    let keys = [
+        "projects/p1/volumes/v2data",
+        "x2apic",
+        "logicalBlockSize",
+        "discard_granularity",
+        "max-discard-sectors",
+        "cache.no-flush",
+        "Team_1a/costCenter-9z",
+        "name",
+        "revision",
+        "labels",
+    ];
+    for map in KEYED_BY_NAME {
+        let texts: Value = keys
+            .map(|key| (key.to_string(), json!("7")))
+            .into_iter()
+            .collect();
+        let messages: Value = keys
+            .map(|key| (key.to_string(), json!({ "taken_up": 7 })))
+            .into_iter()
+            .collect();
+        for value in [texts, messages] {
+            let model = json!({ "status": { map: value } });
+
+            let wire = velstra_cloud_wire::to_wire(model.clone());
+
+            let sent = &wire["status"][velstra_cloud_wire::to_camel(map)];
+            for key in keys {
+                assert!(sent.get(key).is_some(), "{map}: {key} is not in {sent}");
+            }
+            assert_eq!(velstra_cloud_wire::from_wire(wire), model, "{map}");
+        }
+    }
+}
+
+/// A map that is added to the contract has to be named in the wire, or its keys are
 /// spelled anew on the way.
+#[test]
+fn every_map_of_the_contract_is_known_to_be_one() {
+    // The message around a map is not on the JSON wire: there the field is the map.
+    const IN_JSON: [(&str, &str); 1] = [("volumes", "receiver_volumes")];
+    let proto = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../velstra-cloud-proto/proto/velstra/cloud/v1/cloud.proto");
+    let proto = std::fs::read_to_string(proto).unwrap();
+
+    let maps: BTreeSet<&str> = proto
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("map<")?.split_once('>'))
+        .filter_map(|(_, field)| field.split_whitespace().next())
+        .map(|field| {
+            let in_json = IN_JSON.iter().find(|(message, _)| *message == field);
+            in_json.map_or(field, |(_, json)| *json)
+        })
+        .collect();
+
+    assert_eq!(maps, BTreeSet::from(KEYED_BY_NAME));
+}
+
+/// The same for the model, which can have one that the contract does not have yet.
 #[test]
 fn every_map_of_the_model_is_known_to_be_one() {
     let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../velstra-cloud-model/src");
+    let mut sources = Vec::new();
     let mut dirs = vec![model];
-    let mut maps = std::collections::BTreeSet::new();
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {
-                maps.extend(map_fields(&std::fs::read_to_string(&path).unwrap()));
+                sources.push(std::fs::read_to_string(&path).unwrap());
             }
         }
     }
+
+    let maps: BTreeSet<String> = sources
+        .iter()
+        .flat_map(|source| map_fields(source, &map_aliases(&sources)))
+        .collect();
+
     assert_eq!(maps, KEYED_BY_NAME.map(str::to_string).into());
 }
 
-/// The public fields in this source that are a map.
-fn map_fields(source: &str) -> Vec<String> {
-    source
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub ")?.split_once(": "))
-        .filter(|(field, kind)| {
-            kind.contains("Map<") && field.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        })
-        .map(|(field, _)| field.to_string())
+#[test]
+fn a_map_is_found_however_it_is_written_down() {
+    let source = "\n\
+        pub type Named = BTreeMap<String, u8>;\n\
+        #[derive(Clone, Serialize)]\npub struct One {\n    pub plain: String,\n    \
+        pub by_alias: Option<Named>,\n    pub broken_line:\n        HashMap<String, u8>,\n}\n\
+        #[derive(Serialize)]\nenum Two {\n    Case {\n        in_an_enum: BTreeMap<String, u8>,\n    \
+        },\n}\n#[derive(Debug)]\nstruct NotSent {\n    inner: BTreeMap<String, u8>,\n}\n"
+        .to_string();
+
+    let found = map_fields(&source, &map_aliases(std::slice::from_ref(&source)));
+
+    assert_eq!(found, ["by_alias", "broken_line", "in_an_enum"]);
+}
+
+/// What `pub type X = …Map<…>` calls a map.
+fn map_aliases(sources: &[String]) -> Vec<String> {
+    sources
+        .iter()
+        .flat_map(|source| source.lines())
+        .filter_map(|line| line.trim_start_matches("pub ").strip_prefix("type "))
+        .filter_map(|line| line.split_once(" = "))
+        .filter(|(_, kind)| kind.contains("Map<"))
+        .map(|(name, _)| name.to_string())
         .collect()
+}
+
+/// The fields of the types in this source that serialise, and are a map.
+fn map_fields(source: &str, aliases: &[String]) -> Vec<String> {
+    let is_map = |kind: &str| {
+        let mut words = kind.split(|c: char| !c.is_alphanumeric());
+        kind.contains("Map<") || words.any(|word| aliases.iter().any(|alias| alias == word))
+    };
+    let is_field = |name: &str| name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    let mut found = Vec::new();
+    for item in source.split("\n}\n") {
+        // From its derive on: what stands above it is not part of the type.
+        let Some(at) = item.rfind("#[derive(") else {
+            continue;
+        };
+        let (derives, fields) = item[at..].split_once(")]").unwrap_or_default();
+        if !derives.contains("Serialize") {
+            continue;
+        }
+        // A type that is too long for its line stands on the next one.
+        let words = fields.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (at, _) in words.match_indices(": ") {
+            let name = words[..at].rsplit(' ').next().unwrap_or_default();
+            // Up to the next field, or to the end of the type.
+            let kind = words[at + 2..].split(": ").next().unwrap_or_default();
+            if is_field(name) && is_map(kind) {
+                found.push(name.to_string());
+            }
+        }
+    }
+    found
 }
 
 /// A status with every field set, because a defaulted one skips the fields that
