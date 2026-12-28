@@ -330,6 +330,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   image as one the cell no longer has only when it had reported it before. *Upgrading:* an
   agent of the earlier version beside it still removes images of the others, until it is
   upgraded as well. They are fetched again when a guest needs them.
+- **The services on NixOS find every program they run.** So a QEMU guest with a port
+  starts there, a cell can update an appliance (`sgdisk`), a root disk can be copied to
+  another node (`ssh`, `rsync`), and a controller goes by the name of its machine.
+  `nix/programs.json` lists the programs, and a check looks for each of them. The Debian
+  package suggests `lvm2`, `rsync`, `openssh-client` and `frr`.
+- The docs say that a Ceph cluster is deployed on Debian nodes only.
 - A volume that a running QEMU guest could not get is closed again, and attaching it
   works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in
