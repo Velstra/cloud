@@ -28,6 +28,9 @@ use crate::{
 /// Said where nothing else fits.
 const ASK: &str = "the operators of this cell can read why";
 
+/// Said of a guest that is neither placed nor recovered on a guess.
+const WHERE_IS_UNKNOWN: &str = "it cannot be told at the moment where its volumes can be opened";
+
 /// Said of a copy that was read back and found wanting.
 const NOT_READ_BACK: &str = "the copy could not be read back as it was written; the operators of \
                              this cell can read why";
@@ -438,6 +441,7 @@ impl Reader {
             ("ports", "AddressRangeInUse") => ranges::IN_USE,
             ("ports", "NodeNetworksUnknown") => ranges::UNKNOWN,
             ("instances", "NoValidHost") => return not_placed(message),
+            ("instances", "VolumesUnreadable") => WHERE_IS_UNKNOWN,
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",
             (_, "ActionFailed") => {
                 let first = NOT_DONE.iter().find(|(part, _)| message.contains(part));
@@ -542,9 +546,7 @@ pub(super) fn not_recoverable(why: &NotRecoverable) -> String {
             "it has a volume in a pool that only its machine reaches. It is started there once \
              that is back"
         }
-        NotRecoverable::VolumesUnreadable { .. } => {
-            "it cannot be told at the moment where its volumes can be opened"
-        }
+        NotRecoverable::VolumesUnreadable { .. } => WHERE_IS_UNKNOWN,
     };
     said.to_string()
 }
