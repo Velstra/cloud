@@ -783,8 +783,12 @@ survives_the_wire!(
             read_mibps: 150,
             write_mibps: 75,
         },
+        only_on: Some(velstra_cloud_model::reach::OnlyOn {
+            pool: "pools/local".into(),
+            node: "node-a".into(),
+        }),
     },
-    { volume, instance, node, at, read_only, limits }
+    { volume, instance, node, at, read_only, limits, only_on }
 );
 
 survives_the_wire!(
@@ -1196,6 +1200,7 @@ whole_object_survives!(
         at: String::new(),
         read_only: true,
         limits: Default::default(),
+        only_on: None,
     },
     resources::AttachmentStatus {
         observed_generation: 2,

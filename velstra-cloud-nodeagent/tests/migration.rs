@@ -1537,6 +1537,146 @@ async fn a_receiver_is_ready_with_the_volumes_and_the_limits_of_the_guest() {
     assert_eq!(destination.throttle_on(DATA), Some(limits));
 }
 
+/// Say on the attachment that only this node reaches the volume.
+async fn is_only_on(cell: &Cell, attachment: &str, node: &str) {
+    let mut stored = read_attachment(&cell.store, attachment).await;
+    stored.spec.only_on = Some(velstra_cloud_model::reach::OnlyOn {
+        pool: "pools/local".into(),
+        node: node.into(),
+    });
+    stored.meta.generation += 1;
+    let test = velstra_cloud_model::Writer::controller("test");
+    let all = attachments(&cell.store);
+    all.update(&stored, &test).await.unwrap();
+}
+
+/// The other node may have a file of the same name at the same place, and nothing about
+/// it says that it is another one. So no receiver is made, nothing is sent and nothing
+/// is stopped, whatever the hypervisor does with volumes and also when the volume was
+/// attached after the move was asked for.
+#[tokio::test]
+async fn a_guest_is_not_moved_to_where_its_volume_is_not() {
+    const DATA: &str = "projects/p1/volumes/data";
+    let name = "projects/p1/attachments/data";
+    for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+        for goes_with_volumes in [true, false] {
+            for is_open in [true, false] {
+                let what = format!("{mode:?}, {goes_with_volumes}, {is_open}");
+                let cell = two_nodes_in(mode, MigrationStatus::default()).await;
+                for vmm in [&cell.source_vmm, &cell.destination_vmm] {
+                    vmm.receives_with_volumes(goes_with_volumes);
+                }
+                create_attachment(&cell.store, name, DATA, I1, SOURCE).await;
+                edit_instance(&cell.store, I1, |s| s.volumes = vec![DATA.into()]).await;
+                is_only_on(&cell, name, SOURCE).await;
+                if is_open {
+                    let place = read_attachment(&cell.store, name).await.spec.at;
+                    let volume = Some(DATA.into());
+                    cell.source_vmm.has_open(I1, OpenDisk { volume, place });
+                }
+                for _ in 0..3 {
+                    cell.source.resync().await;
+                    cell.destination_listens().await;
+                }
+                assert!(!cell.destination_vmm.is_receiving(I1), "{what}");
+                assert_eq!(cell.source_vmm.count(Fault::Send, I1), 0, "{what}");
+                assert_eq!(cell.source_vmm.count(Fault::Stop, I1), 0, "{what}");
+                assert!(cell.source_vmm.is_running(I1), "{what}");
+                let guest = read_instance(&cell.store, I1).await;
+                assert_eq!(guest.status.node.as_deref(), Some(SOURCE), "{what}");
+                let says_why = |conditions: &[velstra_cloud_model::Condition]| {
+                    let why = condition(conditions, "HostActions");
+                    let names = [DATA, "pools/local", SOURCE, DESTINATION];
+                    names.iter().all(|name| why.message.contains(name))
+                };
+                let said = match mode {
+                    MigrationMode::Live => {
+                        let moving = read_migration(&cell.store, M1).await;
+                        says_why(&moving.status.conditions)
+                    }
+                    _ => says_why(&guest.status.conditions),
+                };
+                assert!(said, "{what}: {:?}", guest.status.conditions);
+            }
+        }
+    }
+}
+
+/// The receiver was made before that was known, or by an agent that does not ask. The
+/// source asks as well, before it sends.
+#[tokio::test]
+async fn a_source_does_not_send_a_guest_away_from_its_volume() {
+    const DATA: &str = "projects/p1/volumes/data";
+    let name = "projects/p1/attachments/data";
+    for goes_with_volumes in [true, false] {
+        for tied in [true, false] {
+            let cell = two_nodes(MigrationStatus::default()).await;
+            for vmm in [&cell.source_vmm, &cell.destination_vmm] {
+                vmm.receives_with_volumes(goes_with_volumes);
+            }
+            edit_instance(&cell.store, I1, |s| s.volumes = vec![DATA.into()]).await;
+            create_attachment(&cell.store, name, DATA, I1, SOURCE).await;
+            cell.source.resync().await;
+            cell.source.resync().await;
+            cell.destination_listens().await;
+            assert!(cell.destination_vmm.is_receiving(I1));
+            if tied {
+                is_only_on(&cell, name, SOURCE).await;
+            }
+            cell.source_sends().await;
+            let sent = cell.source_vmm.count(Fault::Send, I1);
+            assert_eq!(sent, usize::from(!tied), "{goes_with_volumes}");
+            if tied {
+                let guest = read_instance(&cell.store, I1).await;
+                let why = condition(&guest.status.conditions, "HostActions");
+                assert!(why.message.contains("pools/local"), "{why:?}");
+            }
+        }
+    }
+}
+
+/// Nor is a guest started from one.
+#[tokio::test]
+async fn a_guest_is_not_started_from_a_volume_its_node_does_not_reach() {
+    const ROOT: &str = "projects/p1/volumes/root";
+    let name = "projects/p1/attachments/i1-root";
+    for (reached_by, starts) in [(DESTINATION, false), (SOURCE, true)] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        request_delete_migration(&cell.store, M1).await;
+        edit_instance(&cell.store, I1, |s| s.boot_volume = ROOT.into()).await;
+        create_attachment(&cell.store, name, ROOT, I1, SOURCE).await;
+        is_only_on(&cell, name, reached_by).await;
+        cell.source_vmm.vanish(I1);
+        for _ in 0..3 {
+            cell.source.resync().await;
+            cell.destination.resync().await;
+        }
+        assert_eq!(cell.source_vmm.is_running(I1), starts, "{reached_by}");
+    }
+}
+
+/// Nor does a node open it that has the guest already.
+#[tokio::test]
+async fn a_node_opens_no_volume_of_a_pool_it_does_not_reach() {
+    const DATA: &str = "projects/p1/volumes/data";
+    let name = "projects/p1/attachments/data";
+    for (reached_by, opens) in [(DESTINATION, false), (SOURCE, true)] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        create_attachment(&cell.store, name, DATA, I1, SOURCE).await;
+        is_only_on(&cell, name, reached_by).await;
+        cell.source.resync().await;
+        cell.source.resync().await;
+        let count = cell.source_vmm.count(Fault::OpenVolume, DATA);
+        assert_eq!(count > 0, opens, "{reached_by}");
+        let stored = read_attachment(&cell.store, name).await;
+        assert_eq!(stored.status.attached, opens);
+        if !opens {
+            let why = condition(&stored.status.conditions, "HostActions");
+            assert!(why.message.contains("pools/local"), "{why:?}");
+        }
+    }
+}
+
 /// The agent of the source cannot read the migration this time, its hypervisor has ended
 /// and the destination has the guest. That the volume is not open here any more is no
 /// reason to let go of it: the guest has it.

@@ -57,9 +57,13 @@ pub struct Held {
 pub fn to_open(
     instance: &Instance,
     source: &str,
+    to: &str,
     attachments: &[Attachment],
     has_begun: bool,
 ) -> Result<Vec<Arriving>, String> {
+    if !has_begun {
+        may_follow(instance, attachments, to)?;
+    }
     let mut arriving: Vec<Arriving> = Vec::new();
     for attachment in of_guest(instance, attachments) {
         let (spec, status) = (&attachment.spec, &attachment.status);
@@ -105,6 +109,22 @@ pub fn to_open(
     // The same list for the same volumes, whatever order they were read in.
     arriving.sort_by(|a, b| a.volume.cmp(&b.volume));
     Ok(arriving)
+}
+
+/// Whether `to` reaches everything that is attached to this guest, the volume it boots
+/// from included. Asked before anything is made there or sent: what has the same name on
+/// another machine is not the volume, and nothing at its place says so.
+pub fn may_follow(instance: &Instance, attachments: &[Attachment], to: &str) -> Result<(), String> {
+    let name = instance.meta.name.to_string();
+    let its = attachments
+        .iter()
+        .filter(|a| a.spec.instance == name && !a.meta.is_deleting());
+    for attachment in its {
+        if let Some(only_on) = &attachment.spec.only_on {
+            only_on.may_be_opened_on(&attachment.spec.volume, to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the receiver on `to` has the volumes the guest has here, each plugged in

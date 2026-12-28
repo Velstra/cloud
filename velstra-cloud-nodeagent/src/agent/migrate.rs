@@ -354,6 +354,14 @@ impl Agent {
                 moving.trouble.insert(name, why);
                 continue;
             }
+            // Nor would it find a volume there that only this node reaches.
+            if running_here
+                && !migration.meta.is_deleting()
+                && let Err(why) = self.its_volumes_reach(migration, &current).await
+            {
+                moving.trouble.insert(name, why);
+                continue;
+            }
 
             // While a cold move is open, a guest that is not running here is one
             // this node has stopped for it, and not one to start again. An open

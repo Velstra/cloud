@@ -4,10 +4,12 @@
 
 use velstra_cloud_model::{
     migration::{MigrationSpec, MigrationStatus},
+    reach::{self, Tied},
     reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
     resources::{
-        Instance, InstanceSpec, InstanceStatus, NetworkSpec, NetworkStatus, Node, PortSpec,
-        PortStatus, SubnetSpec, SubnetStatus,
+        AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus, NetworkSpec,
+        NetworkStatus, Node, PoolSpec, PoolStatus, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
+        VolumeSpec, VolumeStatus,
     },
     segments::{Cell, Segments},
 };
@@ -88,6 +90,53 @@ pub(crate) fn footprint_of(segments: &Segments<'_>, guest: &Instance) -> Result<
             "{unread} cannot be read, so it is not known which range this guest brings"
         ))
     })
+}
+
+/// Attachments, volumes and pools, from the store the instances are in.
+#[derive(Clone)]
+pub(crate) struct Disks {
+    attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
+    volumes: TypedStore<VolumeSpec, VolumeStatus>,
+    pools: TypedStore<PoolSpec, PoolStatus>,
+}
+
+/// What was read from them.
+pub(crate) struct FoundDisks {
+    attachments: Accounted<AttachmentSpec, AttachmentStatus>,
+    volumes: Accounted<VolumeSpec, VolumeStatus>,
+    pools: Accounted<PoolSpec, PoolStatus>,
+}
+
+impl Disks {
+    pub fn beside(instances: &TypedStore<InstanceSpec, InstanceStatus>) -> Self {
+        Self {
+            attachments: instances.sibling("attachments"),
+            volumes: instances.sibling("volumes"),
+            pools: instances.sibling("pools"),
+        }
+    }
+
+    pub async fn read(&self) -> Result<FoundDisks> {
+        Ok(FoundDisks {
+            attachments: self.attachments.list_accounted().await?,
+            volumes: self.volumes.list_accounted().await?,
+            pools: self.pools.list_accounted().await?,
+        })
+    }
+}
+
+impl FoundDisks {
+    /// The volumes of this guest that only one node reaches.
+    pub fn tied(&self, guest: &Instance) -> Result<Vec<Tied>> {
+        let attachments = read(&self.attachments);
+        let tied = reach::tied(guest, attachments, read(&self.volumes), read(&self.pools));
+        tied.map_err(|unread| {
+            Error::Refused(format!(
+                "{unread} cannot be read, so it is not known which nodes reach this guest's \
+                 volumes"
+            ))
+        })
+    }
 }
 
 fn nothing_read<S, T>() -> Accounted<S, T> {

@@ -70,6 +70,16 @@ fn has_begun(migration: &Migration, instance: &Instance) -> bool {
 impl Agent {
     // ---- the source ------------------------------------------------------
 
+    /// Whether every volume of a guest can be opened where it is to be started.
+    pub(super) async fn its_volumes_reach(
+        &self,
+        migration: &Migration,
+        instance: &Instance,
+    ) -> Result<(), String> {
+        let attached = self.attached_to(&instance.meta.name.to_string()).await?;
+        carried::may_follow(instance, &attached, migration.destination())
+    }
+
     /// Whether the guest would find the volumes it has here where it is sent.
     pub(super) async fn has_its_volumes_there(
         &self,
@@ -78,10 +88,25 @@ impl Agent {
         host: &HostState,
         has_begun: bool,
     ) -> Result<(), String> {
+        let name = instance.meta.name.to_string();
+        let to = migration.destination();
+        // Most guests have none, and need no look at the cell for that.
+        let has_volumes = !instance.spec.boot_volume.is_empty()
+            || !instance.spec.volumes.is_empty()
+            || host
+                .open_disks
+                .get(&name)
+                .is_some_and(|open| !open.is_empty());
+        let attached = match has_volumes {
+            true => self.attached_to(&name).await?,
+            false => Vec::new(),
+        };
+        if !has_begun {
+            carried::may_follow(instance, &attached, to)?;
+        }
         if !self.vmm.receives_with_volumes() {
             return Ok(());
         }
-        let name = instance.meta.name.to_string();
         open_disks::is_answered(host, &name)?;
         let open = host.open_disks.get(&name).into_iter().flatten();
         let held: BTreeMap<String, Held> = open
@@ -96,12 +121,6 @@ impl Agent {
             })
             .collect();
         let there = migration.status.receiver_volumes.as_ref();
-        // Most guests have none, and need no look at the cell for that.
-        let attached = match held.is_empty() {
-            true => Vec::new(),
-            false => self.attached_to(&name).await?,
-        };
-        let to = migration.destination();
         carried::may_send(instance, &held, &attached, there, to, has_begun)
     }
 
@@ -174,6 +193,7 @@ impl Agent {
         if self.vmm.receives_with_volumes() {
             return wanted(migration, instance, &attached);
         }
+        carried::may_follow(instance, &attached, migration.destination())?;
         // Its receiver opens them by itself, by what the sender tells it.
         for attachment in attached {
             // One that has no place yet, or not its own, is open nowhere.
@@ -244,7 +264,13 @@ fn wanted(
     attached: &[Attachment],
 ) -> Result<Vec<Arriving>, String> {
     let has_begun = has_begun(migration, instance);
-    let wanted = carried::to_open(instance, migration.source(), attached, has_begun)?;
+    let wanted = carried::to_open(
+        instance,
+        migration.source(),
+        migration.destination(),
+        attached,
+        has_begun,
+    )?;
     let guest = instance.meta.name.to_string();
     for volume in &wanted {
         places::may_open(&guest, &volume.volume, &volume.at)?;

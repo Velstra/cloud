@@ -1068,6 +1068,9 @@ impl Agent {
             ));
         }
         crate::places::may_attach(&mine)?;
+        if let Some(only_on) = &mine.spec.only_on {
+            only_on.may_be_opened_on(&mine.spec.volume, &self.config.node)?;
+        }
         Ok(Some(mine.spec.at.clone()))
     }
 
@@ -3118,6 +3121,9 @@ impl Agent {
                     ));
                 }
                 crate::places::may_attach(attachment)?;
+                if let Some(only_on) = &attachment.spec.only_on {
+                    only_on.may_be_opened_on(volume, &self.config.node)?;
+                }
                 self.vmm
                     .open_volume(
                         instance,

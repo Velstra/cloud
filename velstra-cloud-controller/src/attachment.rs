@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     meta::{ConditionStatus, Timestamp, condition, set_condition},
+    reach,
     reconcile::{FinalizerStep, OperationProgress, finalizer_step},
     references::stranger_in,
     resources::{
@@ -218,7 +219,10 @@ impl AttachmentController {
         // cannot be read the disk keeps the limits it has: a ceiling nobody can
         // read is neither a reason to throttle somebody to zero nor one to take
         // the throttle off.
-        let limits = match (&self.pools, volume.as_ref()) {
+        //
+        // The same for which node alone reaches the pool.
+        let its = &attachment.spec;
+        let (limits, only_on) = match (&self.pools, volume.as_ref()) {
             (Some(pools), Some(volume)) => {
                 let pools = pools.list_accounted().await?;
                 // Either spelling: a volume's `spec.pool` is a bare id when a
@@ -228,23 +232,33 @@ impl AttachmentController {
                 // find no ceiling — which reads exactly like a cell that has
                 // none.
                 let asked = volume.spec.pool.trim();
-                match ceiling_of(&pools, asked) {
+                let limits = match ceiling_of(&pools, asked) {
                     Ok(ceiling) => {
                         velstra_cloud_model::throttle::effective(volume.spec.limits, ceiling)
                     }
                     // A disk that is open keeps the limits it has. One that is
                     // not opened yet has none to keep, and waits for its own
                     // pool — not for anybody else's.
-                    Err(_) if !attachment.spec.at.is_empty() => attachment.spec.limits,
+                    Err(_) if !its.at.is_empty() => its.limits,
                     Err(pool) => {
                         return Err(Error::Refused(format!(
                             "{pool} cannot be read, so it is not known what this disk may take"
                         )));
                     }
-                }
+                };
+                let only_on = match reach::only_on(asked, crate::scheduler::read(&pools)) {
+                    Ok(only_on) => only_on,
+                    Err(_) if !its.at.is_empty() => its.only_on.clone(),
+                    Err(pool) => {
+                        return Err(Error::Refused(format!(
+                            "{pool} cannot be read, so it is not known which nodes reach it"
+                        )));
+                    }
+                };
+                (limits, only_on)
             }
-            (_, Some(volume)) => volume.spec.limits,
-            (_, None) => attachment.spec.limits,
+            (_, Some(volume)) => (volume.spec.limits, its.only_on.clone()),
+            (_, None) => (its.limits, its.only_on.clone()),
         };
         // Only forward for the place: a volume that stops reporting one has not
         // moved, and clearing it under a guest with the disk open would make
@@ -253,7 +267,8 @@ impl AttachmentController {
         // directions are meaningful.
         let place_moved = holder.is_none() && !at.is_empty() && at != attachment.spec.at;
         let limits_moved = limits != attachment.spec.limits;
-        if !place_moved && !limits_moved {
+        let reach_moved = only_on != attachment.spec.only_on;
+        if !place_moved && !limits_moved && !reach_moved {
             return Ok(false);
         }
         let mut next = attachment.clone();
@@ -261,6 +276,7 @@ impl AttachmentController {
             next.spec.at = at;
         }
         next.spec.limits = limits;
+        next.spec.only_on = only_on;
         // A node opens it from here on, so it is guarded from here on.
         next.meta.add_finalizer(NODE_RELEASE_FINALIZER);
         // A spec change moves the generation — the store refuses one that does
@@ -478,6 +494,7 @@ mod tests {
                 at: String::new(),
                 read_only: false,
                 limits: Default::default(),
+                only_on: None,
             },
             AttachmentStatus::default(),
         );
@@ -806,6 +823,7 @@ mod release_tests {
                         at: String::new(),
                         read_only: false,
                         limits: Default::default(),
+                        only_on: None,
                     },
                     AttachmentStatus::default(),
                 ),
@@ -935,6 +953,7 @@ mod telling_the_node_where_the_bytes_are {
                 at: String::new(),
                 read_only: false,
                 limits: Default::default(),
+                only_on: None,
             },
             AttachmentStatus::default(),
         );
@@ -1129,6 +1148,39 @@ mod telling_the_node_where_the_bytes_are {
 
         let after = attachments.get(ATTACHMENT).await.unwrap().unwrap();
         assert!(after.spec.limits.is_unlimited(), "{:?}", after.spec.limits);
+    }
+
+    /// Which node alone reaches the pool goes the same way, also to an attachment that
+    /// is there already, and is taken back when the pool is on all of them.
+    #[tokio::test]
+    async fn the_node_of_a_pool_reaches_the_attachment() {
+        let (controller, attachments, volumes, pools) = cell_with_pools().await;
+        an_attachment(&attachments).await;
+        a_placed_volume_wanting(&volumes, Default::default()).await;
+        a_pool_with_ceiling(&pools, Default::default()).await;
+        let only_on = async |node: &str| {
+            let mut pool = pools.get("pools/rbd").await.unwrap().unwrap();
+            if pool.spec.node != node {
+                pool.spec.node = node.into();
+                pool.meta.generation += 1;
+                let test = Writer::controller("test");
+                pools.update(&pool, &test).await.unwrap();
+            }
+            for _ in 0..2 {
+                let stored = attachments.get(ATTACHMENT).await.unwrap().unwrap();
+                let pass = controller.reconcile(ATTACHMENT, Some(&stored)).await;
+                pass.unwrap();
+            }
+            let stored = attachments.get(ATTACHMENT).await.unwrap().unwrap();
+            (stored.spec.only_on, stored.meta.generation)
+        };
+        let (nobody, before) = only_on("").await;
+        assert_eq!(nobody, None);
+        let (said, after) = only_on("node-a").await;
+        let said = said.unwrap();
+        assert_eq!((&*said.pool, &*said.node), ("pools/rbd", "node-a"));
+        assert_eq!(after, before + 1, "written once");
+        assert_eq!(only_on("").await, (None, after + 1));
     }
 
     #[tokio::test]

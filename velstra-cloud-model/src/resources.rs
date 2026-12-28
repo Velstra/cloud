@@ -2801,6 +2801,12 @@ pub struct AttachmentSpec {
     /// only when the disk is attached.
     #[serde(default)]
     pub limits: crate::throttle::Limits,
+    /// The pool of the volume and its node, when only that node reaches it.
+    ///
+    /// Mirrored here for the reason `at` is, and by the same controller: another node
+    /// may have something of the same name at the same place, and would open that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_on: Option<crate::reach::OnlyOn>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -3369,6 +3375,7 @@ mod tests {
                 at: String::new(),
                 read_only: false,
                 limits: Default::default(),
+                only_on: None,
             },
             AttachmentStatus::default(),
         );

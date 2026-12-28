@@ -1299,6 +1299,15 @@ message AttachmentSpec {
   // exactly the reason `at` is, and by the same controller: the node has to
   // program a rate limiter and is told about neither the volume nor the pool.
   VolumeLimits limits = 6;
+  // The pool of the volume and its node, when only that node reaches it. Absent
+  // when every node does.
+  OnlyOn only_on = 7;
+}
+
+// A pool that only one node reaches.
+message OnlyOn {
+  string pool = 1;
+  string node = 2;
 }
 
 message AttachmentStatus {

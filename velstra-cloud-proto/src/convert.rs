@@ -1568,6 +1568,10 @@ impl From<&resources::AttachmentSpec> for v1::AttachmentSpec {
             at: s.at.clone(),
             read_only: s.read_only,
             limits: (!s.limits.is_unlimited()).then(|| (&s.limits).into()),
+            only_on: s.only_on.as_ref().map(|it| v1::OnlyOn {
+                pool: it.pool.clone(),
+                node: it.node.clone(),
+            }),
         }
     }
 }
@@ -1581,6 +1585,13 @@ impl From<&v1::AttachmentSpec> for resources::AttachmentSpec {
             at: s.at.clone(),
             read_only: s.read_only,
             limits: s.limits.as_ref().map(Into::into).unwrap_or_default(),
+            only_on: s
+                .only_on
+                .as_ref()
+                .map(|it| velstra_cloud_model::reach::OnlyOn {
+                    pool: it.pool.clone(),
+                    node: it.node.clone(),
+                }),
         }
     }
 }
@@ -2105,6 +2116,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // the platform, and a console showing it as a capacity or a CPU
         // problem would send somebody to the wrong place entirely.
         Refusal::RootDiskIsNotShared { .. } => "RootDiskIsNotShared",
+        Refusal::VolumeOutOfReach { .. } => "VolumeOutOfReach",
         // The same token placement uses, because it is the same fact about the
         // same node: a console that explains one can explain the other.
         Refusal::SubnetOverlapsOnNode { .. } => "SubnetOverlapsOnNode",

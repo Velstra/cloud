@@ -228,6 +228,11 @@ const NOT_DONE: Phrases = &[
          attach it again",
     ),
     (" since its attachment was changed", VOLUMES_FOLLOW),
+    (
+        ", which only ",
+        "a volume of this guest is in a pool that the other machine does not reach. An operator \
+         has to say where the guest goes",
+    ),
     ("the receiver on ", VOLUMES_FOLLOW),
     (" would not be the same device on ", VOLUMES_FOLLOW),
     ("of memory left", "its machine has not enough memory left"),
@@ -295,7 +300,7 @@ const NOT_DONE: Phrases = &[
 /// The fields that are the cell's: a machine, a place on one or in Ceph, or what opens
 /// it. `node` is one of them in both halves of every kind.
 const OF_THE_CELL: &[(&str, &str, &[&str])] = &[
-    ("attachments", "spec", &["at"]),
+    ("attachments", "spec", &["at", "only_on"]),
     ("backups", "status", &["agent"]),
     // Every hypervisor reads it there, and it is a credential.
     ("ceph-clusters", "status", &["client_keyring"]),
@@ -867,6 +872,10 @@ mod tests {
         };
         let disk = AttachmentSpec {
             at: kept(),
+            only_on: Some(velstra_cloud_model::reach::OnlyOn {
+                pool: kept(),
+                node: kept(),
+            }),
             ..Default::default()
         };
         for (kind, mut document) in [
@@ -1043,7 +1052,7 @@ mod tests {
             let mut data = data.clone();
             data.status.observed_generation = data.meta.generation;
             change(&mut data);
-            to_open(&guest, NODE, &[data], false).unwrap_err()
+            to_open(&guest, NODE, "node-z", &[data], false).unwrap_err()
         };
         let said_of = |written: String| {
             told(&velstra_cloud_model::Condition::new(
@@ -1072,10 +1081,21 @@ mod tests {
                 }),
                 "attach it again",
             ),
+            (
+                to_open(|a| {
+                    a.spec.only_on = Some(velstra_cloud_model::reach::OnlyOn {
+                        pool: "pools/local".into(),
+                        node: NODE.into(),
+                    });
+                }),
+                "the other machine does not reach",
+            ),
         ] {
             let said = said_of(written.clone());
             assert!(said.contains(expected), "{written}: {said}");
-            assert!(!said.contains(NODE), "{written}: {said}");
+            for name in [NODE, "node-z", "pools/local"] {
+                assert!(!said.contains(name), "{written}: {said}");
+            }
         }
     }
 

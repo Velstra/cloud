@@ -210,7 +210,7 @@ pub const REFERENCES: &[Reference] = {
 /// apart. Projects are named by `images.shared_with` and `pools.projects`, and
 /// people by `bindings`, which grants something to them and takes nothing.
 pub const NAMES_NOTHING: &[(&str, &[&str])] = &[
-    ("attachments", &["at", "read_only", "limits"]),
+    ("attachments", &["at", "read_only", "limits", "only_on"]),
     (
         "audit",
         &[

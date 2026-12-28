@@ -574,6 +574,9 @@ pub struct Footprint {
     pub held: Vec<(String, Range)>,
     /// Whether one of this guest's ports is in a security group.
     pub has_rules: bool,
+    /// The volumes of this guest that only one node reaches. Filled in for a guest that
+    /// is to be moved, by [`crate::reach::tied`].
+    pub tied: Vec<crate::reach::Tied>,
 }
 
 impl Footprint {
@@ -2438,6 +2441,7 @@ mod tests {
                 at: String::new(),
                 read_only: false,
                 limits: Default::default(),
+                only_on: None,
             },
             AttachmentStatus {
                 attached: true,
