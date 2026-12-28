@@ -15,10 +15,13 @@ use velstra_cloud_api::{
     Api, Identity, StaticTokenVerifier, TokenVerifier,
     sessions::{IdentityStore, StoreTokenVerifier},
 };
-use velstra_cloud_model::{access::Writer, resources::InstanceState};
+use velstra_cloud_model::{
+    access::Writer,
+    resources::{InstanceState, POOL_RELEASE_FINALIZER, SnapshotStatus, VolumeStatus},
+};
 use velstra_cloud_nodeagent::{
     api_cell::ApiCell,
-    cell::CellReader,
+    cell::{CellReader, PoolReader},
     sink::{SinkOutcome, StatusSink},
 };
 use velstra_cloud_store::{MemoryStore, Store};
@@ -263,6 +266,67 @@ async fn a_pool_reads_its_own_object_and_its_share_through_the_api() {
         1,
         "pool agents must resolve image digests through the API"
     );
+    reads_its_storage_by_name(&store, &client).await;
+}
+
+/// What a pool asks before it changes its storage, with its own token. That there is no
+/// such object is an answer. Of another pool's it is not told who holds it.
+async fn reads_its_storage_by_name(store: &Arc<dyn Store>, client: &ApiCell) {
+    let volume = |name: &str, pool: &str| {
+        let spec = json!({ "size_gib": 1, "pool": pool });
+        (format!("projects/p1/volumes/{name}"), spec)
+    };
+    let (mine, others) = (volume("v1", "nvme"), volume("v2", "hdd"));
+    let copy = format!("{}/snapshots/s1", mine.0);
+    let backup = json!({
+        "volume": mine.0, "target": "backup-targets/archive", "pool": "nvme"
+    });
+    put::<VolumeStatus>(store, "volumes", &mine.0, mine.1).await;
+    put::<VolumeStatus>(store, "volumes", &others.0, others.1).await;
+    put::<SnapshotStatus>(store, "snapshots", &copy, json!({ "pool": "nvme" })).await;
+    put::<velstra_cloud_model::backup::BackupStatus>(
+        store,
+        "backups",
+        "projects/p1/backups/b1",
+        backup,
+    )
+    .await;
+
+    let found = PoolReader::volume(client, &mine.0).await.unwrap();
+    let found = found.unwrap();
+    assert_eq!(found.meta.name.to_string(), mine.0);
+    assert!(found.meta.has_finalizer(POOL_RELEASE_FINALIZER));
+    let found = PoolReader::snapshot(client, &copy).await.unwrap();
+    assert_eq!(found.unwrap().meta.name.to_string(), copy);
+    let found = PoolReader::backup(client, "projects/p1/backups/b1").await;
+    assert_eq!(found.unwrap().unwrap().spec.volume, mine.0);
+
+    let (gone, no_copy) = ("projects/p1/volumes/v9", "projects/p1/backups/b9");
+    assert!(PoolReader::volume(client, gone).await.unwrap().is_none());
+    assert!(PoolReader::backup(client, no_copy).await.unwrap().is_none());
+    let told = PoolReader::volume(client, &others.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(told.status.pool, None);
+    assert!(told.meta.finalizers.is_empty());
+}
+
+async fn put<T: Default + serde::Serialize>(
+    store: &Arc<dyn Store>,
+    kind: &str,
+    name: &str,
+    spec: serde_json::Value,
+) {
+    let name = velstra_cloud_model::meta::ResourceName::parse(name).unwrap();
+    let placement = velstra_cloud_model::meta::Placement::new("eu-central", "cell-1");
+    let mut meta = velstra_cloud_model::meta::Meta::new(name.clone(), placement);
+    meta.add_finalizer(POOL_RELEASE_FINALIZER);
+    let object = json!({ "meta": meta, "spec": spec, "status": T::default() });
+    let key = velstra_cloud_store::key_for("cell-1", kind, &name.to_string());
+    let absent = velstra_cloud_store::Expect::Absent;
+    let bytes = serde_json::to_vec(&object).unwrap();
+    store.put(&key, bytes, absent).await.unwrap();
 }
 
 /// The source of a migration reads the instance where its answers live.

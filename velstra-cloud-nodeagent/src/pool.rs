@@ -42,6 +42,10 @@ use crate::{
     reporting,
 };
 
+mod whose;
+
+use whose::{holds_its_name, is_not_held_yet};
+
 /// What a pool looks like from outside, right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolState {
@@ -802,24 +806,57 @@ impl PoolAgent {
 
         let here = seen.of(&name);
 
+        let may_have_leftovers = |volume: &Volume| {
+            volume.meta.is_deleting()
+                && !here.exists
+                && holds_its_name(volume, &volume.status.conditions)
+        };
+        let now;
+        let stored = if may_have_leftovers(stored) || !reconcile_volume(stored, here).is_empty() {
+            now = match self.volume_now(stored, pass).await {
+                Some(now) => now,
+                None => return,
+            };
+            &now
+        } else {
+            stored
+        };
+
+        // What is here already is looked after whatever it was made from. It is
+        // the filling of a new one that would read somebody else's bytes.
+        let stranger = stranger_in(stored).filter(|_| !here.exists && !stored.meta.is_deleting());
+        if is_not_held_yet(&stored.meta)
+            && stranger.is_none()
+            && !reconcile_volume(stored, here).is_empty()
+        {
+            let conditions = |status: &mut VolumeStatus, waits| {
+                set_condition(&mut status.conditions, waits);
+            };
+            return self
+                .waits_to_be_held(&self.volumes, stored, conditions, pass)
+                .await;
+        }
+
         let mut next = stored.clone();
         let mut trouble = None;
         let mut waits = None;
         // Before it is reported as released, or its space is never given back.
-        if stored.meta.is_deleting()
-            && !here.exists
+        if may_have_leftovers(stored)
             && let Err(e) = self.storage.clear_unfinished(&name).await
         {
             tracing::warn!(volume = %name, error = %e, "what is left of this volume could not be removed");
             pass.failures += 1;
             trouble = Some(("PoolFailed", e.to_string()));
         }
-        // What is here already is looked after whatever it was made from. It is
-        // the filling of a new one that would read somebody else's bytes.
-        let stranger = stranger_in(stored).filter(|_| !here.exists && !stored.meta.is_deleting());
         let actions = match stranger {
             Some(stranger) => {
                 trouble = Some((NOT_OF_THIS_PROJECT, format!("{stranger}; nothing was made")));
+                Vec::new()
+            }
+            // Said to be let go of, and here: it is reported as held first.
+            None if stored.meta.is_deleting()
+                && !holds_its_name(stored, &stored.status.conditions) =>
+            {
                 Vec::new()
             }
             None => reconcile_volume(stored, here),
@@ -1095,6 +1132,14 @@ impl PoolAgent {
                     .await
                     .is_none()
             {
+                continue;
+            }
+            // Not tried, so that it is not kept waiting once it is held.
+            if backup.status.agent.as_deref() == Some(&self.config.pool)
+                && !is_settled(backup)
+                && is_not_held_yet(&backup.meta)
+            {
+                self.backup_waits_to_be_held(backup, pass).await;
                 continue;
             }
             if backup.status.agent.as_deref() != Some(&self.config.pool)
@@ -1435,6 +1480,19 @@ impl PoolAgent {
             }
         }
 
+        // Already made, or already let go of. This is every pass after the
+        // first, and it has to cost one comparison.
+        if is_settled(stored) {
+            return;
+        }
+        // A copy is found by its name, and made or removed for good.
+        let Some(stored) = &self.backup_now(stored, pass).await else {
+            return;
+        };
+        if is_settled(stored) {
+            return;
+        }
+
         // Deleting: take the bytes off the target and say so, before anything
         // else. Without this a `keep: 7` schedule expired the *record* every
         // day and left the file — half a terabyte a week of copies nothing
@@ -1443,17 +1501,13 @@ impl PoolAgent {
             self.release_copy(stored, targets, pass).await;
             return;
         }
-        // Already made. This is every pass after the first, and it has to cost
-        // one comparison: a copy that exists is never made again, because a
-        // copy made later is of a different moment under a name somebody
-        // trusts.
-        if stored.status.taken {
-            return;
-        }
 
         let Some(target_path) = self.backup_destination(stored, targets, pass).await else {
             return;
         };
+        if is_not_held_yet(&stored.meta) {
+            return self.backup_waits_to_be_held(stored, pass).await;
+        }
         let path = backup_path(&target_path, &name);
         // A snapshot first, and the copy from that. Reading a device the guest
         // is still writing to for minutes gives blocks from many moments,
@@ -1792,8 +1846,33 @@ impl PoolAgent {
             }
         };
 
+        let now;
+        let stored = if reconcile_snapshot(stored, before).is_empty() {
+            stored
+        } else {
+            now = match self.snapshot_now(stored, pass).await {
+                Some(now) => now,
+                None => return,
+            };
+            &now
+        };
+        if is_not_held_yet(&stored.meta) && !reconcile_snapshot(stored, before).is_empty() {
+            let conditions = |status: &mut SnapshotStatus, waits| {
+                set_condition(&mut status.conditions, waits);
+            };
+            return self
+                .waits_to_be_held(&self.snapshots, stored, conditions, pass)
+                .await;
+        }
+        // Said to be let go of, and here: it is reported as held first.
+        let actions =
+            match stored.meta.is_deleting() && !holds_its_name(stored, &stored.status.conditions) {
+                true => Vec::new(),
+                false => reconcile_snapshot(stored, before),
+            };
+
         let mut trouble = None;
-        for action in reconcile_snapshot(stored, before) {
+        for action in actions {
             let done = match &action {
                 SnapshotAction::Take { snapshot, volume } => {
                     self.storage.take_snapshot(snapshot, volume).await
@@ -2136,6 +2215,19 @@ fn expected_backend(backend: PoolBackend) -> Option<&'static str> {
         PoolBackend::Ceph => Some("ceph"),
         PoolBackend::Directory => Some("directory"),
         PoolBackend::Lvm => Some("lvm"),
+    }
+}
+
+/// Whether there is nothing left to do for a backup.
+///
+/// A copy that exists is never made again, because a copy made later is of a
+/// different moment under a name somebody trusts. One that has a digest was
+/// finished, whatever else its record says. And once a copy was let go of, the
+/// file of that name may be another backup's.
+fn is_settled(backup: &velstra_cloud_model::resources::Backup) -> bool {
+    match backup.meta.is_deleting() {
+        true => !holds_its_name(backup, &backup.status.conditions),
+        false => backup.status.taken || backup.status.digest.is_some(),
     }
 }
 
@@ -2810,7 +2902,7 @@ mod tests {
             pool: &str,
             target: &str,
         ) -> velstra_cloud_model::resources::Backup {
-            let b: velstra_cloud_model::resources::Backup = Resource::new(
+            let mut b: velstra_cloud_model::resources::Backup = Resource::new(
                 Meta::new(
                     ResourceName::parse(&format!("projects/p1/backups/{id}")).unwrap(),
                     Placement::new("eu", "cell-1"),
@@ -2824,6 +2916,7 @@ mod tests {
                 },
                 Default::default(),
             );
+            b.meta.finalizers = vec![POOL_RELEASE_FINALIZER.to_string()];
             self.backups
                 .create(&b, &velstra_cloud_model::access::Writer::controller("pool"))
                 .await
@@ -3823,7 +3916,7 @@ mod tests {
         let source = cell.volume("nvme", 1).await;
         cell.target("archive", true, true).await;
         for index in 0..5 {
-            let volume: Volume = Resource::new(
+            let mut volume: Volume = Resource::new(
                 Meta::new(
                     ResourceName::parse(&format!("projects/p1/volumes/source-{index}")).unwrap(),
                     Placement::new("eu", "cell-1"),
@@ -3831,6 +3924,7 @@ mod tests {
                 source.spec.clone(),
                 VolumeStatus::default(),
             );
+            volume.meta.add_finalizer(POOL_RELEASE_FINALIZER);
             cell.volumes
                 .create(&volume, &Writer::controller("test"))
                 .await

@@ -886,11 +886,23 @@ impl crate::cell::PoolReader for ApiCell {
     async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>> {
         self.list("volumes").await
     }
+    async fn volume(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Volume>> {
+        self.get_one(name).await
+    }
     async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>> {
         self.list("snapshots").await
     }
+    async fn snapshot(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::Snapshot>> {
+        self.get_one(name).await
+    }
     async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>> {
         self.list("backups").await
+    }
+    async fn backup(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Backup>> {
+        self.get_one(name).await
     }
     async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
         // Not filtered by pool, and it cannot be: a target belongs to the cell

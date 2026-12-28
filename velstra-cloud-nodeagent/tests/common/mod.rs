@@ -24,7 +24,8 @@ use velstra_cloud_model::{
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Image, ImageFormat, ImageSpec, ImageStatus,
         Instance, InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER, NetworkSpec, NetworkStatus,
-        Node, NodeSpec, NodeStatus, Port, PortSpec, PortStatus, Resource, SubnetSpec, SubnetStatus,
+        Node, NodeSpec, NodeStatus, POOL_RELEASE_FINALIZER, Port, PortSpec, PortStatus, Resource,
+        SubnetSpec, SubnetStatus,
     },
     security::{SecurityGroupSpec, SecurityGroupStatus, SecurityRule},
 };
@@ -213,6 +214,11 @@ pub fn meta(name: &str) -> Meta {
     // from the outside so that this line cannot go back to being the only place
     // it holds.
     meta.add_finalizer(NODE_RELEASE_FINALIZER);
+    // The other one is for what a pool makes; `a_pool_waits_for_the_controllers` in
+    // `velstra-cloud-e2e` asserts that a cell puts it on all of these.
+    if matches!(meta.name.collection(), "volumes" | "snapshots" | "backups") {
+        meta.add_finalizer(POOL_RELEASE_FINALIZER);
+    }
     meta
 }
 

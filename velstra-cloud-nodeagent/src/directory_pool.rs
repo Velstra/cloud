@@ -429,6 +429,7 @@ impl Storage for DirectoryPool {
             )));
         }
         let path = self.volume_path(volume);
+        refuse_to_replace(&path)?;
 
         match source {
             Origin::Blank => {
@@ -553,6 +554,7 @@ impl Storage for DirectoryPool {
             ))
         })?;
         let path = self.snapshot_path(snapshot);
+        refuse_to_replace(&path)?;
         // A full copy, and the rename is what makes it exist. Anything that
         // reported a half-written copy would be reporting it for ever: the model
         // never takes a snapshot a second time, because a copy made later is a
@@ -570,6 +572,18 @@ impl Storage for DirectoryPool {
                 path.display()
             ))),
         }
+    }
+}
+
+/// Volumes and snapshots are made once: what has the name already is somebody's data.
+/// The copy of a backup is not one of them, it is written again until it is finished.
+fn refuse_to_replace(path: &Path) -> Result<()> {
+    match path.exists() {
+        true => Err(HostError::failed(format!(
+            "{} is there already, and is not replaced",
+            path.display()
+        ))),
+        false => Ok(()),
     }
 }
 

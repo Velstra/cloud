@@ -124,6 +124,27 @@ async fn a_blank_volume_is_made_and_read_back_at_the_size_that_was_asked_for() {
     pool.destroy(VOLUME).await.expect("destroying twice");
 }
 
+/// What has the name already is somebody's data.
+#[tokio::test]
+async fn nothing_is_made_over_a_volume_or_a_snapshot_that_is_there() {
+    needs_qemu_img!();
+    let dir = Dir::new("made-once");
+    let pool = dir.pool();
+    let blank = |gib| pool.provision(VOLUME, gib, Origin::Blank, None);
+    blank(1).await.unwrap();
+    pool.take_snapshot(SNAPSHOT, VOLUME).await.unwrap();
+    let before = pool.observe().await.unwrap();
+
+    let error = blank(2).await.unwrap_err().to_string();
+    assert!(error.contains("there already"), "{error}");
+    pool.grow(VOLUME, 3).await.unwrap();
+    pool.take_snapshot(SNAPSHOT, VOLUME).await.unwrap_err();
+
+    let after = pool.observe().await.unwrap();
+    assert_eq!(after.volumes[VOLUME], 3);
+    assert_eq!(after.snapshots, before.snapshots);
+}
+
 #[tokio::test]
 async fn a_volume_grows_and_never_shrinks() {
     needs_qemu_img!();
