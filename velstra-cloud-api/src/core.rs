@@ -2030,8 +2030,8 @@ impl Api {
         .at("spec.devices"))
     }
 
-    /// The same for a guest that is there. One it has already stays, also after
-    /// the leave was taken back.
+    /// The same for a guest that is there. What it has already stays, also after
+    /// the leave was taken back, and may be given up one by one.
     async fn refuse_hardware_added_without_leave(
         &self,
         name: &ResourceName,
@@ -2042,7 +2042,13 @@ impl Api {
             return Ok(());
         };
         let stored: Instance = self.typed(name).await?;
-        if *asked == json!(stored.spec.devices) {
+        let mut has = stored.spec.devices;
+        let asked = asked.as_array().map(Vec::as_slice).unwrap_or_default();
+        let is_more = asked.iter().any(|class| {
+            let kept = has.iter().position(|one| class == one);
+            kept.map(|at| has.swap_remove(at)).is_none()
+        });
+        if !is_more {
             return Ok(());
         }
         let project = governing_project(name);
@@ -2061,6 +2067,20 @@ impl Api {
         Ok(sizes
             .iter()
             .any(|size| spec.get(size).is_some_and(|asked| *asked != stored[*size])))
+    }
+
+    /// A guest that is made on a node of the operator's choice passes the
+    /// scheduler by, which gives the others their machine type. Without a node
+    /// that says what it has, it keeps the one it is started with.
+    async fn settle_machine_type(&self, spec: &mut Value) {
+        let has = |field: &str| spec.get(field).is_some_and(|value| !value.is_null());
+        if !has("node") || has("machine_type") {
+            return;
+        }
+        let nodes: Vec<Node> = self.typed_list("", "nodes").await.unwrap_or_default();
+        if let Some(newest) = velstra_cloud_model::hypervisor::newest_shared(&nodes) {
+            spec["machine_type"] = json!(newest);
+        }
     }
 
     /// Whether this caller may claim an address the world can reach.
@@ -3383,6 +3403,8 @@ impl Api {
         if kind == "instances" {
             self.refuse_a_boot_volume_that_is_not_free(parent, &name, &spec)
                 .await?;
+            self.refuse_volumes_of_another_guest(parent, &name, &spec, None)
+                .await?;
             self.refuse_a_device_this_project_was_not_given(&spec, allowed_in, who)
                 .await?;
             self.refuse_a_port_two_guests_would_share(&name, &spec)
@@ -3411,11 +3433,15 @@ impl Api {
             self.refuse_a_pool_this_cell_does_not_have(project, &spec)
                 .await?;
         }
+        if kind == "instances" {
+            refuse_an_unknown_machine_type(&spec)?;
+            self.settle_machine_type(&mut spec).await;
+        }
         if kind == "attachments" {
             self.refuse_an_attachment_to_something_that_is_not_there(&spec)
                 .await?;
             self.settle_node(&mut spec, None).await?;
-            self.refuse_a_second_holder(parent, &spec).await?;
+            self.refuse_a_second_holder(parent, &name, &spec).await?;
         }
         if kind == "volumes" {
             // Refused here rather than by the pool agent, which is where it
@@ -5006,7 +5032,16 @@ impl Api {
                 }
             }
             if name.collection() == "instances" {
+                refuse_an_unknown_machine_type(spec)?;
                 self.refuse_hardware_added_without_leave(name, spec, who)
+                    .await?;
+            }
+            if name.collection() == "instances"
+                && (spec.get("volumes").is_some() || spec.get("boot_volume").is_some())
+            {
+                let current: Instance = self.typed(name).await?;
+                let parent = name.parent().map(|p| p.to_string()).unwrap_or_default();
+                self.refuse_volumes_of_another_guest(&parent, name, spec, Some(&current.spec))
                     .await?;
             }
             // The same rule on the way in as on creation: a port handed to a
@@ -5232,8 +5267,7 @@ impl Api {
         let Ok(spec) = serde_json::from_value::<ImageSpec>(merged) else {
             return Ok(None);
         };
-        let is_checked = stored.status.verified_format.is_some() && stored.status.covers(&spec);
-        if is_checked || stored.spec.names_the_same_bytes_as(&spec) {
+        if stored.status.covers(&spec) || stored.spec.names_the_same_bytes_as(&spec) {
             return Ok(None);
         }
         let mut conditions = stored.status.conditions.clone();
@@ -6527,6 +6561,101 @@ impl Api {
 
     // ---- attachments ------------------------------------------------------
 
+    /// Refuse to open a volume that another guest already holds.
+    ///
+    /// One writer at a time is the whole contract of a block device. Two
+    /// guests with the same RBD image or the same logical volume open
+    /// read-write on two machines do not fail: they succeed, and the
+    /// filesystem is destroyed by the second one's cache.
+    ///
+    /// Refused here so that whoever asks is told at once. Of two requests at the same
+    /// moment the second is judged again, by [`velstra_cloud_store::Admission`]. What
+    /// is stored already is decided behind the API, by the attachment controller.
+    async fn refuse_a_second_holder(
+        &self,
+        parent: &str,
+        name: &ResourceName,
+        spec: &Value,
+    ) -> ApiResult<()> {
+        let said = |field: &str| spec.get(field).and_then(Value::as_str);
+        let (Some(volume), guest) = (said("volume"), said("instance").unwrap_or_default()) else {
+            return Ok(());
+        };
+        let wanted = [(volume.to_string(), "spec.volume")];
+        self.refuse_volumes_another_guest_has(parent, guest, &wanted)
+            .await?;
+        // The same guest twice would be one open that two objects speak for.
+        let held: Vec<velstra_cloud_model::resources::Attachment> =
+            self.typed_list(parent, "attachments").await?;
+        let is_second = |a: &velstra_cloud_model::resources::Attachment| {
+            a.spec.volume == volume && a.meta.name != *name
+        };
+        match held.into_iter().find(is_second) {
+            Some(a) => Err(already_attached(volume, &a.spec.instance).at("spec.volume")),
+            None => Ok(()),
+        }
+    }
+
+    /// The volumes a guest is made with, or that a change adds to it, are no other
+    /// guest's: not attached to one, not on the list of one, and not what one boots from.
+    ///
+    /// Only what is new is asked about, so a change of something else is not refused for
+    /// what is stored already.
+    async fn refuse_volumes_of_another_guest(
+        &self,
+        parent: &str,
+        guest: &ResourceName,
+        spec: &Value,
+        stored: Option<&InstanceSpec>,
+    ) -> ApiResult<()> {
+        let stored = |volume: &str| {
+            stored.is_some_and(|s| s.boot_volume == volume || s.volumes.iter().any(|v| v == volume))
+        };
+        let listed = spec.get("volumes").and_then(Value::as_array);
+        let listed = listed.into_iter().flatten().map(|v| (v, "spec.volumes"));
+        let boots = spec.get("boot_volume").map(|v| (v, "spec.bootVolume"));
+        let wanted: Vec<_> = listed
+            .chain(boots)
+            .filter_map(|(volume, field)| Some((volume.as_str()?.to_string(), field)))
+            .filter(|(volume, _)| !volume.is_empty() && !stored(volume))
+            .collect();
+        self.refuse_volumes_another_guest_has(parent, &guest.to_string(), &wanted)
+            .await
+    }
+
+    async fn refuse_volumes_another_guest_has(
+        &self,
+        parent: &str,
+        guest: &str,
+        wanted: &[(String, &'static str)],
+    ) -> ApiResult<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let held: Vec<velstra_cloud_model::resources::Attachment> =
+            self.typed_list(parent, "attachments").await?;
+        let guests: Vec<Instance> = self.typed_list(parent, "instances").await?;
+        let attached = held
+            .iter()
+            .map(|a| (a.spec.volume.as_str(), a.spec.instance.clone()));
+        let asked_for = guests.iter().flat_map(|g| {
+            let boots = std::iter::once(&g.spec.boot_volume);
+            let all = boots.chain(&g.spec.volumes);
+            all.map(|volume| (volume.as_str(), g.meta.name.to_string()))
+        });
+        for (volume, other) in attached.chain(asked_for) {
+            if let Some((_, field)) = wanted.iter().find(|(wanted, _)| wanted == volume)
+                && other != guest
+            {
+                // Something stored may name a guest of another project. That one is not named.
+                let beside = ResourceName::parse(volume).map_err(ApiError::from)?;
+                let other = told::name_or(&other, &beside, "another guest");
+                return Err(already_attached(volume, &other).at(*field));
+            }
+        }
+        Ok(())
+    }
+
     /// An attachment's node is the instance's node.
     ///
     /// The model says so — "copied from the instance so the agent's watch
@@ -6543,45 +6672,6 @@ impl Api {
     ///
     /// `fallback` is the instance a change is being made against, since a
     /// change carries only what it changes.
-    /// Refuse to open a volume that another guest already holds.
-    ///
-    /// One writer at a time is the whole contract of a block device. Two
-    /// guests with the same RBD image or the same logical volume open
-    /// read-write on two machines do not fail: they succeed, and the
-    /// filesystem is destroyed by the second one's cache. Nothing else in the
-    /// platform was checking — an attachment is per (volume, instance), so two
-    /// of them are two different objects and neither collided with the other.
-    ///
-    /// Refused at admission rather than left to the pool agent, because by the
-    /// time an agent sees it the other node has already opened the device.
-    ///
-    /// A second attachment of the same volume to the *same* guest is not this:
-    /// it is the same open, asked for twice, and it collides on the object's
-    /// own name.
-    async fn refuse_a_second_holder(&self, parent: &str, spec: &Value) -> ApiResult<()> {
-        let Some(volume) = spec.get("volume").and_then(Value::as_str) else {
-            return Ok(());
-        };
-        let instance = spec.get("instance").and_then(Value::as_str).unwrap_or("");
-        let held: Vec<velstra_cloud_model::resources::Attachment> =
-            self.typed_list(parent, "attachments").await?;
-        for a in held {
-            if a.spec.volume == volume && a.spec.instance != instance {
-                return Err(ApiError::new(
-                    Code::FailedPrecondition,
-                    format!(
-                        "{volume} is already attached to {}. A volume is opened by one guest at \
-                         a time: two writers on one device destroy the filesystem, and neither \
-                         of them is told. Detach it there first.",
-                        a.spec.instance
-                    ),
-                )
-                .at("spec.volume"));
-            }
-        }
-        Ok(())
-    }
-
     async fn settle_node(&self, spec: &mut Value, fallback: Option<&str>) -> ApiResult<()> {
         let stated = spec
             .get("node")
@@ -11209,6 +11299,25 @@ fn refuse_a_local_source_from_a_tenant(
     .at("spec.source_url"))
 }
 
+/// Which machine types there are for a guest. Who may choose one is said in
+/// [`fields`].
+fn refuse_an_unknown_machine_type(spec: &Value) -> ApiResult<()> {
+    let Some(stated) = spec.get("machine_type").filter(|t| !t.is_null()) else {
+        return Ok(());
+    };
+    let is_known = stated
+        .as_str()
+        .is_some_and(|t| velstra_cloud_model::hypervisor::board_version(t).is_some());
+    if is_known {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        Code::InvalidArgument,
+        format!("{stated} is not a machine type guests are started with; one is `pc-i440fx-10.0`"),
+    )
+    .at("spec.machineType"))
+}
+
 fn is_local_source(source: &str) -> bool {
     let scheme = source.trim_start().get(..5);
     scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
@@ -11603,6 +11712,17 @@ fn check_vip(spec: &Value) -> ApiResult<()> {
         ))
         .at("spec.vip")),
     }
+}
+
+fn already_attached(volume: &str, guest: &str) -> ApiError {
+    ApiError::new(
+        Code::FailedPrecondition,
+        format!(
+            "{volume} is already attached to {guest}. A volume is opened by one guest at a time: \
+             two writers on one device destroy the filesystem, and neither of them is told. \
+             Detach it there first."
+        ),
+    )
 }
 
 /// Which schedule made a copy, of a disk or a backup, is written down by the schedule

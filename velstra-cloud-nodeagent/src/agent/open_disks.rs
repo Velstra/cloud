@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
-    resources::{Attachment, Instance, Node},
+    resources::{Attachment, Instance, InstanceState, Node},
     storage::DISKS_IN_PLACE,
 };
 
@@ -22,6 +22,8 @@ use crate::{
 };
 
 pub(super) const WRONG_PLACE: &str = "WrongPlace";
+/// On a guest that lists volumes: whether it has them.
+pub(super) const VOLUMES: &str = "VolumesAttached";
 /// So many are named on the node. The rest is counted.
 const NAMED: usize = 5;
 
@@ -240,4 +242,45 @@ impl Agent {
         }
         misplaced
     }
+}
+
+/// On the guest: which volumes of its list it does not have.
+///
+/// A guest starts without them and gets each one while it runs, as soon as its place is
+/// known and no other guest has it. Until then the guest runs with fewer disks than its
+/// spec says, and that is not to be found out inside of it.
+pub fn say_what_is_missing(next: &mut Instance, host: &HostState) {
+    let name = next.meta.name.to_string();
+    if is_answered(host, &name).is_err() {
+        return;
+    }
+    let runs = (host.vms.get(&name)).is_some_and(|vm| vm.state == InstanceState::Running);
+    if next.spec.volumes.is_empty() || !runs {
+        next.status.conditions.retain(|c| c.kind != VOLUMES);
+        return;
+    }
+    // Of this guest, and not `host.volumes`: another one here may have it open.
+    let open = host.open_disks.get(&name).into_iter().flatten();
+    let has: BTreeSet<String> = open
+        .filter_map(|d| d.volume.clone().or_else(|| places::volume_at(&d.place)))
+        .collect();
+    let listed = next.spec.volumes.iter();
+    let missing: Vec<&str> = listed
+        .filter(|volume| !has.contains(*volume))
+        .map(String::as_str)
+        .collect();
+    let (status, reason, message) = match missing.is_empty() {
+        true => (ConditionStatus::True, "AllAttached", String::new()),
+        false => (
+            ConditionStatus::False,
+            "WaitingForVolumes",
+            format!(
+                "the guest runs without {}. A volume is attached once its pool has placed it and \
+                 no other guest has it",
+                missing.join(", ")
+            ),
+        ),
+    };
+    let said = Condition::new(VOLUMES, status, reason, &message, next.meta.generation);
+    set_condition(&mut next.status.conditions, said);
 }

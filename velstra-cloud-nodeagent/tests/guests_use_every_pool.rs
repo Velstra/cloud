@@ -15,14 +15,23 @@
 //!   `client.admin`.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use velstra_cloud_model::resources::ImageFormat;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
+use velstra_cloud_model::{
+    hypervisor::{self, GuestHypervisor},
+    migration::MigrationMode,
+    resources::ImageFormat,
+};
 use velstra_cloud_nodeagent::{
-    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, VmRequest, Vmm,
+    Boot, CloudHypervisorVmm, Layout, QemuVmm, Scope, Transfer, VmRequest, Vmm,
     ceph_pool::{CephConfig, CephPool},
     directory_pool::DirectoryPool,
     hostfs,
@@ -37,6 +46,17 @@ const MIB: usize = 1 << 20;
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Asked for by name where only one hypervisor is worth the time.
+fn is_wanted(kind: &str) -> bool {
+    if std::env::var("VELSTRA_TEST_HYPERVISOR").is_ok_and(|only| only != kind) {
+        return false;
+    }
+    if !on_path(kind) {
+        eprintln!("skipped {kind}: not on this machine");
+    }
+    on_path(kind)
 }
 
 /// A disk with [`MARK`] on its second sector, published as an image.
@@ -109,21 +129,103 @@ impl Machine {
             boot_volume,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }
 
     /// Whether the hypervisor says that these volumes are open, each at the place
-    /// that is its own. The disk the agent keeps for the guest is not among them.
+    /// that is its own and by its name. The disk the agent keeps for the guest is not
+    /// among them.
     async fn has_open(&self, instance: &str, volumes: &[&str]) -> Result<(), String> {
         let host = self.vmm.observe().await.map_err(|e| e.to_string())?;
         let open = host.open_disks.get(instance).cloned().unwrap_or_default();
         let mut found: Vec<_> = open.iter().map(|d| places::volume_at(&d.place)).collect();
         found.sort();
         let wanted: Vec<_> = volumes.iter().map(|v| Some(v.to_string())).collect();
-        match found == wanted {
+        let are_named = open.iter().all(|d| d.volume == places::volume_at(&d.place));
+        match found == wanted && are_named {
             true => Ok(()),
             false => Err(format!("{volumes:?} are to be open, and it says {open:?}")),
+        }
+    }
+
+    async fn volumes(&self) -> BTreeMap<String, String> {
+        self.vmm.observe().await.unwrap().volumes
+    }
+
+    /// Take a volume from the running guest, and wait until its process has let
+    /// go of it. The one it boots from stays.
+    async fn gives_back(&self, instance: &str, volume: &str, stays: &str) -> Result<(), String> {
+        let started = Instant::now();
+        let mut held = String::new();
+        while started.elapsed() < patience() {
+            // Once more, like the agent does in each pass.
+            let done = match self.volumes().await.contains_key(volume) {
+                true => self.vmm.close_volume(instance, volume).await,
+                false => self.vmm.cleanup_detached_volume(instance, volume).await,
+            };
+            let after = self.volumes().await;
+            match done {
+                Err(why) => held = why.to_string(),
+                Ok(()) if !after.contains_key(stays) => return Err(format!("{stays} is gone")),
+                Ok(()) if !after.contains_key(volume) => return Ok(()),
+                Ok(()) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(format!("{volume} is still held: {held}"))
+    }
+
+    /// A guest that stands still lets nothing go. Asked to, it keeps the volume,
+    /// and the agent says so until the guest goes on.
+    async fn keeps_while_it_stands(&self, instance: &str, volume: &str) -> Result<(), String> {
+        let before = self.volumes().await;
+        if !before.contains_key(volume) {
+            return Err(format!("it has {volume}, and says {before:?}"));
+        }
+        self.stand_still(instance, true).await;
+        let mut is_held = true;
+        for _ in 0..2 {
+            // Refused by one hypervisor and only noted by the other.
+            let _ = self.vmm.close_volume(instance, volume).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            is_held &= self.volumes().await.contains_key(volume);
+        }
+        self.stand_still(instance, false).await;
+        match is_held {
+            true => Ok(()),
+            false => Err(format!("{volume} counts as released while it is open")),
+        }
+    }
+
+    /// Stop the guest's processor, or let it go on. The agent has no such call.
+    async fn stand_still(&self, instance: &str, still: bool) {
+        let (socket, said) = match self.vmm.vmm_name() {
+            "cloud-hypervisor" => {
+                let call = if still { "pause" } else { "resume" };
+                let asked = format!(
+                    "PUT /api/v1/vm.{call} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                );
+                ("api.sock", asked)
+            }
+            _ => {
+                let call = if still { "stop" } else { "cont" };
+                let hello = r#"{"execute":"qmp_capabilities"}"#;
+                ("qmp.sock", format!("{hello}\n{{\"execute\":\"{call}\"}}\n"))
+            }
+        };
+        let mut stream = UnixStream::connect(self.layout.socket(instance, socket))
+            .await
+            .unwrap();
+        stream.write_all(said.as_bytes()).await.unwrap();
+        // Long enough to be carried out, and the answer read.
+        let mut answer = vec![0; 4096];
+        for _ in 0..4 {
+            let wait = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut answer));
+            if !matches!(wait.await, Ok(Ok(read)) if read > 0) {
+                break;
+            }
         }
     }
 
@@ -151,8 +253,8 @@ fn patience() -> Duration {
     Duration::from_secs(told.and_then(|secs| secs.parse().ok()).unwrap_or(20))
 }
 
-/// Boot from the image, attach a second volume made from it, detach nothing:
-/// the guest goes away with both.
+/// Boot from the image, attach a second volume made from it and take it away
+/// again while the guest goes on with the first.
 async fn one_case(
     machine: &Machine,
     pool: Option<&dyn Storage>,
@@ -211,10 +313,21 @@ async fn one_case(
     if read.is_ok() {
         read = machine.has_open(instance, &[data, root]).await;
     }
-    machine.vmm.delete(instance).await.map_err(failed)?;
-    for volume in [root, data] {
-        pool.destroy(volume).await.map_err(failed)?;
+    if read.is_ok() {
+        read = machine.keeps_while_it_stands(instance, data).await;
     }
+    if read.is_ok() {
+        read = machine.gives_back(instance, data, root).await;
+    }
+    // While the guest runs: LVM and Ceph refuse a volume that is still open.
+    if read.is_ok() {
+        read = pool.destroy(data).await.map_err(failed);
+    }
+    machine.vmm.delete(instance).await.map_err(failed)?;
+    if read.is_err() {
+        let _ = pool.destroy(data).await;
+    }
+    pool.destroy(root).await.map_err(failed)?;
     read
 }
 
@@ -267,12 +380,7 @@ async fn a_guest_reads_its_disks_on_every_pool() {
         let stored = publish(&dir.path().join("images"), format);
         assert!(hostfs::stored_as(&stored.replace('-', ":")).is_some());
         for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
-            // Asked for by name where only one of them is worth the time.
-            if std::env::var("VELSTRA_TEST_HYPERVISOR").is_ok_and(|only| only != kind) {
-                continue;
-            }
-            if !on_path(kind) {
-                eprintln!("skipped {kind}: not on this machine");
+            if !is_wanted(kind) {
                 continue;
             }
             let machine = Machine::new(kind, dir.path(), &guest);
@@ -292,4 +400,171 @@ async fn a_guest_reads_its_disks_on_every_pool() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Of a running guest: its release, which is this node's, and the machine type
+/// it was started with. One that this QEMU does not have becomes its newest.
+#[tokio::test]
+async fn a_running_guest_is_what_it_was_started_with() {
+    let Some(guest) = std::env::var_os("VELSTRA_TEST_GUEST").map(PathBuf::from) else {
+        eprintln!("skipped: no VELSTRA_TEST_GUEST");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("vm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("images/incoming")).unwrap();
+    let stored = publish(&dir.path().join("images"), ImageFormat::Raw);
+    for kind in ["qemu-system-x86_64", "cloud-hypervisor"] {
+        if !is_wanted(kind) {
+            continue;
+        }
+        let machine = Machine::new(kind, dir.path(), &guest);
+        let node = machine.vmm.observe().await.unwrap().hypervisor.unwrap();
+        let newest = hypervisor::newest(&node.machine_types);
+        let older = node
+            .machine_types
+            .iter()
+            .find(|t| Some(*t) != newest.as_ref());
+        assert_eq!(older.is_some(), kind.starts_with("qemu"), "{node:?}");
+        for (given, wanted) in [
+            (older.cloned(), older.cloned()),
+            (Some("pc-i440fx-99.0".to_string()), newest),
+        ] {
+            let has = runs_with(&machine, &stored, given).await;
+            assert!(
+                has.version.starts_with(&node.version),
+                "{has:?} on {node:?}"
+            );
+            assert_eq!(has.machine_type, wanted.unwrap_or_default());
+        }
+        eprintln!("ok: {kind} {}", node.version);
+    }
+}
+
+async fn runs_with(machine: &Machine, stored: &str, given: Option<String>) -> GuestHypervisor {
+    let instance = "projects/p1/instances/machine-1";
+    let digest = stored.replace('-', ":");
+    let made = machine
+        .vmm
+        .create_disk(instance, 1, &digest, ImageFormat::Raw)
+        .await;
+    made.unwrap();
+    let request = VmRequest {
+        machine_type: given,
+        ..machine.request(instance, None)
+    };
+    machine.vmm.start(&request).await.unwrap();
+    let mut seen = None;
+    let started = Instant::now();
+    while seen.is_none() && started.elapsed() < patience() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let host = machine.vmm.observe().await.unwrap();
+        seen = host.hypervisors.get(instance).cloned();
+    }
+    machine.vmm.delete(instance).await.unwrap();
+    seen.expect("it runs and says under what")
+}
+
+/// From one VMM to another next to it, over a unix socket. The platform moves a
+/// guest only to another node; this is the same transfer without needing one.
+/// With a disk of its own, and booted from a volume with a second one attached:
+/// that one can still be taken away where the guest arrived.
+#[tokio::test]
+async fn a_guest_moves_to_another_vmm() {
+    let Some(guest) = std::env::var_os("VELSTRA_TEST_GUEST").map(PathBuf::from) else {
+        eprintln!("skipped: no VELSTRA_TEST_GUEST");
+        return;
+    };
+    // The other one cannot: its guest's vsock address is taken until it is gone.
+    if !is_wanted("cloud-hypervisor") {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("vl")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("images/incoming")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pool")).unwrap();
+    let stored = publish(&dir.path().join("images"), ImageFormat::Raw);
+    let machine = Machine::new("cloud-hypervisor", dir.path(), &guest);
+    let instance = "projects/p1/instances/moves-1";
+
+    let digest = stored.replace('-', ":");
+    let made = machine
+        .vmm
+        .create_disk(instance, 1, &digest, ImageFormat::Raw)
+        .await;
+    made.unwrap();
+    let request = machine.request(instance, None);
+    let own_disk = moves(&machine, &request, &[]).await;
+    machine.vmm.delete(instance).await.unwrap();
+
+    let pool = DirectoryPool::new(dir.path().join("pool"), dir.path().join("images"));
+    let (root, data) = ("projects/p1/volumes/root", "projects/p1/volumes/data");
+    for volume in [root, data] {
+        let image = Origin::Image {
+            name: "projects/p1/images/raw",
+            stored: Some(&stored),
+            digest: None,
+            source: None,
+            format: ImageFormat::Raw,
+        };
+        pool.provision(volume, 1, image, None).await.unwrap();
+    }
+    let at_root = pool.at(root).await.unwrap();
+    let at_data = pool.at(data).await.unwrap();
+    let request = machine.request(instance, Some((root, at_root)));
+    let mut volumes = moves(&machine, &request, &[(data, &at_data)]).await;
+    if volumes.is_ok() {
+        volumes = machine.gives_back(instance, data, root).await;
+    }
+    machine.vmm.delete(instance).await.unwrap();
+    assert_eq!((own_disk, volumes), (Ok(()), Ok(())));
+}
+
+/// Start it, attach these, move it, and see it go on in another process.
+async fn moves(
+    machine: &Machine,
+    request: &VmRequest,
+    attached: &[(&str, &str)],
+) -> Result<(), String> {
+    let (vmm, instance) = (&machine.vmm, request.instance.as_str());
+    let failed = |e: velstra_cloud_nodeagent::host::HostError| e.to_string();
+    vmm.start(request).await.map_err(failed)?;
+    machine.reads(instance, "vda").await?;
+    for (volume, at) in attached {
+        let opened = vmm.open_volume(instance, volume, at, false, Default::default());
+        opened.await.map_err(failed)?;
+        machine.reads(instance, "vdb").await?;
+    }
+    let runs_as = async || {
+        let host = vmm.observe().await.unwrap();
+        host.vms.get(instance).and_then(|vm| vm.pid)
+    };
+    let before = runs_as().await.ok_or("it runs without a process")?;
+    let url = vmm
+        .prepare_receiver(request, &[], MigrationMode::Live)
+        .await;
+    let transfer = Transfer {
+        instance: instance.to_string(),
+        url: url.map_err(failed)?,
+        mode: MigrationMode::Live,
+        downtime_ms: 300,
+        timeout_s: 60,
+        connections: 1,
+    };
+    assert!(transfer.url.starts_with("unix:"), "{}", transfer.url);
+    vmm.send(&transfer).await.map_err(failed)?;
+    let started = Instant::now();
+    while runs_as().await.is_none_or(|pid| pid == before) {
+        if started.elapsed() > patience() {
+            let vms = vmm.observe().await.unwrap().vms;
+            return Err(format!("it never arrived: {:?}", vms.get(instance)));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The console begins anew where it arrives.
+    machine.reads(instance, "vda").await
 }

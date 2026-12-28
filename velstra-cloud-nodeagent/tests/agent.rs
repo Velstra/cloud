@@ -14,8 +14,9 @@ use velstra_cloud_model::{
     meta::ConditionStatus,
     resources::{DesiredState, InstanceState},
     security::{Direction, PortRange, Protocol, Remote, ResolvedRule, SecurityRule},
+    throttle::Limits,
 };
-use velstra_cloud_nodeagent::{Datapath, FakeDatapath, FakeVmm, Fault, Pass, agent::Agent};
+use velstra_cloud_nodeagent::{Datapath, FakeDatapath, FakeVmm, Fault, Pass, Vmm, agent::Agent};
 
 const I1: &str = "projects/p1/instances/i1";
 const PORT_A: &str = "projects/p1/ports/port-a";
@@ -508,6 +509,92 @@ async fn what_a_disk_may_take_reaches_the_hypervisor() {
         }),
         "the hypervisor was not told what this disk may take"
     );
+}
+
+/// Give the attachment these limits, as its controller does.
+async fn limit(store: &Arc<dyn velstra_cloud_store::Store>, attachment: &str, iops: u32) -> Limits {
+    let mut stored = read_attachment(store, attachment).await;
+    stored.spec.limits = Limits {
+        iops,
+        ..Limits::default()
+    };
+    stored.meta.generation += 1;
+    let controller = velstra_cloud_model::access::Writer::controller("test");
+    let attachments = common::attachments(store);
+    attachments.update(&stored, &controller).await.unwrap();
+    stored.spec.limits
+}
+
+/// A disk that is open has the limits of its attachment after a pass, whether
+/// they were changed, taken away, or never given to it.
+#[tokio::test]
+async fn an_open_disk_gets_the_limits_it_does_not_have() {
+    let store = store();
+    let attachment = "projects/p1/attachments/a1";
+    let volume = "projects/p1/volumes/v1";
+    create_attachment(&store, attachment, volume, I1, "node-a").await;
+    let vmm = FakeVmm::new();
+    let agent = node_agent(store.clone(), "node-a", &vmm, &FakeDatapath::new());
+    agent.resync().await;
+    assert_eq!(vmm.throttle_on(volume), Some(Limits::default()));
+
+    for iops in [700, 300, 0] {
+        let wanted = limit(&store, attachment, iops).await;
+        agent.resync().await;
+        assert_eq!(vmm.throttle_on(volume), Some(wanted));
+    }
+
+    // The guest has lost them, and there is a new agent.
+    let wanted = limit(&store, attachment, 900).await;
+    agent.resync().await;
+    let none = Limits::default();
+    vmm.limit_volume(I1, volume, none).await.unwrap();
+    let agent = node_agent(store.clone(), "node-a", &vmm, &FakeDatapath::new());
+    agent.resync().await;
+    assert_eq!(vmm.throttle_on(volume), Some(wanted));
+
+    // What a disk has is not set again.
+    let before = vmm.count(Fault::LimitVolume, volume);
+    let settled = agent.resync().await;
+    assert_eq!((settled.actions, settled.reports), (0, 0), "{settled:?}");
+    assert_eq!(vmm.count(Fault::LimitVolume, volume), before);
+    assert_eq!(vmm.count(Fault::OpenVolume, volume), 1);
+}
+
+/// Limits a hypervisor refuses are on the attachment until it takes them, and they
+/// do not keep a volume from being let go of.
+#[tokio::test]
+async fn limits_that_are_refused_are_said_and_tried_again() {
+    let store = store();
+    let attachment = "projects/p1/attachments/a1";
+    let volume = "projects/p1/volumes/v1";
+    create_attachment(&store, attachment, volume, I1, "node-a").await;
+    let vmm = FakeVmm::new();
+    let agent = node_agent(store.clone(), "node-a", &vmm, &FakeDatapath::new());
+    agent.resync().await;
+
+    vmm.fail(Fault::LimitVolume, volume, "it does not take them");
+    let wanted = limit(&store, attachment, 700).await;
+    for _ in 0..2 {
+        assert_eq!(agent.resync().await.failures, 1);
+        let status = read_attachment(&store, attachment).await.status;
+        let said = condition(&status.conditions, "HostActions");
+        assert_eq!(said.status, ConditionStatus::False);
+        assert!(said.message.contains("it does not take them"), "{said:?}");
+        assert!(status.attached);
+    }
+    vmm.heal(Fault::LimitVolume, volume);
+    assert_eq!(agent.resync().await.failures, 0);
+    assert_eq!(vmm.throttle_on(volume), Some(wanted));
+
+    vmm.fail(Fault::LimitVolume, volume, "it does not take them");
+    limit(&store, attachment, 800).await;
+    common::request_delete_attachment(&store, attachment).await;
+    agent.resync().await;
+    let status = read_attachment(&store, attachment).await.status;
+    assert_eq!(vmm.throttle_on(volume), None, "it is still open");
+    let released = condition(&status.conditions, "Released");
+    assert_eq!(released.status, ConditionStatus::True);
 }
 
 #[tokio::test]
@@ -1079,6 +1166,7 @@ async fn an_image_changed_after_its_check_is_not_fetched() {
         async move {
             let mut image = images.get(IMAGE).await.unwrap().unwrap();
             image.status.verified_digest = image.spec.digest.clone();
+            image.status.verified_format = Some(image.spec.format);
             image.status.verified_source_url = source.into();
             image.status.verified_size_bytes = image.spec.size_bytes;
             images

@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use velstra_cloud_model::{
-    authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell, meta::ResourceName,
-    reconcile::kind_of,
+    assignment::Assignee, authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell,
+    meta::ResourceName, reconcile::kind_of,
 };
 
 use super::{Api, Filter, governing_project, joined, ranges};
@@ -65,6 +65,7 @@ const OWN_WORDS: &[&str] = &[
     "SubnetNotAddressable",
     "Unused",
     "VmFailed",
+    "WaitingForVolumes",
     "WrongPlace",
     // Volumes and their copies.
     "Destroying",
@@ -232,7 +233,8 @@ const NOT_DONE: Phrases = &[
     ("of memory left", "its machine has not enough memory left"),
     (
         "nothing has attached it yet",
-        "its boot volume is not attached yet",
+        "its boot volume is not attached yet. That is done once it is ready and no other guest \
+         has it",
     ),
     (
         "so there is nothing to boot from",
@@ -267,6 +269,26 @@ const NOT_DONE: Phrases = &[
     (
         "already belongs to another port",
         "its port has no network yet",
+    ),
+    (
+        "does not know the guest's CPU model",
+        "its machine cannot present the processor the guest asks for",
+    ),
+    (
+        "a disk of the guest could not be opened",
+        "a disk of the guest could not be opened on its machine",
+    ),
+    (
+        "does not have enough memory for the guest",
+        "its machine has not enough memory left",
+    ),
+    (
+        "a device the guest needs is not available",
+        "a device the guest needs is not available on its machine",
+    ),
+    (
+        "the hypervisor ended; the operator sees",
+        "the guest ended as soon as it was started; the operators of this cell can read why",
     ),
 ];
 
@@ -334,6 +356,12 @@ fn take_what_is_the_cells(kind: &str, document: &mut Value) -> Vec<String> {
                 _ => {}
             }
         }
+    }
+    // A guest sees its own hardware, so the machine type stays. Which release the cell
+    // runs is for those who upgrade it.
+    let process = document.pointer_mut("/status/hypervisor");
+    if let Some(process) = process.and_then(Value::as_object_mut) {
+        process.remove("version");
     }
     taken.retain(|one| !one.is_empty());
     taken
@@ -590,12 +618,18 @@ impl Api {
         }
     }
 
-    /// The same for a list or a watch that is narrowed by one.
+    /// The same for a list or a watch that is narrowed by one, or by a machine.
     pub(super) fn refuse_to_narrow_by_what_is_not_told(
         &self,
         filter: &Filter,
         who: &Identity,
     ) -> ApiResult<()> {
+        if matches!(filter.assignee, Some(Assignee::Node(_))) && !self.may_see_machines(who) {
+            return Err(ApiError::invalid(
+                "node is for the operators of this cell, and narrows nothing for a project",
+            )
+            .at("node"));
+        }
         let mut terms = filter.labels.iter().map(|term| &term.key);
         match terms.find(|label| is_kept_by_the_cell(label)) {
             Some(label) if !self.may_see_machines(who) => Err(ApiError::invalid(format!(

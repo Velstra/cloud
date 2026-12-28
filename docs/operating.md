@@ -34,6 +34,21 @@ One run of the default cell returned this placement report after `web-1` started
 | A required device class or affinity rule excludes every host | Compare the instance request to host inventory and existing group membership. |
 | Request rejected at admission | Inspect project quota and permissions. Such a request may never reach the scheduler. |
 
+## When a guest's hypervisor fails
+
+The instance is `Failed`, and `HostActions` on it names the cause in plain words:
+the CPU model, a disk, memory or a device. What the hypervisor said itself can
+name paths, pools and users of the node, so it is only in the node agent's log,
+once for each attempt, with the instance's name:
+
+```sh
+journalctl -u velstra-cloud-nodeagent | grep 'hypervisor of a guest failed'
+```
+
+The agent tries again at once, then after 10 seconds, and then after twice as long
+each time, up to 5 minutes. Stop and start the instance to try again without
+waiting.
+
 ## Before maintenance
 
 ```sh
@@ -196,6 +211,12 @@ whose data is at the place, then stop the guest or detach the volume. The next s
 opens the volume's own place or nothing. Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are
 open nowhere else.
+
+A volume belongs to one guest at a time. The alert `volume-attached-twice` fires for a
+volume that already had two attachments before the cell kept to that, and names both
+attachments and their guests. Neither loses the volume by itself. Decide which guest keeps
+it, stop the other one and take the volume off its `spec.volumes`, or delete its
+attachment if that was made by hand. Then check the file system on the volume.
 
 A hypervisor that does not answer says nothing about the disks of its guest. The
 condition and the alert stay as they were until it answers or the guest is started

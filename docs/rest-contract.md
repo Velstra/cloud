@@ -627,8 +627,11 @@ here changes behaviour until an operator sets a ceiling.
 
 The settled number is mirrored onto the **attachment** (`spec.limits`), which
 is the object the node holds — a node is told about neither volumes nor pools.
-It is programmed when the disk is opened, so a changed ceiling reaches a
-running guest at its next attach rather than immediately.
+Under QEMU the node compares it with what the disk of a running guest has and sets
+it again where that differs, so a changed ceiling reaches the guest without a new
+attach. That holds for a volume a guest boots from too. Cloud Hypervisor takes the
+limits only when a volume is attached: a changed ceiling reaches its guests at the
+next attach, and a volume they boot from has no limits.
 
 ### Snapshot schedules
 
@@ -1831,6 +1834,19 @@ rather than attachments made by hand. Unlike `networks` it is **kept**, not
 consumed — taking an entry out is how you detach, and a field that emptied itself
 could not express that.
 
+A volume has one guest at a time. Naming one in `spec.volumes`, in `spec.bootVolume` or in
+an attachment is refused with `FAILED_PRECONDITION` while another guest has it, lists it
+or boots from it. Of two requests at the same moment the second is refused.
+
+If two guests list one volume already, one of them has it. The other one runs without it
+and says so in the condition `VolumesAttached`, with the reason `WaitingForVolumes`. It
+gets the volume once that is free. A guest that waits for the volume it boots from does
+not start. An attachment that was made for one of the others is removed again, and the
+operation that made it ends with `InUse` and the reason.
+
+A volume is free only once its node has closed it. Its attachment is shown with a
+`meta.deletedAt` until then.
+
 ## Networking, from the guest's side
 
 Two things a guest talks to are not part of this REST surface at all, and they
@@ -2863,6 +2879,9 @@ merged.
   and by 2 objects that you may not read`.
 * `:explainRecovery` answers a project with `recoverable`, `why` and a `detail`
   without the machine, and leaves `node` out.
+* `?node=` narrows a list or a watch for node agents and operators. For a project it
+  is refused with `INVALID_ARGUMENT`, whatever it says. `?pool=` is not: a project
+  names the pool of a volume itself.
 * **Migrations are the operator's entirely** — create, read and list. A
   migration names the machines a guest moves between, and its record is
   meaningless with them removed. The guest's own object tells a tenant

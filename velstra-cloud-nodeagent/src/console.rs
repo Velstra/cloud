@@ -239,11 +239,11 @@ async fn attach(
     let socket = if vnc {
         consoles
             .layout
-            .line(&session.spec.instance, crate::guest_sockets::VNC)
+            .socket(&session.spec.instance, crate::guest_sockets::VNC)
     } else {
         consoles
             .layout
-            .line(&session.spec.instance, crate::guest_sockets::CONSOLE)
+            .socket(&session.spec.instance, crate::guest_sockets::CONSOLE)
     };
     let stream = match tokio::net::UnixStream::connect(&socket).await {
         Ok(stream) => stream,

@@ -54,6 +54,7 @@ pub enum Fault {
     Disk,
     Pull,
     OpenVolume,
+    LimitVolume,
     CloseVolume,
     PrepareReceiver,
     LimitReceived,
@@ -68,7 +69,8 @@ pub enum Fault {
 pub enum DevicesShown {
     /// The guest runs, and there is no word of them yet.
     Late,
-    /// It does not answer: the guest looks failed, and nobody can say what it holds.
+    /// It does not answer: the guest looks failed, its process is still there, and
+    /// nobody can say what it holds.
     Silent,
     /// It is not in the list of guests, and nobody can say what it holds.
     Unlisted,
@@ -111,6 +113,8 @@ struct Machine {
     /// Guests that arrive in the moment their receiver is closed, in a
     /// hypervisor that then says nothing.
     arriving_unheard: BTreeSet<String>,
+    /// Receivers that ended while they waited, and left something behind.
+    dead_receivers: BTreeSet<String>,
     /// Receivers whose setting up ended halfway: a process, and no URL.
     half_made: BTreeSet<String>,
     /// How often each guest was really booted here.
@@ -192,6 +196,8 @@ struct Machine {
     /// Transfers this machine has begun and not yet finished, and where each
     /// one is going.
     sending: BTreeMap<String, String>,
+    /// Guests that were sent, until it is known that they stayed.
+    noted_as_sent: BTreeSet<String>,
     /// Instances whose transfer is to stay in flight until a test says
     /// otherwise, so the agent can be asked what it does *during* a move.
     stalled: BTreeSet<String>,
@@ -485,12 +491,18 @@ impl FakeVmm {
     }
 
     /// The guest died in a way the machine could not repair — the VMM exited
-    /// and the object it left behind says so.
+    /// and the object it left behind says so. It has nothing open any more.
     pub fn crash(&self, instance: &str) {
-        if let Some(vm) = self.machine.lock().unwrap().vms.get_mut(instance) {
+        let mut m = self.machine.lock().unwrap();
+        if let Some(vm) = m.vms.get_mut(instance) {
             vm.state = InstanceState::Failed;
             vm.pid = None;
             vm.devices.clear();
+        }
+        for disk in m.open_disks.remove(instance).unwrap_or_default() {
+            if let Some(volume) = disk.volume {
+                m.volumes.remove(&volume);
+            }
         }
     }
 
@@ -677,6 +689,12 @@ impl FakeVmm {
 
     pub fn is_sending(&self, instance: &str) -> bool {
         self.machine.lock().unwrap().sending.contains_key(instance)
+    }
+
+    /// Whether it is still noted here that this guest was sent away.
+    pub fn is_noted_as_sent(&self, instance: &str) -> bool {
+        let machine = self.machine.lock().unwrap();
+        machine.noted_as_sent.contains(instance)
     }
 
     /// Whether this guest's plug was pulled, as opposed to being asked politely.
@@ -903,6 +921,29 @@ impl FakeVmm {
             .insert(instance.to_string());
     }
 
+    /// The receiver of this guest ends while it waits, and leaves its monitor
+    /// behind: what is seen then is a VMM that has failed.
+    pub fn kill_receiver(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        let Some(receiver) = m.receivers.remove(instance) else {
+            return;
+        };
+        let left = VmObservation {
+            size: None,
+            console_tail: String::new(),
+            console_bytes: 0,
+            devices: Vec::new(),
+            state: InstanceState::Failed,
+            pid: None,
+            started_at: None,
+        };
+        m.vms.insert(instance.to_string(), left);
+        m.dead_receivers.insert(instance.to_string());
+        let network = m.network.clone();
+        drop(m);
+        network.hang_up(&receiver.url);
+    }
+
     /// The guest arrives here in the moment its receiver is being closed: after
     /// anybody has looked, and in a hypervisor that does not answer yet.
     pub fn arrive_while_it_is_closed(&self, instance: &str) {
@@ -1080,7 +1121,6 @@ fn hide_devices(
             DevicesShown::Late => continue,
             DevicesShown::Silent => {
                 vm.state = InstanceState::Failed;
-                vm.pid = None;
             }
             DevicesShown::Unlisted => {
                 vms.remove(guest);
@@ -1194,6 +1234,7 @@ impl Vmm for FakeVmm {
                 true => m.device_options.clone(),
                 false => BTreeMap::new(),
             },
+            limits: m.throttled.clone(),
             silent_on_disks: m.silent_on_disks.clone(),
             open_disks: {
                 let says =
@@ -1213,6 +1254,9 @@ impl Vmm for FakeVmm {
             devices: m.devices.clone(),
             ceph: m.ceph.clone(),
             cpu: m.cpu.clone(),
+            // It has none, so there is nothing to compare when a guest moves.
+            hypervisor: None,
+            hypervisors: BTreeMap::new(),
             pci_devices: m.pci_devices.clone(),
         })
     }
@@ -1496,6 +1540,18 @@ impl Vmm for FakeVmm {
         Ok(device)
     }
 
+    async fn limit_volume(
+        &self,
+        _instance: &str,
+        volume: &str,
+        limits: velstra_cloud_model::throttle::Limits,
+    ) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        check(&mut m, Fault::LimitVolume, volume)?;
+        m.throttled.insert(volume.to_string(), limits);
+        Ok(())
+    }
+
     async fn close_volume(&self, instance: &str, volume: &str) -> Result<()> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::CloseVolume, volume)?;
@@ -1622,6 +1678,9 @@ impl Vmm for FakeVmm {
             {
                 return Err(HostError::failed("a guest is on its way in"));
             }
+            if m.dead_receivers.remove(instance) {
+                m.vms.remove(instance);
+            }
             m.receivers
                 .remove(instance)
                 .map(|receiver| (m.network.clone(), receiver.url))
@@ -1660,6 +1719,7 @@ impl Vmm for FakeVmm {
             }
             m.sending
                 .insert(transfer.instance.clone(), transfer.url.clone());
+            m.noted_as_sent.insert(transfer.instance.clone());
             (
                 m.faults
                     .get(&(Fault::Send, transfer.instance.clone()))
@@ -1712,6 +1772,10 @@ impl Vmm for FakeVmm {
                     .sending
                     .remove(&transfer.instance);
             })
+    }
+
+    fn has_stayed(&self, instance: &str) {
+        self.machine.lock().unwrap().noted_as_sent.remove(instance);
     }
 
     async fn cancel_send(&self, instance: &str) -> Result<()> {
@@ -2159,6 +2223,7 @@ mod tests {
             boot_volume: None,
             nics: vec![],
             cpu_baseline: None,
+            machine_type: None,
             cloud_init: None,
         }
     }

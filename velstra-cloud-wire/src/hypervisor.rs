@@ -6,11 +6,9 @@
 //! script because nothing of the new package is on the machine yet, and a test
 //! there holds its number to this one.
 
-use std::{
-    fmt,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::fmt;
+
+use crate::probe;
 
 /// The oldest release a guest is started with, and the one that is shipped.
 pub const CLOUD_HYPERVISOR_MINIMUM: Version = Version {
@@ -18,9 +16,12 @@ pub const CLOUD_HYPERVISOR_MINIMUM: Version = Version {
     minor: 2,
 };
 
-/// How long `--version` may take. It prints one line and exits.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_INTERVAL: Duration = Duration::from_millis(10);
+/// Later than the minimum and refused all the same. The next one after it counts
+/// again.
+pub const CLOUD_HYPERVISOR_REFUSED: Version = Version {
+    major: 55,
+    minor: 0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -44,27 +45,7 @@ pub fn check_cloud_hypervisor(binary: &str) -> Result<Version, String> {
 }
 
 fn ask(binary: &str) -> Result<String, String> {
-    let failed = |e: std::io::Error| format!("could not run `{binary} --version`: {e}");
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(failed)?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    while child.try_wait().map_err(failed)?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "`{binary} --version` did not finish within {} seconds",
-                PROBE_TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(PROBE_INTERVAL);
-    }
-    let output = child.wait_with_output().map_err(failed)?;
+    let output = probe::run(binary, &["--version"], "")?;
     if !output.status.success() {
         return Err(format!("`{binary} --version` failed: {}", output.status));
     }
@@ -84,6 +65,12 @@ pub fn judge(said: &str) -> Result<Version, String> {
         return Err(format!(
             "Cloud Hypervisor {version} has known holes between guest and host; \
              {CLOUD_HYPERVISOR_MINIMUM} or later is needed"
+        ));
+    }
+    if version == CLOUD_HYPERVISOR_REFUSED {
+        return Err(format!(
+            "Cloud Hypervisor {version} is not supported; use {CLOUD_HYPERVISOR_MINIMUM}, or a \
+             release after {version}"
         ));
     }
     Ok(version)
@@ -117,7 +104,7 @@ mod tests {
             "cloud-hypervisor v54.2\n",
             "cloud-hypervisor v54.2\nMigration Protocol Versions: 0\n",
             "cloud-hypervisor v54.10",
-            "cloud-hypervisor v55.0",
+            "cloud-hypervisor v55.1",
             "cloud-hypervisor 54.2.0",
             "cloud-hypervisor v100.0",
         ] {
@@ -136,6 +123,15 @@ mod tests {
         ] {
             let why = judge(said).expect_err(said);
             assert!(why.contains("v54.2 or later"), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_one_release_after_it_that_is_not_supported_is_refused() {
+        for said in ["cloud-hypervisor v55.0", "cloud-hypervisor 55.0.0"] {
+            let why = judge(said).expect_err(said);
+            assert!(why.contains("v55.0 is not supported"), "{why}");
+            assert!(why.contains("use v54.2"), "{why}");
         }
     }
 

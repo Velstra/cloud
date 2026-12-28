@@ -408,6 +408,23 @@ async fn told(cell: &Cell, kind: &str, reason: &str, message: &str) -> String {
     said.pop().unwrap()
 }
 
+/// It decides where the guest can be moved, and which release the cell has does not
+/// concern the project.
+#[tokio::test]
+async fn a_project_reads_its_machine_type_and_no_release() {
+    let cell = Cell::new().await;
+    let mut status = stored("instances", "status");
+    status["hypervisor"] = json!({ "version": "11.1.2", "machine_type": "pc-i440fx-11.1" });
+    let guest = "projects/p1/instances/x";
+    cell.put(guest, stored("instances", "spec"), status).await;
+    for (subject, version) in [(OPERATOR, json!("11.1.2")), (ADA, Value::Null)] {
+        let read = cell.api.get(&name(guest), &who(subject)).await.unwrap();
+        let said = &read["status"]["hypervisor"];
+        assert_eq!(said["machine_type"], "pc-i440fx-11.1", "{subject}");
+        assert_eq!(said["version"], version, "{subject}");
+    }
+}
+
 #[tokio::test]
 async fn a_project_still_reads_why() {
     let cell = Cell::new().await;
@@ -430,6 +447,13 @@ async fn a_project_still_reads_why() {
             "ActionFailed",
             "there is no device class gpu",
             "there is no such device class",
+        ),
+        (
+            "instances",
+            "ActionFailed",
+            "a disk of the guest could not be opened on this node (failed 3 times in a row; the \
+             next attempt is 20 s after the last)",
+            "a disk of the guest could not be opened on its machine",
         ),
         (
             "load-balancers",
@@ -845,4 +869,45 @@ async fn the_labels_of_the_cell_are_not_confirmed() {
     let whole = cell.api.get(&name(guest), &who(OPERATOR)).await.unwrap();
     assert_eq!(whole["meta"]["labels"]["tier"], "back");
     assert_eq!(whole["meta"]["labels"][HANDED_OVER_LABEL], NODE);
+}
+
+/// Nor by a list or a watch that asks for what one machine has: the answer is the same
+/// for the machine a guest is on, for another one and for none.
+#[tokio::test]
+async fn a_project_does_not_ask_for_what_one_machine_has() {
+    let cell = Cell::new().await;
+    a_guest(&cell, json!([])).await;
+    let mut answers = BTreeSet::new();
+    for node in [NODE, "hv-9", ""] {
+        let narrowed = Filter::for_node(node);
+        for parent in ["", "projects/p1"] {
+            let list = async |subject| {
+                let who = who(subject);
+                cell.api
+                    .list_for(parent, "instances", &narrowed, &who)
+                    .await
+            };
+            let refused = list(ADA).await.map(|_| ()).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument, "{node:?}");
+            answers.insert(refused.to_string());
+            let found = list(OPERATOR).await.unwrap().items.len();
+            assert_eq!(found, usize::from(node == NODE), "{node:?}");
+
+            let ada = who(ADA);
+            let watched = cell
+                .api
+                .watch_for(parent, "instances", None, narrowed.clone(), &ada)
+                .await;
+            let refused = watched.map(|_| ()).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidArgument, "{node:?}");
+            answers.insert(refused.to_string());
+        }
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+
+    // Its pool is a volume's own, and a project may ask by it.
+    let by_pool = Filter::for_pool("nvme");
+    let ada = who(ADA);
+    let asked = cell.api.list_for("projects/p1", "volumes", &by_pool, &ada);
+    assert!(asked.await.is_ok());
 }

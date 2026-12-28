@@ -401,6 +401,7 @@ fn a_guest() -> VmRequest {
         boot_volume: None,
         nics: vec![],
         cpu_baseline: None,
+        machine_type: None,
         cloud_init: None,
     }
 }

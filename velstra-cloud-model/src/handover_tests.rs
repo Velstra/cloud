@@ -427,6 +427,17 @@ fn a_deleted_migration_goes_when_both_sides_have_said_where_the_guest_is() {
     assert_eq!(waits(Holding, Some(TransferState::Stayed)), (a, false));
     assert_eq!(waits(Closed, Some(TransferState::Stayed)), (None, true));
 
+    // Nothing was sent, so what does not answer there is not this guest. While the
+    // source has not said so, or with a receiver that answers, it is waited for.
+    let b = Some("node-b".to_string());
+    assert_eq!(waits(Receiving, Some(TransferState::Stayed)), (None, true));
+    assert_eq!(waits(Receiving, None), (b.clone(), false));
+    assert_eq!(
+        waits(Receiving, Some(TransferState::Gone)),
+        (b.clone(), false)
+    );
+    assert_eq!(waits(Waiting, Some(TransferState::Stayed)), (b, false));
+
     // A source that is down and had begun is told when it comes back.
     let mut m = deleted(migration(Closed));
     m.meta.labels.insert(SOURCE_FENCED_LABEL.into(), "1".into());

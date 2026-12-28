@@ -61,6 +61,7 @@ both_ways!(
     a_disk_at_another_place_goes_when_the_volume_is_detached,
     a_volume_is_not_released_while_the_hypervisor_does_not_answer,
     a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer,
+    a_volume_of_a_guest_that_has_failed_is_free,
     a_volume_of_the_same_project_that_nobody_knows_yet_is_not_called_wrong,
     a_port_on_a_network_with_anothers_number_gets_no_wire,
     a_wire_on_a_network_with_anothers_number_is_taken_out,
@@ -324,7 +325,25 @@ async fn a_volume_is_not_released_while_the_hypervisor_does_not_answer(way: Way)
     assert_eq!(released.status, ConditionStatus::True, "{released:?}");
 }
 
-/// The same when the attachment has become another node's.
+/// A guest whose hypervisor has ended has nothing open, however long it stays failed.
+async fn a_volume_of_a_guest_that_has_failed_is_free(way: Way) {
+    let cell = Cell::with_a_guest(way).await;
+    cell.place_is(&place(VOLUME)).await;
+    cell.settle().await;
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    assert!(stored.status.attached);
+
+    cell.vmm.fail(Fault::Start, GUEST, "it ends at once");
+    cell.vmm.crash(GUEST);
+    request_delete_attachment(&cell.store, ATTACHMENT).await;
+    cell.settle().await;
+    assert!(!cell.vmm.is_running(GUEST));
+    let stored = read_attachment(&cell.store, ATTACHMENT).await;
+    let released = condition(&stored.status.conditions, "Released");
+    assert_eq!(released.status, ConditionStatus::True, "{released:?}");
+}
+
+/// Without an answer it stays also when the attachment has become another node's.
 async fn a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer(way: Way) {
     let cell = Cell::with_a_guest(way).await;
     cell.place_is(&place(VOLUME)).await;

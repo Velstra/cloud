@@ -80,7 +80,6 @@ the `guests` job of [CI](../.github/workflows/ci.yml).
 ```sh
 cargo test -p velstra-cloud-nodeagent --locked \
   --test qemu_boots_a_guest --test cloud_hypervisor_boots_a_guest -- --nocapture
-nix flake check --no-build
 ```
 
 Two checks hold the disks and the packaged hypervisors together:
@@ -133,9 +132,11 @@ chmod +x guest/root/init
 export VELSTRA_TEST_GUEST=$PWD/guest VELSTRA_TEST_VG=velstratest VELSTRA_TEST_CEPH=vtvol,vtimg
 cargo test -p velstra-cloud-nodeagent --locked --test guests_use_every_pool \
   --test pools_finish_what_they_start --test a_disk_is_only_itself \
-  --test lvm_volumes --test guests_that_do_not_answer \
+  --test lvm_volumes --test guests_that_do_not_answer --test guests_that_fail_at_once \
   --test cloud_hypervisor_sockets \
   --test qemu_moves_a_guest_with_volumes -- --nocapture --test-threads=1
+cargo test -p velstra-cloud-e2e --locked \
+  --test a_hypervisor_gives_a_volume_back -- --nocapture
 ```
 
 `guests_use_every_pool` prints one `ok:` line for each case, and 14 of them are a
@@ -146,6 +147,9 @@ loop device and the two pools afterwards.
 
 `qemu_moves_a_guest_with_volumes` moves a guest from one QEMU to another on the same
 machine, with volumes in a directory. It needs `/dev/vhost-vsock` as well.
+
+`a_hypervisor_gives_a_volume_back` prints two `ok:` lines for each hypervisor: a volume goes to the next
+guest only when the first one's hypervisor has closed it, taken off the list or deleted.
 
 A missing hypervisor/guest may produce a visible skip locally. Such a skip is
 not a guest-boot pass. `--no-build` evaluates definitions only; choose actual

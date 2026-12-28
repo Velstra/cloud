@@ -114,6 +114,12 @@ pub fn is_kept_by_the_cell(label: &str) -> bool {
     .contains(&label)
 }
 
+/// Every label only controllers write. Beside [those](is_kept_by_the_cell) the one
+/// that says which attachment has a volume, which its project may read.
+pub fn is_written_by_the_cell(label: &str) -> bool {
+    is_kept_by_the_cell(label) || label == crate::resources::HELD_BY
+}
+
 /// How long a destination waits for a guest that was arriving when the source's
 /// hypervisor ended. What was on the wire takes seconds to load; what never
 /// comes would hold the guest's memory for ever.
@@ -505,6 +511,21 @@ pub fn is_asked(migration: &Migration, instance: Option<&Instance>) -> bool {
         .is_some_and(|t| t.state == TransferState::Gone)
 }
 
+/// Whether a hypervisor at the destination that does not answer cannot be this guest,
+/// because nothing was sent there.
+///
+/// The source says before it sends, and sends nothing once it has said `Stayed`. Of a
+/// transfer that had begun it says that only when the destination is out. A receiver
+/// that was ready until now may have been taken by a source that is about to say so.
+pub fn nothing_was_sent(migration: &Migration, instance: &Instance) -> bool {
+    let said = said_by_source(migration, instance).map(|t| t.state);
+    is_transfer(migration)
+        && instance.status.node.as_deref() == Some(migration.source())
+        && !migration.status.receiver_ready
+        && !destination_is_out(migration)
+        && matches!(said, None | Some(TransferState::Stayed))
+}
+
 /// Whether the source is done with this guest and it is this node's to run, by
 /// starting it if it did not survive its arrival.
 pub fn was_given(migration: &Migration, instance: Option<&Instance>) -> bool {
@@ -638,11 +659,17 @@ pub fn waiting_for<'a>(migration: &'a Migration, instance: &Instance) -> Option<
     if migration.status.receiver_state == ReceiverState::Holding && !destination_is_out(migration) {
         return Some(from);
     }
+    let said = said_by_source(migration, instance).map(|t| t.state);
+    // It says that something is there, of which nobody has sent anything: a
+    // hypervisor from before that does not answer, and may never do.
+    let is_beside_the_point = migration.status.receiver_state == ReceiverState::Receiving
+        && said == Some(TransferState::Stayed)
+        && nothing_was_sent(migration, instance);
     // A destination that never claimed the migration never listened for it.
-    if migration.status.node.is_some() && !destination_is_out(migration) {
+    if migration.status.node.is_some() && !destination_is_out(migration) && !is_beside_the_point {
         return Some(migration.destination());
     }
-    match said_by_source(migration, instance).map(|t| t.state) {
+    match said {
         Some(TransferState::Stayed) => None,
         // Also of a source that is down: the guest is still its own, and when it
         // comes back it has nothing else to learn from that the guest never left.

@@ -1,13 +1,11 @@
 # Cloud Hypervisor, the release this platform is tested with.
 #
-# Our own package because the pinned nixpkgs carries 45.0, which is older than
-# what the node agent starts guests with
-# (velstra-cloud-wire/src/hypervisor.rs has the minimum and the reasons).
+# Our own package, so that a new nixpkgs does not change the release guests are
+# started with (velstra-cloud-wire/src/hypervisor.rs has the ones that are taken).
 #
 # The project's own static binaries, not a build from the tag: they are the
 # files CI and the Debian instructions use, so every node runs the same bytes
-# under the same digest, and a Rust toolchain newer than the pinned nixpkgs has
-# is not needed for them. The digests are the ones GitHub publishes for the
+# under the same digest. The digests are the ones GitHub publishes for the
 # release's assets.
 {
   lib,

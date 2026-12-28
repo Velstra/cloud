@@ -25,7 +25,12 @@
 //! inconvenience, it is data. So this controller marks its own work with
 //! [`MINTED_FOR`] and touches nothing else, for ever.
 
-use tracing::{info, warn};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use tracing::{debug, info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
@@ -38,7 +43,10 @@ use velstra_cloud_model::{
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler};
+use crate::{
+    Result,
+    runner::{Reconciler, Related},
+};
 
 const WHO: &str = "disk";
 
@@ -49,6 +57,10 @@ pub struct DiskController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     /// Read to answer whether a node that still holds an attachment is off for good.
     nodes: Option<TypedStore<NodeSpec, NodeStatus>>,
+    /// Attachments that have a volume some guest waits for, and the guests: they are
+    /// looked at again when the attachment is gone. Of the guest's own as well, for as
+    /// long as another one may still be given the volume.
+    waited_for: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
 }
 
 impl DiskController {
@@ -60,6 +72,7 @@ impl DiskController {
             attachments,
             instances,
             nodes: None,
+            waited_for: Arc::default(),
         }
     }
 
@@ -210,14 +223,51 @@ impl DiskController {
         Ok(())
     }
 
-    /// Whether somebody has confirmed that this node is off.
     async fn is_off(&self, node: &str) -> Result<bool> {
-        let Some(nodes) = &self.nodes else {
-            return Ok(false);
-        };
-        let name = format!("nodes/{}", node.trim_start_matches("nodes/"));
-        let node = nodes.get(&name).await?;
-        Ok(node.is_some_and(|node| ha::NodeView::of(&node).is_confirmed_off()))
+        match &self.nodes {
+            Some(nodes) => is_off(nodes, node).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Look at this guest again when this attachment is gone.
+    fn wait_for(&self, attachment: &str, guest: &str) {
+        let mut waited_for = self.lock();
+        let guests = waited_for.entry(attachment.to_string()).or_default();
+        guests.insert(guest.to_string());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
+        self.waited_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget(&self, is_done: impl Fn(&str, &str) -> bool) {
+        self.lock().retain(|attachment, guests| {
+            guests.retain(|guest| !is_done(attachment, guest));
+            !guests.is_empty()
+        });
+    }
+
+    /// The attachment that has this volume, if there is one: of another guest, or this
+    /// guest's own that is still being detached.
+    ///
+    /// A detach is finished first, and then the volume is attached anew: half way
+    /// through, nobody knows whether its node has closed it already.
+    async fn has_it(&self, volume: &str, guest: &str) -> Result<Option<String>> {
+        loop {
+            let all = self.attachments.list().await?;
+            let Some(holder) = all.iter().find(|a| a.spec.volume == volume) else {
+                return Ok(None);
+            };
+            let holder = holder.meta.name.to_string();
+            self.wait_for(&holder, guest);
+            // Asked after that was noted. One that went before is not announced again.
+            if self.attachments.exists(&holder).await? {
+                return Ok(Some(holder));
+            }
+        }
     }
 
     /// Have a volume closed, and its attachment go once that is done.
@@ -269,6 +319,22 @@ impl Reconciler for DiskController {
         WHO
     }
 
+    fn related(&self) -> Vec<Related> {
+        let waited_for = self.waited_for.clone();
+        vec![Related::named(
+            self.attachments.prefix(),
+            move |attachment| {
+                let waited_for = waited_for.lock().unwrap_or_else(PoisonError::into_inner);
+                waited_for
+                    .get(attachment)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect()
+            },
+        )]
+    }
+
     /// The other disks of the guest are looked after. See [`boot_first`].
     fn asks_what_it_names(&self) -> bool {
         true
@@ -287,6 +353,7 @@ impl Reconciler for DiskController {
             // yet — leaves an attachment nothing will ever enqueue again, since
             // a resync walks the objects that *exist*. The sweep below is what
             // catches those.
+            self.forget(|_, guest| guest == name);
             return self.detach_all(name).await;
         };
         // A guest on its way out takes its disks with it, now rather than once
@@ -342,9 +409,23 @@ impl Reconciler for DiskController {
             let Some(attachment) = attachment_name(name, volume) else {
                 continue;
             };
-            if mine.iter().any(|a| a.meta.name.to_string() == attachment) {
+            if let Some(its) = mine.iter().find(|a| a.meta.name.to_string() == attachment)
+                && !its.meta.is_deleting()
+            {
+                // With a place it has the volume, and nobody else is given it.
+                if !its.spec.at.is_empty() {
+                    self.forget(|waited_for, guest| waited_for == attachment && guest == name);
+                }
                 continue;
             }
+            // One volume, one guest. Which of two that ask at the same moment gets it is
+            // not decided here: see `AttachmentController::holder_of`.
+            if let Some(holder) = self.has_it(volume, name).await? {
+                debug!(instance = name, %volume, %holder, "waiting for a volume");
+                continue;
+            }
+            // The other one may be faster, and then this one goes again.
+            self.wait_for(&attachment, name);
             let Ok(parsed) = ResourceName::parse(&attachment) else {
                 continue;
             };
@@ -409,6 +490,13 @@ impl Reconciler for DiskController {
 
         Ok(())
     }
+}
+
+/// Whether somebody has confirmed that this node is off.
+pub(crate) async fn is_off(nodes: &TypedStore<NodeSpec, NodeStatus>, node: &str) -> Result<bool> {
+    let name = format!("nodes/{}", node.trim_start_matches("nodes/"));
+    let node = nodes.get(&name).await?;
+    Ok(node.is_some_and(|node| ha::NodeView::of(&node).is_confirmed_off()))
 }
 
 fn is_taken(e: &velstra_cloud_store::typed::TypedError) -> bool {
@@ -660,6 +748,90 @@ pub mod tests {
                 .map(|a| a.meta.name.to_string())
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod when_a_volume_is_put_back {
+    use std::time::Duration;
+
+    use velstra_cloud_store::{MemoryStore, Store};
+
+    use super::{tests::*, *};
+    use crate::{LoopConfig, Metrics, run};
+
+    #[tokio::test]
+    async fn it_is_attached_anew_as_soon_as_the_detach_is_done() {
+        is_attached_when_the_other_is_gone(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_waits_for_another_one_gets_it_as_soon_as_that_let_go() {
+        is_attached_when_the_other_is_gone(false).await;
+    }
+
+    /// The guest is looked at again when the old attachment, its own or another one's,
+    /// is gone, and not at the next resync. Until then nothing is made for it.
+    async fn is_attached_when_the_other_is_gone(is_its_own: bool) {
+        let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let attachments: TypedStore<AttachmentSpec, AttachmentStatus> =
+            TypedStore::new(raw.clone(), "cell-1", "attachments");
+        let instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let disk = DiskController::new(attachments.clone(), instances.clone());
+        let data = "projects/p1/volumes/data";
+        let guest = guest(&instances, &[data], Some("nodes/n1")).await;
+        let name = attachment_name(GUEST, data).unwrap();
+        disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+        let mut old = attachments.get(&name).await.unwrap().unwrap();
+        let test = Writer::controller("test");
+        if !is_its_own {
+            let revision = old.meta.revision;
+            attachments.delete(&name, revision, &test).await.unwrap();
+            old.meta = by_hand("projects/p1/attachments/other-data");
+            old.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+            old.spec.instance = "projects/p1/instances/other".into();
+            attachments.create(&old, &test).await.unwrap();
+            old = attachments.list().await.unwrap().remove(0);
+        }
+        disk.ask_to_let_go(&old).await.unwrap();
+        let held_by = old.meta.name.to_string();
+
+        let config = LoopConfig {
+            resync: Duration::from_secs(3600),
+            rate: Duration::ZERO,
+            ..LoopConfig::default()
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let metrics = Metrics::new();
+        let running = tokio::spawn(run(
+            Arc::new(disk),
+            instances,
+            raw,
+            config,
+            metrics,
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let all = attachments.list().await.unwrap();
+        let [going] = &all[..] else {
+            panic!("{all:#?}");
+        };
+        assert!(going.meta.uid == old.meta.uid && going.meta.is_deleting());
+
+        attachments
+            .delete(&held_by, going.meta.revision, &test)
+            .await
+            .unwrap();
+        let anew = async {
+            while attachments.get(&name).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), anew)
+            .await
+            .expect("nobody attached it again");
+        let _ = stop.send(true);
+        let _ = running.await;
     }
 }
 

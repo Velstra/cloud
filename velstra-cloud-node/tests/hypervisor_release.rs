@@ -9,7 +9,7 @@ use std::{
     process::{Command, Output},
 };
 
-use velstra_cloud_wire::hypervisor::{CLOUD_HYPERVISOR_MINIMUM, judge};
+use velstra_cloud_wire::hypervisor::{CLOUD_HYPERVISOR_MINIMUM, CLOUD_HYPERVISOR_REFUSED, judge};
 
 fn repository_file(path: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path);
@@ -49,6 +49,9 @@ fn the_preinst_asks_for_the_release_the_agent_asks_for() {
     let minimum = CLOUD_HYPERVISOR_MINIMUM;
     assert_eq!(after(&script, "MIN_MAJOR="), minimum.major.to_string());
     assert_eq!(after(&script, "MIN_MINOR="), minimum.minor.to_string());
+    let refused = CLOUD_HYPERVISOR_REFUSED;
+    let refused = format!("{}.{}", refused.major, refused.minor);
+    assert_eq!(after(&script, "REFUSED="), refused);
 }
 
 /// A machine that is a directory: a seed and a hypervisor that says `version`.
@@ -108,6 +111,8 @@ fn an_upgrade_is_judged_exactly_as_the_agent_will_judge_the_machine() {
         "cloud-hypervisor v54.2",
         "cloud-hypervisor v54.10",
         "cloud-hypervisor v55.0",
+        "cloud-hypervisor 55.0.0",
+        "cloud-hypervisor v55.1",
         "cloud-hypervisor 54.2.0",
         "cloud-hypervisor v54.1",
         "cloud-hypervisor v53.1",

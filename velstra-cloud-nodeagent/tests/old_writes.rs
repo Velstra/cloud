@@ -38,6 +38,7 @@ fn request(boot_disk: Option<String>) -> VmRequest {
         boot_disk,
         nics: vec![],
         cpu_baseline: None,
+        machine_type: None,
         cloud_init: None,
     }
 }

@@ -282,6 +282,13 @@ pub fn reconcile_instance(
                 }),
             }
         }
+        // It failed, and nobody wants it to run: what is left of it goes, and
+        // the guest is stopped. One that still has a process only did not answer.
+        (DesiredState::Stopped, InstanceState::Failed) if instance.status.vmm_pid.is_none() => {
+            actions.push(Action::KillVm {
+                instance: name.clone(),
+            })
+        }
         (DesiredState::Stopped, _) => {}
     }
     actions
@@ -1712,6 +1719,7 @@ mod tests {
             ),
             InstanceSpec {
                 start_order: 0,
+                machine_type: None,
                 start_delay_s: 0,
                 on_node_loss: Default::default(),
                 console: false,
@@ -1753,6 +1761,7 @@ mod tests {
             NodeStatus {
                 shared_state: false,
                 vmm: "qemu".into(),
+                hypervisor: None,
                 fetching: Vec::new(),
                 capacity: Capacity {
                     vcpus,
@@ -2368,6 +2377,26 @@ mod tests {
                 instance: "projects/p1/instances/i1".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_failed_guest_that_is_to_be_stopped_is_cleared_away() {
+        let asked = |pid| {
+            let mut i = super::tests::inst("projects/p1/instances/i1");
+            i.spec.desired_state = DesiredState::Stopped;
+            i.status.state = InstanceState::Failed;
+            i.status.vmm_pid = pid;
+            let now = crate::meta::Timestamp::now();
+            reconcile_instance(&i, true, &[true], true, None, StartGate::Go, now)
+        };
+        assert_eq!(
+            asked(None),
+            vec![Action::KillVm {
+                instance: "projects/p1/instances/i1".into()
+            }]
+        );
+        // Its process is there: it is busy, not gone.
+        assert_eq!(asked(Some(4242)), vec![]);
     }
 
     #[test]

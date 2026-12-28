@@ -11,18 +11,22 @@
 //! express "asked to let go, has not yet"; a finalizer can, and it is the node
 //! itself that removes it.
 
-use tracing::info;
+use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
-    meta::{ConditionStatus, condition},
-    reconcile::{FinalizerStep, finalizer_step},
+    meta::{ConditionStatus, Timestamp, condition, set_condition},
+    reconcile::{FinalizerStep, OperationProgress, finalizer_step},
     references::stranger_in,
-    resources::{Attachment, AttachmentSpec, AttachmentStatus, NODE_RELEASE_FINALIZER},
-    unread::Told,
+    resources::{
+        Attachment, AttachmentSpec, AttachmentStatus, HELD_BY, InstanceSpec, InstanceStatus,
+        MINTED_FOR, NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, OperationSpec, OperationStatus,
+        Volume, holds,
+    },
+    unread::{Told, Unread},
 };
 use velstra_cloud_store::{Accounted, TypedStore};
 
-use crate::{Error, Result, runner::Reconciler};
+use crate::{Error, Result, disk::is_off, runner::Reconciler, status::StatusWriter};
 
 pub struct AttachmentController {
     attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
@@ -40,6 +44,20 @@ pub struct AttachmentController {
             velstra_cloud_model::resources::PoolStatus,
         >,
     >,
+    /// Read for a node that will never say that it has let go.
+    guests: Option<Guests>,
+    /// Where whoever asked for an attachment reads why it is not there any more.
+    asked: Option<Asked>,
+}
+
+struct Asked {
+    operations: TypedStore<OperationSpec, OperationStatus>,
+    status: StatusWriter<OperationSpec, OperationStatus>,
+}
+
+struct Guests {
+    instances: TypedStore<InstanceSpec, InstanceStatus>,
+    nodes: TypedStore<NodeSpec, NodeStatus>,
 }
 
 impl AttachmentController {
@@ -54,7 +72,87 @@ impl AttachmentController {
             attachments,
             volumes,
             pools: None,
+            guests: None,
+            asked: None,
         }
+    }
+
+    /// Without them an attachment on its way out waits for its node, whatever has
+    /// become of that.
+    pub fn with_guests(
+        mut self,
+        instances: TypedStore<InstanceSpec, InstanceStatus>,
+        nodes: TypedStore<NodeSpec, NodeStatus>,
+    ) -> Self {
+        self.guests = Some(Guests { instances, nodes });
+        self
+    }
+
+    /// Where to say why an attachment that somebody made is not there any more.
+    pub fn with_operations(
+        mut self,
+        operations: TypedStore<OperationSpec, OperationStatus>,
+        status: StatusWriter<OperationSpec, OperationStatus>,
+    ) -> Self {
+        self.asked = Some(Asked { operations, status });
+        self
+    }
+
+    /// End the operation that made this attachment with the reason why it goes. The
+    /// object itself cannot say it. No guest is named: it may be anybody's.
+    async fn say_why_it_goes(&self, attachment: &Attachment) -> Result<()> {
+        let Some(Asked { operations, status }) = &self.asked else {
+            return Ok(());
+        };
+        // Its guest says it for one that was made for a list.
+        if attachment.meta.labels.contains_key(MINTED_FOR) {
+            return Ok(());
+        }
+        let name = attachment.meta.name.to_string();
+        let open = operations.list().await?;
+        let open = open
+            .iter()
+            .filter(|o| !o.status.done && o.spec.target == name);
+        for operation in open {
+            let why = format!(
+                "InUse: {} is in use, so this attachment was removed again. Attach the volume \
+                 once it is free",
+                attachment.spec.volume
+            );
+            let said = OperationProgress {
+                done: true,
+                error: Some(why),
+            };
+            let mut next = operation.clone();
+            let generation = operation.meta.generation;
+            set_condition(
+                &mut next.status.conditions,
+                said.ready_condition(generation),
+            );
+            next.status.done = said.done;
+            next.status.error = said.error;
+            next.status.observed_generation = generation;
+            next.status.finished_at = Some(Timestamp::now());
+            status.write(operation, &next).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the guest is gone and the node that would have to answer is confirmed
+    /// to be off.
+    ///
+    /// While the guest is there, its attachments go where it goes, and the node that
+    /// has it closes the volume: see [`crate::disk`]. That a node is silent is no
+    /// answer.
+    async fn nobody_has_it_any_more(&self, attachment: &Attachment) -> Result<bool> {
+        let Some(Guests { instances, nodes }) = &self.guests else {
+            return Ok(false);
+        };
+        if instances.exists(&attachment.spec.instance).await? {
+            return Ok(false);
+        }
+        let holder = attachment.status.node.as_deref();
+        is_off(nodes, holder.unwrap_or(&attachment.spec.node)).await
     }
 
     /// Where the ceiling comes from.
@@ -83,12 +181,33 @@ impl AttachmentController {
     /// a node could read every project's volumes to learn one string would be a
     /// large hole for a small fact. The fact comes to the node instead, on an
     /// object it already holds — the same move the node field itself makes.
+    ///
+    /// Only the attachment that holds the volume gets it. See [`Self::holder_of`].
     async fn mirror_the_place(&self, attachment: &Attachment) -> Result<bool> {
         // What is behind the volume of somebody else is not for this node.
         if attachment.meta.is_deleting() || stranger_in(attachment).is_some() {
             return Ok(false);
         }
         let volume = self.volumes.get(&attachment.spec.volume).await?;
+        let holder = match &volume {
+            Some(volume) => self.holder_of(volume, attachment).await?,
+            None => None,
+        };
+        if let Some(holder) = &holder {
+            let name = attachment.meta.name.to_string();
+            if attachment.spec.at.is_empty() {
+                // No node was ever told where the volume is, and only this controller
+                // tells it: the revision says that it has not in the meantime.
+                self.say_why_it_goes(attachment).await?;
+                let who = Writer::controller("attachment");
+                let revision = attachment.meta.revision;
+                self.attachments.delete(&name, revision, &who).await?;
+                info!(attachment = name, %holder, "another attachment has the volume");
+                return Ok(true);
+            }
+            // Both may be open, so none is taken from its guest. An alert names them.
+            warn!(attachment = name, %holder, "two attachments have one volume");
+        }
         let at = volume
             .as_ref()
             .and_then(|v| v.status.at.clone())
@@ -132,7 +251,7 @@ impl AttachmentController {
         // the next pass refuse to close what it can no longer name. The limits
         // have no such rule — they are a computation over two specs, and both
         // directions are meaningful.
-        let place_moved = !at.is_empty() && at != attachment.spec.at;
+        let place_moved = holder.is_none() && !at.is_empty() && at != attachment.spec.at;
         let limits_moved = limits != attachment.spec.limits;
         if !place_moved && !limits_moved {
             return Ok(false);
@@ -142,6 +261,8 @@ impl AttachmentController {
             next.spec.at = at;
         }
         next.spec.limits = limits;
+        // A node opens it from here on, so it is guarded from here on.
+        next.meta.add_finalizer(NODE_RELEASE_FINALIZER);
         // A spec change moves the generation — the store refuses one that does
         // not, and it is right to: an observer comparing `observedGeneration`
         // against a spec that changed underneath it would report on a shape it
@@ -152,6 +273,57 @@ impl AttachmentController {
             .update(&next, &Writer::controller("attachment"))
             .await?;
         Ok(true)
+    }
+}
+
+impl AttachmentController {
+    /// The other attachment that has this volume, or `None` when it is this one's.
+    ///
+    /// The volume names its holder, and that is written against the revision that was
+    /// read, so of two that ask at the same moment one gets it, whoever asks for them.
+    /// It stays the holder until it is no longer stored, and a place can only be
+    /// written on an attachment that is.
+    async fn holder_of(&self, volume: &Volume, attachment: &Attachment) -> Result<Option<String>> {
+        let mine = holds(&attachment.meta);
+        if let Some(said) = volume.meta.labels.get(HELD_BY) {
+            if *said == mine {
+                return Ok(None);
+            }
+            let name = said.split_once('@').map_or(said.as_str(), |(name, _)| name);
+            // One that is stored and cannot be read is there all the same.
+            if self.attachments.exists(name).await? {
+                let holder = self.attachments.get(name).await?;
+                if holder.is_none_or(|holder| holds(&holder.meta) == *said) {
+                    return Ok(Some(name.to_string()));
+                }
+            }
+        }
+        // Nobody is named, or somebody who is gone. That includes a volume that was
+        // attached before volumes said so.
+        let found = self.attachments.list_accounted().await?;
+        let its = &attachment.spec.volume;
+        let is_other = |a: &&Attachment| {
+            a.spec.volume == *its && a.meta.uid != attachment.meta.uid && !a.spec.at.is_empty()
+        };
+        if let Some(other) = found.objects.iter().find(is_other) {
+            return Ok(Some(other.meta.name.to_string()));
+        }
+        let names_another = |u: &&Unread| match u.part::<String>("spec/volume") {
+            Told::Is(volume) => volume == *its,
+            Told::Nothing => false,
+            Told::Unknown => u.is_beside(its),
+        };
+        if let Some(unread) = found.unreadable.iter().find(names_another) {
+            return Err(Error::Refused(format!(
+                "{unread} cannot be read, so it is not known whether it has {its}"
+            )));
+        }
+        let mut next = volume.clone();
+        next.meta.labels.insert(HELD_BY.to_string(), mine);
+        self.volumes
+            .update(&next, &Writer::controller("attachment"))
+            .await?;
+        Ok(None)
     }
 }
 
@@ -240,7 +412,10 @@ impl Reconciler for AttachmentController {
                 // finalizer by hand to get to the case it was interested in,
                 // which is exactly the shape of a test that would pass with the
                 // code under it deleted.
-                if !attachment.meta.is_deleting() || !node_has_let_go(attachment) {
+                if !attachment.meta.is_deleting() {
+                    return Ok(());
+                }
+                if !node_has_let_go(attachment) && !self.nobody_has_it_any_more(attachment).await? {
                     return Ok(());
                 }
                 let mut next = attachment.clone();
@@ -248,7 +423,7 @@ impl Reconciler for AttachmentController {
                 self.attachments
                     .update(&next, &Writer::controller("attachment"))
                     .await?;
-                info!(attachment = name, "the node let go; the guard is off");
+                info!(attachment = name, "no node has it open; the guard is off");
                 Ok(())
             }
         }
@@ -272,7 +447,7 @@ mod tests {
     use std::sync::Arc;
 
     use velstra_cloud_model::{
-        meta::{Meta, Placement, ResourceName, Timestamp},
+        meta::{Meta, Placement, ResourceName},
         resources::Resource,
     };
     use velstra_cloud_store::{MemoryStore, Store};
@@ -337,6 +512,128 @@ mod tests {
         );
     }
 
+    /// A node opens the volume as soon as it reads the place.
+    #[tokio::test]
+    async fn the_guard_comes_with_the_place() {
+        let (raw, store, controller) = fixture().await;
+        let name = ResourceName::parse("projects/p1/volumes/v1").unwrap();
+        let mut volume = velstra_cloud_model::resources::Volume::new(
+            Meta::new(name, Placement::new("eu", "cell-1")),
+            Default::default(),
+            Default::default(),
+        );
+        volume.status.at = Some("/srv/pool/v1.qcow2".into());
+        TypedStore::new(raw, "cell-1", "volumes")
+            .create(&volume, &Writer::controller("test"))
+            .await
+            .unwrap();
+        let a = reload(&store).await.unwrap();
+        let name = "projects/p1/attachments/a1";
+        controller.reconcile(name, Some(&a)).await.unwrap();
+        let a = reload(&store).await.unwrap();
+        assert!(!a.spec.at.is_empty() && a.meta.has_finalizer(NODE_RELEASE_FINALIZER));
+    }
+
+    /// The holder is decided by one write on the volume. Whoever is named keeps it over
+    /// every pause, until it is no longer stored; one of the same name is another one.
+    #[tokio::test]
+    async fn a_volume_is_given_to_one_attachment() {
+        let (raw, store, controller) = fixture().await;
+        let volumes = TypedStore::new(raw, "cell-1", "volumes");
+        let test = Writer::controller("test");
+        let volume = "projects/p1/volumes/v1";
+        let mut made = Volume::new(
+            Meta::new(
+                ResourceName::parse(volume).unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        made.status.at = Some("/srv/pool/v1.qcow2".into());
+        volumes.create(&made, &test).await.unwrap();
+        let (first, second) = ("projects/p1/attachments/a1", "projects/p1/attachments/a2");
+        let make = async || {
+            let mut other = store.get(first).await.unwrap().unwrap();
+            let name = ResourceName::parse(second).unwrap();
+            other.meta = Meta::new(name, Placement::new("eu", "cell-1"));
+            other.spec.at = String::new();
+            store.create(&other, &test).await.unwrap();
+        };
+        make().await;
+        // Named, and stopped before it wrote the place.
+        let a = store.get(first).await.unwrap().unwrap();
+        let before = volumes.get(volume).await.unwrap().unwrap();
+        assert_eq!(controller.holder_of(&before, &a).await.unwrap(), None);
+        // The other one comes with what it read before that, and then anew.
+        let b = store.get(second).await.unwrap().unwrap();
+        assert!(controller.holder_of(&before, &b).await.is_err());
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        // Back, the first one gets its place.
+        controller.reconcile(first, Some(&a)).await.unwrap();
+        let a = store.get(first).await.unwrap().unwrap();
+        assert!(!a.spec.at.is_empty());
+        // On its way out it still has it.
+        let mut leaves = a.clone();
+        leaves.meta.deleted_at = Some(Timestamp::now());
+        store.update(&leaves, &test).await.unwrap();
+        make().await;
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        // Gone, it has not, also when there is another one of its name.
+        let a = store.get(first).await.unwrap().unwrap();
+        store.delete(first, a.meta.revision, &test).await.unwrap();
+        let mut namesake = a.clone();
+        let name = ResourceName::parse(first).unwrap();
+        namesake.meta = Meta::new(name, Placement::new("eu", "cell-1"));
+        namesake.spec.at = String::new();
+        store.create(&namesake, &test).await.unwrap();
+        make().await;
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(!store.get(second).await.unwrap().unwrap().spec.at.is_empty());
+        let namesake = store.get(first).await.unwrap().unwrap();
+        controller.reconcile(first, Some(&namesake)).await.unwrap();
+        assert!(store.get(first).await.unwrap().is_none());
+    }
+
+    /// One that had its place before volumes named their holder is the holder.
+    #[tokio::test]
+    async fn an_attachment_from_before_keeps_the_volume() {
+        let (raw, store, controller) = fixture().await;
+        let test = Writer::controller("test");
+        let volumes = TypedStore::new(raw, "cell-1", "volumes");
+        let mut volume = Volume::new(
+            Meta::new(
+                ResourceName::parse("projects/p1/volumes/v1").unwrap(),
+                Placement::new("eu", "cell-1"),
+            ),
+            Default::default(),
+            Default::default(),
+        );
+        volume.status.at = Some("/srv/pool/v1.qcow2".into());
+        volumes.create(&volume, &test).await.unwrap();
+        let first = "projects/p1/attachments/a1";
+        let mut a = store.get(first).await.unwrap().unwrap();
+        a.spec.at = "/srv/pool/v1.qcow2".into();
+        a.meta.generation += 1;
+        store.update(&a, &test).await.unwrap();
+        let second = "projects/p1/attachments/a2";
+        a.meta = Meta::new(
+            ResourceName::parse(second).unwrap(),
+            Placement::new("eu", "cell-1"),
+        );
+        a.spec.at = String::new();
+        store.create(&a, &test).await.unwrap();
+        // The new one is looked at first.
+        let b = store.get(second).await.unwrap().unwrap();
+        controller.reconcile(second, Some(&b)).await.unwrap();
+        assert!(store.get(second).await.unwrap().is_none());
+        assert!(store.get(first).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn an_object_a_node_still_holds_does_not_go() {
         // The failure this prevents: the record of the attachment disappearing
@@ -382,6 +679,64 @@ mod tests {
             reload(&store).await.is_none(),
             "a fully released object stayed"
         );
+    }
+
+    /// The node that had it is lost for good. Its silence is no answer; that somebody
+    /// has confirmed that it is off is one, once the guest is gone as well.
+    #[tokio::test]
+    async fn an_attachment_of_a_lost_node_goes_once_that_node_is_confirmed_off() {
+        for (is_confirmed, has_its_guest) in [(false, false), (true, true), (true, false)] {
+            let (raw, store, controller) = fixture().await;
+            let name = "projects/p1/attachments/a1";
+            let test = Writer::controller("test");
+            let instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+            let nodes: TypedStore<NodeSpec, NodeStatus> =
+                TypedStore::new(raw.clone(), "cell-1", "nodes");
+            let controller = controller.with_guests(instances.clone(), nodes.clone());
+            let meta = |name: &str| {
+                let name = ResourceName::parse(name).unwrap();
+                Meta::new(name, Placement::new("eu", "cell-1"))
+            };
+
+            let heard = Timestamp(1_000);
+            let mut node = Resource::new(
+                meta("nodes/node-a"),
+                NodeSpec::default(),
+                NodeStatus {
+                    last_heartbeat: heard,
+                    ..Default::default()
+                },
+            );
+            if is_confirmed {
+                let label = velstra_cloud_model::ha::FENCED_HEARTBEAT_LABEL;
+                node.meta.labels.insert(label.into(), heard.0.to_string());
+            }
+            nodes.create(&node, &test).await.unwrap();
+            if has_its_guest {
+                let guest: velstra_cloud_model::resources::Instance = Resource::new(
+                    meta("projects/p1/instances/i1"),
+                    Default::default(),
+                    Default::default(),
+                );
+                instances.create(&guest, &test).await.unwrap();
+            }
+            let mut held = reload(&store).await.unwrap();
+            held.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+            held.meta.deleted_at = Some(Timestamp::now());
+            store.update(&held, &test).await.unwrap();
+            let mut held = reload(&store).await.unwrap();
+            held.status.node = Some("node-a".into());
+            held.status.attached = true;
+            store.update(&held, &Writer::agent("node-a")).await.unwrap();
+
+            for _ in 0..3 {
+                if let Some(held) = reload(&store).await {
+                    controller.reconcile(name, Some(&held)).await.unwrap();
+                }
+            }
+            let is_gone = reload(&store).await.is_none();
+            assert_eq!(is_gone, is_confirmed && !has_its_guest);
+        }
     }
 
     #[tokio::test]
