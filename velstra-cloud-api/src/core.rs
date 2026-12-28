@@ -5203,6 +5203,7 @@ impl Api {
             patch.status = self.approver_stamp(name, &patch, who).await?;
         }
         if name.collection() == "images" {
+            self.leave_a_source_as_told(name, &mut patch, who).await?;
             patch.status = self.verified_again(name, &patch, who).await?;
         }
         if let Some(spec) = &patch.spec
