@@ -26,6 +26,7 @@ pub mod hypervisor;
 pub mod join;
 pub mod nftables;
 mod probe;
+pub mod shared_state;
 
 use serde_json::{Map, Value};
 
