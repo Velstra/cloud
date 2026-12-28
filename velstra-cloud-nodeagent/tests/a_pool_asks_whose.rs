@@ -5,7 +5,10 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use common::*;
 use velstra_cloud_model::{
@@ -64,6 +67,9 @@ fn as_it_was<T>(mut now: Listed<T>, earlier: Option<Vec<T>>) -> Listed<T> {
 
 #[async_trait::async_trait]
 impl PoolReader for Reader {
+    async fn wake(&self) -> tokio::sync::mpsc::Receiver<()> {
+        self.now.wake().await
+    }
     async fn volumes(&self) -> Result<Listed<Volume>> {
         let earlier = self.earlier.lock().unwrap().volumes.clone();
         Ok(as_it_was(self.now.volumes().await?, earlier))
@@ -216,6 +222,56 @@ impl Cell {
     }
     async fn backup(&self) -> Backup {
         self.backups().get(BACKUP).await.unwrap().unwrap()
+    }
+
+    /// All three without a finalizer, asked for some time ago.
+    async fn nothing_is_held(&self, since: Duration) {
+        let at = Timestamp(Timestamp::now().0 - since.as_millis() as u64);
+        let who = by_a_controller();
+        let mut volume = self.volume().await;
+        self.is_gone("volumes", VOLUME).await;
+        volume.meta.finalizers.clear();
+        volume.meta.created_at = at;
+        self.volumes().create(&volume, &who).await.unwrap();
+        let mut snapshot = self.snapshot().await;
+        self.is_gone("snapshots", SNAPSHOT).await;
+        snapshot.meta.finalizers.clear();
+        snapshot.meta.created_at = at;
+        self.snapshots().create(&snapshot, &who).await.unwrap();
+        let mut backup = self.backup().await;
+        self.is_gone("backups", BACKUP).await;
+        backup.meta.finalizers.clear();
+        backup.meta.created_at = at;
+        self.backups().create(&backup, &who).await.unwrap();
+    }
+
+    /// What a controller does with an object that has none.
+    async fn is_held(&self) {
+        let who = by_a_controller();
+        let mut volume = self.volume().await;
+        volume.meta.add_finalizer(POOL_RELEASE_FINALIZER);
+        self.volumes().update(&volume, &who).await.unwrap();
+        let mut snapshot = self.snapshot().await;
+        snapshot.meta.add_finalizer(POOL_RELEASE_FINALIZER);
+        self.snapshots().update(&snapshot, &who).await.unwrap();
+        let mut backup = self.backup().await;
+        backup.meta.add_finalizer(POOL_RELEASE_FINALIZER);
+        self.backups().update(&backup, &who).await.unwrap();
+    }
+
+    /// The reason all three give for not being ready, once each.
+    async fn reasons(&self) -> Vec<String> {
+        let ready = |conditions: &[velstra_cloud_model::Condition]| {
+            let ready = velstra_cloud_model::meta::condition(conditions, "Ready");
+            ready.map_or(String::new(), |c| c.reason.clone())
+        };
+        let mut all = vec![
+            ready(&self.volume().await.status.conditions),
+            ready(&self.snapshot().await.status.conditions),
+            ready(&self.backup().await.status.conditions),
+        ];
+        all.dedup();
+        all
     }
 
     /// Asked for by somebody. The object stays until the pool has let go of it.
@@ -434,4 +490,55 @@ async fn a_pool_deletes_only_what_holds_its_name() {
     assert_eq!(released(&cell.volume().await), ConditionStatus::False);
     cell.passes(1).await;
     assert!(!cell.fake.has(VOLUME));
+}
+
+/// An object that goes before it holds its name takes nothing with it. So nothing is made
+/// before that, and one that waits for longer than usual says so.
+#[tokio::test]
+async fn nothing_is_made_before_a_controller_holds_the_name() {
+    for (since, says) in [(0, ""), (60, "NotHeldYet")] {
+        let cell = Cell::new().await;
+        cell.create_volume(40).await;
+        cell.create_snapshot().await;
+        cell.create_backup().await;
+        cell.nothing_is_held(Duration::from_secs(since)).await;
+        cell.passes(3).await;
+        assert!(!cell.fake.has(VOLUME) && !cell.fake.has_snapshot(SNAPSHOT));
+        assert!(!cell.copy().exists());
+        assert_eq!(cell.reasons().await, [says]);
+
+        cell.is_held().await;
+        cell.passes(2).await;
+        assert!(cell.fake.has(VOLUME) && cell.fake.has_snapshot(SNAPSHOT));
+        assert!(cell.copy().exists());
+        assert!(!cell.reasons().await.contains(&"NotHeldYet".to_string()));
+    }
+}
+
+/// A copy that waited is made as soon as it is held, and not when it is tried again.
+#[tokio::test]
+async fn a_backup_that_was_held_late_is_made_at_once() {
+    let cell = Cell::new().await;
+    cell.create_volume(40).await;
+    cell.create_snapshot().await;
+    cell.create_backup().await;
+    cell.nothing_is_held(Duration::ZERO).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let agent = cell.agent.clone();
+    let running = tokio::spawn(async move { agent.run(async { drop(stopped.await) }).await });
+    while cell.backup().await.status.agent.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cell.is_held().await;
+    let is_made = async {
+        while !cell.backup().await.status.taken {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // Tried again is only after `PoolConfig::resync`, 30 seconds.
+    let made = tokio::time::timeout(Duration::from_secs(15), is_made).await;
+    made.expect("it waits for the next try");
+    stop.send(()).unwrap();
+    running.await.unwrap();
 }

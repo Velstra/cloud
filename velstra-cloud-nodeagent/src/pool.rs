@@ -44,7 +44,7 @@ use crate::{
 
 mod whose;
 
-use whose::holds_its_name;
+use whose::{holds_its_name, is_not_held_yet};
 
 /// What a pool looks like from outside, right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -822,6 +822,21 @@ impl PoolAgent {
             stored
         };
 
+        // What is here already is looked after whatever it was made from. It is
+        // the filling of a new one that would read somebody else's bytes.
+        let stranger = stranger_in(stored).filter(|_| !here.exists && !stored.meta.is_deleting());
+        if is_not_held_yet(&stored.meta)
+            && stranger.is_none()
+            && !reconcile_volume(stored, here).is_empty()
+        {
+            let conditions = |status: &mut VolumeStatus, waits| {
+                set_condition(&mut status.conditions, waits);
+            };
+            return self
+                .waits_to_be_held(&self.volumes, stored, conditions, pass)
+                .await;
+        }
+
         let mut next = stored.clone();
         let mut trouble = None;
         let mut waits = None;
@@ -833,9 +848,6 @@ impl PoolAgent {
             pass.failures += 1;
             trouble = Some(("PoolFailed", e.to_string()));
         }
-        // What is here already is looked after whatever it was made from. It is
-        // the filling of a new one that would read somebody else's bytes.
-        let stranger = stranger_in(stored).filter(|_| !here.exists && !stored.meta.is_deleting());
         let actions = match stranger {
             Some(stranger) => {
                 trouble = Some((NOT_OF_THIS_PROJECT, format!("{stranger}; nothing was made")));
@@ -1120,6 +1132,14 @@ impl PoolAgent {
                     .await
                     .is_none()
             {
+                continue;
+            }
+            // Not tried, so that it is not kept waiting once it is held.
+            if backup.status.agent.as_deref() == Some(&self.config.pool)
+                && !is_settled(backup)
+                && is_not_held_yet(&backup.meta)
+            {
+                self.backup_waits_to_be_held(backup, pass).await;
                 continue;
             }
             if backup.status.agent.as_deref() != Some(&self.config.pool)
@@ -1485,6 +1505,9 @@ impl PoolAgent {
         let Some(target_path) = self.backup_destination(stored, targets, pass).await else {
             return;
         };
+        if is_not_held_yet(&stored.meta) {
+            return self.backup_waits_to_be_held(stored, pass).await;
+        }
         let path = backup_path(&target_path, &name);
         // A snapshot first, and the copy from that. Reading a device the guest
         // is still writing to for minutes gives blocks from many moments,
@@ -1833,6 +1856,14 @@ impl PoolAgent {
             };
             &now
         };
+        if is_not_held_yet(&stored.meta) && !reconcile_snapshot(stored, before).is_empty() {
+            let conditions = |status: &mut SnapshotStatus, waits| {
+                set_condition(&mut status.conditions, waits);
+            };
+            return self
+                .waits_to_be_held(&self.snapshots, stored, conditions, pass)
+                .await;
+        }
         // Said to be let go of, and here: it is reported as held first.
         let actions =
             match stored.meta.is_deleting() && !holds_its_name(stored, &stored.status.conditions) {
@@ -3885,7 +3916,7 @@ mod tests {
         let source = cell.volume("nvme", 1).await;
         cell.target("archive", true, true).await;
         for index in 0..5 {
-            let volume: Volume = Resource::new(
+            let mut volume: Volume = Resource::new(
                 Meta::new(
                     ResourceName::parse(&format!("projects/p1/volumes/source-{index}")).unwrap(),
                     Placement::new("eu", "cell-1"),
@@ -3893,6 +3924,7 @@ mod tests {
                 source.spec.clone(),
                 VolumeStatus::default(),
             );
+            volume.meta.add_finalizer(POOL_RELEASE_FINALIZER);
             cell.volumes
                 .create(&volume, &Writer::controller("test"))
                 .await

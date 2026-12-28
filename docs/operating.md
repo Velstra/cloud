@@ -301,6 +301,8 @@ one of the two first: with the migration gone, `fromNode` may start it again.
 
 If a detached volume remains pending deletion, check the pool agent and its backend. A finalizer can mean disk cleanup is still outstanding. Removing the finalizer bypasses that work.
 
+A volume, snapshot or backup whose `Ready` condition says `NotHeldYet` has not been made, because no controller has put its finalizer on. Check that a controller runs and leads. It is made as soon as the finalizer is on.
+
 [Storage and backups](rest-contract.md#backups) · [CPU compatibility](cpu-heterogeneity.md) · [Release rollouts](upgrading.md)
 
 ## Verify a backup after it was written
