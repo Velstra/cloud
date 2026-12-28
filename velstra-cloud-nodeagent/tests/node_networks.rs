@@ -15,9 +15,10 @@ use velstra_cloud_model::{
     migration::{MigrationMode, MigrationStatus},
     network::Cidr,
     public::Delivery,
-    resources::{FloatingIpSpec, FloatingIpStatus, NodeSpec, NodeStatus, Resource},
+    resources::{FloatingIpSpec, FloatingIpStatus, ImageFormat, NodeSpec, NodeStatus, Resource},
 };
 use velstra_cloud_nodeagent::{
+    Vmm,
     fake::FakeNetwork,
     hostguard::endpoints_of,
     keeping::{Keeping, Told},
@@ -268,7 +269,10 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
         return;
     }
     let mut site = Site::new().await;
-    site.vmm = FakeNetwork::new().host(NODE);
+    let from = "node-b";
+    let machines = FakeNetwork::new();
+    let source = machines.host(from);
+    site.vmm = machines.host(NODE);
     let theirs = Subnet {
         name: "projects/p2/subnets/s",
         gateway: "10.0.0.1",
@@ -276,7 +280,6 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
         ..THEIRS4
     };
     create_subnet(&site.store, theirs).await;
-    let from = "node-b";
     create_node(&site.store, from).await;
     let mut hosts = Vec::new();
     for (subnet, guest, port, migration) in [
@@ -290,6 +293,9 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
         })
         .await;
         create_instance(&site.store, guest, Some(from), Some(from), &[port]).await;
+        // Its root disk is where both machines have it.
+        let made = source.create_disk(guest, 1, "image", ImageFormat::Raw);
+        made.await.unwrap();
         hosts.push(Host::behind(&format!("w{}", tap_of(port)), &mac_of(port)));
         let (mode, status) = (MigrationMode::Live, MigrationStatus::default());
         create_migration(&site.store, migration, guest, from, NODE, mode, status).await;
