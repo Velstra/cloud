@@ -364,8 +364,10 @@ impl Agent {
                 continue;
             }
 
-            // Nor its own disk, if the storage there is another one.
-            if running_here && !migration.meta.is_deleting() {
+            // Nor its own disk, if the storage there is another one. That counts for one
+            // that is off as well, as long as this node has not let it go.
+            let is_ours = current.status.node.as_deref() == Some(self.config.node.as_str());
+            if (running_here || is_ours) && !migration.meta.is_deleting() {
                 match self.has_its_root_disk_there(migration, &current).await {
                     Ok(true) => {}
                     // Until the destination has looked, it is a guest like any other.
@@ -377,6 +379,9 @@ impl Agent {
                         continue;
                     }
                     Err(why) => {
+                        if !running_here {
+                            moving.stalled.insert(name.clone());
+                        }
                         moving.trouble.insert(name, why);
                         continue;
                     }
@@ -1192,7 +1197,10 @@ impl Agent {
             } else {
                 DestinationStep::Nothing
             };
-            let has_its_disk = self.has_the_root_disk(migration, instance.as_ref()).await;
+            let is_to_listen = step == DestinationStep::Listen;
+            let has_its_disk = self
+                .has_the_root_disk(migration, instance.as_ref(), is_to_listen)
+                .await;
             let outcome = match step {
                 DestinationStep::Nothing => has_its_disk.map(|()| false),
                 DestinationStep::Listen if has_its_disk.is_err() => has_its_disk.map(|()| false),

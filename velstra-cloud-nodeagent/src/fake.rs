@@ -374,8 +374,16 @@ impl FakeVmm {
     /// This machine without the storage the others share: it has a directory of its
     /// own at the same place.
     pub fn loses_the_shared_storage(&self) {
-        let mut m = self.machine.lock().unwrap();
-        m.state_dir_id = format!("only-on-{}", m.id);
+        let (network, shared, written) = {
+            let mut m = self.machine.lock().unwrap();
+            let own = format!("only-on-{}", m.id);
+            let shared = std::mem::replace(&mut m.state_dir_id, own);
+            (m.network.clone(), shared, std::mem::take(&mut m.expects))
+        };
+        // What it has written there stays there.
+        if let Some(other) = network.sharing(&shared).first() {
+            other.lock().unwrap().expects.extend(written);
+        }
     }
 
     /// This machine with a copy of the shared storage in its place: every disk is there,

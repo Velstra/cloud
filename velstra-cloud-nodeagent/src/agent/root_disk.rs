@@ -27,9 +27,10 @@ pub(super) fn has_looked(migration: &Migration) -> bool {
 /// What the source says when its disk is not the one the destination has found.
 pub(super) fn is_another(migration: &Migration) -> String {
     format!(
-        "{} has another disk at the place of this guest's root disk; see that both nodes mount \
-         the same storage. The guest stays here",
-        migration.destination()
+        "{to} has not found the root disk this guest runs from; see that both nodes mount the \
+         same storage, and that the node agent of {to} is as new as the one here. The guest \
+         stays here",
+        to = migration.destination()
     )
 }
 
@@ -42,35 +43,45 @@ impl Agent {
     }
 
     /// The destination: find the root disk, and write this move down beside it. Nothing
-    /// to do once the source has let the guest go or has begun to send it.
+    /// to do once the source has let the guest go.
+    ///
+    /// Nor once it has said that it sends, unless a receiver `is_to_listen` once more. The
+    /// source reads nothing again then, so the move has to be written there already.
     pub(super) async fn has_the_root_disk(
         &self,
         migration: &Migration,
         instance: Option<&Instance>,
+        is_to_listen: bool,
     ) -> Result<(), String> {
         let Some(instance) = instance.filter(|instance| {
             self.moves_on_a_shared_disk(migration, instance)
                 && !migration.meta.is_deleting()
                 && instance.status.node.as_deref() == Some(migration.source())
-                && !is_said_to_be_sent(migration, instance)
+                && (is_to_listen || !is_said_to_be_sent(migration, instance))
         }) else {
             return Ok(());
         };
         let name = instance.meta.name.to_string();
+        let not_here = || {
+            format!(
+                "the root disk of {name} is not in this node's state directory; see that the \
+                 shared storage is mounted here"
+            )
+        };
         // On storage both machines mount. One that does not answer is an error here
         // as well.
         let disk = self.vmm.root_disk_gib(&name).await;
         if disk.map_err(|e| e.to_string())?.is_none() {
             // None is made. The guest arrives with what it has in memory of the disk
             // it runs from, and another one, new from its image, is not that.
-            return Err(format!(
-                "the root disk of {name} is not in this node's state directory; see that the \
-                 shared storage is mounted here"
-            ));
+            return Err(not_here());
         }
         let said = self.vmm.guest_expected(&name).await;
         if said.map_err(|e| e.to_string())?.as_deref() == Some(migration.meta.uid.as_str()) {
             return Ok(());
+        }
+        if is_said_to_be_sent(migration, instance) {
+            return Err(not_here());
         }
         let written = self.vmm.expect_guest(&name, &migration.meta.uid).await;
         written.map_err(|e| e.to_string())
