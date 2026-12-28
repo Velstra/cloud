@@ -424,6 +424,7 @@ async fn a_derived_field_is_derived_on_both_transports() {
                     at: String::new(),
                     read_only: false,
                     limits: Default::default(),
+                    only_on: None,
                 }),
                 status: None,
             }),

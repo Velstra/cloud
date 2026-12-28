@@ -114,6 +114,7 @@ mod shared_state;
 pub mod signals;
 pub mod sink;
 pub mod update;
+pub mod volume_device;
 
 pub use agent::{Agent, AgentConfig, Deadline, Pass};
 pub use cell::{CellReader, StoreCell};

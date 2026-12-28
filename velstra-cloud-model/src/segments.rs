@@ -103,6 +103,7 @@ impl<'a> Segments<'a> {
             wants: own.flat_map(|port| wiring.ranges(port)).collect(),
             held: others.map(|h| (h.node.clone(), h.range.clone())).collect(),
             has_rules: own_ports.any(|port| !port.spec.security_groups.is_empty()),
+            tied: Vec::new(),
         })
     }
 }

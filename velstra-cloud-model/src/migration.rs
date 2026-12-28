@@ -140,6 +140,20 @@ pub struct MigrationStatus {
     /// Retained requests must not move the guest again after a later migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<crate::meta::Timestamp>,
+    /// The volumes its receiver has, by name, and what each is plugged in as. Asked
+    /// of the receiver. `None` when there is none, when the volumes come with the
+    /// guest by themselves, and from an agent that does not know this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_volumes: Option<std::collections::BTreeMap<String, ReceiverVolume>>,
+}
+
+/// A volume that a receiver was started with. See [`crate::carried`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverVolume {
+    /// The uid of the attachment it was opened for. Another one of the same name
+    /// can be about another file.
+    pub attachment: String,
+    pub device_options: std::collections::BTreeMap<String, String>,
 }
 
 impl Observed for MigrationStatus {
@@ -324,6 +338,9 @@ pub enum Refusal {
         node: String,
         why: crate::hypervisor::HypervisorMismatch,
     },
+    /// One of its volumes is in a pool that the destination does not reach.
+    #[error("{why}")]
+    VolumeOutOfReach { node: String, why: String },
     /// The destination is its guests' first hop, and a guest there is already
     /// on a different subnet whose range overlaps this guest's `range`.
     ///
@@ -453,10 +470,9 @@ pub fn may_migrate(
     // point of booting from one: its root disk is not in either agent's state
     // directory, it is in a pool, and whether the destination can open it is a
     // question about the pool rather than about the filesystem underneath the
-    // agent. The cell answers that question in one place already — a pool
-    // naming a machine can only be opened on that machine — so the check
-    // belongs there and not here, and repeating it in terms of `shared_state`
-    // would refuse exactly the arrangement this exists to allow.
+    // agent. A pool naming a machine can only be opened on that machine, and
+    // that is asked below, of every volume. Repeating it in terms of
+    // `shared_state` would refuse exactly the arrangement this exists to allow.
     let copies_local_root = mode == MigrationMode::Reboot
         && from
             .status
@@ -475,6 +491,15 @@ pub fn may_migrate(
             return Err(Refusal::RootDiskOutOfReach {
                 from: from_id.to_string(),
                 to: to_id.to_string(),
+            });
+        }
+    }
+
+    for tied in &footprint.tied {
+        if let Err(why) = tied.only_on.may_be_opened_on(&tied.volume, to_id) {
+            return Err(Refusal::VolumeOutOfReach {
+                node: to_id.to_string(),
+                why,
             });
         }
     }
@@ -1727,6 +1752,7 @@ mod tests {
             wants: vec![range("projects/p1/subnets/s")],
             held: vec![(node.into(), range("projects/p2/subnets/s"))],
             has_rules: false,
+            tied: Vec::new(),
         }
     }
 
@@ -1820,6 +1846,54 @@ mod tests {
         assert_eq!(sent(["s", "s", "s"]).1, 0);
         let (to, stuck) = sent(["s", "t", "u"]);
         assert_eq!((to, stuck), (vec!["node-b".into(), "node-c".into()], 1));
+    }
+
+    /// In either mode: it has to be opened there in both. An evacuation takes the node
+    /// that reaches it, and leaves a guest whose volumes are here alone.
+    #[test]
+    fn a_guest_goes_only_where_its_volumes_can_be_opened() {
+        use crate::reach::{OnlyOn, Tied};
+        let guest = instance(InstanceState::Running, Some("node-a"));
+        let [from, roomy, tight] = [("node-a", 16384), ("node-c", 65536), ("node-b", 16384)]
+            .map(|(id, memory)| node(id, memory, "0.1.0"));
+        let on = |node: &str| crate::reconcile::Footprint {
+            tied: vec![Tied {
+                volume: "projects/p1/volumes/data".into(),
+                only_on: OnlyOn {
+                    pool: "pools/local".into(),
+                    node: node.into(),
+                },
+            }],
+            ..Default::default()
+        };
+        for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+            may_migrate(&guest, &from, &tight, mode, &on("node-b")).unwrap();
+            let refusal = may_migrate(&guest, &from, &roomy, mode, &on("node-b")).unwrap_err();
+            assert!(matches!(refusal, Refusal::VolumeOutOfReach { .. }));
+            let said = refusal.to_string();
+            assert!(said.contains("volumes/data") && said.contains("pools/local"));
+        }
+        let sent = |node: &str| {
+            let (going, stuck) = evacuate(
+                &from,
+                &[&guest],
+                &[&roomy, &tight],
+                &[],
+                &|_| on(node),
+                &|_| None,
+            );
+            let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
+            (to, stuck.len())
+        };
+        // Its volumes there do not make up for a root disk that is not.
+        let mut elsewhere = tight.clone();
+        elsewhere.status.shared_state_id = "another directory".into();
+        for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+            let refusal = may_migrate(&guest, &from, &elsewhere, mode, &on("node-b")).unwrap_err();
+            assert!(matches!(refusal, Refusal::RootDiskOutOfReach { .. }));
+        }
+        assert_eq!(sent("node-b"), (vec!["node-b".to_string()], 0));
+        assert_eq!(sent("node-a"), (Vec::new(), 1));
     }
 
     /// A guest is not moved to a node that would not start it, and an evacuation

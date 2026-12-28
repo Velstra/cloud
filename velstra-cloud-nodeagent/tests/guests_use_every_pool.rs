@@ -544,7 +544,9 @@ async fn moves(
         host.vms.get(instance).and_then(|vm| vm.pid)
     };
     let before = runs_as().await.ok_or("it runs without a process")?;
-    let url = vmm.prepare_receiver(request, MigrationMode::Live).await;
+    let url = vmm
+        .prepare_receiver(request, &[], MigrationMode::Live)
+        .await;
     let transfer = Transfer {
         instance: instance.to_string(),
         url: url.map_err(failed)?,

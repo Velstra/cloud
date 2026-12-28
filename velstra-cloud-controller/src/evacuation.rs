@@ -51,7 +51,7 @@ use crate::{
     rollout::may_run_on,
     runner::Reconciler,
     scheduler::read,
-    segments::{Wires, footprint_of},
+    segments::{Disks, Wires, footprint_of},
 };
 
 const WHO: &str = "evacuation";
@@ -63,6 +63,7 @@ pub struct EvacuationController {
     /// So a guest is not handed to a first-hop node whose segments its range
     /// overlaps — the same rule the scheduler applies. See [`Footprint`].
     wires: Wires,
+    disks: Disks,
     /// The cell's maintenance windows. A window with `drain` set says the same
     /// thing `spec.evacuate` says, for a stretch of time somebody chose in
     /// advance — and it says it without writing that field, so the operator
@@ -84,6 +85,7 @@ impl EvacuationController {
     ) -> Self {
         Self {
             wires: Wires::beside(&instances),
+            disks: Disks::beside(&instances),
             instances,
             nodes,
             migrations,
@@ -277,11 +279,17 @@ impl Reconciler for EvacuationController {
 
         let wires = self.wires.read_for(others.iter().copied()).await?;
         let segments = wires.segments(&migrations, &all, &nodes);
+        let disks = self.disks.read().await?;
         // A guest whose own port, subnet or network cannot be read stays: which range it
-        // brings to another node is not known. The others go.
+        // brings to another node is not known. The same for its volumes, and which nodes
+        // reach them. The others go.
         let mut footprints = std::collections::BTreeMap::new();
         for guest in &mine {
-            match footprint_of(&segments, guest) {
+            let footprint = footprint_of(&segments, guest).and_then(|footprint| {
+                let tied = disks.tied(guest)?;
+                Ok(Footprint { tied, ..footprint })
+            });
+            match footprint {
                 Ok(footprint) => {
                     footprints.insert(guest.meta.name.to_string(), footprint);
                 }
@@ -569,6 +577,50 @@ mod tests {
             1,
             "a second pass started a second transfer of the same guest"
         );
+    }
+
+    /// The other node does not reach the pool. It may have something of that name.
+    #[tokio::test]
+    async fn a_guest_stays_where_its_volumes_are() {
+        use velstra_cloud_model::resources::{
+            AttachmentSpec, AttachmentStatus, PoolSpec, PoolStatus, VolumeSpec, VolumeStatus,
+        };
+        let test = Writer::controller("test");
+        let named = |name: &str| {
+            let name = ResourceName::parse(name).unwrap();
+            Meta::new(name, Placement::new("eu", "cell-1"))
+        };
+        for (node, moves) in [("node-a", false), ("node-b", true), ("", true)] {
+            let f = fixture(true, false).await;
+            let volume = "projects/p1/volumes/data";
+            let pools: TypedStore<PoolSpec, PoolStatus> = f.nodes.sibling("pools");
+            let spec = PoolSpec {
+                node: node.into(),
+                ..Default::default()
+            };
+            let pool = Resource::new(named("pools/local"), spec, Default::default());
+            pools.create(&pool, &test).await.unwrap();
+            let volumes: TypedStore<VolumeSpec, VolumeStatus> = f.nodes.sibling("volumes");
+            let spec = VolumeSpec {
+                pool: "local".into(),
+                ..Default::default()
+            };
+            let data = Resource::new(named(volume), spec, Default::default());
+            volumes.create(&data, &test).await.unwrap();
+            let attachments: TypedStore<AttachmentSpec, AttachmentStatus> =
+                f.nodes.sibling("attachments");
+            let spec = AttachmentSpec {
+                volume: volume.into(),
+                instance: "projects/p1/instances/i1".into(),
+                node: "node-a".into(),
+                ..Default::default()
+            };
+            let by_hand = named("projects/p1/attachments/by-hand");
+            let attached = Resource::new(by_hand, spec, Default::default());
+            attachments.create(&attached, &test).await.unwrap();
+            f.pass().await;
+            assert_eq!(f.asked().await.len(), usize::from(moves), "{node}");
+        }
     }
 
     /// A node nobody asked to empty writes nothing.

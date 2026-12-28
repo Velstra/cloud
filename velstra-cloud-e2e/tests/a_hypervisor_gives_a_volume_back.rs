@@ -6,6 +6,9 @@
 //! Needs root, systemd, `/dev/kvm`, `/dev/vhost-vsock`, `qemu-img` and the hypervisors,
 //! and a guest in `VELSTRA_TEST_GUEST` as in `guests_use_every_pool.rs` of the node
 //! agent. It says so when it is skipped, or one of the hypervisors is.
+//!
+//! It is not for a node that is in use, and is skipped where systemd knows a guest. Its
+//! own have names that no other guest has, and it stops nothing else.
 
 use std::{
     io::{Read, Write},
@@ -23,7 +26,7 @@ use velstra_cloud_model::{
     meta::{ConditionStatus, Meta, Placement, ResourceName, Timestamp, condition},
     resources::{
         AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceState, InstanceStatus,
-        NODE_RELEASE_FINALIZER, Resource, VolumeSpec, VolumeStatus,
+        NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Resource, VolumeSpec, VolumeStatus,
     },
 };
 use velstra_cloud_nodeagent::{
@@ -34,8 +37,6 @@ use velstra_cloud_store::{MemoryStore, Store, TypedStore};
 
 const REGION: &str = "eu-central";
 const CELL: &str = "cell-1";
-const WEB: &str = "projects/p1/instances/chweb1";
-const DB: &str = "projects/p1/instances/chdb1";
 const DATA: &str = "projects/p1/volumes/data";
 const CLOUD_HYPERVISOR: &str = "cloud-hypervisor";
 const QEMU: &str = "qemu-system-x86_64";
@@ -55,12 +56,30 @@ fn can_start(guest: &Path) -> bool {
         && ["qemu-img", "systemd-run"].into_iter().all(on_path)
 }
 
-/// Whatever this test started ends with it.
-struct Ends;
+/// The units of guests that systemd knows here, whoever started them.
+fn guests_here() -> String {
+    let asked = std::process::Command::new("systemctl")
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .args(["velstra-vm-*", "velstra-in-*", "velstra-send-*"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    String::from_utf8(asked.stdout).unwrap()
+}
 
-impl Ends {
-    fn kill() {
-        for guest in [WEB, DB] {
+/// A name that no guest has, for as long as this process runs.
+fn a_new_name(id: &str) -> &'static str {
+    let random = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+    let random = random.trim().replace('-', "");
+    format!("projects/p1/instances/{id}-{random}").leak()
+}
+
+/// The two guests of this test. They end with it.
+struct Ends([&'static str; 2]);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        for guest in self.0 {
             let unit = format!("velstra-vm-{}.service", unit_slug(guest));
             for args in [
                 &["kill", "--signal=SIGKILL", &unit][..],
@@ -73,18 +92,14 @@ impl Ends {
     }
 }
 
-impl Drop for Ends {
-    fn drop(&mut self) {
-        Self::kill();
-    }
-}
-
 fn meta(name: &str) -> Meta {
     let name = ResourceName::parse(name).unwrap();
     Meta::new(name, Placement::new(REGION, CELL))
 }
 
 struct Cell {
+    web: &'static str,
+    db: &'static str,
     store: Arc<dyn Store>,
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     attachments: TypedStore<AttachmentSpec, AttachmentStatus>,
@@ -94,7 +109,7 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(kind: &str, root: &Path, guest: &Path) -> Self {
+    fn new(kind: &str, [web, db]: [&'static str; 2], root: &Path, guest: &Path) -> Self {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let layout = Layout {
             run_dir: root.join("run"),
@@ -119,6 +134,8 @@ impl Cell {
         };
         let agent = Agent::new(store.clone(), config, vmm, Arc::new(FakeDatapath::new()));
         Self {
+            web,
+            db,
             instances: TypedStore::new(store.clone(), CELL, "instances"),
             attachments: TypedStore::new(store.clone(), CELL, "attachments"),
             store,
@@ -126,6 +143,19 @@ impl Cell {
             agent,
             root: root.to_path_buf(),
         }
+    }
+
+    /// A node that is heard from has no reason to end guests.
+    async fn register_its_node(&self) {
+        let nodes: TypedStore<NodeSpec, NodeStatus> =
+            TypedStore::new(self.store.clone(), CELL, "nodes");
+        let node = Resource::new(
+            meta("nodes/node-a"),
+            NodeSpec::default(),
+            NodeStatus::default(),
+        );
+        let test = Writer::controller("test");
+        nodes.create(&node, &test).await.unwrap();
     }
 
     fn place(&self, volume: &str) -> PathBuf {
@@ -190,7 +220,7 @@ impl Cell {
             }
             let said = std::fs::read(dir.join("cmdline")).unwrap_or_default();
             let said = String::from_utf8_lossy(&said).into_owned();
-            let its = [WEB, DB]
+            let its = [self.web, self.db]
                 .into_iter()
                 .find(|guest| said.contains(&slug(guest)));
             found.push(its.unwrap_or_else(|| panic!("who is {said:?}")));
@@ -215,6 +245,8 @@ impl Cell {
         sweep(&guards, &self.attachments).await.unwrap();
         self.is_open_as_attached().await;
         self.agent.resync().await;
+        // Its deadline to end guests stays far away.
+        assert!(self.agent.quiet_for() < Duration::from_secs(30));
         let open = self.is_open_as_attached().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         open
@@ -237,8 +269,8 @@ impl Cell {
     async fn turns_until_open_at(&self, guest: &'static str) {
         let started = Instant::now();
         while self.turn().await != [guest] {
-            let web = self.read(WEB).await.map(|g| g.status.conditions);
-            let db = self.read(DB).await.map(|g| g.status.conditions);
+            let web = self.read(self.web).await.map(|g| g.status.conditions);
+            let db = self.read(self.db).await.map(|g| g.status.conditions);
             assert!(started.elapsed() < PATIENCE, "{web:#?}\n{db:#?}");
         }
     }
@@ -287,6 +319,11 @@ async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
         eprintln!("skipped: no root, no KVM, no vsock, no qemu-img or no VELSTRA_TEST_GUEST");
         return;
     }
+    let here = guests_here();
+    if !here.trim().is_empty() {
+        eprintln!("skipped: this machine has guests:\n{here}");
+        return;
+    }
     for kind in [CLOUD_HYPERVISOR, QEMU] {
         match on_path(kind) {
             true => one_case(kind, &guest).await,
@@ -297,49 +334,51 @@ async fn a_volume_goes_to_the_next_guest_once_the_first_has_closed_it() {
 
 async fn one_case(kind: &str, guest: &Path) {
     let dir = tempfile::tempdir().unwrap();
-    Ends::kill();
-    let _ends = Ends;
-    let cell = Cell::new(kind, dir.path(), guest);
+    let names = [a_new_name("web"), a_new_name("db")];
+    let _ends = Ends(names);
+    let cell = Cell::new(kind, names, dir.path(), guest);
+    let [web, db] = names;
+    cell.register_its_node().await;
     cell.volume(DATA).await;
-    cell.guest(WEB, "projects/p1/volumes/root-web", &[DATA])
+    cell.guest(web, "projects/p1/volumes/root-web", &[DATA])
         .await;
-    cell.guest(DB, "projects/p1/volumes/root-db", &[]).await;
-    cell.turns_until_open_at(WEB).await;
+    cell.guest(db, "projects/p1/volumes/root-db", &[]).await;
+    cell.turns_until_open_at(web).await;
 
     // The second one runs, and waits.
-    cell.change(DB, |g| g.spec.volumes = vec![DATA.into()])
+    cell.change(db, |g| g.spec.volumes = vec![DATA.into()])
         .await;
     let started = Instant::now();
     loop {
-        assert_eq!(cell.turn().await, [WEB]);
-        let db = cell.read(DB).await.unwrap().status;
-        let said = condition(&db.conditions, "VolumesAttached");
+        assert_eq!(cell.turn().await, [web]);
+        let waiting = cell.read(db).await.unwrap().status;
+        let said = condition(&waiting.conditions, "VolumesAttached");
         if said.is_some_and(|c| c.status == ConditionStatus::False) {
-            assert_eq!(db.state, InstanceState::Running);
+            assert_eq!(waiting.state, InstanceState::Running);
             break;
         }
-        assert!(started.elapsed() < PATIENCE, "{db:#?}");
+        assert!(started.elapsed() < PATIENCE, "{waiting:#?}");
     }
 
     // A guest that stands still does not let a disk go, whatever it was asked.
-    cell.stand_still(WEB, true);
-    cell.change(WEB, |g| g.spec.volumes.clear()).await;
+    cell.stand_still(web, true);
+    cell.change(web, |g| g.spec.volumes.clear()).await;
     for _ in 0..12 {
-        assert_eq!(cell.turn().await, [WEB]);
+        assert_eq!(cell.turn().await, [web]);
     }
-    cell.stand_still(WEB, false);
-    cell.turns_until_open_at(DB).await;
+    cell.stand_still(web, false);
+    cell.turns_until_open_at(db).await;
     eprintln!("ok: {kind}, taken off the list");
 
     // Back to the first one, because the second one is deleted while it runs.
-    cell.change(WEB, |g| g.spec.volumes = vec![DATA.into()])
+    cell.change(web, |g| g.spec.volumes = vec![DATA.into()])
         .await;
-    assert_eq!(cell.turn().await, [DB]);
-    cell.change(DB, |g| {
+    assert_eq!(cell.turn().await, [db]);
+    cell.change(db, |g| {
         g.meta.add_finalizer(NODE_RELEASE_FINALIZER);
         g.meta.deleted_at = Some(Timestamp::now());
     })
     .await;
-    cell.turns_until_open_at(WEB).await;
+    cell.turns_until_open_at(web).await;
     eprintln!("ok: {kind}, the guest was deleted");
 }

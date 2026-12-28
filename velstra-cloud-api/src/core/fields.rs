@@ -66,6 +66,7 @@ const FIELDS: &[(&str, Fields)] = &[
         ("node", Hidden(WHICH_MACHINE)),
         ("at", Hidden(FROM_THE_VOLUME)),
         ("limits", Cell(FROM_THE_VOLUME)),
+        ("only_on", Hidden(FROM_THE_VOLUME)),
     ]),
     ("backup-schedules", &[
         ("volume", Project),

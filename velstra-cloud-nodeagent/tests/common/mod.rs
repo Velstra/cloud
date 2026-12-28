@@ -492,6 +492,7 @@ pub async fn create_attachment(
             ),
             read_only: false,
             limits: Default::default(),
+            only_on: None,
         },
         AttachmentStatus {
             node: Some(node.to_string()),

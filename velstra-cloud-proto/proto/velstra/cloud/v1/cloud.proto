@@ -1302,6 +1302,15 @@ message AttachmentSpec {
   // exactly the reason `at` is, and by the same controller: the node has to
   // program a rate limiter and is told about neither the volume nor the pool.
   VolumeLimits limits = 6;
+  // The pool of the volume and its node, when only that node reaches it. Absent
+  // when every node does.
+  OnlyOn only_on = 7;
+}
+
+// A pool that only one node reaches.
+message OnlyOn {
+  string pool = 1;
+  string node = 2;
 }
 
 message AttachmentStatus {
@@ -1312,6 +1321,9 @@ message AttachmentStatus {
   // `/dev/vdb` — what the guest sees, reported by the node.
   optional string device = 4;
   optional string node = 5;
+  // How the device is plugged into the guest, as its hypervisor says. Empty where
+  // that is not needed or not known.
+  map<string, string> device_options = 6;
 }
 
 message Attachment {
@@ -1810,6 +1822,20 @@ message MigrationStatus {
   // What the migration was when the destination claimed it. Everybody goes by
   // this from then on, whatever the spec says.
   optional MigrationTakenUp taken_up = 9;
+  // The volumes its receiver has. Not set when there is none, or when it was not
+  // said.
+  optional ReceiverVolumes receiver_volumes = 10;
+}
+
+message ReceiverVolumes {
+  // By volume name.
+  map<string, ReceiverVolume> volumes = 1;
+}
+
+message ReceiverVolume {
+  // The uid of the attachment it was opened for.
+  string attachment = 1;
+  map<string, string> device_options = 2;
 }
 
 message MigrationTakenUp {

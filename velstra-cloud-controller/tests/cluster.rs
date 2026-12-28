@@ -264,6 +264,7 @@ async fn settled_cell() -> Cell {
             at: String::new(),
             read_only: false,
             limits: Default::default(),
+            only_on: None,
         },
         AttachmentStatus {
             observed_generation: 1,

@@ -8297,9 +8297,11 @@ impl Api {
             }
             let ranges = self.ranges(&nodes).await?;
             let segments = ranges.segments(&nodes);
+            let disks = self.disks().await?;
             let mut brought = BTreeMap::new();
             for guest in &mine {
-                let footprint = ranges::footprint_of(&segments, guest)?;
+                let mut footprint = ranges::footprint_of(&segments, guest)?;
+                footprint.tied = disks.tied(guest)?;
                 brought.insert(guest.meta.name.to_string(), footprint);
             }
             let footprint_of = |guest: &Instance| {
@@ -10144,9 +10146,10 @@ impl Api {
             .get("mode")
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
-        let footprint = self
+        let mut footprint = self
             .footprint(&instance, std::slice::from_ref(&destination))
             .await?;
+        footprint.tied = self.disks().await?.tied(&instance)?;
         if let Err(refusal) = may_migrate(&instance, &source, &destination, mode, &footprint) {
             // The field is the control an operator can act on: a destination
             // that cannot receive is a different problem from a guest that is
@@ -10481,7 +10484,8 @@ impl Api {
                     format!("{name} is on {from}, which is not a node this cell knows"),
                 )
             })?;
-        let footprint = self.footprint(&instance, &nodes).await?;
+        let mut footprint = self.footprint(&instance, &nodes).await?;
+        footprint.tied = self.disks().await?.tied(&instance)?;
 
         let now = Timestamp::now();
         let destinations: Vec<Value> = nodes

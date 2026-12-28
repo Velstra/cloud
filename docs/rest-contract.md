@@ -1216,7 +1216,7 @@ a change like any other, and a field that comes back as it was read is none.
 | projects: `parent`, `cell`, `quota`, `policy`; folders: `parent` | the cell's |
 | networks: `vni`, `external`, `announce` | the cell's |
 | ports: `rateLimitMbit` | the cell's |
-| attachments: `at`, `limits` | the cell's; they follow from the volume and its pool |
+| attachments: `at`, `limits`, `onlyOn` | the cell's; they follow from the volume and its pool |
 | images: `state`, `replacement`, `sourceInstance`, and `*` in `sharedWith` | the cell's |
 | snapshots: `pool`, `scheduleUid`; backups: `pool`, `schedule`, `scheduleUid` | the cell's |
 | instances, attachments, ports, captures: `node` | the cell's, and not shown to a project; naming it is refused whatever it says |
@@ -2324,6 +2324,21 @@ one whose disk is copied, see [local disk migration](local-disk-migration.md).
 The destination does not need the image. The guest takes its disk along, or finds it where
 it was.
 
+A volume does not move either. A pool with a `spec.node` is on that node alone, and a
+guest with a volume in it is moved to no other node, whatever the mode:
+
+```
+POST /api/v1/projects/p1/migrations → 400 FAILED_PRECONDITION
+{ "error": { "field": "spec.toNode", "message":
+  "projects/p1/instances/web-1 cannot move to node-b: projects/p1/volumes/data is
+   in pools/local, which only node-a reaches, so node-b cannot open it" } }
+```
+
+`:explainMigration` answers `VolumeOutOfReach` for those nodes, and a drain leaves the
+guest where it is. The controller writes the pool and its node on the attachment
+(`spec.onlyOn`), and a node goes by that: it may have a file or a logical volume of the
+same name, and does not take that for the volume.
+
 **Not yet built:** copying a guest's disk as part of a live move.
 
 Moving a running guest to another node is a **resource**, not a state on the
@@ -2522,8 +2537,8 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`PostCopyNotAvailable`, `AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`RootDiskIsNotShared`, `RootDiskOutOfReach`, `DestinationCannotFilter`, `SubnetOverlapsOnNode`,
-`SubnetOverlapsNodeNetwork`) and
+`RootDiskIsNotShared`, `RootDiskOutOfReach`, `VolumeOutOfReach`, `DestinationCannotFilter`,
+`SubnetOverlapsOnNode`, `SubnetOverlapsNodeNetwork`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 
@@ -2873,8 +2888,8 @@ merged.
 * `spec.node` and `status.node` are **taken off** whatever a project reads, on
   the way out to anybody who is neither a cell operator nor a machine agent, and
   so are `status.cachedOn` and `status.fetchingOn` of an image and
-  `status.agent` of a backup. So are `status.at` of a volume, `spec.at` of an
-  attachment, `status.tapDevice` of a port, and `status.vmmPid` and
+  `status.agent` of a backup. So are `status.at` of a volume, `spec.at` and
+  `spec.onlyOn` of an attachment, `status.tapDevice` of a port, and `status.vmmPid` and
   `status.devices` of an instance, whose `spec.devices` says which classes it
   asks for and how many of each. That holds for a read, a list, a watch, and the
   object that a change or a delete answers with. Nothing stored changes;

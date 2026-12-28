@@ -187,7 +187,7 @@ impl Node {
     async fn receive(&self) -> String {
         let done = self
             .vmm
-            .prepare_receiver(&self.request, MigrationMode::Live)
+            .prepare_receiver(&self.request, &[], MigrationMode::Live)
             .await;
         done.expect_err("a receiver that has failed").to_string()
     }
@@ -345,7 +345,7 @@ async fn a_receiver_that_dies_while_it_waits_is_not_made_again_all_the_time() {
         let node = Node::new(hypervisor, "fails-7", &guest).await;
         for _ in 0..2 {
             node.vmm
-                .prepare_receiver(&node.request, MigrationMode::Live)
+                .prepare_receiver(&node.request, &[], MigrationMode::Live)
                 .await
                 .unwrap();
             node.kill_unit("velstra-in-").await;
@@ -404,7 +404,7 @@ async fn a_receiver_that_was_set_up_halfway_is_no_guest() {
         assert_forgotten(node.instance());
         let made = node
             .vmm
-            .prepare_receiver(&node.request, MigrationMode::Live)
+            .prepare_receiver(&node.request, &[], MigrationMode::Live)
             .await;
         // An agent that starts now has nothing but the machine to go by.
         let next = CloudHypervisorVmm::new(node.layout.clone());
@@ -429,7 +429,7 @@ async fn a_receiver_that_waits_is_ended_at_once() {
         let node = Node::new(hypervisor, "fails-9", &guest).await;
         for way in ["close", "kill", "delete"] {
             node.vmm
-                .prepare_receiver(&node.request, MigrationMode::Live)
+                .prepare_receiver(&node.request, &[], MigrationMode::Live)
                 .await
                 .unwrap();
             let asked = Instant::now();
@@ -471,7 +471,7 @@ async fn a_receiver_that_does_not_listen_is_none() {
     assert!(!node.is_in(&seen), "{seen:?}");
     std::fs::remove_dir_all(taken).unwrap();
     node.vmm
-        .prepare_receiver(&node.request, MigrationMode::Live)
+        .prepare_receiver(&node.request, &[], MigrationMode::Live)
         .await
         .unwrap();
     let seen = node.vmm.observe().await.unwrap();
