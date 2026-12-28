@@ -2088,3 +2088,172 @@ async fn a_cold_move_to_a_node_that_was_fenced_leaves_the_guest_where_it_is() {
         assert!(said.message.contains(DESTINATION), "{}", said.message);
     }
 }
+
+/// A list can be some seconds old. A guest that has gone to its new node since is still
+/// this node's in it, and is not started from it.
+#[tokio::test]
+async fn a_guest_that_was_handed_over_is_not_started_from_an_old_list() {
+    for (mode, old) in [
+        (MigrationMode::Reboot, &["instances", "migrations"][..]),
+        (MigrationMode::Reboot, &["instances"][..]),
+        (MigrationMode::Live, &["instances", "migrations"][..]),
+        (MigrationMode::Live, &["instances"][..]),
+    ] {
+        let cell = two_nodes_in(mode, MigrationStatus::default()).await;
+        let flaky = Brittle::wrapping(cell.store.clone());
+        let source = node_agent(
+            flaky.clone(),
+            SOURCE,
+            &cell.source_vmm,
+            &cell.source_datapath,
+        );
+        cell.destination_listens().await;
+        let earlier_instance = entry_of(&cell, "instances", I1).await;
+        let earlier_migration = entry_of(&cell, "migrations", M1).await;
+        for _ in 0..4 {
+            source.resync().await;
+            let mut now = read_instance(&cell.store, I1).await;
+            if now.status.node.is_none() && now.spec.node.as_deref() != Some(DESTINATION) {
+                now.spec.node = Some(DESTINATION.to_string());
+                now.meta.generation += 1;
+                instances(&cell.store)
+                    .update(
+                        &now,
+                        &velstra_cloud_model::access::Writer::controller("test"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            cell.destination.resync().await;
+        }
+        let landed = read_instance(&cell.store, I1).await;
+        assert_eq!(landed.status.node.as_deref(), Some(DESTINATION), "{mode:?}");
+        assert!(cell.destination_vmm.is_running(I1), "{mode:?}");
+        assert!(!cell.source_vmm.is_running(I1), "{mode:?}");
+        let boots = cell.source_vmm.boots(I1);
+
+        flaky.list_as(earlier_instance);
+        if old.contains(&"migrations") {
+            flaky.list_as(earlier_migration);
+        }
+        source.resync().await;
+        assert_eq!(
+            cell.source_vmm.boots(I1),
+            boots,
+            "{mode:?}: started a second time, from old {old:?}"
+        );
+        assert!(!cell.source_vmm.is_running(I1), "{mode:?}, old {old:?}");
+    }
+}
+
+/// The same for a volume. Its attachment was deleted and the volume closed, or it was
+/// given to the other node, with the guest or without it. In the old list it is still
+/// to be opened here.
+#[tokio::test]
+async fn a_volume_that_was_let_go_of_is_not_opened_from_an_old_list() {
+    const DATA: &str = "projects/p1/volumes/data";
+    const DISK: &str = "projects/p1/attachments/data";
+    let mut opened_again = Vec::new();
+    for since in [
+        "detached",
+        "gone",
+        "made anew",
+        "given away",
+        "guest given away",
+    ] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        request_delete_migration(&cell.store, M1).await;
+        create_attachment(&cell.store, DISK, DATA, I1, SOURCE).await;
+        let flaky = Brittle::wrapping(cell.store.clone());
+        let source = flaky_source(&cell, &flaky);
+        for _ in 0..3 {
+            source.resync().await;
+        }
+        let attached = read_attachment(&cell.store, DISK).await.status.attached;
+        assert!(attached, "{since}");
+        let earlier = [("instances", I1), ("attachments", DISK)];
+        let mut old = Vec::new();
+        for (kind, name) in earlier {
+            old.push(entry_of(&cell, kind, name).await);
+        }
+
+        change_since(&cell, since, DISK, DATA).await;
+        cell.source_vmm.close_volume(I1, DATA).await.unwrap();
+        let opened = cell.source_vmm.count(Fault::OpenVolume, DATA);
+        old.into_iter().for_each(|entry| flaky.list_also(entry));
+        source.resync().await;
+        source.resync().await;
+        let now = cell.source_vmm.count(Fault::OpenVolume, DATA);
+        if now != opened {
+            opened_again.push(since);
+        }
+    }
+    assert_eq!(opened_again, [""; 0]);
+}
+
+/// What happens to an attachment, or to its guest, after the list was made.
+async fn change_since(cell: &Cell, since: &str, disk: &str, volume: &str) {
+    let writer = velstra_cloud_model::access::Writer::controller("test");
+    let key = velstra_cloud_store::key_for(CELL, "attachments", disk);
+    match since {
+        "detached" => request_delete_attachment(&cell.store, disk).await,
+        "gone" | "made anew" => {
+            let any = velstra_cloud_store::Expect::Any;
+            cell.store.delete(&key, any).await.unwrap();
+            if since == "made anew" {
+                create_attachment(&cell.store, disk, volume, I2, SOURCE).await;
+            }
+        }
+        "given away" => {
+            let mut now = read_attachment(&cell.store, disk).await;
+            now.spec.node = DESTINATION.into();
+            now.meta.generation += 1;
+            attachments(&cell.store)
+                .update(&now, &writer)
+                .await
+                .unwrap();
+        }
+        _ => {
+            let mut now = read_instance(&cell.store, I1).await;
+            now.status.node = Some(DESTINATION.into());
+            let value = serde_json::to_vec(&now).unwrap();
+            let key = velstra_cloud_store::key_for(CELL, "instances", I1);
+            let any = velstra_cloud_store::Expect::Any;
+            cell.store.put(&key, value, any).await.unwrap();
+        }
+    }
+}
+
+/// Nor is a guest started from its boot volume by such a list.
+#[tokio::test]
+async fn a_guest_is_not_started_from_a_boot_volume_that_was_let_go_of() {
+    const ROOT: &str = "projects/p1/volumes/root";
+    const DISK: &str = "projects/p1/attachments/i1-root";
+    for was_let_go in [true, false] {
+        let cell = two_nodes(MigrationStatus::default()).await;
+        request_delete_migration(&cell.store, M1).await;
+        edit_instance(&cell.store, I1, |s| s.boot_volume = ROOT.into()).await;
+        create_attachment(&cell.store, DISK, ROOT, I1, SOURCE).await;
+        let flaky = Brittle::wrapping(cell.store.clone());
+        let source = flaky_source(&cell, &flaky);
+        flaky.freeze("attachments", DISK).await;
+        if was_let_go {
+            request_delete_attachment(&cell.store, DISK).await;
+        }
+        cell.source_vmm.vanish(I1);
+        for _ in 0..3 {
+            source.resync().await;
+        }
+        assert_eq!(cell.source_vmm.is_running(I1), !was_let_go);
+    }
+}
+
+fn flaky_source(cell: &Cell, flaky: &std::sync::Arc<Brittle>) -> Agent {
+    let (vmm, datapath) = (&cell.source_vmm, &cell.source_datapath);
+    node_agent(flaky.clone(), SOURCE, vmm, datapath)
+}
+
+async fn entry_of(cell: &Cell, kind: &str, name: &str) -> velstra_cloud_store::Entry {
+    let key = velstra_cloud_store::key_for(CELL, kind, name);
+    cell.store.get(&key).await.unwrap().expect(name)
+}

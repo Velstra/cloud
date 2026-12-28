@@ -26,6 +26,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   node until the upgrade is complete, and upgrade all node agents before the API and the
   controllers. After it, compare on every node the guests that run there with the
   instances; the same section says how.
+- **A node asks for a guest by name before it starts it,** and starts it only while it
+  still holds it. While that cannot be asked, the guest waits and its condition says so.
+  The same holds for a volume, its attachment and the guest it is for. *Upgrading:*
+  nothing to do.
 - **A pool asks for a volume, a snapshot or a backup by name before it changes its
   storage,** and deletes, makes, grows or copies only for the object it was told about.
   While that cannot be asked, everything stays as it is. A finished backup is not written
