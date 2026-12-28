@@ -996,6 +996,12 @@ impl Vmm for QemuVmm {
     async fn state_dir_id(&self) -> Result<String> {
         crate::shared_state::id_of(&self.layout.run_dir).await
     }
+    async fn expect_guest(&self, instance: &str, migration: &str) -> Result<()> {
+        crate::shared_state::expect(self.layout.dir(instance), migration).await
+    }
+    async fn guest_expected(&self, instance: &str) -> Result<Option<String>> {
+        crate::shared_state::expected(self.layout.dir(instance)).await
+    }
 
     fn guests_alive(&self) -> Vec<String> {
         self.cgroups.alive()

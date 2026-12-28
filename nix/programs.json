@@ -16,7 +16,6 @@
     "ethtool": {"deb": "ethtool"},
     "findmnt": {"deb": "util-linux"},
     "genisoimage": {"deb": "genisoimage"},
-    "hostname": {"deb": "hostname"},
     "id": {"deb": "coreutils"},
     "ip": {"deb": "iproute2"},
     "journalctl": {"deb": "systemd"},
@@ -55,7 +54,6 @@
   "services": {
     "velstra-cloud-nodeagent": ["ch-remote", "dd", "df", "ethtool", "findmnt", "genisoimage", "id", "ip", "journalctl", "losetup", "lsblk", "modprobe", "mount", "nft", "partprobe", "qemu-img", "rsync", "sgdisk", "ssh", "systemctl", "systemd-run", "udevadm", "umount", "zstd"],
     "velstra-cloud-poolagent": ["blkdiscard", "ceph", "df", "lvchange", "lvcreate", "lvextend", "lvremove", "lvs", "qemu-img", "rbd", "systemctl", "systemd-run", "vgs"],
-    "velstra-cloud-controller": ["hostname"],
     "velstra-node-access": ["chmod", "chpasswd", "passwd", "systemctl"],
     "velstra-node-banner": ["ip"],
     "velstra-cell-tls": ["ip"],
@@ -63,5 +61,5 @@
     "velstra-node-unlock": ["cryptsetup", "id", "lsblk", "systemd-ask-password"]
   },
   "installer": ["cryptsetup", "curl", "dd", "dmsetup", "findmnt", "id", "ip", "losetup", "lsblk", "mdadm", "mkfs.ext4", "mount", "partprobe", "pvs", "sgdisk", "stty", "swapoff", "systemctl", "udevadm", "umount", "wipefs"],
-  "onEveryDebian": ["apt", "coreutils", "dpkg", "hostname", "mount", "systemd", "util-linux"]
+  "onEveryDebian": ["apt", "coreutils", "dpkg", "mount", "systemd", "util-linux"]
 }

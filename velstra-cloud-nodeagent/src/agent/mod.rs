@@ -81,6 +81,7 @@ mod reading;
 mod remembered;
 mod returned;
 mod room;
+mod root_disk;
 mod status;
 mod volumes;
 mod wiring;

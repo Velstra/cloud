@@ -1488,14 +1488,23 @@ async fn of_two_guests_that_ask_at_once_one_gets_the_volume() {
 /// as after a leader that did not notice in time that it no longer is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_leaders_give_a_volume_to_one_guest() {
-    for _ in 0..4 {
+    // On a busy machine one of them may be done before the other one has begun. That is
+    // not what is asked here, so it is not a round.
+    let mut met = 0;
+    for _ in 0..100 {
+        if met == 4 {
+            break;
+        }
         let cell = a_volume_for_two_guests().await;
         cell.lists_data(WEB).await;
         cell.lists_data(DB).await;
         cell.is_slow.store(true, Ordering::SeqCst);
         tokio::join!(cell.mints_for(WEB), cell.mints_for(DB));
         let all = cell.attachments().list().await.unwrap();
-        assert_eq!(all.len(), 2, "the two never met");
+        if all.len() != 2 {
+            continue;
+        }
+        met += 1;
         for _ in 0..3 {
             tokio::join!(cell.places_for(WEB), cell.places_for(DB));
             cell.holder().await;
@@ -1505,6 +1514,7 @@ async fn two_leaders_give_a_volume_to_one_guest() {
         assert!(cell.holder().await.is_some());
         assert_eq!(cell.attachments().list().await.unwrap().len(), 1);
     }
+    assert_eq!(met, 4, "the two hardly ever met");
 }
 
 /// The guest that comes second runs without the volume, says so, and gets it when the

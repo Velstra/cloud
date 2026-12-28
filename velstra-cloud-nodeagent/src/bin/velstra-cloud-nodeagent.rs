@@ -27,6 +27,7 @@ use velstra_cloud_nodeagent::{
     signals::{GRACE, stop_within},
 };
 use velstra_cloud_store::Store;
+use velstra_cloud_wire::shared_state::{SHARED_STATE_KEY, is_shared};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum VmmKind {
@@ -251,7 +252,7 @@ struct Args {
     /// rather than leaving it to hang.
     #[arg(
         long,
-        env = "VELSTRA_SHARED_STATE",
+        env = SHARED_STATE_KEY,
         value_parser = is_shared,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
@@ -1049,20 +1050,6 @@ fn node_id(raw: &str) -> std::result::Result<String, String> {
         return Err("a node's id is a name, without a slash".into());
     }
     Ok(raw.to_string())
-}
-
-/// What `VELSTRA_SHARED_STATE` says. Only what is clear is taken: a node that wrongly
-/// says yes is one a guest is moved to without its disk.
-fn is_shared(said: &str) -> Result<bool, String> {
-    match said {
-        "1" | "true" => Ok(true),
-        "" | "0" | "false" => Ok(false),
-        _ => Err(
-            "say 1 or true if other nodes have the directory of the guests mounted as well, \
-             and 0 or false if not"
-                .to_string(),
-        ),
-    }
 }
 
 #[cfg(test)]

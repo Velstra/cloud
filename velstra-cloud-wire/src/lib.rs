@@ -26,12 +26,16 @@ pub mod hypervisor;
 pub mod join;
 pub mod nftables;
 mod probe;
+pub mod shared_state;
 
 use serde_json::{Map, Value};
 
 /// The fields that are a map, as the model spells them. Their keys are names that are
 /// carried as they are; what is below a key is converted like everything else.
-const KEYED_BY_NAME: [&str; 3] = ["labels", "device_options", "receiver_volumes"];
+///
+/// JSON does not tell a map from a message, so they are named here. The tests compare
+/// this with every map in the contract and in the model.
+pub const KEYED_BY_NAME: [&str; 3] = ["labels", "device_options", "receiver_volumes"];
 
 /// Model shape in, contract shape out.
 pub fn to_wire(value: Value) -> Value {
