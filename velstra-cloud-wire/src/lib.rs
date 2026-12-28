@@ -11,7 +11,8 @@
 //!
 //! * **`labels` holds somebody else's keys.** A label called `cost_center` is
 //!   data, not a field name, and renaming it to `costCenter` would corrupt what
-//!   an operator typed. The transform stops at the boundary of a labels object.
+//!   an operator typed. The same holds for every map: a volume in
+//!   `receiver_volumes` keeps its name. See `KEYED_BY_NAME`.
 //! * **`revision` is a string on the wire.** It is opaque and clients must not
 //!   order or increment it; a JSON number is an invitation to do both.
 //! * **A name is one string.** The model keeps a name parsed — it needs the
@@ -28,14 +29,18 @@ mod probe;
 
 use serde_json::{Map, Value};
 
+/// The fields that are a map, as the model spells them. Their keys are names that are
+/// carried as they are; what is below a key is converted like everything else.
+const KEYED_BY_NAME: [&str; 3] = ["labels", "device_options", "receiver_volumes"];
+
 /// Model shape in, contract shape out.
 pub fn to_wire(value: Value) -> Value {
-    convert(value, Case::Camel, false)
+    convert(value, Case::Camel)
 }
 
 /// Contract shape in, model shape out.
 pub fn from_wire(value: Value) -> Value {
-    convert(value, Case::Snake, false)
+    convert(value, Case::Snake)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,38 +49,29 @@ enum Case {
     Snake,
 }
 
-fn convert(value: Value, case: Case, opaque_keys: bool) -> Value {
+fn convert(value: Value, case: Case) -> Value {
     match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, v) in map {
-                let is_labels = key == "labels";
-                let name = if opaque_keys {
-                    key
-                } else {
-                    match case {
-                        Case::Camel => to_camel(&key),
-                        Case::Snake => to_snake(&key),
-                    }
-                };
-                let v = match name.as_str() {
-                    _ if opaque_keys => convert(v, case, true),
-                    "revision" => revision(v, case),
-                    "name" => resource_name(v, case),
-                    _ => convert(v, case, is_labels),
-                };
-                out.insert(name, v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| convert(v, case, opaque_keys))
-                .collect(),
-        ),
+        Value::Object(map) => map.into_iter().map(|(k, v)| field(k, v, case)).collect(),
+        Value::Array(items) => items.into_iter().map(|v| convert(v, case)).collect(),
         other => other,
     }
+}
+
+fn field(key: String, value: Value, case: Case) -> (String, Value) {
+    let name = match case {
+        Case::Camel => to_camel(&key),
+        Case::Snake => to_snake(&key),
+    };
+    let value = match (to_snake(&key).as_str(), value) {
+        ("revision", value) => revision(value, case),
+        ("name", value) => resource_name(value, case),
+        (map, Value::Object(named)) if KEYED_BY_NAME.contains(&map) => named
+            .into_iter()
+            .map(|(key, value)| (key, convert(value, case)))
+            .collect(),
+        (_, value) => convert(value, case),
+    };
+    (name, value)
 }
 
 /// A revision is a number in the store and a string on the wire. Anything else
