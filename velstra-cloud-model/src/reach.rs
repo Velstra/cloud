@@ -30,10 +30,13 @@ impl OnlyOn {
         if self.is_reached_by(node) {
             return Ok(());
         }
-        let Self { pool, node: holds } = self;
-        Err(format!(
-            "{volume} is in {pool}, which only {holds} reaches, so {node} cannot open it"
-        ))
+        let is_there = self.is_where(volume);
+        Err(format!("{is_there}, so {node} cannot open it"))
+    }
+
+    fn is_where(&self, volume: &str) -> String {
+        let Self { pool, node } = self;
+        format!("{volume} is in {pool}, which only {node} reaches")
     }
 }
 
@@ -42,6 +45,13 @@ impl OnlyOn {
 pub struct Tied {
     pub volume: String,
     pub only_on: OnlyOn,
+}
+
+/// For an operator, as [`OnlyOn::may_be_opened_on`].
+impl std::fmt::Display for Tied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.only_on.is_where(&self.volume))
+    }
 }
 
 fn id_of<'a>(name: &'a str, collection: &str) -> &'a str {

@@ -31,7 +31,7 @@ use velstra_cloud_store::{Accounted, TypedStore, prefix_for};
 use crate::{
     Error, Related, Result,
     runner::Reconciler,
-    segments::{Wires, footprint_of},
+    segments::{Disks, Wires, footprint_of},
     status::StatusWriter,
 };
 
@@ -77,6 +77,8 @@ pub struct Scheduler {
     /// For the one question that needs them: which ranges are already on a node
     /// that is its guests' first hop.
     wires: Wires,
+    /// Which volumes a guest has, and which nodes reach them.
+    disks: Disks,
     /// The moves that are under way, from the same store: the room a guest is
     /// being moved into is not there for another one.
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
@@ -118,6 +120,7 @@ impl Scheduler {
             classes: None,
             windows: None,
             wires: Wires::beside(&instances),
+            disks: Disks::beside(&instances),
             migrations: instances.sibling("migrations"),
             instances,
             nodes,
@@ -351,7 +354,8 @@ impl Reconciler for Scheduler {
         let classes = self.device_classes(instance).await?;
         let closed = self.closed_nodes().await;
         let wires = self.wires.read_for(&nodes).await?;
-        let footprint = footprint_of(&wires.segments(&migrations, &all, &nodes), instance)?;
+        let mut footprint = footprint_of(&wires.segments(&migrations, &all, &nodes), instance)?;
+        footprint.tied = self.disks.read().await?.tied(instance)?;
         match place(
             instance,
             &nodes,
@@ -877,6 +881,71 @@ mod tests {
         }];
         f.nodes.update(&b, &Writer::agent("b")).await.unwrap();
         assert_eq!(scheduled(&f, &new).await, None);
+    }
+
+    /// `i1`, with a volume in a pool that only `node` reaches.
+    async fn with_a_volume_on(f: &Fixture, node: &str) -> Instance {
+        use velstra_cloud_model::resources::{PoolSpec, PoolStatus, VolumeSpec, VolumeStatus};
+        let who = Writer::controller("scheduler");
+        let at = |name: &str| {
+            let name = ResourceName::parse(name).unwrap();
+            Meta::new(name, Placement::new("eu", "cell-1"))
+        };
+        let pools: TypedStore<PoolSpec, PoolStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "pools");
+        let local = PoolSpec {
+            node: node.into(),
+            ..Default::default()
+        };
+        let local = Resource::new(at("pools/local"), local, Default::default());
+        pools.create(&local, &who).await.unwrap();
+        let volumes: TypedStore<VolumeSpec, VolumeStatus> =
+            TypedStore::new(f.raw.clone(), "cell-1", "volumes");
+        let data = VolumeSpec {
+            pool: "local".into(),
+            ..Default::default()
+        };
+        let data = Resource::new(at("projects/p1/volumes/data"), data, Default::default());
+        volumes.create(&data, &who).await.unwrap();
+        let mut guest = f.instance("i1", 2048).await;
+        guest.spec.volumes = vec![data.meta.name.to_string()];
+        guest.meta.generation += 1;
+        f.instances.update(&guest, &who).await.unwrap();
+        f.reload("i1").await
+    }
+
+    /// The other one is emptier and never gets it.
+    #[tokio::test]
+    async fn a_guest_goes_where_its_volume_is_or_waits_and_says_so() {
+        let f = fixture();
+        f.node("a", 65536, true).await;
+        let guest = with_a_volume_on(&f, "b").await;
+        assert_eq!(scheduled(&f, &guest).await, None);
+        let waiting = f.reload("i1").await;
+        let ready = condition(&waiting.status.conditions, "Ready").unwrap();
+        assert_eq!(ready.reason, "NoValidHost");
+        let volume = "projects/p1/volumes/data is in pools/local, which only b reaches";
+        assert!(ready.message.contains(volume), "{}", ready.message);
+
+        f.node("b", 8192, true).await;
+        assert_eq!(scheduled(&f, &waiting).await.as_deref(), Some("b"));
+    }
+
+    /// Not placed on a guess. The next pass asks again.
+    #[tokio::test]
+    async fn a_guest_is_not_placed_while_its_pool_cannot_be_read() {
+        let f = fixture();
+        f.node("a", 65536, true).await;
+        f.node("b", 8192, true).await;
+        let guest = with_a_volume_on(&f, "b").await;
+        let key = velstra_cloud_store::key_for("cell-1", "pools", "pools/local");
+        let any = velstra_cloud_store::Expect::Any;
+        f.raw.put(&key, b"{".to_vec(), any).await.unwrap();
+        let name = guest.meta.name.to_string();
+        let refused = f.scheduler().reconcile(&name, Some(&guest)).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("pools/local cannot be read"), "{why}");
+        assert_eq!(f.reload("i1").await.spec.node, None);
     }
 
     #[tokio::test]

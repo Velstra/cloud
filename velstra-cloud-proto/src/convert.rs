@@ -2278,6 +2278,7 @@ impl From<&velstra_cloud_model::reconcile::Explanation> for v1::Rejection {
                      itself ({subnet})"
                 ),
             ),
+            Rejected::VolumeOutOfReach { volume } => ("VolumeOutOfReach", volume.to_string()),
         };
         Self {
             node: e.node.clone(),

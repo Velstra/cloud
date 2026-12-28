@@ -2529,6 +2529,18 @@ create runs, so the two can never disagree. `why` is a stable token
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 
+A pool with a `spec.node` is on that node alone, so a guest with a volume there is placed
+on that node or not at all. Every other node is rejected with `VolumeOutOfReach`:
+
+```
+"rejected": [ { "node": "node-b", "why": "VolumeOutOfReach",
+  "detail": "projects/p1/volumes/data is in pools/local, which only node-a reaches" } ]
+```
+
+A guest whose volumes no single node reaches waits, and its `NoValidHost` names a volume
+and its pool for every node. While one of its attachments, volumes or pools cannot be
+read, it is not placed.
+
 Room that is spoken for is not free. A guest counts on the node that holds it, on
 the node it was just given to, and, while it is being moved, on the node it is going
 to as well. Placement, a migration, an evacuation and `:explainCapacity` all count
@@ -2747,8 +2759,9 @@ GET /api/v1/projects/p1/instances/i1:explainRecovery
 `why` is a stable token — `PolicyIsLeave`, `WaitingForFencing`,
 `NodeDoesNotFence`, `FenceNotConfirmed`, `HoldsDevices`, `DiskOutOfPlace`, `NotRunning`,
 `NotPlaced`, `MayRunAtTheDestination`, `MigrationNotSettled`,
-`MigrationUnreadable` — because the reasons are different afternoons for whoever reads
-them. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
+`MigrationUnreadable`, `VolumeOutOfReach`, `VolumesUnreadable` — because the reasons are
+different afternoons for whoever reads them. A guest with a volume in a pool that only the
+lost node reaches stays assigned to it and is started there once the node is back. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
 policy its node had read and goes by when it loses contact. Recovery itself is
 one write: the controller clears `spec.node`, and the scheduler then places the
 guest exactly as it would any unplaced one.

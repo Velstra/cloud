@@ -206,6 +206,11 @@ pub enum NotRecoverable {
         "{migration} cannot be read, and the guest may already run where it was being moved to"
     )]
     MigrationUnreadable { migration: String },
+    /// Nowhere else could it start.
+    #[error("{volume}, so it starts nowhere else. It is started there once that node is back")]
+    VolumeOutOfReach { volume: crate::reach::Tied },
+    #[error("{object} cannot be read, so it is not known which nodes reach its volumes")]
+    VolumesUnreadable { object: String },
 }
 
 impl NotRecoverable {

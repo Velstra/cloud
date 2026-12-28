@@ -534,6 +534,10 @@ pub enum Rejected {
         subnet: String,
         range: String,
     },
+    /// One of this guest's volumes is in a pool that only another node reaches.
+    VolumeOutOfReach {
+        volume: crate::reach::Tied,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -574,12 +578,18 @@ pub struct Footprint {
     pub held: Vec<(String, Range)>,
     /// Whether one of this guest's ports is in a security group.
     pub has_rules: bool,
-    /// The volumes of this guest that only one node reaches. Filled in for a guest that
-    /// is to be moved, by [`crate::reach::tied`].
+    /// The volumes of this guest that only one node reaches, from [`crate::reach::tied`].
+    /// [`crate::segments::Segments`] leaves it empty.
     pub tied: Vec<crate::reach::Tied>,
 }
 
 impl Footprint {
+    /// The first of this guest's volumes that this node cannot open.
+    pub fn out_of_reach_of(&self, node: &str) -> Option<&crate::reach::Tied> {
+        let mut tied = self.tied.iter();
+        tied.find(|volume| !volume.only_on.is_reached_by(node))
+    }
+
     /// The first of this guest's ranges that overlaps a network this node is
     /// on itself. A node that has not said which those are refuses nothing.
     pub fn on_a_network_of(&self, node: &Node) -> Option<&Range> {
@@ -773,6 +783,15 @@ pub fn place(
                 });
                 continue;
             }
+        }
+        if let Some(volume) = footprint.out_of_reach_of(&id) {
+            rejected.push(Explanation {
+                node: id,
+                why: Rejected::VolumeOutOfReach {
+                    volume: volume.clone(),
+                },
+            });
+            continue;
         }
         // Before capacity, like the hardware: a node whose segments this guest
         // would collide with cannot take it at any size.
@@ -1199,6 +1218,7 @@ fn describe(why: &Rejected) -> String {
         Rejected::SubnetOverlapsNodeNetwork { subnet, range } => {
             format!("{range} ({subnet}) overlaps a network this node uses itself")
         }
+        Rejected::VolumeOutOfReach { volume } => volume.to_string(),
     }
 }
 
@@ -1898,6 +1918,49 @@ mod tests {
             };
             let segments = segments::Segments::of(&cell);
             segments.footprint_of(guest).unwrap()
+        }
+
+        /// The node that reaches a guest's volumes gets it, however full it is beside the
+        /// others, and where that one has no room the guest waits and says why.
+        #[test]
+        fn a_guest_is_placed_only_where_its_volumes_are_reached() {
+            use crate::reach::{OnlyOn, Tied};
+            let i = guest("projects/p1/instances/i1", "projects/p1/ports/p", None);
+            let tied = |volumes: &[(&str, &str)]| Footprint {
+                tied: volumes
+                    .iter()
+                    .map(|(volume, node)| Tied {
+                        volume: format!("projects/p1/volumes/{volume}"),
+                        only_on: OnlyOn {
+                            pool: format!("pools/of-{node}"),
+                            node: node.to_string(),
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut roomy = local("a");
+            roomy.status.capacity.memory_mib = 1 << 20;
+            let nodes = [roomy, local("b")];
+            assert_eq!(placed(&i, &nodes, &tied(&[])).unwrap(), "a");
+            assert_eq!(placed(&i, &nodes, &tied(&[("data", "b")])).unwrap(), "b");
+
+            let mut full = nodes.clone();
+            full[1].status.capacity.memory_mib = 0;
+            let why = placed(&i, &full, &tied(&[("data", "b")])).unwrap_err();
+            let said = unschedulable_condition(&why, 1).message;
+            assert!(
+                said.contains("a: projects/p1/volumes/data is in pools/of-b, which only b reaches"),
+                "{said}"
+            );
+            assert!(said.contains("b: 0 MiB free"), "{said}");
+
+            // Two that are never reached from one node.
+            let apart = tied(&[("data", "b"), ("logs", "a")]);
+            let why = placed(&i, &nodes, &apart).unwrap_err();
+            let said = unschedulable_condition(&why, 1).message;
+            assert!(said.contains("a: projects/p1/volumes/data is in"), "{said}");
+            assert!(said.contains("b: projects/p1/volumes/logs is in"), "{said}");
         }
 
         /// A range a node is on itself is in the way of every guest there, whoever

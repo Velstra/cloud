@@ -71,7 +71,7 @@ fn migration(name: &str, guest: &str, from: &str, to: &str) -> Migration {
 }
 
 fn judged(migrations: Migrations) -> Result<(), NotRecoverable> {
-    may_recover(&instance(), &node(), &migrations, LATER, 60)
+    may_recover(&instance(), &node(), &migrations, &Ok(vec![]), LATER, 60)
 }
 
 fn readable(migration: Migration) -> Migrations {
@@ -166,7 +166,10 @@ fn a_migration_nobody_can_read_holds_back_what_it_may_be_of() {
 fn a_guest_that_was_lost_on_the_way_counts_as_running() {
     let mut guest = instance();
     guest.status.state = InstanceState::Unknown;
-    let judge = |guest: &Instance| may_recover(guest, &node(), &Migrations::default(), LATER, 60);
+    let judge = |guest: &Instance| {
+        let none = Migrations::default();
+        may_recover(guest, &node(), &none, &Ok(vec![]), LATER, 60)
+    };
     assert_eq!(judge(&guest), Err(NotRecoverable::NotRunning));
     let label = HANDED_OVER_LABEL.to_string();
     guest.meta.labels.insert(label, "node-a".into());
@@ -176,7 +179,10 @@ fn a_guest_that_was_lost_on_the_way_counts_as_running() {
 /// Started from its volume it would be without what it wrote at the other place.
 #[test]
 fn a_guest_with_a_disk_out_of_place_waits_for_somebody_to_decide() {
-    let judge = |guest: &Instance| may_recover(guest, &node(), &Migrations::default(), LATER, 60);
+    let judge = |guest: &Instance| {
+        let none = Migrations::default();
+        may_recover(guest, &node(), &none, &Ok(vec![]), LATER, 60)
+    };
     let mut guest = instance();
     for (status, waits) in [
         (ConditionStatus::True, false),
@@ -190,4 +196,42 @@ fn a_guest_with_a_disk_out_of_place_waits_for_somebody_to_decide() {
     }
     guest.spec.desired_state = DesiredState::Stopped;
     assert_eq!(judge(&guest), Ok(()));
+}
+
+/// A volume that only the lost node reaches: elsewhere the guest would wait for it. One
+/// that only a third node reaches is there after the recovery as well.
+#[test]
+fn a_guest_whose_volume_is_only_there_waits_for_its_node() {
+    use crate::reach::OnlyOn;
+    let judge = |tied: Result<Vec<Tied>, String>| {
+        may_recover(
+            &instance(),
+            &node(),
+            &Migrations::default(),
+            &tied,
+            LATER,
+            60,
+        )
+    };
+    let on = |node: &str| Tied {
+        volume: "projects/p1/volumes/data".into(),
+        only_on: OnlyOn {
+            pool: "pools/local".into(),
+            node: node.into(),
+        },
+    };
+    assert_eq!(judge(Ok(vec![on("node-b")])), Ok(()));
+    for volumes in [vec![on("node-a")], vec![on("node-b"), on("node-a")]] {
+        let why = judge(Ok(volumes)).unwrap_err();
+        assert!(matches!(why, NotRecoverable::VolumeOutOfReach { .. }));
+        let said = why.to_string();
+        for part in ["volumes/data", "pools/local", "node-a"] {
+            assert!(said.contains(part), "{said}");
+        }
+    }
+    let object = "pools/local".to_string();
+    assert_eq!(
+        judge(Err(object.clone())),
+        Err(NotRecoverable::VolumesUnreadable { object })
+    );
 }
