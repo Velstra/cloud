@@ -15,7 +15,7 @@ velstra --project p1 get instances too-big --json | jq '.status.conditions'
 
 The first command evaluates the current inventory. When no host fits, `placed` is null and `rejected` contains a host, reason and detail for each refusal. The second reads the scheduler’s last recorded decision. A `Ready=False` condition with reason `NoValidHost` means the scheduler has evaluated the request. If the cluster was just started, allow a reconciliation pass.
 
-A guest is placed only on a node that reaches all of its volumes. `VolumeOutOfReach` names the volume, its pool and the node that has the pool. Bring that node back or make room on it, or take the volume off the guest. A guest with volumes in pools of two different nodes starts nowhere.
+A guest is placed only on a node that reaches all of its volumes. `VolumeOutOfReach` names the volume, its pool and the node that has the pool. Bring that node back or make room on it, or take the volume off the guest. A guest with volumes in pools of two different nodes starts nowhere. `VolumesUnreadable` on a guest names an attachment, a volume or a pool that cannot be read. The guest is placed once that object can be read or is gone.
 
 One run of the default cell returned this placement report after `web-1` started. The free counts reflect the inventory at query time.
 

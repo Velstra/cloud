@@ -2557,7 +2557,8 @@ on that node or not at all. Every other node is rejected with `VolumeOutOfReach`
 
 A guest whose volumes no single node reaches waits, and its `NoValidHost` names a volume
 and its pool for every node. While one of its attachments, volumes or pools cannot be
-read, it is not placed.
+read, it is not placed, and its `Ready` says `VolumesUnreadable` with the name of that
+object. An attachment that does not say whose it is counts for every guest of its project.
 
 Room that is spoken for is not free. A guest counts on the node that holds it, on
 the node it was just given to, and, while it is being moved, on the node it is going
@@ -2779,7 +2780,9 @@ GET /api/v1/projects/p1/instances/i1:explainRecovery
 `NotPlaced`, `MayRunAtTheDestination`, `MigrationNotSettled`,
 `MigrationUnreadable`, `VolumeOutOfReach`, `VolumesUnreadable` — because the reasons are
 different afternoons for whoever reads them. A guest with a volume in a pool that only the
-lost node reaches stays assigned to it and is started there once the node is back. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
+lost node reaches stays assigned to it and is started there once the node is back. When
+its pool, its volumes or its attachments change instead, recovery looks again at its next
+regular pass, within five minutes. Recovery goes by the instance as it is now; `status.onNodeLoss` is the
 policy its node had read and goes by when it loses contact. Recovery itself is
 one write: the controller clears `spec.node`, and the scheduler then places the
 guest exactly as it would any unplaced one.

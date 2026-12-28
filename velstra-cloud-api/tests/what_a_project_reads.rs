@@ -438,6 +438,13 @@ async fn a_project_still_reads_why() {
         ),
         (
             "instances",
+            "VolumesUnreadable",
+            "pools/local cannot be read, so it is not known which nodes reach this guest's \
+             volumes",
+            "it cannot be told at the moment where its volumes can be opened",
+        ),
+        (
+            "instances",
             "ActionFailed",
             "reaching the fabric at https://10.0.0.7:50051: connection refused",
             "its machine could not do what is asked; the operators of this cell can read why",
