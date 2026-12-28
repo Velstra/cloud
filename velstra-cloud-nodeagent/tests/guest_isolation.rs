@@ -455,7 +455,7 @@ async fn a_port_without_an_address_sends_nothing_but_the_question_for_one() {
     web.is_answered(68, "255.255.255.255", 67, &dhcp_for(WEB));
     web.is_answered(68, "255.255.255.255", 67, &dhcp_for(DB));
     let only = format!("0.0.0.0 {}", dhcp_for(WEB));
-    assert_eq!(asked.heard(), [only], "{}", counted_for(WEB));
+    assert_eq!(asked.heard(), [only], "{}", counted_for(&web, WEB));
 }
 
 fn to_range(cidr: &str) -> SecurityRule {

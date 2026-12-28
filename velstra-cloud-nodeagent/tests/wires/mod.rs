@@ -167,15 +167,21 @@ impl Record {
     }
 }
 
-/// How far a datagram of this port's guest came: over the wire, through the node's
-/// filter, to a socket. For the message of a test that misses one.
-pub fn counted_for(port: &str) -> String {
+/// How far a datagram of this port's guest came: out of the guest, over the wire,
+/// through the node's filter, to a socket. For the message of a test that misses one.
+///
+/// A guest's kernel can lose one without telling the sender. It counts it as
+/// `SndbufErrors`.
+pub fn counted_for(guest: &Host, port: &str) -> String {
     let tap = tap_of(port);
-    says(&format!(
+    let sockets = "grep -E \"^(Ip|Udp):\" /proc/net/snmp";
+    let inside = guest.says(&format!("ip route; ip -s link show dev eth0; {sockets}"));
+    let node = says(&format!(
         "ip -s link show dev {tap}; nft list chain bridge velstra-antispoof claim-{tap}; \
-         grep -E \"^(Ip|Udp):\" /proc/net/snmp; cat /proc/net/stat/nf_conntrack; \
+         {sockets}; cat /proc/net/stat/nf_conntrack; \
          grep -vE \"^[0-9a-f]+ 0+ \" /proc/net/softnet_stat"
-    ))
+    ));
+    format!("in the guest:\n{inside}\non the node:\n{node}")
 }
 
 fn listening(mut command: Command) -> Service {
