@@ -122,23 +122,60 @@ pub fn echo_here(address: &str, port: u16) -> Service {
 }
 
 /// Write down every datagram that arrives at this port of this node.
-pub fn record_here(port: u16) -> Service {
+pub fn record_here(port: u16) -> Record {
     let mut command = Command::new("python3");
     command.args(["-c", RECORD, &port.to_string()]);
-    listening(command)
+    let service = listening(command);
+    Record { service, port }
 }
 
-impl Service {
-    /// The sender and the bytes, in hex, of everything [`record_here`] was sent.
+pub struct Record {
+    service: Service,
+    port: u16,
+}
+
+impl Record {
+    /// The sender and the bytes, in hex, of everything that arrived until now.
+    ///
+    /// A datagram of our own goes in last and the reading ends with it. A socket hands
+    /// out what it was sent in order, so everything before it has been read by then,
+    /// however slow the machine is.
     pub fn heard(mut self) -> Vec<String> {
-        // Time for the last one to arrive, and then the end of the recording.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        self.0.kill().unwrap();
-        let mut said = String::new();
-        let mut out = self.0.stdout.take().unwrap();
-        std::io::Read::read_to_string(&mut out, &mut said).unwrap();
-        said.lines().map(str::to_string).collect()
+        const LAST: &[u8] = b"velstra: that was all";
+        let last: String = LAST.iter().map(|byte| format!("{byte:02x}")).collect();
+        let last = format!("127.0.0.1 {last}");
+        let ours = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        ours.send_to(LAST, ("127.0.0.1", self.port)).unwrap();
+
+        let mut out = self.service.0.stdout.take().unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lines = BufReader::new(&mut out).lines().map_while(Result::ok);
+            for line in lines {
+                let _ = say.send(line);
+            }
+        });
+        let mut heard = Vec::new();
+        loop {
+            let line = said.recv_timeout(Duration::from_secs(60));
+            let line = line.expect("the recorder writes down what it is sent last");
+            if line == last {
+                return heard;
+            }
+            heard.push(line);
+        }
     }
+}
+
+/// How far a datagram of this port's guest came: over the wire, through the node's
+/// filter, to a socket. For the message of a test that misses one.
+pub fn counted_for(port: &str) -> String {
+    let tap = tap_of(port);
+    says(&format!(
+        "ip -s link show dev {tap}; nft list chain bridge velstra-antispoof claim-{tap}; \
+         grep -E \"^(Ip|Udp):\" /proc/net/snmp; cat /proc/net/stat/nf_conntrack; \
+         grep -vE \"^[0-9a-f]+ 0+ \" /proc/net/softnet_stat"
+    ))
 }
 
 fn listening(mut command: Command) -> Service {
@@ -365,7 +402,8 @@ s.settimeout(1)
 s.bind(("", int(sys.argv[1])))
 try:
     s.sendto(bytes.fromhex(sys.argv[4]), (sys.argv[2], int(sys.argv[3]))); s.recvfrom(2048)
-except OSError: sys.exit(1)
+except TimeoutError: sys.exit(1)
+except OSError as e: sys.exit(f"not sent or not answered: {e}")
 "#;
 
 /// Three seconds, so that one lost or late packet on a busy machine is not a no.

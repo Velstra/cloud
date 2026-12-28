@@ -15,8 +15,8 @@ use velstra_cloud_model::{
 use velstra_cloud_nodeagent::hostguard::HostGuard;
 use velstra_cloud_store::TypedStore;
 use wires::{
-    Host, Refusing, bare_tap, bridged_frames_are_routed_ones, echo_here, first_hop, guard,
-    in_a_namespace, record_here, run, says, serve_here, site::*, tap_of,
+    Host, Refusing, bare_tap, bridged_frames_are_routed_ones, counted_for, echo_here, first_hop,
+    guard, in_a_namespace, record_here, run, says, serve_here, site::*, tap_of,
 };
 
 /// What stands for everything a machine listens on for itself.
@@ -454,7 +454,8 @@ async fn a_port_without_an_address_sends_nothing_but_the_question_for_one() {
     web.run("ip addr flush dev eth0 scope global; ip route add default dev eth0");
     web.is_answered(68, "255.255.255.255", 67, &dhcp_for(WEB));
     web.is_answered(68, "255.255.255.255", 67, &dhcp_for(DB));
-    assert_eq!(asked.heard(), [format!("0.0.0.0 {}", dhcp_for(WEB))]);
+    let only = format!("0.0.0.0 {}", dhcp_for(WEB));
+    assert_eq!(asked.heard(), [only], "{}", counted_for(WEB));
 }
 
 fn to_range(cidr: &str) -> SecurityRule {
