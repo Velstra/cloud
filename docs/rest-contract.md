@@ -2316,8 +2316,8 @@ guest with a volume in it is moved to no other node, whatever the mode:
 ```
 POST /api/v1/projects/p1/migrations → 400 FAILED_PRECONDITION
 { "error": { "field": "spec.toNode", "message":
-  "projects/p1/volumes/data is in pools/local, which only node-a reaches, so
-   node-b cannot open it" } }
+  "projects/p1/instances/web-1 cannot move to node-b: projects/p1/volumes/data is
+   in pools/local, which only node-a reaches, so node-b cannot open it" } }
 ```
 
 `:explainMigration` answers `VolumeOutOfReach` for those nodes, and a drain leaves the
