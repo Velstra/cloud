@@ -72,13 +72,21 @@ pub trait PoolReader: Send + Sync + 'static {
     }
 
     async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>>;
+    /// One volume as it is now, `None` if there is none of this name. Never answered
+    /// from a list: it is asked because a list may be old. The same for the other two.
+    async fn volume(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Volume>>;
     async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>>;
+    async fn snapshot(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::Snapshot>>;
     /// The copies asked for, and the targets they go to.
     ///
     /// Two lists rather than one call per backup: a target is read once per
     /// pass however many copies point at it, and a pool with forty backups
     /// should not make forty reads to learn the same three paths.
     async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>>;
+    async fn backup(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Backup>>;
     async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>>;
 
     /// The cell's images, for the one thing a storage backend cannot work out
@@ -178,11 +186,23 @@ impl PoolReader for StorePool {
     async fn volumes(&self) -> Result<Listed<velstra_cloud_model::resources::Volume>> {
         listed("volumes", &self.volumes).await
     }
+    async fn volume(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Volume>> {
+        self.volumes.get(name).await.map_err(|e| failed(name, e))
+    }
     async fn snapshots(&self) -> Result<Listed<velstra_cloud_model::resources::Snapshot>> {
         listed("snapshots", &self.snapshots).await
     }
+    async fn snapshot(
+        &self,
+        name: &str,
+    ) -> Result<Option<velstra_cloud_model::resources::Snapshot>> {
+        self.snapshots.get(name).await.map_err(|e| failed(name, e))
+    }
     async fn backups(&self) -> Result<Listed<velstra_cloud_model::resources::Backup>> {
         listed("backups", &self.backups).await
+    }
+    async fn backup(&self, name: &str) -> Result<Option<velstra_cloud_model::resources::Backup>> {
+        self.backups.get(name).await.map_err(|e| failed(name, e))
     }
     async fn backup_targets(&self) -> Result<Listed<velstra_cloud_model::resources::BackupTarget>> {
         listed("backup targets", &self.targets).await

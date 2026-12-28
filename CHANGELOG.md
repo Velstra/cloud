@@ -26,6 +26,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   node until the upgrade is complete, and upgrade all node agents before the API and the
   controllers. After it, compare on every node the guests that run there with the
   instances; the same section says how.
+- **A pool asks for a volume, a snapshot or a backup by name before it changes its
+  storage,** and deletes, makes, grows or copies only for the object it was told about.
+  While that cannot be asked, everything stays as it is. A finished backup is not written
+  again, and a directory pool replaces no volume or snapshot that is there. *Upgrading:*
+  nothing to do.
 - **A migration is not changed after it was created.** Delete it and create a new one. One
   migration of a guest is open at a time, in whatever project it is stored. One that
   cannot be read holds back only the guest it is of or, if it does not say which, those
