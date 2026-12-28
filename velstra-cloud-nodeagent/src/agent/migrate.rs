@@ -40,6 +40,7 @@ use velstra_cloud_model::{
 use super::{
     Agent, Ownership, Pass,
     power_button::{self, AskedOf},
+    root_disk,
     status::host_condition,
     volumes::{self, Receives},
 };
@@ -367,10 +368,12 @@ impl Agent {
             if running_here && !migration.meta.is_deleting() {
                 match self.has_its_root_disk_there(migration, &current).await {
                     Ok(true) => {}
+                    // Until the destination has looked, it is a guest like any other.
+                    Ok(false) if !root_disk::has_looked(migration) => continue,
                     Ok(false) => {
-                        let to = migration.destination();
-                        let wait = format!("Waiting until {to} has found the root disk");
-                        moving.progress.insert(name, wait);
+                        moving
+                            .trouble
+                            .insert(name, root_disk::is_another(migration));
                         continue;
                     }
                     Err(why) => {
@@ -575,10 +578,7 @@ impl Agent {
         if step == SourceStep::Announce && tied.is_none() {
             tied = match self.has_its_root_disk_there(migration, current).await {
                 Ok(true) => None,
-                Ok(false) => Some(format!(
-                    "{to} has another disk at the place of this guest's root disk; see that both \
-                     nodes mount the same storage. The guest stays here"
-                )),
+                Ok(false) => Some(root_disk::is_another(migration)),
                 Err(why) => Some(why),
             };
         }

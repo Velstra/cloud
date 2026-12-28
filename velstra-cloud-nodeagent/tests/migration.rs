@@ -680,9 +680,16 @@ async fn a_guest_is_stopped_once_its_disk_is_found_there() {
 
         cell.source.resync().await;
         assert!(cell.source_vmm.is_running(I1), "nobody has looked yet");
+        let instance = read_instance(&cell.store, I1).await;
+        let said = condition(&instance.status.conditions, "HostActions");
+        assert_eq!(said.status, ConditionStatus::True, "{said:?}");
         cell.destination_listens().await;
         cell.source.resync().await;
         assert_eq!(cell.source_vmm.is_running(I1), is_a_copy);
+        let instance = read_instance(&cell.store, I1).await;
+        let said = condition(&instance.status.conditions, "HostActions");
+        let is_told = said.message.contains("the same storage");
+        assert_eq!(is_told, is_a_copy, "{said:?}");
     }
 }
 

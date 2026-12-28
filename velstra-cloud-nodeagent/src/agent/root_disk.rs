@@ -5,7 +5,9 @@
 //! disk it has, and the source leaves the guest where it is until it has read that. So a
 //! guest is not sent to a disk that is only called like its own.
 
-use velstra_cloud_model::{handover, migration::Migration, resources::Instance};
+use velstra_cloud_model::{
+    handover, meta::ConditionStatus, migration::Migration, resources::Instance,
+};
 
 use super::Agent;
 
@@ -13,6 +15,22 @@ use super::Agent;
 fn is_said_to_be_sent(migration: &Migration, instance: &Instance) -> bool {
     let said = instance.status.transfer.as_ref();
     said.is_some_and(|t| t.migration == migration.meta.uid)
+}
+
+/// Whether the destination has said that it did its part: then it has written this move
+/// down beside the disk it has.
+pub(super) fn has_looked(migration: &Migration) -> bool {
+    let mut said = migration.status.conditions.iter();
+    said.any(|c| c.kind == "HostActions" && c.status == ConditionStatus::True)
+}
+
+/// What the source says when its disk is not the one the destination has found.
+pub(super) fn is_another(migration: &Migration) -> String {
+    format!(
+        "{} has another disk at the place of this guest's root disk; see that both nodes mount \
+         the same storage. The guest stays here",
+        migration.destination()
+    )
 }
 
 impl Agent {
