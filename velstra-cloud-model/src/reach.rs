@@ -62,6 +62,7 @@ pub fn only_on(pool: &str, pools: Read<'_, Pool>) -> Result<Option<OnlyOn>, Stri
             Some(pool) => match pool.text("spec/node") {
                 Told::Is(node) => node,
                 Told::Nothing => "",
+                Told::Unknown if is_on_all(pool) => "",
                 Told::Unknown => return Err(pool.name.clone()),
             },
             None => "",
@@ -71,6 +72,13 @@ pub fn only_on(pool: &str, pools: Read<'_, Pool>) -> Result<Option<OnlyOn>, Stri
         pool: format!("pools/{id}"),
         node: id_of(node, "nodes/").to_string(),
     }))
+}
+
+/// A pool without a node is stored without that field, and its scope says that this is
+/// what it means.
+fn is_on_all(pool: &Unread) -> bool {
+    let scope = pool.text("spec/scope");
+    !pool.has("spec/node") && matches!(scope, Told::Is("Global" | "Region"))
 }
 
 /// The volumes of this guest that only one node reaches: what it boots from, what it

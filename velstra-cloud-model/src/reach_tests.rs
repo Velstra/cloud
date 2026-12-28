@@ -92,6 +92,19 @@ fn a_pool_nobody_can_read_is_asked_for_its_node_all_the_same() {
     let silent = [Unread::named("pools/local")];
     assert_eq!(only_on("local", unread(&silent)), Err("pools/local".into()));
     assert_eq!(only_on("another", unread(&silent)), Ok(None));
+    // As it is stored without a node, and with one that is not a text.
+    for (spec, on_all) in [
+        (json!({"scope": "Global"}), true),
+        (json!({"scope": "Region"}), true),
+        (json!({"scope": "Machine"}), false),
+        (json!({"scope": "Rack"}), false),
+        (json!({"scope": "Global", "node": 7}), false),
+    ] {
+        let pool = [Unread::document("pools/local", json!({ "spec": spec }))];
+        let found = only_on("local", unread(&pool));
+        assert_eq!(found.is_ok(), on_all, "{spec}");
+        assert_eq!(found.unwrap_or_default(), None);
+    }
 }
 
 /// What it boots from, what it lists and what somebody attached by hand.

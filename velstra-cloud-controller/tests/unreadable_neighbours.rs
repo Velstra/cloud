@@ -372,10 +372,10 @@ async fn a_disk_opens_whatever_other_pool_cannot_be_read() {
     let name = a_disk(&cell, "fast").await;
     let controller = AttachmentController::new(cell.of("attachments"), cell.of("volumes"))
         .with_pools(cell.of("pools"));
-    // And its own as well, as long as that one says its ceiling.
+    // And its own as well, as long as that one says its ceiling and its node.
     for spoiled in [false, true] {
         if spoiled {
-            cell.spoil("pools", "pools/fast", json!({ "node": 7 }))
+            cell.spoil("pools", "pools/fast", json!({ "labels": 7 }))
                 .await;
         }
         for _ in 0..3 {
@@ -402,6 +402,48 @@ async fn a_disk_that_is_not_open_waits_for_its_own_pool() {
         stopped.extend(done.err().map(|why| why.to_string()));
     }
     assert!(stopped.iter().any(|why| why.contains("pools/fast")));
+}
+
+/// Which node alone reaches the pool is as much a part of opening it. A disk that is
+/// open keeps what was said of it.
+#[tokio::test]
+async fn a_disk_waits_while_its_pool_does_not_say_which_node_reaches_it() {
+    for is_open in [false, true] {
+        let cell = Cell::new();
+        let spec = PoolSpec {
+            node: "a".into(),
+            ..Default::default()
+        };
+        cell.put("pools", "pools/fast", spec, PoolStatus::default())
+            .await;
+        let name = a_disk(&cell, "fast").await;
+        let volumes: TypedStore<VolumeSpec, VolumeStatus> = cell.of("volumes");
+        let volume = "projects/p1/volumes/data";
+        let mut placed = volumes.get(volume).await.unwrap().unwrap();
+        placed.status.at = Some("/pool/data".into());
+        let agent = Writer::agent("fast");
+        volumes.update(&placed, &agent).await.unwrap();
+        let controller = AttachmentController::new(cell.of("attachments"), cell.of("volumes"))
+            .with_pools(cell.of("pools"));
+        let mut stopped = Vec::new();
+        for spoiled in [!is_open, true] {
+            if spoiled {
+                cell.spoil("pools", "pools/fast", json!({ "node": 7 }))
+                    .await;
+            }
+            for _ in 0..3 {
+                let attachment: Attachment = cell.read("attachments", name).await;
+                let done = controller.reconcile(name, Some(&attachment)).await;
+                stopped.extend(done.err().map(|why| why.to_string()));
+            }
+        }
+        let attachment: Attachment = cell.read("attachments", name).await;
+        let only_on = attachment.spec.only_on.map(|only_on| only_on.node);
+        assert_eq!(only_on.as_deref(), is_open.then_some("a"));
+        assert_eq!(attachment.spec.at.is_empty(), !is_open);
+        assert_eq!(stopped.is_empty(), is_open, "{stopped:?}");
+        assert!(stopped.iter().all(|why| why.contains("pools/fast")));
+    }
 }
 
 #[tokio::test]
