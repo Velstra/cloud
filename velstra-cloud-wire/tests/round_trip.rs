@@ -26,6 +26,15 @@ use velstra_cloud_model::{
     rollout::{NodePhase, NodeProgress, RolloutPhase, RolloutSpec, RolloutStatus},
 };
 
+/// The fields that are a map. Their keys are names somebody gave, not field names.
+const KEYED_BY_NAME: [&str; 3] = ["labels", "device_options", "receiver_volumes"];
+
+fn is_keyed_by_name(field: &str) -> bool {
+    KEYED_BY_NAME
+        .iter()
+        .any(|known| field == *known || field == velstra_cloud_wire::to_camel(known))
+}
+
 /// The wire's own promise: what goes out comes back.
 fn survives<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(what: &str, value: T) {
     let json = serde_json::to_value(&value).expect("serialises");
@@ -49,17 +58,20 @@ fn assert_no_underscores(what: &str, value: &Value, path: &str) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                // Labels and other free-form maps hold keys a person chose, and
-                // `cost_center` is theirs to spell. Only *field* names are the
-                // contract's.
-                if key == "labels" {
-                    continue;
-                }
                 assert!(
                     !key.contains('_'),
                     "{what}: {path}{key} reaches the wire in snake_case"
                 );
-                assert_no_underscores(what, child, &format!("{path}{key}."));
+                let path = format!("{path}{key}.");
+                // Labels and other free-form maps hold keys a person chose, and
+                // `cost_center` is theirs to spell. Only *field* names are the
+                // contract's.
+                match child {
+                    Value::Object(named) if is_keyed_by_name(key) => named
+                        .values()
+                        .for_each(|child| assert_no_underscores(what, child, &path)),
+                    _ => assert_no_underscores(what, child, &path),
+                }
             }
         }
         Value::Array(items) => {
@@ -71,6 +83,75 @@ fn assert_no_underscores(what: &str, value: &Value, path: &str) {
     }
 }
 
+/// A volume with option names as a hypervisor spells them: with every sign that means
+/// something in a field name.
+fn plugged_in() -> velstra_cloud_model::migration::ReceiverVolume {
+    velstra_cloud_model::migration::ReceiverVolume {
+        attachment: "7c9e".into(),
+        device_options: [
+            ("max-discard-sectors", "1"),
+            ("rerror", "auto"),
+            ("discard_granularity", "512"),
+            ("logicalBlockSize", "512"),
+            ("x2apic", "on"),
+            ("name", "disk"),
+            ("revision", "3"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into(),
+    }
+}
+
+#[test]
+fn what_is_keyed_by_a_name_keeps_that_name() {
+    let volume = "projects/p1/volumes/v2data";
+    let status = MigrationStatus {
+        receiver_volumes: Some([(volume.into(), plugged_in())].into()),
+        ..MigrationStatus::default()
+    };
+
+    let wire = velstra_cloud_wire::to_wire(serde_json::to_value(&status).unwrap());
+
+    // The field is spelled as the contract does it, and so are the fields below the name.
+    let sent = &wire["receiverVolumes"][volume];
+    assert_eq!(sent["attachment"], "7c9e", "{wire}");
+    assert_eq!(sent["deviceOptions"]["discard_granularity"], "512");
+    let back = velstra_cloud_wire::from_wire(wire);
+    assert_eq!(back["receiver_volumes"][volume]["attachment"], "7c9e");
+}
+
+/// A map that is added to the model has to be named in the wire, or its keys are
+/// spelled anew on the way.
+#[test]
+fn every_map_of_the_model_is_known_to_be_one() {
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../velstra-cloud-model/src");
+    let mut dirs = vec![model];
+    let mut maps = std::collections::BTreeSet::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                maps.extend(map_fields(&std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    assert_eq!(maps, KEYED_BY_NAME.map(str::to_string).into());
+}
+
+/// The public fields in this source that are a map.
+fn map_fields(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub ")?.split_once(": "))
+        .filter(|(field, kind)| {
+            kind.contains("Map<") && field.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        })
+        .map(|(field, _)| field.to_string())
+        .collect()
+}
+
 /// A status with every field set, because a defaulted one skips the fields that
 /// are `skip_serializing_if` — which are exactly the ones a round trip can lose
 /// without anybody noticing.
@@ -80,6 +161,7 @@ fn every_resource_survives_its_own_wire() {
         "NodeStatus",
         NodeStatus {
             shared_state: false,
+            shared_state_id: String::new(),
             local_migration_targets: vec!["node-b".into()],
             reached_at: vec!["10.9.0.2".into()],
             host_networks: vec![velstra_cloud_model::resources::HostNetwork {
@@ -449,6 +531,20 @@ fn every_resource_survives_its_own_wire() {
     );
     survives("MigrationStatus", MigrationStatus::default());
     survives(
+        "MigrationStatus",
+        MigrationStatus {
+            receiver_volumes: Some([("projects/p1/volumes/v2data".into(), plugged_in())].into()),
+            ..MigrationStatus::default()
+        },
+    );
+    survives(
+        "AttachmentStatus",
+        AttachmentStatus {
+            device_options: plugged_in().device_options,
+            ..AttachmentStatus::default()
+        },
+    );
+    survives(
         "VolumeSpec",
         VolumeSpec {
             size_gib: 10,
@@ -528,9 +624,9 @@ fn every_field_name_the_model_has_survives_the_wire() {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, v) in map {
-                    // Labels are a tenant's own keys, carried opaquely — the
-                    // wire layer deliberately does not touch them.
-                    if key == "labels" {
+                    // Their keys are carried as they are. The wire layer
+                    // deliberately does not touch them.
+                    if is_keyed_by_name(key) {
                         continue;
                     }
                     let camel = velstra_cloud_wire::to_camel(key);

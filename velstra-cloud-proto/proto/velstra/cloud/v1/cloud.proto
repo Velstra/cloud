@@ -438,6 +438,9 @@ message NodeStatus {
   repeated string reached_at = 23;
   // The release of the hypervisor named in `vmm`, and the machine types it has.
   NodeHypervisor hypervisor = 24;
+  // Which directory `shared_state` is about: two nodes with the same one reach the
+  // same disks. Empty when the node shares none, or cannot read it at the moment.
+  string shared_state_id = 25;
 }
 
 message NodeHypervisor {
@@ -1896,7 +1899,7 @@ message Destination {
   string node = 1;
   bool allowed = 2;
   // Empty when allowed. Otherwise a stable token: `DestinationTooSmall`,
-  // `VersionsTooFarApart`, `DestinationLacksImage`, …
+  // `VersionsTooFarApart`, `RootDiskOutOfReach`, …
   string why = 3;
   // The numbers behind it: "4096 MiB free, 8192 MiB wanted".
   string detail = 4;

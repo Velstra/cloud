@@ -194,6 +194,7 @@ async fn seed(h: &Harness) {
                 // so a fixture without a heartbeat is a fixture nothing schedules on.
                 last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                 shared_state: false,
+                shared_state_id: String::new(),
                 vmm: "qemu".into(),
                 hypervisor: None,
                 fetching: Vec::new(),

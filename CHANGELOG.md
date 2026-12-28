@@ -30,6 +30,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   migration of a guest is open at a time, in whatever project it is stored. One that
   cannot be read holds back only the guest it is of or, if it does not say which, those
   of its project.
+- **A guest moves between two nodes that reach the same state directory.** Each agent with
+  `--shared-state` reports the name it finds in that directory, and the two have to be the
+  same. So a node where the storage is not mounted is refused, with `RootDiskOutOfReach`.
+  The destination does not need the image any more, and makes no disk for a guest that
+  arrives. *Upgrading:* such a guest can be moved again once the agents of both nodes are
+  upgraded.
 - **Post-copy migration is refused.** The mode stays known, and a console does not offer
   it.
 - **Under QEMU a guest is moved live with the volumes attached to it.** Each one arrives in
@@ -320,6 +326,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   while the guest runs. A guest whose volume or pool has a limit can become slower then.
   Check `spec.limits` of the volumes and `spec.volumeCeiling` of the pools before you
   upgrade a node.
+- **Nodes that share their state directory keep each other's images.** A node removes an
+  image as one the cell no longer has only when it had reported it before. *Upgrading:* an
+  agent of the earlier version beside it still removes images of the others, until it is
+  upgraded as well. They are fetched again when a guest needs them.
 - **The services on NixOS find every program they run.** So a QEMU guest with a port
   starts there, a cell can update an appliance (`sgdisk`), a root disk can be copied to
   another node (`ssh`, `rsync`), and a controller goes by the name of its machine.

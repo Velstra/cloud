@@ -1137,6 +1137,13 @@ pub struct NodeStatus {
     /// to hang.
     #[serde(default)]
     pub shared_state: bool,
+    /// Which directory that is: what an agent with `--shared-state` finds written in
+    /// it, or writes there if it is the first. Two nodes with the same one reach the
+    /// same disks. A node where the storage is not mounted finds another one.
+    ///
+    /// Empty when the node shares nothing, or cannot read it at the moment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shared_state_id: String,
     /// Explicit SSH destinations available for cold local-root-disk transfers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_migration_targets: Vec<String>,

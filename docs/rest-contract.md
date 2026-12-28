@@ -2286,6 +2286,13 @@ works. Nothing on a machine can tell a local filesystem from one mount of a
 shared one, so the agent is **told**, with `--shared-state`, and reports it as
 `node.status.sharedState`.
 
+Whether two nodes really reach the same directory is found out. The first agent writes a
+name into it, `instances/.state-id`, and every agent reports the name it finds as
+`node.status.sharedStateId`. A guest moves only between two nodes that report the same
+one. A node where the storage is not mounted finds another name, or none.
+Leave the file out when you copy such a directory: the copy is another one, and gets a name
+of its own.
+
 What is shared is the disks, never the sockets. A guest's monitor, its console
 lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which
 is each machine's own and readable by root alone. `--sockets-dir` names another
@@ -2310,6 +2317,13 @@ node being emptied — by `spec.evacuate` or by a maintenance window — strands
 guests with that reason rather than creating migrations no destination could ever
 complete.
 
+Two nodes that both say it and do not report the same directory are refused with
+`RootDiskOutOfReach`. Neither rule is about a guest that boots from a volume, or about
+one whose disk is copied, see [local disk migration](local-disk-migration.md).
+
+The destination does not need the image. The guest takes its disk along, or finds it where
+it was.
+
 A volume does not move either. A pool with a `spec.node` is on that node alone, and a
 guest with a volume in it is moved to no other node, whatever the mode:
 
@@ -2325,8 +2339,7 @@ guest where it is. The controller writes the pool and its node on the attachment
 (`spec.onlyOn`), and a node goes by that: it may have a file or a logical volume of the
 same name, and does not take that for the volume.
 
-**Not yet built:** copying a guest's disk as part of the move, which is what would
-let a cell on local storage migrate at all.
+**Not yet built:** copying a guest's disk as part of a live move.
 
 Moving a running guest to another node is a **resource**, not a state on the
 instance. There is no `MIGRATING` anywhere to poll on, for the same reason there
@@ -2514,8 +2527,8 @@ GET /api/v1/projects/p1/instances/i1:explainMigration
   "destinations": [ { "node": "node-a", "allowed": false, "why": "AlreadyThere",
                       "detail": "it is already on node-a" },
                     { "node": "node-b", "allowed": true,  "why": "", "detail": "" },
-                    { "node": "node-c", "allowed": false, "why": "DestinationLacksImage",
-                      "detail": "node-c does not have projects/p1/images/sha256-3f9a2b" } ] }
+                    { "node": "node-c", "allowed": false, "why": "DestinationTooSmall",
+                      "detail": "node-c has 1024 MiB free, it needs 4096 MiB" } ] }
 ```
 
 **Every** node gets a verdict, including the one the guest is on: a console
@@ -2524,8 +2537,8 @@ the answer is one it cannot decide about. The verdict is the same function the
 create runs, so the two can never disagree. `why` is a stable token
 (`PostCopyNotAvailable`, `AlreadyThere`, `NotRunning`, `NotFromThere`, `DestinationDraining`,
 `DestinationStartsNoGuests`, `DestinationTooSmall`, `VersionsTooFarApart`,
-`DestinationLacksImage`, `DestinationCannotFilter`, `SubnetOverlapsOnNode`,
-`SubnetOverlapsNodeNetwork`, `VolumeOutOfReach`) and
+`RootDiskIsNotShared`, `RootDiskOutOfReach`, `VolumeOutOfReach`, `DestinationCannotFilter`,
+`SubnetOverlapsOnNode`, `SubnetOverlapsNodeNetwork`) and
 `detail` is the sentence; both are empty on a destination that is allowed.
 Asking creates nothing and writes nothing.
 

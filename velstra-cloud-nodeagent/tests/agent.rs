@@ -2055,6 +2055,64 @@ async fn a_cached_image_nothing_needs_any_more_is_removed() {
     );
 }
 
+/// Nodes that share their state directory see each other's images, and a node is
+/// told only of those it needs or has reported. So one that is on the disk and not
+/// in the list is another node's until this node has said that it is there.
+#[tokio::test]
+async fn an_image_this_node_has_not_reported_yet_is_left() {
+    let (store, vmm, _datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    assert_eq!(agent.resync().await.failures, 0);
+
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let before = vmm.cached_images();
+    vmm.cache_image(&digest);
+    let arrived = vmm.cached_images();
+    let another: Vec<_> = arrived.difference(&before).collect();
+    assert_eq!(another.len(), 1, "{another:?}");
+
+    // The pass that sees it for the first time reports it.
+    agent.resync().await;
+    assert!(
+        vmm.cached_images().contains(another[0]),
+        "an image was removed that this node had not reported"
+    );
+
+    // Reported and still not in the list: the cell does not have it.
+    agent.resync().await;
+    assert!(
+        !vmm.cached_images().contains(another[0]),
+        "an image the cell does not have was kept"
+    );
+}
+
+/// What a node had reported before it was switched off is known to be gone when it is
+/// back and the cell does not have it any more.
+#[tokio::test]
+async fn an_image_deleted_while_the_node_was_off_goes_when_it_is_back() {
+    const OTHER_IMAGE: &str = "projects/p1/images/other";
+    let (store, vmm, datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    register_image_with(&store, OTHER_IMAGE, |spec| spec.digest = digest.clone()).await;
+    let before = vmm.cached_images();
+    vmm.cache_image(&digest);
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    let with_it = vmm.cached_images();
+    assert_ne!(with_it, before, "an image the cell has was removed");
+    drop(agent);
+
+    let key = velstra_cloud_store::key_for(CELL, "images", OTHER_IMAGE);
+    let any = velstra_cloud_store::Expect::Any;
+    store.delete(&key, any).await.unwrap();
+    let agent = node_agent(store.clone(), "node-a", &vmm, &datapath);
+    agent.resync().await;
+    let left = vmm.cached_images();
+    assert!(left.is_subset(&with_it) && left.len() == with_it.len() - 1);
+}
+
 /// A guest starts with ports whose MAC is one, and with no others. One that
 /// already runs with such a port runs on.
 #[tokio::test]

@@ -509,6 +509,7 @@ mod tests {
                     // A live machine: nothing is placed on one that has gone quiet.
                     last_heartbeat: velstra_cloud_model::meta::Timestamp::now(),
                     shared_state: false,
+                    shared_state_id: String::new(),
                     vmm: "qemu".into(),
                     hypervisor: None,
                     fetching: Vec::new(),

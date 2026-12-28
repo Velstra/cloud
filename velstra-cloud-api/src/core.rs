@@ -35,7 +35,6 @@ use velstra_cloud_model::{
         NodeStatus, OperationSpec, OperationStatus, PoolSpec, PoolStatus, PortSpec, PortStatus,
         Project, ProjectPolicy, ProjectSpec, ProjectStatus, Resource, RouterSpec, RouterStatus,
         SnapshotSpec, SnapshotStatus, SubnetSpec, SubnetStatus, Volume, VolumeSpec, VolumeStatus,
-        nodes_holding,
     },
     security::{SecurityGroupSpec, SecurityGroupStatus, group_condition, validate},
     share::{Extent, Share},
@@ -8262,18 +8261,6 @@ impl Api {
                 .iter()
                 .filter(|n| n.meta.name.id() != here && !n.meta.is_deleting())
                 .collect();
-            // By image, because a node files the bytes under their digest and only
-            // the object says which that is.
-            let mut scratch = Scratch::default();
-            let mut holding: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for guest in &mine {
-                let image = &guest.spec.image;
-                if !holding.contains_key(image) {
-                    let nodes = self.image_cached_on(image, &mut scratch).await?;
-                    holding.insert(image.clone(), nodes);
-                }
-            }
-            let cached = |image: &str| holding.get(image).cloned().unwrap_or_default();
             let migrations: Vec<
                 velstra_cloud_model::resources::Resource<
                     velstra_cloud_model::migration::MigrationSpec,
@@ -8326,7 +8313,6 @@ impl Api {
                 &node,
                 &mine,
                 &others,
-                &cached,
                 &moving,
                 &footprint_of,
                 &|to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
@@ -10152,9 +10138,6 @@ impl Api {
         }
 
         let destination = self.with_promises(vec![destination]).await?.remove(0);
-        let cached = self
-            .image_cached_on(&instance.spec.image, &mut Scratch::default())
-            .await?;
         // The mode the caller asked for, because it decides one of the
         // refusals: only `Reboot` can carry a guest that holds hardware, and
         // answering as though every migration were live would refuse a move
@@ -10167,9 +10150,7 @@ impl Api {
             .footprint(&instance, std::slice::from_ref(&destination))
             .await?;
         footprint.tied = self.disks().await?.tied(&instance)?;
-        if let Err(refusal) =
-            may_migrate(&instance, &source, &destination, &cached, mode, &footprint)
-        {
+        if let Err(refusal) = may_migrate(&instance, &source, &destination, mode, &footprint) {
             // The field is the control an operator can act on: a destination
             // that cannot receive is a different problem from a guest that is
             // not running.
@@ -10503,9 +10484,6 @@ impl Api {
                     format!("{name} is on {from}, which is not a node this cell knows"),
                 )
             })?;
-        let cached = self
-            .image_cached_on(&instance.spec.image, &mut Scratch::default())
-            .await?;
         let mut footprint = self.footprint(&instance, &nodes).await?;
         footprint.tied = self.disks().await?.tied(&instance)?;
 
@@ -10533,7 +10511,7 @@ impl Api {
                         )
                     });
                 }
-                let verdict = may_migrate(&instance, source, to, &cached, mode, &footprint);
+                let verdict = may_migrate(&instance, source, to, mode, &footprint);
                 let d = velstra_cloud_proto::convert::destination_of(id, verdict.as_ref().err());
                 json!({ "node": d.node, "allowed": d.allowed, "why": d.why, "detail": d.detail })
             })
@@ -10552,39 +10530,6 @@ impl Api {
             Err(e) if e.code == Code::NotFound => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    /// The nodes holding a verified copy of an image. An image nobody has is
-    /// not an error here — it is a destination that cannot receive, which is
-    /// what `may_migrate` says about it.
-    ///
-    /// Worked out from what each node reports about itself, not read off the
-    /// image. Which nodes hold a copy is an *aggregate*, and an aggregate is not
-    /// a fact anybody owns — a `cached_on` list on the image would need every
-    /// node in the cell writing into one field, which is the shared mutable list
-    /// invariant 1 exists to forbid. So each node says what it holds and this
-    /// adds them up, which also means the answer cannot be stale in the way a
-    /// list maintained by a departed node would be.
-    async fn image_cached_on(&self, image: &str, scratch: &mut Scratch) -> ApiResult<Vec<String>> {
-        let Ok(name) = ResourceName::parse(image) else {
-            return Ok(Vec::new());
-        };
-        if name.collection() != "images" {
-            return Ok(Vec::new());
-        }
-        // Through the object, because a node files the bytes under their digest
-        // and the object's name is a name. Comparing the two directly answered
-        // "cached nowhere" about every image in the cell, including one a guest
-        // was demonstrably running from.
-        let Ok(object): ApiResult<velstra_cloud_model::resources::Image> = self.typed(&name).await
-        else {
-            return Ok(Vec::new());
-        };
-        let Some(stored) = velstra_cloud_model::images::stored_name(&object.spec.digest) else {
-            return Ok(Vec::new());
-        };
-        let nodes = scratch.nodes(self).await?;
-        Ok(nodes_holding(&stored, &nodes))
     }
 
     // ---- quota ------------------------------------------------------------

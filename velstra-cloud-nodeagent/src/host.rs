@@ -423,6 +423,10 @@ pub trait Vmm: Send + Sync + 'static {
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
 
+    /// The name of the directory the guests are in. Every node that reaches the same
+    /// one is told the same. An error when its storage does not say.
+    async fn state_dir_id(&self) -> Result<String>;
+
     /// Whether a receiver has to be started with the volumes that were attached to
     /// the guest. Otherwise the sender tells it about them.
     fn receives_with_volumes(&self) -> bool {

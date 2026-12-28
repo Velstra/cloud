@@ -1572,18 +1572,29 @@ impl Agent {
         );
         self.returned.begin(&host);
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
+        let reported = match &own {
+            Ok(Some(node)) => node.status.images.iter().cloned().collect(),
+            _ => BTreeSet::new(),
+        };
         let baseline = self.baseline_of(own);
         Self::present_baseline(&mut host, baseline.ok().flatten());
         let host = host;
         // The view the fence judges by, taken before the pass so it survives
         // an early exit. One clone per pass, against the cost of not fencing.
         let seen = host.clone();
-        self.reconcile_pass(host, pass).await;
+        self.reconcile_pass(host, reported, pass).await;
         Some(seen)
     }
 
     /// Everything one pass does, once the machine has been read.
-    async fn reconcile_pass(&self, host: crate::host::HostState, pass: &mut Pass) {
+    ///
+    /// `reported` are the images this node had said it holds before the cell was read.
+    async fn reconcile_pass(
+        &self,
+        host: crate::host::HostState,
+        reported: BTreeSet<String>,
+        pass: &mut Pass,
+    ) {
         progress::step("reading the datapath");
         let programmed = match self.datapath.observe().await {
             Ok(programmed) => programmed,
@@ -1613,6 +1624,7 @@ impl Agent {
         progress::goes_on();
         progress::step("looking at where the disks of the guests are");
         cell.misplaced = self.out_of_place(&host, &cell.instances, pass).await;
+        cell.reported_images = reported;
         Box::pin(self.work_through(host, programmed, &cell, pass)).await;
     }
 
@@ -3326,7 +3338,10 @@ impl Agent {
     /// guest's root disk. Two rules, in order of how sure they are:
     ///
     /// * an image the **cell no longer has** can never be needed again, so it
-    ///   goes as soon as it is unreferenced here;
+    ///   goes as soon as it is unreferenced here. A node is told only of the images
+    ///   it needs or has reported, so that is known only of one it had reported
+    ///   before the list was read: another one may have come from a node that
+    ///   shares this directory;
     /// * an image nothing on this node references and that was fetched longer
     ///   ago than the keep window goes too. It is a cache: the cost of being
     ///   wrong is one download, and the cost of never being wrong is a full
@@ -3388,7 +3403,7 @@ impl Agent {
             if needed.contains(stored) || host.fetching.contains(stored) {
                 continue;
             }
-            let unknown = !known.contains(stored);
+            let unknown = !known.contains(stored) && cell.reported_images.contains(stored);
             let old = self
                 .vmm
                 .image_age_seconds(stored)

@@ -450,6 +450,7 @@ impl From<&resources::NodeStatus> for v1::NodeStatus {
             console_tls: s.console_tls,
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
+            shared_state_id: s.shared_state_id.clone(),
             local_migration_targets: s.local_migration_targets.clone(),
             hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
@@ -1035,6 +1036,7 @@ impl From<&v1::NodeStatus> for resources::NodeStatus {
             console_tls: s.console_tls,
             balancers: s.balancers.clone(),
             shared_state: s.shared_state,
+            shared_state_id: s.shared_state_id.clone(),
             local_migration_targets: s.local_migration_targets.clone(),
             hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
@@ -2102,7 +2104,6 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         Refusal::DestinationCannotFilter { .. } => "DestinationCannotFilter",
         Refusal::DestinationTooSmall { .. } => "DestinationTooSmall",
         Refusal::VersionsTooFarApart { .. } => "VersionsTooFarApart",
-        Refusal::DestinationLacksImage { .. } => "DestinationLacksImage",
         // Two reasons, not one. A console showing them the same way would send
         // an operator to configure a baseline in the case where no baseline
         // can help, and to restart a guest in the case where a baseline would
@@ -2116,6 +2117,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // the platform, and a console showing it as a capacity or a CPU
         // problem would send somebody to the wrong place entirely.
         Refusal::RootDiskIsNotShared { .. } => "RootDiskIsNotShared",
+        Refusal::RootDiskOutOfReach { .. } => "RootDiskOutOfReach",
         Refusal::VolumeOutOfReach { .. } => "VolumeOutOfReach",
         // The same token placement uses, because it is the same fact about the
         // same node: a console that explains one can explain the other.

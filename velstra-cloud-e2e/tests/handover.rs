@@ -592,6 +592,7 @@ impl Cell {
                 },
                 NodeStatus {
                     shared_state: true,
+                    shared_state_id: "one-directory".into(),
                     ..Default::default()
                 },
             );

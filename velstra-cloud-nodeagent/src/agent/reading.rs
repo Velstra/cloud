@@ -117,6 +117,9 @@ pub(super) struct CellView {
     /// its source, so without this the agent could refuse a bad image and never
     /// obtain a good one.
     pub images: Reading<Image>,
+    /// What this node had said it holds before `images` was read. One of these that
+    /// is not in `images` is one the cell does not have.
+    pub reported_images: BTreeSet<String>,
     /// Every instance this node was told of.
     ///
     /// The start order needs it — whether a guest may start is a question about
@@ -289,6 +292,7 @@ impl CellView {
             in_doubt: _,
             wired: _,
             misplaced: _,
+            reported_images: _,
         } = self;
         let mut asked = Vec::new();
         for lb in balancers.values() {
@@ -662,6 +666,7 @@ impl Agent {
             wired: carried.clone(),
             network_objects: networks.objects,
             misplaced: Misplaced::default(),
+            reported_images: BTreeSet::new(),
             unread_segments: networks
                 .unseen
                 .keys()

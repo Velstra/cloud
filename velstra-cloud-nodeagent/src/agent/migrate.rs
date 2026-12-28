@@ -38,9 +38,9 @@ use velstra_cloud_model::{
 };
 
 use super::{
-    Agent, Ownership, Pass, Undone,
+    Agent, Ownership, Pass,
     power_button::{self, AskedOf},
-    status::{fetching_condition, host_condition},
+    status::host_condition,
     volumes::{self, Receives},
 };
 use crate::{
@@ -1178,7 +1178,7 @@ impl Agent {
                     )
                     .await
                 }
-                DestinationStep::Close => self.close_receiver(&name).await.map_err(Undone::from),
+                DestinationStep::Close => self.close_receiver(&name).await,
                 DestinationStep::Abandon => {
                     tracing::warn!(instance = %name, migration = %migration.meta.name,
                         "nothing more comes from the source; ending the receiver");
@@ -1186,7 +1186,7 @@ impl Agent {
                         .kill(&name)
                         .await
                         .map(|()| true)
-                        .map_err(Undone::from)
+                        .map_err(|e| e.to_string())
                 }
                 DestinationStep::Kill => {
                     tracing::error!(instance = %name, migration = %migration.meta.name,
@@ -1196,17 +1196,10 @@ impl Agent {
                         .kill(&name)
                         .await
                         .map(|()| true)
-                        .map_err(Undone::from)
+                        .map_err(|e| e.to_string())
                 }
             };
-            let (mut outcome, waits) = match outcome {
-                Ok(acted) => {
-                    pass.actions += usize::from(acted);
-                    (Ok(()), None)
-                }
-                Err(Undone::Waits(what)) => (Ok(()), Some(what)),
-                Err(Undone::Failed(why)) => (Err(why), None),
-            };
+            let mut outcome = outcome.map(|acted| pass.actions += usize::from(acted));
 
             // What is reported is what the machine says after all of that —
             // never what `prepare_receiver` returned. The difference matters on
@@ -1306,10 +1299,7 @@ impl Agent {
             // objects; a node writing it would be writing about a machine it is
             // not.
             let generation = migration.meta.generation;
-            let said = match &waits {
-                Some(what) => fetching_condition("HostActions", what, generation),
-                None => host_condition(&outcome, generation),
-            };
+            let said = host_condition(&outcome, generation);
             set_condition(&mut next.status.conditions, said);
             if outcome.is_err() {
                 pass.failures += 1;
@@ -1424,14 +1414,14 @@ impl Agent {
         host: &HostState,
         taps: &BTreeMap<String, String>,
         cell: &super::CellView,
-    ) -> Result<bool, Undone> {
+    ) -> Result<bool, String> {
         let name = migration.guest();
         let from_node = migration.source();
         let ports = &cell.ports;
         let Some(instance) = instance else {
             // Not an error on the machine — a thing to wait for, said out loud
             // so nobody has to guess which half is late.
-            return Err(format!("{name} is not in this cell's store yet").into());
+            return Err(format!("{name} is not in this cell's store yet"));
         };
         if host.vms.contains_key(name) {
             // Not running, or this node would not have been asked to listen:
@@ -1440,12 +1430,12 @@ impl Agent {
             self.clear_the_name(name).await?;
         }
         if let Some(stranger) = stranger_in(instance) {
-            return Err(stranger.to_string().into());
+            return Err(stranger.to_string());
         }
         self.has_memory_for(instance, host, cell).await?;
 
-        // One that is there, on storage both machines mount, is all the guest
-        // needs. What does not answer may be there, and is not made again.
+        // On storage both machines mount. One that does not answer is an error here
+        // as well.
         let has_disk = !instance.spec.boot_volume.is_empty()
             || self
                 .vmm
@@ -1453,31 +1443,13 @@ impl Agent {
                 .await
                 .map_err(|e| e.to_string())?
                 .is_some();
-        let want = cell
-            .image(&instance.spec.image)
-            .ok()
-            .and_then(|i| crate::hostfs::stored_as(&i.digest));
-        if !has_disk && !want.is_some_and(|name| host.images.contains(&name)) {
-            // The destination fetches from the registered source, the same way
-            // an ordinary pass does. Finding out here that it cannot — before a
-            // receiver is opened — is what keeps a half-prepared destination
-            // from waiting for a transfer that will never be usable.
-            let image = cell.verified_image(&instance.spec.image)?;
-            let (source, digest) = (image.source_url.clone(), image.digest.clone());
-            self.fetch(&instance.spec.image, &digest, &source).await?;
-        }
         if !has_disk {
-            let image = cell.verified_image(&instance.spec.image)?;
-            // By digest, which is what the bytes are filed under. By any other
-            // name nothing is found, and the disk would be made empty.
-            let (digest, image_format) = (image.digest.as_str(), image.format);
-            self.vmm
-                // A destination makes the same disk from the same image, so it
-                // needs the same format — a raw copy of a qcow2 here would land
-                // a guest that boots on the source and not on the destination.
-                .create_disk(name, instance.spec.root_disk_gib, digest, image_format)
-                .await
-                .map_err(|e| e.to_string())?;
+            // None is made. The guest arrives with what it has in memory of the disk
+            // it runs from, and another one, new from its image, is not that.
+            return Err(format!(
+                "the root disk of {name} is not in this node's state directory; see that the \
+                 shared storage is mounted here"
+            ));
         }
 
         // Node-scoped lists still assign these ports to the source; the pass
@@ -1494,8 +1466,7 @@ impl Agent {
                 return Err(match cell.unread_ports.contains_key(port) {
                     true => format!("{port} cannot be read"),
                     false => format!("{port} is not in the store yet"),
-                }
-                .into());
+                });
             };
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
@@ -1574,8 +1545,7 @@ impl Agent {
             return Err(format!(
                 "{} has no network migration address; configure one before moving a guest from {}",
                 self.config.node, from_node
-            )
-            .into());
+            ));
         }
         tracing::info!(instance = %name, %url, "listening for a guest");
         Ok(true)

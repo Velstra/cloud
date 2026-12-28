@@ -351,6 +351,7 @@ survives_the_wire!(
     v1::NodeStatus,
     resources::NodeStatus {
         shared_state: true,
+        shared_state_id: "one-directory".into(),
         local_migration_targets: vec!["node-b".into()],
         host_networks: vec![resources::HostNetwork { interface: "eth0".into(), range: "10.0.0.0/24".into() }],
         reached_at: vec!["10.9.0.2".into()],
@@ -506,7 +507,7 @@ survives_the_wire!(
     {
         observed_generation, conditions, capacity, allocated, agent_version,
         console_endpoint, last_heartbeat, images, devices, ceph, cpu, pci_devices,
-        vmm, hypervisor, datapath, console_tls, balancers, fetching, shared_state, local_migration_targets, host_networks, reached_at, installed,
+        vmm, hypervisor, datapath, console_tls, balancers, fetching, shared_state, shared_state_id, local_migration_targets, host_networks, reached_at, installed,
     }
 );
 
@@ -1073,6 +1074,7 @@ whole_object_survives!(
     },
     resources::NodeStatus {
         shared_state: false,
+        shared_state_id: String::new(),
         local_migration_targets: vec![],
         host_networks: vec![],
         reached_at: vec![],

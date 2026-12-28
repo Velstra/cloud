@@ -935,6 +935,10 @@ impl Vmm for CloudHypervisorVmm {
         hostfs::root_disk_gib(&self.layout.disk(instance)).await
     }
 
+    async fn state_dir_id(&self) -> Result<String> {
+        crate::shared_state::id_of(&self.layout.run_dir).await
+    }
+
     fn guests_alive(&self) -> Vec<String> {
         self.cgroups.alive()
     }
