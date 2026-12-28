@@ -7,10 +7,17 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use velstra_cloud_fetch::{Fetcher, InternalServer, Why};
-use velstra_cloud_model::resources::ImageSpec;
+use velstra_cloud_model::{
+    meta::ResourceName,
+    resources::{Image, ImageSpec},
+};
 
-use super::Api;
-use crate::error::{ApiError, ApiResult};
+use super::{Api, told};
+use crate::{
+    auth::Identity,
+    collection::Patch,
+    error::{ApiError, ApiResult},
+};
 
 impl Api {
     /// The servers images may come from without being at a public address.
@@ -49,5 +56,30 @@ impl Api {
                 .to_string(),
         };
         Err(ApiError::invalid(why).at("spec.source_url"))
+    }
+
+    /// A project that sends an image back as it read it says nothing about a source it
+    /// was told without its directory. See [`told::local_source`].
+    pub(super) async fn leave_a_source_as_told(
+        &self,
+        name: &ResourceName,
+        patch: &mut Patch,
+        who: &Identity,
+    ) -> ApiResult<()> {
+        let spec = patch.spec.as_mut().and_then(Value::as_object_mut);
+        let Some(spec) = spec.filter(|_| !self.may_see_machines(who)) else {
+            return Ok(());
+        };
+        let Some(sent) = spec.get("source_url").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if !super::is_local_source(sent) {
+            return Ok(());
+        }
+        let stored: Image = self.typed(name).await?;
+        if told::local_source(&stored.spec.source_url).as_deref() == Some(sent) {
+            spec.remove("source_url");
+        }
+        Ok(())
     }
 }

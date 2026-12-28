@@ -2912,9 +2912,12 @@ merged.
   `status.agent` of a backup. So are `status.at` of a volume, `spec.at` and
   `spec.onlyOn` of an attachment, `status.tapDevice` of a port, and `status.vmmPid` and
   `status.devices` of an instance, whose `spec.devices` says which classes it
-  asks for and how many of each. That holds for a read, a list, a watch, and the
-  object that a change or a delete answers with. Nothing stored changes;
-  operators and agents read the same objects whole.
+  asks for and how many of each. Where an image is a file that a capture wrote,
+  `spec.sourceUrl` and `status.verifiedSourceUrl` say `file:///` and the name of
+  the file, without its directory; sent back like that, they change nothing. That
+  holds for a read, a list, a watch, and the object that a change or a delete
+  answers with. Nothing stored changes; operators and agents read the same objects
+  whole.
 * **A condition keeps its `status` and `reason`, and its sentence says why
   without the machine.** `NoValidHost` says what the machines of the cell lack
   for this guest, each reason once: `no machine of this cell takes the guest
