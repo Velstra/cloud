@@ -48,6 +48,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   `VolumeOutOfReach` and names the volume and the pool. A node opens no volume of a pool
   that only another one reaches. *Upgrading:* the node agents ask for this once they and
   the controllers are of this version.
+- **A guest is placed only on a node that reaches all of its volumes.** Where none does or
+  has room, it waits, and `NoValidHost` and `:explainPlacement` name the volume and the
+  pool (`VolumeOutOfReach`). A guest with a volume that only its lost node reaches is not
+  recovered to another one: it is started there once the node is back, and
+  `:explainRecovery` says so.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.

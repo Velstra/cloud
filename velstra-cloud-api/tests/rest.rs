@@ -5760,6 +5760,82 @@ async fn a_guest_is_moved_only_where_every_one_of_its_volumes_is() {
     assert!(made.status.is_success(), "{:?}", made.body);
 }
 
+/// Placement and recovery go by the same: where the guest would have to be, and that it
+/// waits when it cannot be there.
+#[tokio::test]
+async fn a_guest_is_placed_and_recovered_only_where_every_one_of_its_volumes_is() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let volume = "projects/p1/volumes/data";
+    let local = json!({ "id": "local", "spec": { "node": "node-a" } });
+    let data = json!({ "id": "data", "spec": { "sizeGib": 1, "pool": "local" } });
+    for (kind, body) in [("pools", local), ("projects/p1/volumes", data)] {
+        let made = h.post(kind, body).await;
+        assert!(made.status.is_success(), "{:?}", made.body);
+    }
+    // Too big for the one that has the volume, so that both say why.
+    let asks = json!({ "vcpus": 2, "memory_mib": 99999, "volumes": [volume] });
+    let guest = h.instance("p1", "big", asks).await;
+    let answer = h.get(&format!("{guest}:explainPlacement")).await.body;
+    assert_eq!(answer["placed"], json!(null), "{answer}");
+    let rejected = answer["rejected"].as_array().unwrap();
+    let why = |node: &str| rejected.iter().find(|r| r["node"] == node).unwrap();
+    assert_eq!(why("node-a")["why"], "InsufficientMemory", "{answer}");
+    assert_eq!(why("node-b")["why"], "VolumeOutOfReach", "{answer}");
+    let expected = format!("{volume} is in pools/local, which only node-a reaches");
+    assert_eq!(why("node-b")["detail"], expected);
+
+    // The node is lost, and an operator has said that it is off.
+    let nodes = TypedStore::<
+        velstra_cloud_model::resources::NodeSpec,
+        velstra_cloud_model::resources::NodeStatus,
+    >::new(h.store.clone(), "cell-1", "nodes");
+    let mut lost = nodes.get("nodes/node-a").await.unwrap().unwrap();
+    let heard = velstra_cloud_model::meta::Timestamp::now().0 - 3_600_000;
+    lost.status.last_heartbeat = velstra_cloud_model::meta::Timestamp(heard);
+    nodes
+        .update(&lost, &velstra_cloud_model::access::Writer::agent("node-a"))
+        .await
+        .unwrap();
+    let mut lost = nodes.get("nodes/node-a").await.unwrap().unwrap();
+    lost.spec.fence_after_s = 60;
+    lost.meta.generation += 1;
+    let confirmed = velstra_cloud_model::ha::FENCED_HEARTBEAT_LABEL.to_string();
+    lost.meta.labels.insert(confirmed, heard.to_string());
+    nodes.update(&lost, &writer()).await.unwrap();
+    let instances = TypedStore::<
+        velstra_cloud_model::resources::InstanceSpec,
+        velstra_cloud_model::resources::InstanceStatus,
+    >::new(h.store.clone(), "cell-1", "instances");
+    let mut ran = instances.get(&guest).await.unwrap().unwrap();
+    ran.spec.node = Some("node-a".into());
+    ran.spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart;
+    ran.meta.generation += 1;
+    instances.update(&ran, &writer()).await.unwrap();
+    let mut ran = instances.get(&guest).await.unwrap().unwrap();
+    ran.status.node = Some("node-a".into());
+    ran.status.state = velstra_cloud_model::resources::InstanceState::Running;
+    let agent = velstra_cloud_model::access::Writer::agent("node-a");
+    instances.update(&ran, &agent).await.unwrap();
+
+    let answer = h.get(&format!("{guest}:explainRecovery")).await.body;
+    assert_eq!(answer["recoverable"], false, "{answer}");
+    assert_eq!(answer["why"], "VolumeOutOfReach", "{answer}");
+    let detail = answer["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&expected), "{detail}");
+
+    let pools = TypedStore::<
+        velstra_cloud_model::resources::PoolSpec,
+        velstra_cloud_model::resources::PoolStatus,
+    >::new(h.store.clone(), "cell-1", "pools");
+    let mut shared = pools.get("pools/local").await.unwrap().unwrap();
+    shared.spec.node = String::new();
+    shared.meta.generation += 1;
+    pools.update(&shared, &writer()).await.unwrap();
+    let answer = h.get(&format!("{guest}:explainRecovery")).await.body;
+    assert_eq!(answer["recoverable"], true, "{answer}");
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances

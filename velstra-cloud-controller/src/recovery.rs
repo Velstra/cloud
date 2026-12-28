@@ -60,6 +60,7 @@ use velstra_cloud_store::TypedStore;
 use crate::{
     Result,
     runner::{Changed, Reconciler, Related, Wake},
+    segments::Disks,
 };
 
 const WHO: &str = "recovery";
@@ -68,6 +69,7 @@ pub struct RecoveryController {
     instances: TypedStore<InstanceSpec, InstanceStatus>,
     nodes: TypedStore<NodeSpec, NodeStatus>,
     migrations: TypedStore<MigrationSpec, MigrationStatus>,
+    disks: Disks,
     margin_s: u32,
     /// How long a guest still waits whose node is confirmed to be off, from its
     /// last pass until the loop asks for it.
@@ -82,6 +84,7 @@ impl RecoveryController {
         migrations: TypedStore<MigrationSpec, MigrationStatus>,
     ) -> Self {
         Self {
+            disks: Disks::beside(&instances),
             instances,
             nodes,
             migrations,
@@ -176,15 +179,22 @@ impl Reconciler for RecoveryController {
             return Ok(());
         };
 
-        let migrations = if recovery::needs_migrations(&node) {
-            self.migrations().await?
+        let (migrations, tied) = if recovery::needs_migrations(&node) {
+            let migrations = self.migrations().await?;
+            (
+                migrations,
+                self.disks.read().await?.tied_or_unread(instance),
+            )
         } else {
-            Migrations::default()
+            (Migrations::default(), Ok(Vec::new()))
         };
-        match recovery::may_recover(instance, &node, &migrations, (self.now)(), self.margin_s) {
+        let now = (self.now)();
+        match recovery::may_recover(instance, &node, &migrations, &tied, now, self.margin_s) {
             Err(
                 why @ (NotRecoverable::MayRunAtTheDestination { .. }
-                | NotRecoverable::MigrationUnreadable { .. }),
+                | NotRecoverable::MigrationUnreadable { .. }
+                | NotRecoverable::VolumeOutOfReach { .. }
+                | NotRecoverable::VolumesUnreadable { .. }),
             ) => {
                 warn!(instance = %name, node = %node_name, %why, "not recovered");
                 Ok(())
@@ -401,8 +411,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let migrations = self.controller.migrations().await.unwrap();
+            let tied = self.controller.disks.read().await.unwrap();
+            let tied = tied.tied_or_unread(&i);
             let now = Timestamp(self.now.load(Ordering::Relaxed));
-            recovery::may_recover(&i, &n, &migrations, now, 60)
+            recovery::may_recover(&i, &n, &migrations, &tied, now, 60)
         }
     }
 
@@ -509,6 +521,54 @@ mod tests {
             f.pass().await;
             assert_eq!(f.placed_on().await, None, "{name}");
         }
+    }
+
+    /// It could start nowhere else. Once its volume can be reached from elsewhere it is
+    /// recovered.
+    #[tokio::test]
+    async fn a_guest_whose_volume_only_the_lost_node_reaches_stays() {
+        use velstra_cloud_model::resources::{PoolSpec, PoolStatus, VolumeSpec, VolumeStatus};
+        let f = fixture(60, OnNodeLoss::Restart).await;
+        let test = Writer::controller("test");
+        let at = |name: &str| {
+            let name = ResourceName::parse(name).unwrap();
+            Meta::new(name, Placement::new("eu", "cell-1"))
+        };
+        let pools: TypedStore<PoolSpec, PoolStatus> =
+            TypedStore::new(f.store.clone(), "cell-1", "pools");
+        let local = PoolSpec {
+            node: "node-b".into(),
+            ..Default::default()
+        };
+        let local = Resource::new(at("pools/local"), local, Default::default());
+        pools.create(&local, &test).await.unwrap();
+        let volumes: TypedStore<VolumeSpec, VolumeStatus> =
+            TypedStore::new(f.store.clone(), "cell-1", "volumes");
+        let data = VolumeSpec {
+            pool: "local".into(),
+            ..Default::default()
+        };
+        let data = Resource::new(at("projects/p1/volumes/data"), data, Default::default());
+        volumes.create(&data, &test).await.unwrap();
+        let mut guest = f.instances.get(GUEST).await.unwrap().unwrap();
+        guest.spec.volumes = vec![data.meta.name.to_string()];
+        guest.meta.generation += 1;
+        f.instances.update(&guest, &test).await.unwrap();
+
+        f.quiet_for(130);
+        f.pass().await;
+        assert_eq!(f.placed_on().await.as_deref(), Some("node-b"));
+        assert!(matches!(
+            f.verdict().await,
+            Err(NotRecoverable::VolumeOutOfReach { .. })
+        ));
+
+        let mut shared = pools.get("pools/local").await.unwrap().unwrap();
+        shared.spec.node = String::new();
+        shared.meta.generation += 1;
+        pools.update(&shared, &test).await.unwrap();
+        f.pass().await;
+        assert_eq!(f.placed_on().await, None);
     }
 
     fn moved(mode: MigrationMode, from: &str, to: &str, says: ReceiverState) -> Migration {

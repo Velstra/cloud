@@ -6038,7 +6038,8 @@ impl Api {
                 ))
             })
             .collect();
-        let footprint = self.footprint(&instance, &nodes).await?;
+        let mut footprint = self.footprint(&instance, &nodes).await?;
+        footprint.tied = self.disks().await?.tied(&instance)?;
         let (candidate, rejected) = match place(
             &instance,
             &nodes,
@@ -10381,19 +10382,21 @@ impl Api {
             )
             .await?;
 
-        let migrations = if recovery::needs_migrations(&node) {
+        let (migrations, tied) = if recovery::needs_migrations(&node) {
             let (readable, unreadable) = self.every_readable("migrations").await?;
-            Migrations {
+            let migrations = Migrations {
                 readable,
                 unreadable,
-            }
+            };
+            (migrations, self.disks().await?.tied_or_unread(&instance))
         } else {
-            Migrations::default()
+            (Migrations::default(), Ok(Vec::new()))
         };
         let verdict = recovery::may_recover(
             &instance,
             &node,
             &migrations,
+            &tied,
             Timestamp::now(),
             velstra_cloud_model::ha::RECOVERY_MARGIN_S,
         );
@@ -10419,6 +10422,8 @@ impl Api {
                     N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",
                     N::MigrationUnreadable { .. } => "MigrationUnreadable",
+                    N::VolumeOutOfReach { .. } => "VolumeOutOfReach",
+                    N::VolumesUnreadable { .. } => "VolumesUnreadable",
                 };
                 json!({
                     "node": node_name,

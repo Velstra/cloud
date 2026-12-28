@@ -59,11 +59,16 @@ pub(super) struct Disks {
 }
 
 impl Disks {
-    /// The volumes of this guest that only one node reaches, or that it cannot be told.
-    pub fn tied(&self, guest: &Instance) -> ApiResult<Vec<Tied>> {
+    /// The volumes of this guest that only one node reaches, or the object that would
+    /// say it and cannot be read.
+    pub fn tied_or_unread(&self, guest: &Instance) -> Result<Vec<Tied>, String> {
         let attachments = read(&self.attachments);
-        let tied = reach::tied(guest, attachments, read(&self.volumes), read(&self.pools));
-        tied.map_err(|unread| {
+        reach::tied(guest, attachments, read(&self.volumes), read(&self.pools))
+    }
+
+    /// The same where nothing is decided without it.
+    pub fn tied(&self, guest: &Instance) -> ApiResult<Vec<Tied>> {
+        self.tied_or_unread(guest).map_err(|unread| {
             let why = "cannot be read, so it is not known which nodes reach this guest's volumes";
             ApiError::new(Code::FailedPrecondition, format!("{unread} {why}"))
         })

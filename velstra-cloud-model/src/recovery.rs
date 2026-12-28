@@ -11,6 +11,7 @@ use crate::{
     },
     meta::{ConditionStatus, Timestamp, condition},
     migration::Migration,
+    reach::Tied,
     resources::{DesiredState, Instance, InstanceState, Node},
     storage::DISKS_IN_PLACE,
     unread::{Told, Unread},
@@ -37,19 +38,21 @@ impl Migrations {
     }
 }
 
-/// Whether the migrations have to be read at all. They decide nothing about a
-/// guest whose node is not confirmed to be off.
+/// Whether the migrations and the volumes have to be read at all. They decide nothing
+/// about a guest whose node is not confirmed to be off.
 pub fn needs_migrations(node: &Node) -> bool {
     proven_dead(node).is_some()
 }
 
 /// Whether this guest may be started elsewhere now, and if not, why.
 ///
-/// `node` is the one it is assigned to.
+/// `node` is the one it is assigned to. `tied` is what [`crate::reach::tied`] says of its
+/// volumes.
 pub fn may_recover(
     instance: &Instance,
     node: &Node,
     migrations: &Migrations,
+    tied: &Result<Vec<Tied>, String>,
     now: Timestamp,
     margin_s: u32,
 ) -> Result<(), NotRecoverable> {
@@ -86,7 +89,17 @@ pub fn may_recover(
             destination: migration.destination().to_string(),
         });
     }
-    Ok(())
+    // One that is only on a third node is no reason to wait for this one.
+    let tied = tied.as_ref().map_err(|object| {
+        let object = object.clone();
+        NotRecoverable::VolumesUnreadable { object }
+    })?;
+    match tied.iter().find(|volume| volume.only_on.is_reached_by(on)) {
+        Some(volume) => Err(NotRecoverable::VolumeOutOfReach {
+            volume: volume.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Whether it had a disk open at a place that is not its volume's, and would be started

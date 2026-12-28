@@ -166,6 +166,10 @@ const NOT_PLACED: Phrases = &[
         "overlaps a network ",
         "the range of the guest's subnet is in use there",
     ),
+    (
+        ", which only ",
+        "a volume of the guest is in a pool that is not reached from there",
+    ),
 ];
 
 const MOVES: &str = "it is being moved to another machine, and nothing is done until it is clear \
@@ -534,6 +538,13 @@ pub(super) fn not_recoverable(why: &NotRecoverable) -> String {
         NotRecoverable::MayRunAtTheDestination { .. }
         | NotRecoverable::MigrationNotSettled { .. }
         | NotRecoverable::MigrationUnreadable { .. } => return why.without_the_migration(),
+        NotRecoverable::VolumeOutOfReach { .. } => {
+            "it has a volume in a pool that only its machine reaches. It is started there once \
+             that is back"
+        }
+        NotRecoverable::VolumesUnreadable { .. } => {
+            "it cannot be told at the moment where its volumes can be opened"
+        }
     };
     said.to_string()
 }
@@ -714,6 +725,16 @@ mod tests {
     const NODE: &str = "rack7-hv3";
     const NOTE: &str = "waiting for Miller of projects/p2";
 
+    fn tied() -> velstra_cloud_model::reach::Tied {
+        velstra_cloud_model::reach::Tied {
+            volume: "projects/p1/volumes/data".into(),
+            only_on: velstra_cloud_model::reach::OnlyOn {
+                pool: "pools/rack7-local".into(),
+                node: NODE.into(),
+            },
+        }
+    }
+
     /// Every way a machine can refuse a guest. A new one does not compile until it is
     /// in the match, and then it belongs into the list and into [`NOT_PLACED`].
     fn every_refusal() -> Vec<Rejected> {
@@ -734,7 +755,8 @@ mod tests {
             | Rejected::NotWithGroup { .. }
             | Rejected::InMaintenance { .. }
             | Rejected::SubnetOverlapsOnNode { .. }
-            | Rejected::SubnetOverlapsNodeNetwork { .. } => true,
+            | Rejected::SubnetOverlapsNodeNetwork { .. }
+            | Rejected::VolumeOutOfReach { .. } => true,
         };
         let class = || "gpu".to_string();
         let subnet = || "projects/p1/subnets/s".to_string();
@@ -823,6 +845,7 @@ mod tests {
                 subnet: subnet(),
                 range: range(),
             },
+            Rejected::VolumeOutOfReach { volume: tied() },
         ];
         assert!(all.iter().all(is_known));
         all
@@ -975,10 +998,14 @@ mod tests {
             NotRecoverable::MigrationUnreadable {
                 migration: migration(),
             },
+            NotRecoverable::VolumeOutOfReach { volume: tied() },
+            NotRecoverable::VolumesUnreadable {
+                object: "pools/rack7-local".into(),
+            },
         ] {
             let said = not_recoverable(&why);
             assert!(!said.is_empty(), "{why:?}");
-            for kept in [NODE, "migrations/", "0000:41"] {
+            for kept in [NODE, "migrations/", "0000:41", "rack7"] {
                 assert!(!said.contains(kept), "{why:?}: {said}");
             }
         }
@@ -993,7 +1020,7 @@ mod tests {
             let said = told(&unschedulable_condition(&[Explanation { node, why }], 1));
             assert!(said.starts_with(&none), "{text}: {said}");
             assert_ne!(said, none, "{text} says nothing of why");
-            for kept in [NODE, "Miller", "p2", "Xeon", "0000:41"] {
+            for kept in [NODE, "Miller", "p2", "Xeon", "0000:41", "rack7"] {
                 assert!(!said.contains(kept), "{text}: {said}");
             }
         }
