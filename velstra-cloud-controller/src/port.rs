@@ -35,6 +35,7 @@ use velstra_cloud_store::{Cached, TypedStore, prefix_for};
 
 use crate::{
     Result,
+    expiry::leaving,
     runner::{Reconciler, Related},
 };
 
@@ -181,9 +182,10 @@ impl PortController {
         if age < MINTED_PORT_GRACE_MS {
             return Ok(false);
         }
-        self.ports
-            .delete(name, port.meta.revision, &Writer::controller(WHO))
-            .await?;
+        // Marked, and not taken away: its node still has the wire, and takes it down for a
+        // port that is stored and on its way out. The guard does the rest.
+        let next = leaving(port, NODE_RELEASE_FINALIZER);
+        self.ports.update(&next, &Writer::controller(WHO)).await?;
         info!(port = name, guest, "the guest is gone; letting its wire go");
         Ok(true)
     }
@@ -835,6 +837,10 @@ mod a_wire_nobody_will_ever_come_back_for {
 
         controller.reconcile(PORT, Some(&port)).await.unwrap();
 
+        for _ in 0..3 {
+            let stored = ports.get(PORT).await.unwrap();
+            controller.reconcile(PORT, stored.as_ref()).await.unwrap();
+        }
         assert!(
             ports.get(PORT).await.unwrap().is_none(),
             "a wire outlived the guest it was minted for"
@@ -871,6 +877,48 @@ mod a_wire_nobody_will_ever_come_back_for {
             after.is_none_or(|p| p.meta.is_deleting()),
             "a wire nobody will ever come back for was left holding an address"
         );
+    }
+
+    /// The node that has the wire takes it down for a port that is stored and on its way
+    /// out, so it is stored until the node says that it has.
+    #[tokio::test]
+    async fn a_minted_port_goes_once_its_node_has_taken_the_wire_down() {
+        let (controller, ports, _instances) = cell().await;
+        let mut port = a_port(&ports, Some(GUEST)).await;
+        port.meta.created_at.0 -= MINTED_PORT_GRACE_MS + 1_000;
+        port.spec.node = Some("node-a".into());
+        port.meta.generation += 1;
+        let test = Writer::controller("test");
+        ports.update(&port, &test).await.unwrap();
+        let mut wired = ports.get(PORT).await.unwrap().unwrap();
+        wired.status.node = Some("node-a".into());
+        let node = Writer::agent("node-a");
+        ports.update(&wired, &node).await.unwrap();
+        let passes = async || {
+            for _ in 0..4 {
+                let stored = ports.get(PORT).await.unwrap();
+                controller.reconcile(PORT, stored.as_ref()).await.unwrap();
+            }
+        };
+        passes().await;
+        let going = ports.get(PORT).await.unwrap().expect("its node has it");
+        assert!(going.meta.is_deleting());
+        assert_eq!(going.status.node.as_deref(), Some("node-a"));
+
+        let mut released = going;
+        velstra_cloud_model::meta::set_condition(
+            &mut released.status.conditions,
+            velstra_cloud_model::Condition::new(
+                "Released",
+                ConditionStatus::True,
+                "Released",
+                "",
+                released.meta.generation,
+            ),
+        );
+        ports.update(&released, &node).await.unwrap();
+        passes().await;
+        assert!(ports.get(PORT).await.unwrap().is_none());
     }
 
     #[tokio::test]

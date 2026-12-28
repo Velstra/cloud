@@ -650,8 +650,8 @@ wrong, and the consequence only shows up on the day the pool is gone.
 
 The retention rules are the *same code* as `backup-schedules`, not a second
 copy of them: a snapshot still being taken holds the schedule, only finished
-ones count toward `keep`, at least one always survives, and ones taken by hand
-are never expired. A rule written twice is a rule that will eventually be two
+ones count toward `keep`, at least one always survives, one that a volume is made
+from stays, and ones taken by hand are never expired. A rule written twice is a rule that will eventually be two
 rules.
 
 Generated snapshots carry output-only `spec.scheduleUid`, equal to the creating
@@ -1066,6 +1066,11 @@ A controller creates a `backup` when nothing this schedule made is younger than
   worked, which is precisely the week somebody will need it.
 * Copies taken by hand carry no `schedule` and are never expired by one. They
   are somebody's decision.
+* An expired copy goes like one that a person deletes: the pool releases the bytes,
+  and then the object goes. It stays while a volume names it as its source, as long as
+  a delete by hand would be refused, and the schedule's `Ready` says how many there
+  are. That is until the volume is deleted, also when the volume is filled and stands
+  alone. A volume that cannot be read keeps the copies of its project it may name.
 * A copy is a schedule's when it is in the schedule's project, of the volume the
   schedule names, and carries its `meta.uid` in `spec.scheduleUid`. Only the
   schedule writes that, and an operator cannot set or clear it either. A schedule made again under the same name, or given another

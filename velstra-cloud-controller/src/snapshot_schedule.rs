@@ -35,12 +35,17 @@ use velstra_cloud_model::{
     access::Writer,
     backup::{self, BackupView},
     meta::{Condition, ConditionStatus, Meta, ResourceName, Timestamp, set_condition},
-    resources::{Resource, Snapshot, SnapshotSpec, SnapshotStatus},
+    resources::{POOL_RELEASE_FINALIZER, Resource, Snapshot, SnapshotSpec, SnapshotStatus},
     storage::{SnapshotScheduleSpec, SnapshotScheduleStatus},
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Related, Result,
+    expiry::{Copies, Sources, active, leaving},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "snapshot-schedule";
 
@@ -270,23 +275,30 @@ impl Reconciler for SnapshotScheduleController {
             }
         }
 
-        for expired in backup::prune(schedule.spec.keep, owner, &seen) {
-            let Some(object) = mine.iter().find(|s| s.meta.name.to_string() == expired) else {
-                continue;
-            };
-            info!(schedule = %name, snapshot = %expired, "expiring a snapshot");
-            if let Err(e) = self
-                .snapshots
-                .delete(&expired, object.meta.revision, &Writer::controller(WHO))
-                .await
-            {
-                if !is_gone(&e) {
+        let expired = backup::prune(schedule.spec.keep, owner, &seen);
+        let mut kept = 0;
+        if !expired.is_empty() {
+            let sources = Sources::read(&self.volumes, Copies::Snapshots).await?;
+            for object in mine {
+                let snapshot = object.meta.name.to_string();
+                if !expired.contains(&snapshot) {
+                    continue;
+                }
+                if sources.may_have(&object.meta.name) {
+                    kept += 1;
+                    continue;
+                }
+                info!(schedule = %name, %snapshot, "expiring a snapshot");
+                let next = leaving(object, POOL_RELEASE_FINALIZER);
+                let done = self.snapshots.update(&next, &Writer::controller(WHO)).await;
+                if let Err(e) = done
+                    && !is_gone(&e)
+                {
                     return Err(e.into());
                 }
             }
         }
-        self.report(schedule, true, "Ready", "Schedule active.")
-            .await
+        self.report(schedule, true, "Ready", &active(kept)).await
     }
 }
 
@@ -328,6 +340,7 @@ mod tests {
     const HOUR: u64 = 3_600_000;
 
     struct Fixture {
+        store: Arc<dyn Store>,
         schedules: TypedStore<SnapshotScheduleSpec, SnapshotScheduleStatus>,
         snapshots: TypedStore<SnapshotSpec, SnapshotStatus>,
         controller: SnapshotScheduleController,
@@ -391,11 +404,12 @@ mod tests {
         let controller = SnapshotScheduleController::new(
             snapshots.clone(),
             volumes,
-            StatusWriter::new(store, "cell-1", "snapshot-schedules", WHO),
+            StatusWriter::new(store.clone(), "cell-1", "snapshot-schedules", WHO),
         )
         .with_clock(move || Timestamp(reading.load(Ordering::Relaxed)));
 
         Fixture {
+            store,
             schedules,
             snapshots,
             controller,
@@ -443,6 +457,129 @@ mod tests {
                 .update(&s, &Writer::agent("pools/fast"))
                 .await
                 .unwrap();
+        }
+    }
+
+    /// Three taken by the schedule. The oldest first.
+    async fn three_taken(f: &Fixture) -> Vec<String> {
+        for hour in 0..3 {
+            f.after(2 * hour);
+            f.pass().await;
+            let id = f.ids().await.into_iter().max().unwrap();
+            f.finish(&id).await;
+        }
+        let all = f.snapshots.list().await.unwrap();
+        let mut names: Vec<_> = all.iter().map(|s| s.meta.name.to_string()).collect();
+        names.sort();
+        names
+    }
+
+    async fn is_going(f: &Fixture, name: &str) -> bool {
+        let stored = f.snapshots.get(name).await.unwrap();
+        stored.expect(name).meta.is_deleting()
+    }
+
+    async fn ready(f: &Fixture) -> String {
+        let schedule = f.schedules.get(SCHEDULE).await.unwrap().unwrap();
+        let ready = velstra_cloud_model::meta::condition(&schedule.status.conditions, "Ready");
+        ready.unwrap().message.clone()
+    }
+
+    /// The pool has its bytes until it says otherwise, and until then it is stored.
+    #[tokio::test]
+    async fn an_expired_snapshot_goes_once_its_pool_has_released_it() {
+        let f = fixture(3).await;
+        let names = three_taken(&f).await;
+        let mut schedule = f.schedules.get(SCHEDULE).await.unwrap().unwrap();
+        schedule.spec.keep = 2;
+        schedule.meta.generation += 1;
+        let test = Writer::controller("test");
+        f.schedules.update(&schedule, &test).await.unwrap();
+        let its = crate::snapshot::SnapshotController::new(f.snapshots.clone());
+        let passes = async || {
+            for _ in 0..3 {
+                f.pass().await;
+                for name in &names {
+                    let stored = f.snapshots.get(name).await.unwrap();
+                    its.reconcile(name, stored.as_ref()).await.unwrap();
+                }
+            }
+        };
+        passes().await;
+        assert!(is_going(&f, &names[0]).await);
+        for kept in &names[1..] {
+            assert!(!is_going(&f, kept).await, "{kept}");
+        }
+        assert_eq!(ready(&f).await, "Schedule active.");
+
+        let mut released = f.snapshots.get(&names[0]).await.unwrap().unwrap();
+        let generation = released.meta.generation;
+        set_condition(
+            &mut released.status.conditions,
+            Condition::new(
+                "Released",
+                ConditionStatus::True,
+                "Released",
+                "",
+                generation,
+            ),
+        );
+        let pool = Writer::agent("pools/fast");
+        f.snapshots.update(&released, &pool).await.unwrap();
+        passes().await;
+        assert!(f.snapshots.get(&names[0]).await.unwrap().is_none());
+        assert_eq!(f.ids().await.len(), 2);
+    }
+
+    /// A volume that is made from it needs it, and so may one that cannot be read. One of
+    /// another project cannot.
+    #[tokio::test]
+    async fn an_expired_snapshot_stays_while_a_volume_is_made_from_it() {
+        for (project, is_readable, stays) in [
+            ("p1", true, true),
+            ("p1", false, true),
+            ("p2", true, false),
+            ("p2", false, false),
+        ] {
+            let f = fixture(3).await;
+            let names = three_taken(&f).await;
+            let volumes: TypedStore<VolumeSpec, VolumeStatus> = f.snapshots.sibling("volumes");
+            let mut volume = volumes.get(VOLUME).await.unwrap().unwrap();
+            let restored = format!("projects/{project}/volumes/restored");
+            volume.meta = Meta::new(
+                ResourceName::parse(&restored).unwrap(),
+                Placement::new("eu", "cell-1"),
+            );
+            let test = Writer::controller("test");
+            volume.spec.source_snapshot = (project == "p1").then(|| names[0].clone());
+            volumes.create(&volume, &test).await.unwrap();
+            if !is_readable {
+                let key = velstra_cloud_store::key_for("cell-1", "volumes", &restored);
+                let any = velstra_cloud_store::Expect::Any;
+                let unreadable = br#"{"spec":{"size_gib":"many"}}"#.to_vec();
+                f.store.put(&key, unreadable, any).await.unwrap();
+            }
+            let mut schedule = f.schedules.get(SCHEDULE).await.unwrap().unwrap();
+            schedule.spec.keep = 1;
+            schedule.meta.generation += 1;
+            f.schedules.update(&schedule, &test).await.unwrap();
+            f.pass().await;
+            let what = format!("{project}, {is_readable}");
+            assert_eq!(!is_going(&f, &names[0]).await, stays, "{what}");
+            // One that names its source keeps that one, and any other may go.
+            let second_stays = stays && !is_readable;
+            assert_eq!(!is_going(&f, &names[1]).await, second_stays, "{what}");
+            assert!(!is_going(&f, &names[2]).await, "{what}");
+            let said = ready(&f).await;
+            assert_eq!(said.contains("while a volume is made"), stays, "{said}");
+
+            // Once that volume is gone, nothing keeps it.
+            let key = velstra_cloud_store::key_for("cell-1", "volumes", &restored);
+            let any = velstra_cloud_store::Expect::Any;
+            f.store.delete(&key, any).await.unwrap();
+            f.pass().await;
+            assert!(is_going(&f, &names[0]).await, "{what}");
+            assert_eq!(ready(&f).await, "Schedule active.");
         }
     }
 

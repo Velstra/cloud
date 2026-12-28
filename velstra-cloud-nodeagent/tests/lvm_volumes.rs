@@ -392,6 +392,43 @@ async fn a_volume_is_made_and_grown_over_several_passes() {
     assert_eq!(group.volumes(), "");
 }
 
+/// Not before it is begun and not in the middle, where its space is there already.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_volume_is_made_from_a_copy_that_is_gone() {
+    let Some(group) = Group::new().await else {
+        return;
+    };
+    let pool = group.pool();
+    let (data, restored) = ("projects/p1/volumes/data", "projects/p1/volumes/restored");
+    volume(&pool, data, 1, Origin::Blank).await;
+    let before = group.volumes();
+    let copy = format!("{data}/snapshots/s1");
+    let missing = group.dir.path().join("missing");
+    let file = Origin::File(Disk::raw(&missing));
+    for source in [Origin::Snapshot(&copy), file] {
+        pool.provision(restored, 2, source, None).await.unwrap_err();
+        assert_eq!(group.volumes(), before, "{source:?}");
+    }
+
+    let mut config = LvmConfig::new(&group.name);
+    config.patience = Duration::ZERO;
+    let pool = LvmPool::new(config);
+    pool.take_snapshot(&copy, data).await.unwrap();
+    let source = Origin::Snapshot(&copy);
+    pool.provision(restored, 2, source, None).await.unwrap();
+    pool.destroy_snapshot(&copy).await.unwrap();
+    for _ in 0..3 {
+        let why = pool.provision(restored, 2, source, None).await;
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains(&copy), "{why}");
+        let seen = pool.observe().await.unwrap();
+        assert!(!seen.volumes.contains_key(restored), "it counts");
+        assert_eq!(pool.at(restored).await, None);
+    }
+    pool.clear_unfinished(restored).await.unwrap();
+    assert_eq!(group.volumes(), before);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_empty_volume_is_made_next_to_one_of_0_1_0() {
     let Some(group) = Group::new().await else {

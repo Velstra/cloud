@@ -35,11 +35,16 @@ use velstra_cloud_model::{
         self, BackupScheduleSpec, BackupScheduleStatus, BackupSpec, BackupStatus, BackupView,
     },
     meta::{Condition, ConditionStatus, Meta, ResourceName, Timestamp, set_condition},
-    resources::{Backup, BackupSchedule, Resource},
+    resources::{Backup, BackupSchedule, POOL_RELEASE_FINALIZER, Resource},
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Related, Result, runner::Reconciler, status::StatusWriter};
+use crate::{
+    Related, Result,
+    expiry::{Copies, Sources, active, leaving},
+    runner::Reconciler,
+    status::StatusWriter,
+};
 
 const WHO: &str = "backup-schedule";
 
@@ -316,33 +321,39 @@ impl Reconciler for BackupScheduleController {
             }
         }
 
-        for expired in backup::prune(schedule.spec.keep, owner, &all) {
-            let Some(object) = objects.iter().find(|b| b.meta.name.to_string() == expired) else {
-                continue;
-            };
-            info!(schedule = %name, backup = %expired, "expiring a backup");
-            // Deleting the object; the pool releases the bytes and drops its
-            // finalizer, the same as a snapshot. A backup whose bytes are gone
-            // but whose object remains would be a copy somebody counts on and
-            // cannot restore from.
-            //
-            // At the revision this pass read. A copy that changed underneath —
-            // one that has just finished, say — is left for the next pass to
-            // look at again rather than deleted on a stale picture.
-            if let Err(e) = self
-                .backups
-                .delete(&expired, object.meta.revision, &writer)
-                .await
-            {
-                if !is_gone(&e) {
+        let expired = backup::prune(schedule.spec.keep, owner, &all);
+        let mut kept = 0;
+        if !expired.is_empty() {
+            let sources = Sources::read(&self.volumes, Copies::Backups).await?;
+            for object in &objects {
+                let backup = object.meta.name.to_string();
+                if !expired.contains(&backup) {
+                    continue;
+                }
+                if sources.may_have(&object.meta.name) {
+                    kept += 1;
+                    continue;
+                }
+                info!(schedule = %name, %backup, "expiring a backup");
+                // Marked, and not taken away: the pool releases the bytes first, and
+                // until it has, the object says that they are there.
+                //
+                // At the revision this pass read. A copy that changed underneath —
+                // one that has just finished, say — is left for the next pass to
+                // look at again rather than deleted on a stale picture.
+                let next = leaving(object, POOL_RELEASE_FINALIZER);
+                if let Err(e) = self.backups.update(&next, &writer).await
+                    && !is_gone(&e)
+                {
                     return Err(e.into());
                 }
             }
         }
+        let active = active(kept);
         let said = match older.len() {
-            0 => "Schedule active.".to_string(),
+            0 => active,
             n => format!(
-                "Schedule active. {n} older copies of this volume do not say which schedule \
+                "{active} {n} older copies of this volume do not say which schedule \
                  made them. The youngest counts for when the next copy is due, and all of them \
                  stay until somebody deletes them."
             ),
@@ -631,6 +642,43 @@ mod tests {
     }
 
     const VOLUME: &str = "projects/p1/volumes/data-1";
+
+    /// The pool has its bytes until it says otherwise, so it is stored until then. And one
+    /// that a volume is made from stays altogether.
+    #[tokio::test]
+    async fn an_expired_backup_is_released_and_not_forgotten() {
+        for is_a_source in [false, true] {
+            let f = fixture(1).await;
+            let uid = f.uid().await;
+            let [old, young] = ["old", "young"].map(|id| format!("projects/p1/backups/{id}"));
+            f.stored(&old, VOLUME, Some(&uid), 0).await;
+            f.stored(&young, VOLUME, Some(&uid), 1).await;
+            if is_a_source {
+                let volumes: TypedStore<
+                    velstra_cloud_model::resources::VolumeSpec,
+                    velstra_cloud_model::resources::VolumeStatus,
+                > = f.backups.sibling("volumes");
+                let mut volume = volumes.get(VOLUME).await.unwrap().unwrap();
+                volume.meta = Meta::new(
+                    ResourceName::parse("projects/p1/volumes/restored").unwrap(),
+                    Placement::new("eu", "cell-1"),
+                );
+                volume.spec.source_backup = Some(old.clone());
+                let test = Writer::controller("test");
+                volumes.create(&volume, &test).await.unwrap();
+            }
+            f.pass().await;
+            f.pass().await;
+            let expired = f.backups.get(&old).await.unwrap().expect("it is stored");
+            assert_eq!(expired.meta.is_deleting(), !is_a_source);
+            let is_held = expired.meta.has_finalizer(POOL_RELEASE_FINALIZER);
+            assert_eq!(is_held, !is_a_source);
+            let kept = f.backups.get(&young).await.unwrap().unwrap();
+            assert!(!kept.meta.is_deleting());
+            let said = f.message().await;
+            assert_eq!(said.contains("1 expired copy stays"), is_a_source, "{said}");
+        }
+    }
 
     /// A copy of another volume, or of a schedule that had the name before, neither
     /// stands in for the next copy nor takes the place of one that is kept.

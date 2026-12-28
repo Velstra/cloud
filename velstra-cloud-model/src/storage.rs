@@ -394,6 +394,8 @@ pub enum Refusal {
     SourceGoing { volume: String },
     #[error("{snapshot} has not been taken yet, so there is nothing to make a volume from")]
     NotTakenYet { snapshot: String },
+    #[error("{snapshot} is being deleted, so no volume can be made from it any more")]
+    SnapshotGoing { snapshot: String },
     /// A volume smaller than the copy it is made from is a volume the clone
     /// does not fit in, and the pool cannot shrink what it writes.
     #[error(
@@ -510,6 +512,9 @@ pub fn may_create_volume(
         return Ok(());
     };
     let name = snapshot.meta.name.to_string();
+    if snapshot.meta.is_deleting() {
+        return Err(Refusal::SnapshotGoing { snapshot: name });
+    }
     if !snapshot.status.taken {
         return Err(Refusal::NotTakenYet { snapshot: name });
     }
@@ -979,6 +984,14 @@ mod tests {
         s.status.taken = true;
         s.status.size_gib = 100;
         assert!(may_create_volume(&in_p1("data-2"), &spec, Some(&s)).is_ok());
+
+        // Its pool may have begun to remove it.
+        let mut going = s.clone();
+        going.meta.deleted_at = Some(Timestamp::now());
+        assert!(matches!(
+            may_create_volume(&in_p1("data-2"), &spec, Some(&going)),
+            Err(Refusal::SnapshotGoing { .. })
+        ));
 
         // Bigger is ordinary — a volume is grown.
         spec.size_gib = 200;
