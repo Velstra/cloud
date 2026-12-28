@@ -1023,7 +1023,7 @@ impl Agent {
             .into_iter()
             .find(|a| a.spec.instance == name && a.spec.volume == instance.spec.boot_volume)
         {
-            Some(mine) => mine,
+            Some(mine) => self.attachment_now(&mine).await?,
             None => {
                 let volume =
                     velstra_cloud_model::meta::ResourceName::parse(&instance.spec.boot_volume)
@@ -1808,13 +1808,7 @@ impl Agent {
                 for attachment in &attachments {
                     progress::step(&format!("attaching {}", attachment.spec.volume));
                     let assigned = Some(attachment.spec.node.as_str());
-                    // As for the guest: the entry of a node it was recovered from does
-                    // not count any more.
-                    let holder = attachment.status.node.as_deref().filter(|holder| {
-                        let labels = &attachment.meta.labels;
-                        !velstra_cloud_model::ha::taken_from(labels, assigned, holder)
-                    });
-                    match self.ownership(holder, assigned) {
+                    match self.ownership(whose::holder_of(attachment), assigned) {
                         Ownership::Mine
                             if self.goes_along(attachment, &host, cell, &moving).await => {}
                         Ownership::Mine => {
@@ -3138,6 +3132,7 @@ impl Agent {
                 if let Some(only_on) = &attachment.spec.only_on {
                     only_on.may_be_opened_on(volume, &self.config.node)?;
                 }
+                self.is_still_attached(attachment).await?;
                 self.vmm
                     .open_volume(
                         instance,

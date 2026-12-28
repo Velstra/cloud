@@ -673,6 +673,8 @@ pub struct Brittle {
     /// Objects a list leaves out though they are there, as one answered from a
     /// copy that is behind does.
     behind_on: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Objects a list has though they are gone.
+    left_over: std::sync::Mutex<Vec<Entry>>,
     /// Objects a list has as they once were, by key.
     frozen: std::sync::Mutex<std::collections::BTreeMap<String, Entry>>,
     /// Objects that are in every list and do not answer when asked by name.
@@ -688,6 +690,7 @@ impl Brittle {
             dead: AtomicBool::new(false),
             unanswered: Default::default(),
             behind_on: Default::default(),
+            left_over: Default::default(),
             frozen: Default::default(),
             refused: Default::default(),
             meanwhile: Default::default(),
@@ -728,8 +731,15 @@ impl Brittle {
         self.frozen.lock().unwrap().insert(key, earlier);
     }
 
+    /// The same, also when there is no such object any more.
+    pub fn list_also(&self, earlier: Entry) {
+        self.left_over.lock().unwrap().push(earlier.clone());
+        self.list_as(earlier);
+    }
+
     pub fn catch_up(&self) {
         self.behind_on.lock().unwrap().clear();
+        self.left_over.lock().unwrap().clear();
         self.frozen.lock().unwrap().clear();
     }
 
@@ -785,6 +795,12 @@ impl Store for Brittle {
                 .iter()
                 .any(|name| e.key.ends_with(&format!("/{name}")))
         });
+        for once in self.left_over.lock().unwrap().iter() {
+            let is_gone = entries.iter().all(|entry| entry.key != once.key);
+            if is_gone && once.key.starts_with(prefix) {
+                entries.push(once.clone());
+            }
+        }
         let frozen = self.frozen.lock().unwrap();
         for entry in &mut entries {
             if let Some(once) = frozen.get(&entry.key) {

@@ -28,7 +28,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   instances; the same section says how.
 - **A node asks for a guest by name before it starts it,** and starts it only while it
   still holds it. While that cannot be asked, the guest waits and its condition says so.
-  *Upgrading:* nothing to do.
+  The same holds for a volume, its attachment and the guest it is for. *Upgrading:*
+  nothing to do.
 - **A migration is not changed after it was created.** Delete it and create a new one. One
   migration of a guest is open at a time, in whatever project it is stored. One that
   cannot be read holds back only the guest it is of or, if it does not say which, those
