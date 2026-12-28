@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           version=v$(cat ci/etcd.version)
-          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
             | sudo tar -xz -C /usr/local/bin --strip-components=1 \
                 "etcd-${version}-linux-amd64/etcd" "etcd-${version}-linux-amd64/etcdctl"
           etcd --version
@@ -215,7 +215,7 @@ jobs:
           set -euo pipefail
           version=v$(cat ci/etcd-debian.version)
           bin=$(mktemp -d)
-          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
             | tar -xz -C "$bin" --strip-components=1 "etcd-${version}-linux-amd64/etcd"
           export PATH="$bin:$PATH"
           etcd --version | grep -Fx "etcd Version: ${version#v}"
@@ -359,7 +359,7 @@ jobs:
           # velstra-cloud-node keeps the two together.
           version=v54.2
           sha256=44bf32c0806710d3581b3c10f8f9818018f54b3012c4a1a4409550eadcd73839
-          curl -fsSL -o "$RUNNER_TEMP/cloud-hypervisor" \
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/cloud-hypervisor" \
             "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${version}/cloud-hypervisor-static"
           echo "$sha256  $RUNNER_TEMP/cloud-hypervisor" | sha256sum --check --strict -
           sudo install -m 0755 "$RUNNER_TEMP/cloud-hypervisor" /usr/local/bin/cloud-hypervisor
@@ -385,12 +385,12 @@ jobs:
           base=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases
           # A BIOS-partitioned image on purpose: QEMU's SeaBIOS boots it, and the
           # UEFI variant would not be booting the same path the platform ships.
-          curl -fsSL -o /tmp/vq/alpine.qcow2 \
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/vq/alpine.qcow2 \
             "$base/cloud/nocloud_alpine-3.21.7-x86_64-bios-cloudinit-r0.qcow2"
           qemu-img convert -f qcow2 -O raw /tmp/vq/alpine.qcow2 /tmp/vq/alpine.raw
           rm -f /tmp/vq/alpine.qcow2
-          curl -fsSL -o /tmp/vq/boot/vmlinuz-virt "$base/x86_64/netboot/vmlinuz-virt"
-          curl -fsSL -o /tmp/vq/boot/initramfs-virt "$base/x86_64/netboot/initramfs-virt"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/vq/boot/vmlinuz-virt "$base/x86_64/netboot/vmlinuz-virt"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/vq/boot/initramfs-virt "$base/x86_64/netboot/initramfs-virt"
           ls -l /tmp/vq /tmp/vq/boot
 
       # Both backends start their guests with `systemd-run --user`, which needs
@@ -894,7 +894,7 @@ jobs:
           set -euo pipefail
           version=v$(cat "ci/${{ matrix.etcd }}")
           mkdir -p outage-bin
-          curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/etcd-io/etcd/releases/download/${version}/etcd-${version}-linux-amd64.tar.gz" \
             | tar -xz -C outage-bin --strip-components=1 \
                 "etcd-${version}-linux-amd64/etcd" "etcd-${version}-linux-amd64/etcdctl"
 
