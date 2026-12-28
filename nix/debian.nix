@@ -239,7 +239,6 @@ let
           --state-dir /var/lib/velstra \
           ''${VELSTRA_CONSOLE_LISTEN:+--console-listen "$VELSTRA_CONSOLE_LISTEN"} \
           ''${VELSTRA_CONSOLE_ADVERTISE:+--console-advertise "$VELSTRA_CONSOLE_ADVERTISE"} \
-          ''${VELSTRA_SHARED_STATE:+--shared-state} \
           $fab' '';
     };
     # Two ways to run, and a token decides which. With one, this pool reads *and

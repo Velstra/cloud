@@ -47,7 +47,7 @@ pub fn check_nftables(binary: &str, is_gateway: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, path::PathBuf, process::Command};
 
     use super::*;
 
@@ -61,8 +61,19 @@ mod tests {
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'nftables v1.0.6 (Lester Gooch #5)'; exit; }}\n\
              cat >/dev/null\n[ -z '{complaint}' ] || {{ echo '{complaint}' >&2; exit 1; }}\n"
         );
-        fs::write(&file, script).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        // By a shell: a file this process has open for writing cannot be executed
+        // while another test forks.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(script)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(written.success());
         file
     }
 

@@ -367,12 +367,14 @@
       # inside the VM. Returns the image's slug.
       publishZeroImage = ''
         def publish_zero_image(machine, project, auth, ct, api):
-            digest = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+            machine.succeed("dd if=/dev/zero of=/root/zero.raw bs=1M count=8 status=none")
+            return publish_image(machine, project, auth, ct, api, "/root/zero.raw")
+
+        def publish_image(machine, project, auth, ct, api, path):
+            digest = machine.succeed(f"sha256sum < {path}").split()[0]
+            size = int(machine.succeed(f"stat -L -c %s {path}"))
             slug = f"sha256-{digest}"
-            machine.succeed(
-                "mkdir -p /srv/images && "
-                "dd if=/dev/zero of=/srv/images/guest.raw bs=1M count=8 status=none"
-            )
+            machine.succeed(f"mkdir -p /srv/images && cp -L {path} /srv/images/guest.raw")
             machine.succeed(
                 "ip link add image-src type dummy && "
                 "ip addr add ${testImageServer}/32 dev image-src && "
@@ -389,7 +391,7 @@
                 f"curl -fsS -X POST {auth} {ct}"
                 f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
                 f"\"digest\": \"sha256:{digest}\", \"format\": \"Raw\","
-                f" \"sizeBytes\": 8388608,"
+                f" \"sizeBytes\": {size},"
                 f" \"sourceUrl\": \"http://${testImageServer}/guest.raw\"}}}}'"
                 f" {api}/projects/{project}/images"
             )
@@ -877,6 +879,15 @@
                     f"curl -fsS {auth} {api}/nodes/node-1 | grep -q vcpus",
                     timeout=120,
                 )
+
+            with subtest("nobody reaches the ports for arriving guests unless told"):
+                node.succeed(
+                    "systemd-run --unit=arrivals ${pkgs.python3}/bin/python3 -m http.server 4900"
+                )
+                node.wait_until_succeeds("ss -ltn | grep -q :4900")
+                cell.succeed("ping -c 1 node")
+                cell.fail("curl -sS --max-time 5 http://node:4900/")
+                node.succeed("systemctl stop arrivals")
 
             with subtest("nobody else reaches the store"):
                 cell.succeed("curl -fsS http://127.0.0.1:2379/version")
@@ -1701,15 +1712,12 @@
 
             # The door the first machine of a cell takes — the one that used to
             # need a separately-managed Debian box. It asks for an administrator
-            # and storage, and everything else it can decide it decides.
-            with subtest("the first machine seeds a whole cell, born with Ceph on its spare disk"):
+            # and where the API listens, and everything else it can decide it decides.
+            with subtest("the first machine seeds a whole cell, with its volumes in a directory"):
                 machine.succeed("umount /mnt")
-                m = re.search(r"\[(\d+)\] /dev/vdc ", listing)
-                assert m, "the candidate listing does not offer /dev/vdc:\n" + listing
-                osd_pick = m.group(1)
                 password = "correcthorsebattery"
                 status, _ = machine.execute(
-                    f"PICK={pick} DOOR=1 OSD_PICK={osd_pick} ADMIN_PASSWORD={password}"
+                    f"PICK={pick} DOOR=1 ADMIN_PASSWORD={password}"
                     f" JOIN= ROLES= API_URL= TOKEN="
                     f" expect ${./nix/node-wizard.exp} >/tmp/transcript3 2>&1"
                 )
@@ -1724,14 +1732,13 @@
                     "VELSTRA_NODE=node-t1",
                     "VELSTRA_BOOTSTRAP_ADMIN=admin",
                     "VELSTRA_LISTEN=0.0.0.0:8443",
-                    "VELSTRA_POOL=ceph",
-                    "VELSTRA_POOL_BACKEND=ceph",
-                    "VELSTRA_BOOTSTRAP_CEPH_OSDS=vdc",
-                    "VELSTRA_CEPH_CONF=/var/lib/velstra/ceph/ceph.conf",
-                    "VELSTRA_CEPH_USER=velstra",
+                    "VELSTRA_POOL=local",
+                    "VELSTRA_POOL_BACKEND=directory",
                     "VELSTRA_VMM=qemu",
                 ]:
                     assert line in env, f"node.env is missing {line}:\n{env}"
+                # A Ceph cluster is deployed on Debian nodes only.
+                assert "CEPH" not in env, env
                 # No credential nothing has issued: the objects are made at
                 # first boot, and their tokens with them.
                 machine.fail("test -e /mnt/node-token")
@@ -1906,6 +1913,23 @@
                     timeout=300,
                 )
           '';
+        };
+        # The same with Cloud Hypervisor, and with the unit as the module ships it:
+        # nothing is replaced, so the guest boots its own disk with the firmware
+        # the module brings.
+        #
+        # The other two machines are for the ports a guest arrives at.
+        #   nix build .#checks.x86_64-linux.guest-cloud-hypervisor -L
+        guest-cloud-hypervisor = import ./nix/guest-cloud-hypervisor-check.nix {
+          inherit
+            pkgs
+            velstra-cloud
+            controlPlaneNode
+            publishZeroImage
+            testImageServer
+            diskWithImages
+            ;
+          nodeModule = self.nixosModules.node;
         };
         # A machine taken out of service on purpose, end to end: the API accepts
         # a window, the scheduler stops placing on the node while it is open,

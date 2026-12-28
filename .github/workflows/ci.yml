@@ -733,6 +733,7 @@ jobs:
           - single-node
           - register
           - guest
+          - guest-cloud-hypervisor
           - storage
           - disks
           - maintenance

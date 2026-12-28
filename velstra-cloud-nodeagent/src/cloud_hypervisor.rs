@@ -88,7 +88,7 @@ use crate::{
     image_fetch::{self, ImageSource},
     old_errors,
     options::{Options, checked_path},
-    release_gate::ReleaseGate,
+    release_gate::{self, ReleaseGate},
 };
 
 /// A guest's unit, the unit of one that arrived by migration, and of one that
@@ -982,7 +982,8 @@ impl Vmm for CloudHypervisorVmm {
     }
 
     async fn refuses_to_start(&self) -> Option<String> {
-        self.release.refusal().await
+        let release = self.release.refusal().await;
+        release.or_else(|| release_gate::boot_refusal(&self.layout.boot))
     }
 
     async fn start(&self, request: &VmRequest) -> Result<()> {
@@ -993,7 +994,7 @@ impl Vmm for CloudHypervisorVmm {
                 request.instance
             )));
         }
-        if let Some(why) = self.release.refusal().await {
+        if let Some(why) = self.refuses_to_start().await {
             return Err(HostError::failed(why));
         }
         // Cloud Hypervisor's `--disk` takes a path and nothing else: it has no
@@ -1211,8 +1212,9 @@ impl Vmm for CloudHypervisorVmm {
                 request.instance
             )));
         }
-        // An arriving guest gets a new VMM here, which makes it a start.
-        if let Some(why) = self.release.refusal().await {
+        // An arriving guest gets a new VMM here, which makes it a start. It asks for
+        // the firmware again when it reboots.
+        if let Some(why) = self.refuses_to_start().await {
             return Err(HostError::failed(why));
         }
         if self.incoming(&request.instance).await != Incoming::Absent {
@@ -1447,9 +1449,7 @@ fn vmm_args(
             args.push(path.clone().into());
         }
         // Unlike QEMU, Cloud Hypervisor has no firmware of its own to fall back
-        // on. Starting it with neither a kernel nor a firmware fails at the VMM
-        // rather than here, and its message is better than any this could
-        // invent.
+        // on. `refuses_to_start` has turned the guest away before this.
         Boot::Firmware(None) => {}
         Boot::Kernel {
             kernel,

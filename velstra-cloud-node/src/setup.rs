@@ -658,6 +658,44 @@ fn refuse_an_unsafe_hypervisor(m: &Machine, binary: &str) -> Result<()> {
         })
 }
 
+/// Refuse to make a Ceph cluster on a machine that cannot have one: `cephadm` needs a
+/// distribution it knows, and that is Debian here.
+pub(crate) fn refuse_ceph_on_nixos(m: &Machine, nixos: bool) -> Result<()> {
+    if nixos && !m.bootstrap_ceph_osds.is_empty() {
+        bail!(
+            "a Ceph cluster is deployed on Debian nodes only, so take \
+             VELSTRA_BOOTSTRAP_CEPH_OSDS out of what this machine is told"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a seed whose hypervisor would have nothing to boot a guest with.
+fn refuse_missing_firmware(m: &Machine, place: &Path) -> Result<()> {
+    if !m.roles.contains(&Role::Hypervisor) || m.vmm != "cloud-hypervisor" {
+        return Ok(());
+    }
+    velstra_cloud_wire::hypervisor::check_firmware(place).map_err(|why| {
+        anyhow::anyhow!(
+            "{why}. Nothing was written. Put it there and run setup again, or choose qemu"
+        )
+    })
+}
+
+/// Where the node agent will look for it: what the answers say, or else what the
+/// seed in `previous` says already, or else the usual place.
+fn firmware_place(m: &Machine, previous: &str) -> PathBuf {
+    let key = velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE_KEY;
+    m.carried
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, place)| place.as_str())
+        .or_else(|| crate::carried::value(previous, key))
+        .unwrap_or(velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE)
+        .into()
+}
+
 /// Where Debian's package puts it, which is not in everybody's `PATH`.
 const NFT_BINARY: &str = "/usr/sbin/nft";
 
@@ -750,10 +788,13 @@ pub fn run_with(
         println!("Nothing was written.");
         return Ok(());
     };
+    refuse_ceph_on_nixos(&machine, nixos)?;
     // Not on NixOS: the hypervisor is part of the declaration there, and the
     // one this machine will run may not have been built yet.
     if !nixos {
         refuse_an_unsafe_hypervisor(&machine, CLOUD_HYPERVISOR_BINARY)?;
+        let previous = fs::read_to_string(dir.join("node.env")).unwrap_or_default();
+        refuse_missing_firmware(&machine, &firmware_place(&machine, &previous))?;
         refuse_an_old_nftables(&machine, nft_binary())?;
     }
     let from = if config.is_some() && join.is_none() {
@@ -2727,6 +2768,69 @@ mod join_tests {
         assert!(refuse_an_unsafe_hypervisor(&with("qemu", hypervisor()), "echo").is_ok());
         let pool_only = with("cloud-hypervisor", vec![Role::Pool]);
         assert!(refuse_an_unsafe_hypervisor(&pool_only, "echo").is_ok());
+    }
+
+    #[test]
+    fn a_ceph_cluster_is_asked_for_on_debian_only() {
+        let seed = "VELSTRA_ROLES=control-plane,hypervisor\nVELSTRA_NODE=node-1\n";
+        let without = parse(seed).unwrap();
+        let with = parse(&format!("{seed}VELSTRA_BOOTSTRAP_CEPH_OSDS=vdb\n")).unwrap();
+
+        assert!(refuse_ceph_on_nixos(&without, true).is_ok());
+        assert!(refuse_ceph_on_nixos(&with, false).is_ok());
+        let why = refuse_ceph_on_nixos(&with, true).unwrap_err().to_string();
+        assert!(why.contains("VELSTRA_BOOTSTRAP_CEPH_OSDS"), "{why}");
+        assert!(why.contains("Debian"), "{why}");
+    }
+
+    #[test]
+    fn a_seed_is_refused_when_its_hypervisor_has_nothing_to_boot_guests_with() {
+        let dir = scratch("no-firmware");
+        fs::create_dir_all(&dir).unwrap();
+        let place = dir.join("CLOUDHV.fd");
+        let node = Machine {
+            vmm: "cloud-hypervisor".into(),
+            roles: vec![Role::Hypervisor],
+            ..from_join(&token(false), &dir).expect("a machine")
+        };
+
+        let why = refuse_missing_firmware(&node, &place)
+            .expect_err("accepted")
+            .to_string();
+        assert!(why.contains(&place.display().to_string()), "{why}");
+        assert!(why.contains("Nothing was written"), "{why}");
+
+        // A machine that does not use it is not asked about it.
+        let with_qemu = Machine {
+            vmm: "qemu".into(),
+            ..node.clone()
+        };
+        assert!(refuse_missing_firmware(&with_qemu, &place).is_ok());
+        let pool_only = Machine {
+            roles: vec![Role::Pool],
+            ..node.clone()
+        };
+        assert!(refuse_missing_firmware(&pool_only, &place).is_ok());
+
+        fs::write(&place, "bytes").unwrap();
+        assert!(refuse_missing_firmware(&node, &place).is_ok());
+    }
+
+    #[test]
+    fn firmware_is_looked_for_where_the_agent_will_look() {
+        let usual = velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE;
+        let key = velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE_KEY;
+        let answers = |line: &str| Machine {
+            carried: crate::carried::unrendered(line, &Machine::default()),
+            ..Machine::default()
+        };
+        let silent = Machine::default();
+        assert_eq!(firmware_place(&silent, ""), Path::new(usual));
+        // What the seed says already stays in it, unless the answers say otherwise.
+        let seed = format!("{key}=/seed.fd\n");
+        assert_eq!(firmware_place(&silent, &seed), Path::new("/seed.fd"));
+        let new = answers(&format!("{key}=/new.fd\n"));
+        assert_eq!(firmware_place(&new, &seed), Path::new("/new.fd"));
     }
 
     #[test]

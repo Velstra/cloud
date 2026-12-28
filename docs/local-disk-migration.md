@@ -44,6 +44,20 @@ Live migration of shared-storage guests is a different path. TCP transfers requi
 
 When two nodes receive TCP migration traffic, set `VELSTRA_MIGRATION_ADDRESS` to each node's own address on the network chosen for migration and provision `VELSTRA_MIGRATION_TLS_DIR` on both. The directory contains `ca-cert.pem` plus the node’s `server-cert.pem`, `server-key.pem`, `client-cert.pem` and `client-key.pem`. The receiver listens on that address and no other, so it must exist on the node. The server certificate must cover it. QEMU and Cloud Hypervisor read the same directory, and both refuse a TCP transfer without it. Validate guest CPU compatibility, shared disk access and network handover before using **Live**. The rsync configuration above handles only node-local root disk moves in **Reboot** mode.
 
-On a Cloud Hypervisor node, test one encrypted move before relying on it. The statically linked v53.0 release binary is killed by its own seccomp filter as soon as it sends over TLS: the source VMM ends, and the guest with it. The same version built against glibc completes the transfer.
+The transfer is encrypted, and each end proves itself with its certificate. Still keep ports 4900 to 4950 closed to everybody but the nodes of the cell.
+
+Both nodes have to mount the storage that holds the guests at the same path, `/var/lib/velstra/instances`, and say so with `VELSTRA_SHARED_STATE=1` in their seeds. On NixOS the firewall is closed until the module is told who the other nodes are:
+
+```nix
+velstra.cloud.node = {
+  sharedState = true;                            # `instances` is shared storage
+  migrationPeers = [ "10.0.20.12" "10.0.20.13" ]; # the other nodes, or
+  migrationInterfaces = [ "migration0" ];         # a network that only nodes are on
+};
+```
+
+With both lists, a connection has to match both. The address and the certificates stay in `node.env`. Share `instances` and not all of `/var/lib/velstra`: on NixOS that directory also holds the machine's own seed and token.
+
+Test one move with each hypervisor before relying on it.
 
 A guest with additional Directory or LVM pool volumes needs an independent disk/attachment handover; copying the root disk cannot transfer those volumes. Keep the source available until the destination reports a running guest and the migration records completion.

@@ -1,6 +1,7 @@
-//! Whether the Cloud Hypervisor on this machine may start a guest.
+//! Whether the Cloud Hypervisor on this machine may start a guest, and has
+//! something to boot it with.
 //!
-//! The rule is [`velstra_cloud_wire::hypervisor`]; this is when it is asked.
+//! The rules are [`velstra_cloud_wire::hypervisor`]; this is when they are asked.
 //! The binary is run again only when the file changed, so asking on every pass
 //! costs one `stat`, and an operator who replaces it does not have to restart
 //! the agent as well.
@@ -11,7 +12,9 @@ use std::{
     sync::Mutex,
 };
 
-use velstra_cloud_wire::hypervisor::{Version, check_cloud_hypervisor};
+use velstra_cloud_wire::hypervisor::{Version, check_cloud_hypervisor, check_firmware};
+
+use crate::hostfs::Boot;
 
 /// What tells one binary from the one that replaced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +74,29 @@ impl ReleaseGate {
         }
         *self.known.lock().expect("never poisoned") = Some((stamp, verdict.clone()));
         verdict
+    }
+}
+
+/// Why no guest can boot with what this machine has for it, or `None` if one can.
+pub(crate) fn boot_refusal(boot: &Boot) -> Option<String> {
+    let missing = |file: &Path| {
+        (!file.is_file()).then(|| {
+            format!(
+                "{} is not on this machine, and guests are to boot with it",
+                file.display()
+            )
+        })
+    };
+    match boot {
+        Boot::Firmware(Some(place)) => check_firmware(place).err(),
+        Boot::Firmware(None) => Some(
+            "Cloud Hypervisor has no firmware of its own, and this node agent was given \
+             neither one nor a kernel to boot guests with"
+                .to_string(),
+        ),
+        Boot::Kernel { kernel, initrd, .. } => {
+            missing(kernel).or_else(|| initrd.as_deref().and_then(missing))
+        }
     }
 }
 
@@ -155,5 +181,33 @@ mod tests {
         let gate = ReleaseGate::new("/nowhere/cloud-hypervisor");
         let why = gate.refusal().await.expect("not there");
         assert!(why.contains("/nowhere/cloud-hypervisor"), "{why}");
+    }
+
+    #[test]
+    fn a_guest_needs_something_to_boot_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there");
+        std::fs::write(&there, "bytes").unwrap();
+        let missing = dir.path().join("missing");
+        let kernel = |kernel: &Path, initrd: Option<&Path>| Boot::Kernel {
+            kernel: kernel.into(),
+            cmdline: String::new(),
+            initrd: initrd.map(Into::into),
+        };
+
+        assert_eq!(boot_refusal(&Boot::Firmware(Some(there.clone()))), None);
+        assert_eq!(boot_refusal(&kernel(&there, None)), None);
+        assert_eq!(boot_refusal(&kernel(&there, Some(&there))), None);
+
+        let nothing = boot_refusal(&Boot::Firmware(None)).expect("nothing named");
+        assert!(nothing.contains("no firmware of its own"), "{nothing}");
+        for boot in [
+            Boot::Firmware(Some(missing.clone())),
+            kernel(&missing, None),
+            kernel(&there, Some(&missing)),
+        ] {
+            let why = boot_refusal(&boot).expect("a file that is not there");
+            assert!(why.contains(&missing.display().to_string()), "{why}");
+        }
     }
 }

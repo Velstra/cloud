@@ -70,7 +70,19 @@ sudo install -m 0755 cloud-hypervisor-static /usr/bin/cloud-hypervisor
 sudo install -m 0755 ch-remote-static /usr/bin/ch-remote
 ```
 
-With an older release, or one that does not name its version, the node starts no guest and accepts no migration. Guests that are already running are left alone. The node reports `GuestsCanStart=False` with the reason, `setup` writes no seed, and a package upgrade stops before it changes anything. Replacing the binary is enough; the agent notices without a restart.
+With an older release, one that does not name its version, or no firmware, the node starts no guest and accepts no migration. Guests that are already running are left alone. The node reports `GuestsCanStart=False` with the reason, `setup` writes no seed. With a release that is not supported, a package upgrade stops before it changes anything. Putting the right file there is enough; the agent notices without a restart.
+
+It also needs a UEFI firmware to boot guests with, because Cloud Hypervisor has none of its own. Use the one of the same project, at the same path on every node:
+
+```sh
+curl -fsSLO https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
+sha256sum --check --strict <<'SUMS'
+dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624  CLOUDHV.fd
+SUMS
+sudo install -D -m 0644 CLOUDHV.fd /usr/share/cloud-hypervisor/CLOUDHV.fd
+```
+
+It is a build of EDK II, under the BSD-2-Clause-Patent licence; its source is commit `97eeb7b09` of [cloud-hypervisor/edk2](https://github.com/cloud-hypervisor/edk2). `VELSTRA_CLOUD_HYPERVISOR_FIRMWARE` in the seed names another place. A guest opens the file again whenever it reboots, also after a move, so leave it there while guests run. An image has to be able to boot with UEFI. On NixOS the module brings both the hypervisor and the firmware.
 
 A running guest keeps the hypervisor it was started with. After replacing the binary, stop and start each guest once. A reboot from inside the guest does not change it.
 

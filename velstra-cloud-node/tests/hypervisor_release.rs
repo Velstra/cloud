@@ -9,7 +9,9 @@ use std::{
     process::{Command, Output},
 };
 
-use velstra_cloud_wire::hypervisor::{CLOUD_HYPERVISOR_MINIMUM, CLOUD_HYPERVISOR_REFUSED, judge};
+use velstra_cloud_wire::hypervisor::{
+    CLOUD_HYPERVISOR_FIRMWARE, CLOUD_HYPERVISOR_MINIMUM, CLOUD_HYPERVISOR_REFUSED, judge,
+};
 
 fn repository_file(path: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path);
@@ -41,6 +43,23 @@ fn the_package_and_ci_use_one_release_and_the_agent_accepts_it() {
         "CI checks another digest than the package"
     );
     assert!(judge(&format!("cloud-hypervisor v{packaged}")).is_ok());
+}
+
+/// A guest that is moved between the two keeps the path.
+#[test]
+fn debian_and_nixos_have_the_same_firmware_at_the_same_place() {
+    let nix = repository_file("nix/cloud-hypervisor-firmware.nix");
+    let docs = repository_file("docs/install.md");
+    let digest = after(&nix, "sha256 = ");
+    let release = after(&nix, "release = ");
+    assert!(docs.contains(&format!("{digest}  CLOUDHV.fd")), "{digest}");
+    assert!(
+        docs.contains(&format!("/{release}/CLOUDHV.fd")),
+        "{release}"
+    );
+    assert!(docs.contains(&format!(" CLOUDHV.fd {CLOUD_HYPERVISOR_FIRMWARE}\n")));
+    let module = repository_file("nix/node.nix");
+    assert!(module.contains(&format!("\"L+ {CLOUD_HYPERVISOR_FIRMWARE} ")));
 }
 
 #[test]
