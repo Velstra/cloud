@@ -34,6 +34,7 @@ pub mod drift;
 pub mod election;
 pub mod enrollment;
 pub mod evacuation;
+mod expiry;
 pub mod floating_ip;
 pub mod image;
 pub mod imagesource;
