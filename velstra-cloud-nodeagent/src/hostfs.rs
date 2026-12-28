@@ -170,7 +170,7 @@ impl Default for Layout {
             ))),
             disk_gib: 0,
             migration_address: None,
-            migration_ports: 4900..4950,
+            migration_ports: 4900..4951,
             migration_tls_dir: None,
             ceph: crate::ceph_access::CephAccess::default(),
             lease: crate::lease::Lease::default(),
@@ -1286,7 +1286,8 @@ pub fn free_port(layout: &Layout, taken: &BTreeSet<u16>) -> Result<u16> {
         .ok_or_else(|| {
             HostError::failed(format!(
                 "every migration port between {} and {} on this node is in use",
-                layout.migration_ports.start, layout.migration_ports.end
+                layout.migration_ports.start,
+                layout.migration_ports.end.saturating_sub(1)
             ))
         })
 }
@@ -1780,7 +1781,7 @@ mod tests {
         // Out of ports is a sentence an operator can act on, not a collision
         // that shows up as a guest that never arrives.
         let err = free_port(&layout, &BTreeSet::from([4900, 4901, 4902])).unwrap_err();
-        assert!(err.to_string().contains("in use"), "{err}");
+        assert!(err.to_string().contains("between 4900 and 4902"), "{err}");
     }
 
     #[test]

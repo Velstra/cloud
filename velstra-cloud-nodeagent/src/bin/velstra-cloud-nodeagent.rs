@@ -249,7 +249,16 @@ struct Args {
     /// and not disks, so a guest whose root disk is private to one machine
     /// cannot arrive anywhere — `may_migrate` refuses the move and says so
     /// rather than leaving it to hang.
-    #[arg(long)]
+    #[arg(
+        long,
+        env = "VELSTRA_SHARED_STATE",
+        value_parser = is_shared,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "1",
+        default_value = "0"
+    )]
     shared_state: bool,
 
     /// JSON with pinned SSH peers for cold local-root-disk migration.
@@ -260,6 +269,7 @@ struct Args {
     #[arg(long, default_value = "4900")]
     migration_port_first: u16,
 
+    /// The last one, which it may bind as well.
     #[arg(long, default_value = "4950")]
     migration_port_last: u16,
 
@@ -560,7 +570,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         incoming_dir: args.state_dir.join("images/incoming"),
         disk_gib: args.disk_gib,
         migration_address: args.migration_address.clone(),
-        migration_ports: args.migration_port_first..args.migration_port_last,
+        migration_ports: args.migration_port_first..args.migration_port_last.saturating_add(1),
         migration_tls_dir: args.migration_tls_dir.clone(),
         // Unless the seed says otherwise, the files this agent writes from the
         // cell's own Ceph cluster — see `agent/ceph.rs`. They may not exist
@@ -1041,6 +1051,20 @@ fn node_id(raw: &str) -> std::result::Result<String, String> {
     Ok(raw.to_string())
 }
 
+/// What `VELSTRA_SHARED_STATE` says. Only what is clear is taken: a node that wrongly
+/// says yes is one a guest is moved to without its disk.
+fn is_shared(said: &str) -> Result<bool, String> {
+    match said {
+        "1" | "true" => Ok(true),
+        "" | "0" | "false" => Ok(false),
+        _ => Err(
+            "say 1 or true if other nodes have the directory of the guests mounted as well, \
+             and 0 or false if not"
+                .to_string(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,6 +1076,58 @@ mod tests {
         }
         for taken in ["node-a", "hv1.example", "Node_1"] {
             assert_eq!(node_id(taken).as_deref(), Ok(taken));
+        }
+    }
+
+    #[test]
+    fn a_state_directory_is_shared_only_where_that_is_said() {
+        let shared = |flag: &[&str]| {
+            let named = ["agent", "--node", "a", "--cell", "c", "--region", "r"];
+            Args::try_parse_from(named.iter().chain(flag)).map(|args| args.shared_state)
+        };
+        assert!(!shared(&[]).unwrap());
+        assert!(shared(&["--shared-state"]).unwrap());
+        for (said, is_shared) in [
+            ("1", true),
+            ("true", true),
+            ("", false),
+            ("0", false),
+            ("false", false),
+        ] {
+            let flag = format!("--shared-state={said}");
+            assert_eq!(shared(&[&flag]).unwrap(), is_shared, "{said:?}");
+        }
+        for said in ["yes", "no", "2", "TRUE", " "] {
+            let flag = format!("--shared-state={said}");
+            let why = shared(&[&flag]).unwrap_err().to_string();
+            assert!(
+                why.contains("1 or true") && why.contains("0 or false"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_seed_says_of_the_state_directory_is_read_by_the_agent() {
+        use clap::CommandFactory;
+        let command = Args::command();
+        let flag = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "shared_state");
+        assert_eq!(
+            flag.and_then(|arg| arg.get_env()),
+            Some("VELSTRA_SHARED_STATE".as_ref())
+        );
+        // And by nobody before it: a unit that turns it into a flag has its own idea of
+        // what "0" says.
+        for unit in ["node.nix", "debian.nix"] {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../nix/").to_string() + unit;
+            assert!(
+                !std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("--shared-state}"),
+                "{unit}"
+            );
         }
     }
 

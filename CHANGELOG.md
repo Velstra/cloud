@@ -331,6 +331,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A Ceph cluster is deployed on Debian nodes only.** The docs say so, the installer of
   the appliance does not offer one for its spare disks any more, and
   `VELSTRA_BOOTSTRAP_CEPH_OSDS` is refused on NixOS.
+- **`VELSTRA_SHARED_STATE` means what it says.** `1` and `true` turn it on, `0`, `false` and
+  an empty value leave it off, and the node agent does not start with anything else.
+  *Upgrading:* a seed with another value, such as `yes`, has to say `1`.
+- The last port of `--migration-port-last` is used for guests that arrive, too: 4950.
 - **A node with Cloud Hypervisor has a firmware to boot guests with.** The NixOS module
   brings it, and `docs/install.md` says where Debian gets it. Without one the node reports
   `GuestsCanStart=False`, and `setup` writes nothing. *Upgrading:* put it on every Debian

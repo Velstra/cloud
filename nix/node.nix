@@ -114,7 +114,8 @@ in
 
         Share that directory and not all of `stateDir`, which holds this machine's
         own seed and token. The node agent starts after its mount.
-        `VELSTRA_SHARED_STATE=1` in `node.env` says the same.
+        `VELSTRA_SHARED_STATE=1` in `node.env` says the same, and `0` there says
+        that it is not, whatever this option is.
       '';
     };
 
@@ -685,7 +686,8 @@ in
         # refuses anything that would need quoting.
         # Image signing is read from the seed as well: VELSTRA_IMAGE_SIGNING_KEYS
         # (base64 keys, comma-separated) and VELSTRA_REQUIRE_SIGNED_IMAGES=true
-        # are the agent's own variables, so they need no flag here.
+        # are the agent's own variables, so they need no flag here. So is
+        # VELSTRA_SHARED_STATE.
         exec ${cfg.package}/bin/velstra-cloud-nodeagent \
           --node "$VELSTRA_NODE" \
           --cell "$VELSTRA_CELL" \
@@ -695,7 +697,6 @@ in
           --vmm "$VELSTRA_VMM" \
           ''${vmm_binary:+--vmm-binary "$vmm_binary"} \
           --state-dir ${cfg.stateDir} \
-          ''${VELSTRA_SHARED_STATE:+--shared-state} \
           $fabric_args
       '';
     };
