@@ -7,7 +7,7 @@ use velstra_cloud_model::{migration::Migration, resources::Instance};
 use velstra_cloud_store::{MemoryStore, Store};
 
 use super::{
-    tests::{a_guest, a_node, the_image},
+    tests::{a_guest, a_node},
     *,
 };
 
@@ -31,7 +31,6 @@ impl Cell {
                 TypedStore::new(store.clone(), "cell-1", "instances"),
                 TypedStore::new(store.clone(), "cell-1", "nodes"),
                 TypedStore::new(store.clone(), "cell-1", "migrations"),
-                the_image(&store).await,
             ),
         };
         for node in nodes {

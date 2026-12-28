@@ -210,7 +210,13 @@ struct Machine {
     /// Where the URLs this machine publishes lead. Shared with every other
     /// machine on the same network.
     network: FakeNetwork,
+    /// Which directory the disks are in. Machines with the same one see each
+    /// other's.
+    state_dir_id: String,
 }
+
+/// The name of the directory all machines on one [`FakeNetwork`] share.
+const SHARED_DIR: &str = "one-directory";
 
 /// The wire between two machines: a map from a published URL to whatever is
 /// listening behind it.
@@ -240,12 +246,22 @@ impl FakeNetwork {
             let mut m = vmm.machine.lock().unwrap();
             m.id = id.to_string();
             m.network = self.clone();
+            m.state_dir_id = SHARED_DIR.into();
         }
         self.hosts
             .lock()
             .unwrap()
             .push(Arc::downgrade(&vmm.machine));
         vmm
+    }
+
+    /// The machines that see the disks in this directory.
+    fn sharing(&self, state_dir_id: &str) -> Vec<Arc<Mutex<Machine>>> {
+        let hosts = self.hosts.lock().unwrap();
+        let hosts = hosts.iter().filter_map(Weak::upgrade);
+        hosts
+            .filter(|host| host.lock().unwrap().state_dir_id == state_dir_id)
+            .collect()
     }
 
     fn listen(&self, url: &str, machine: &Arc<Mutex<Machine>>) {
@@ -345,6 +361,29 @@ impl FakeVmm {
             refusing: Arc::new(Mutex::new(None)),
             fetches_to: None,
         }
+    }
+
+    /// This machine without the storage the others share: it has a directory of its
+    /// own at the same place.
+    pub fn loses_the_shared_storage(&self) {
+        let mut m = self.machine.lock().unwrap();
+        m.state_dir_id = format!("only-on-{}", m.id);
+    }
+
+    /// How large the disk of this guest is, in whichever machine's hands it was made.
+    fn disk_in_reach(&self, instance: &str) -> Option<u64> {
+        let (network, id) = {
+            let m = self.machine.lock().unwrap();
+            if m.disks.contains(instance) {
+                return Some(m.disk_gib.get(instance).copied().unwrap_or(0));
+            }
+            (m.network.clone(), m.state_dir_id.clone())
+        };
+        network.sharing(&id).iter().find_map(|host| {
+            let m = host.lock().unwrap();
+            let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
+            m.disks.contains(instance).then(size)
+        })
     }
 
     /// Start nothing from here on, or start guests again with `None`.
@@ -1058,6 +1097,10 @@ impl Vmm for FakeVmm {
         self.disks_on_disk.lock().unwrap().get(instance).cloned()
     }
 
+    async fn state_dir_id(&self) -> Result<String> {
+        Ok(self.machine.lock().unwrap().state_dir_id.clone())
+    }
+
     fn moves_with_volumes(&self) -> bool {
         !self.machine.lock().unwrap().leaves_volumes_behind
     }
@@ -1236,6 +1279,8 @@ impl Vmm for FakeVmm {
         if let Some(why) = self.refuses_to_start().await {
             return Err(HostError::failed(why));
         }
+        let has_disk =
+            request.boot_disk.is_some() || self.disk_in_reach(&request.instance).is_some();
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Start, &request.instance)?;
         // One that does not answer is waited for, and not started a second time.
@@ -1251,7 +1296,7 @@ impl Vmm for FakeVmm {
         // agent that got the order wrong must fail loudly here rather than
         // produce a guest with no disk and no network for somebody to find
         // later. The image is not among them: it was for making the disk.
-        if request.boot_disk.is_none() && !m.disks.contains(&request.instance) {
+        if !has_disk {
             return Err(HostError::failed("no root disk"));
         }
         if m.vms
@@ -1346,14 +1391,12 @@ impl Vmm for FakeVmm {
         if let Some(long) = waits {
             tokio::time::sleep(long).await;
         }
-        let m = self.machine.lock().unwrap();
-        if m.stuck_disks.contains(instance) {
+        if self.machine.lock().unwrap().stuck_disks.contains(instance) {
             return Err(HostError::NoAnswer(format!(
                 "the storage of {instance} does not answer"
             )));
         }
-        let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
-        Ok(m.disks.contains(instance).then(size))
+        Ok(self.disk_in_reach(instance))
     }
 
     fn pull_the_plug(&self, instance: &str) -> Result<()> {
@@ -1394,8 +1437,13 @@ impl Vmm for FakeVmm {
         check(&mut m, Fault::Delete, instance)?;
         m.vms.remove(instance);
         m.open_disks.remove(instance);
+        let (network, id) = (m.network.clone(), m.state_dir_id.clone());
         m.disks.remove(instance);
         m.disk_gib.remove(instance);
+        drop(m);
+        for host in network.sharing(&id) {
+            host.lock().unwrap().disks.remove(instance);
+        }
         Ok(())
     }
 
@@ -1460,6 +1508,8 @@ impl Vmm for FakeVmm {
     }
 
     async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
+        let has_disk =
+            request.boot_disk.is_some() || self.disk_in_reach(&request.instance).is_some();
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::PrepareReceiver, &request.instance)?;
         if let Some(receiver) = m.receivers.get(&request.instance) {
@@ -1469,7 +1519,7 @@ impl Vmm for FakeVmm {
         }
         // A real receiver refuses this too. The guest resumes into its own disk,
         // and a destination without it takes delivery of a guest it cannot run.
-        if request.boot_disk.is_none() && !m.disks.contains(&request.instance) {
+        if !has_disk {
             return Err(HostError::failed("no root disk"));
         }
         // One that was ended leaves its directory behind and nothing that runs.

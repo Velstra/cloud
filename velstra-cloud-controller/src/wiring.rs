@@ -456,7 +456,6 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
             instances.clone(),
             nodes.clone(),
             migrations.clone(),
-            TypedStore::new(store.clone(), id, "images"),
         )
         .with_maintenance(maintenance_windows.clone()),
         nodes.clone()

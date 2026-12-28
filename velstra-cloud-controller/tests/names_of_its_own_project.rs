@@ -301,6 +301,7 @@ async fn a_node(cell: &Cell, id: &str) {
     let mut status = NodeStatus {
         last_heartbeat: Timestamp::now(),
         shared_state: true,
+        shared_state_id: "one-directory".into(),
         vmm: "qemu".into(),
         capacity: Capacity {
             vcpus: 32,

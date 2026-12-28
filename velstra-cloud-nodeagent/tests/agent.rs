@@ -2086,6 +2086,33 @@ async fn an_image_this_node_has_not_reported_yet_is_left() {
     );
 }
 
+/// What a node had reported before it was switched off is known to be gone when it is
+/// back and the cell does not have it any more.
+#[tokio::test]
+async fn an_image_deleted_while_the_node_was_off_goes_when_it_is_back() {
+    const OTHER_IMAGE: &str = "projects/p1/images/other";
+    let (store, vmm, datapath, agent) = one_instance_on("node-a").await;
+    create_node(&store, "node-a").await;
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    register_image_with(&store, OTHER_IMAGE, |spec| spec.digest = digest.clone()).await;
+    let before = vmm.cached_images();
+    vmm.cache_image(&digest);
+    for _ in 0..3 {
+        agent.resync().await;
+    }
+    let with_it = vmm.cached_images();
+    assert_ne!(with_it, before, "an image the cell has was removed");
+    drop(agent);
+
+    let key = velstra_cloud_store::key_for(CELL, "images", OTHER_IMAGE);
+    let any = velstra_cloud_store::Expect::Any;
+    store.delete(&key, any).await.unwrap();
+    let agent = node_agent(store.clone(), "node-a", &vmm, &datapath);
+    agent.resync().await;
+    let left = vmm.cached_images();
+    assert!(left.is_subset(&with_it) && left.len() == with_it.len() - 1);
+}
+
 /// A guest starts with ports whose MAC is one, and with no others. One that
 /// already runs with such a port runs on.
 #[tokio::test]

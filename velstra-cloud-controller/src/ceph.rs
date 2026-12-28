@@ -334,6 +334,7 @@ mod tests {
             },
             status: NodeStatus {
                 shared_state: false,
+                shared_state_id: String::new(),
                 vmm: "qemu".into(),
                 hypervisor: None,
                 fetching: Vec::new(),

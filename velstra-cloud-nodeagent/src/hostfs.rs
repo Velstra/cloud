@@ -811,8 +811,9 @@ pub fn read_dir_names(dir: &Path) -> Result<BTreeSet<String>> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        // `incoming` lives under the image directory and is not an image.
-        if name == "incoming" || name.ends_with(".partial") {
+        // `incoming` lives under the image directory and is not an image. What is
+        // hidden is neither an image nor a guest, but the name of the directory.
+        if name == "incoming" || name.ends_with(".partial") || name.starts_with('.') {
             continue;
         }
         names.insert(name);

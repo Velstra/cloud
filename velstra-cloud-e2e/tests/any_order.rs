@@ -250,6 +250,7 @@ impl Walk {
                 },
                 NodeStatus {
                     shared_state: true,
+                    shared_state_id: "one-directory".into(),
                     ..Default::default()
                 },
             );
@@ -451,7 +452,6 @@ impl Walk {
             self.instances.clone(),
             self.nodes.clone(),
             self.migrations.clone(),
-            TypedStore::new(self.store.clone(), CELL, "images"),
         );
         let done = sweep(&evacuation, &self.nodes).await.is_ok();
         self.note(&format!("evacuation ({done})")).await;

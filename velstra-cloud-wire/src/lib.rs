@@ -242,6 +242,7 @@ mod tests {
             },
             NodeStatus {
                 shared_state: false,
+                shared_state_id: String::new(),
                 local_migration_targets: vec!["node-b".into()],
                 reached_at: vec!["10.9.0.2".into()],
                 host_networks: vec![velstra_cloud_model::resources::HostNetwork {

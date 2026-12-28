@@ -438,9 +438,8 @@ function seed() {
         disk("/dev/disk/by-id/ata-HGST-0008", "sda", 7452, true, "HUH721010ALE600", { kind: "Osd", id: "7" }),
       ] });
 
-  // The machine that takes a guest cold and not live. Schedulable, roomy,
-  // holding the image — so nothing else refuses first — and a generation behind
-  // on its processor.
+  // The machine that takes a guest cold and not live. Schedulable and
+  // roomy, so nothing else refuses first, and a generation behind on its processor.
   //
   // It is here because the answer differs by mode, and a fixture where it does
   // not is a fixture that cannot see the console asking again. Found on two real
@@ -1700,11 +1699,6 @@ function whyNot(instance, toId, mode = "Live") {
     // contract, not an approximation of it.
     return { why: "DestinationTooSmall",
       detail: toId + " has " + free + " MiB free, it needs " + instance.spec.memoryMib + " MiB" };
-  }
-  const image = store.get(instance.spec.image);
-  if (image && !(image.status.cachedOn || []).includes(toId)) {
-    return { why: "DestinationLacksImage",
-      detail: toId + " does not have " + instance.spec.image };
   }
   // The processor, and only for a transfer. A live move carries the guest's
   // memory across while it runs, so an instruction it has already been told

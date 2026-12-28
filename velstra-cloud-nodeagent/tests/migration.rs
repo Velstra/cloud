@@ -165,14 +165,9 @@ async fn the_destination_publishes_a_url_before_the_source_does_anything_at_all(
     // And the destination has everything the guest will need the moment it
     // lands: the transfer carries memory and device state, not the disk it
     // resumes into and not the tap its configuration names.
-    let host = cell.destination_vmm.observe().await.unwrap();
     assert!(
         has_disk(&cell.destination_vmm, I1).await,
         "the guest would arrive with no disk"
-    );
-    assert!(
-        host.images.contains(IMAGE_STORED),
-        "the destination has no verified copy of the bytes"
     );
     assert!(
         cell.destination_datapath.is_programmed(PORT_A),
@@ -611,40 +606,41 @@ async fn a_destination_that_cannot_listen_says_so_and_the_source_stays_put() {
     assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
 }
 
-/// While the image is on its way there, the move waits and the guest runs on.
+/// A move takes the disk along where it is. The image it was made from is not needed.
 #[tokio::test]
-async fn a_move_waits_for_an_image_that_is_on_its_way() {
+async fn a_move_needs_no_image() {
     let cell = two_nodes(MigrationStatus::default()).await;
-    cell.destination_vmm.image_is_slow(IMAGE, true);
-    cell.destination.resync().await;
-    let pass = cell.destination.resync().await;
-    assert_eq!(pass.failures, 0, "{pass:?}");
+    cell.destination_vmm.fail(Fault::Pull, IMAGE, "gone");
+    cell.destination_listens().await;
+    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
+    assert_eq!(cell.destination_vmm.count(Fault::Pull, IMAGE), 0);
+}
 
+/// The storage came off after the move was asked for. No disk is made there: the
+/// guest would arrive on one it has never seen.
+#[tokio::test]
+async fn a_destination_that_lost_the_storage_makes_no_disk() {
+    let cell = two_nodes(MigrationStatus::default()).await;
+    cell.destination_vmm.loses_the_shared_storage();
+    cell.destination_listens().await;
+
+    assert!(!has_disk(&cell.destination_vmm, I1).await);
     let migration = read_migration(&cell.store, M1).await;
     assert!(!migration.status.receiver_ready);
     let said = condition(&migration.status.conditions, "HostActions");
-    assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
-    assert_eq!(said.reason, "FetchingImage");
+    assert!(said.message.contains("shared storage"), "{said:?}");
     assert_eq!(cell.source.resync().await, Pass::default());
     assert!(cell.source_vmm.is_running(I1));
-
-    cell.destination_vmm.image_is_slow(IMAGE, false);
-    cell.destination.resync().await;
-    assert!(read_migration(&cell.store, M1).await.status.receiver_ready);
 }
 
-/// It is judged when the guest is to arrive, not when its image was asked for.
+/// It is judged when the guest is to arrive, not when it was asked for.
 #[tokio::test]
-async fn a_move_is_judged_again_once_the_image_is_here() {
+async fn a_move_is_judged_again_when_the_guest_is_to_arrive() {
     const THEIRS: &str = "projects/p2/volumes/v";
     let cell = two_nodes(MigrationStatus::default()).await;
-    cell.destination_vmm.image_is_slow(IMAGE, true);
     cell.destination.resync().await;
     edit_instance(&cell.store, I1, |spec| spec.volumes = vec![THEIRS.into()]).await;
-    cell.destination_vmm.image_is_slow(IMAGE, false);
-    for _ in 0..2 {
-        cell.destination.resync().await;
-    }
+    cell.destination.resync().await;
     assert!(!cell.destination_vmm.is_receiving(I1));
     let migration = read_migration(&cell.store, M1).await;
     assert!(!migration.status.receiver_ready);

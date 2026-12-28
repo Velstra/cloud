@@ -169,7 +169,6 @@ impl Cell {
                 self.instances.clone(),
                 self.nodes.clone(),
                 self.migrations.clone(),
-                self.images.clone(),
             )
             .with_maintenance(self.windows.clone()),
             &self.nodes,
@@ -284,6 +283,7 @@ impl Cell {
                 // disks — and it is the arrangement this whole file's migration
                 // tests are written against.
                 shared_state: true,
+                shared_state_id: "one-directory".into(),
                 ..NodeStatus::default()
             },
         );

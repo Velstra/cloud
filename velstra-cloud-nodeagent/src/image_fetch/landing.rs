@@ -140,7 +140,8 @@ fn lock(file: &File) -> rustix::io::Result<()> {
 }
 
 fn was_left(path: &Path) -> std::io::Result<bool> {
-    let file = File::open(path)?;
+    // To write, though nothing is written: on NFS only such a file can be locked.
+    let file = File::options().read(true).write(true).open(path)?;
     let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
     Ok(age >= JUST_MADE && lock(&file).is_ok())
 }
@@ -201,6 +202,25 @@ mod tests {
         };
         assert!(why.to_string().contains("smaller"), "{why}");
         assert!(files(dir.path()).is_empty());
+    }
+
+    /// Nodes that share the directory sweep it as well. What another one is fetching is
+    /// left, however old the sweep is meant to be for and however long it takes.
+    #[tokio::test]
+    async fn a_sweep_leaves_what_another_node_is_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut theirs = Landing::open(dir.path(), NAME, 2, 0).await.unwrap();
+        theirs.write(b"a").await.unwrap();
+        let old = std::time::SystemTime::now() - 2 * JUST_MADE;
+        let file = File::options().write(true).open(&theirs.arriving.path);
+        file.unwrap().set_modified(old).unwrap();
+
+        assert_eq!(crate::hostfs::forget_stale_arrivals(dir.path(), 0), 0);
+        let arriving = crate::hostfs::arriving(dir.path()).await;
+        assert_eq!(arriving.into_iter().collect::<Vec<_>>(), [NAME]);
+        theirs.write(b"b").await.unwrap();
+        let whole = theirs.arrived().await.unwrap();
+        assert_eq!(std::fs::read(whole.path()).unwrap(), b"ab");
     }
 
     /// Two agents of one machine may fetch the same image at the same time.

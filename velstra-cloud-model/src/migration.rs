@@ -268,17 +268,17 @@ pub enum Refusal {
         to_node: String,
         to_version: String,
     },
-    /// Cloud Hypervisor requires the kernel and initramfs at the *same path* on
-    /// both machines, and neither VMM ships the guest's disk. A destination
-    /// without the image cannot start the receiver.
-    #[error("{node} does not have {image}")]
-    DestinationLacksImage { node: String, image: String },
     /// A local root disk needs either shared storage or a configured cold-copy
     /// peer. Live migration alone transports memory, not the local disk.
     #[error(
         "{node} keeps guest root disks on its own filesystem. Configure a disk-transfer peer and use Reboot mode, boot from shared storage, or mount a shared state directory on both nodes and enable `--shared-state`."
     )]
     RootDiskIsNotShared { node: String },
+    /// Both say that they share it, and it is not the same one.
+    #[error(
+        "{to} does not reach the guest's root disk: it has not reported the same state directory as {from}. See that the shared storage is mounted on both, and that both run this version of the agent."
+    )]
+    RootDiskOutOfReach { from: String, to: String },
     /// The destination cannot present the CPU this guest is already running
     /// with. Refused here rather than discovered later: an instruction the
     /// guest can no longer execute does not fail at the move, it faults inside
@@ -348,18 +348,24 @@ pub enum Refusal {
     },
 }
 
+/// Whether both have found the same directory for their guests' disks. One that has
+/// not said which it is, as one whose storage does not answer, shares none.
+fn shares_a_state_directory(one: &Node, other: &Node) -> bool {
+    let id = &one.status.shared_state_id;
+    !id.is_empty() && *id == other.status.shared_state_id
+}
+
 /// Whether this guest may be moved there, and if not, the sentence that says
 /// why.
 ///
 /// Deliberately a pure function of what has already been reported: capacity from
-/// the destination's own report, the image from where it is cached, versions
-/// from the two agents. Nothing here asks a node a question, so it can be
+/// the destination's own report, the storage both reach from the two reports,
+/// versions from the two agents. Nothing here asks a node a question, so it can be
 /// answered at the moment somebody clicks, not after the transfer starts.
 pub fn may_migrate(
     instance: &Instance,
     from: &Node,
     to: &Node,
-    image_cached_on: &[String],
     // How the guest is to be moved. Only `Reboot` can carry a guest that holds
     // hardware, because only `Reboot` does not have to transfer device state.
     mode: MigrationMode,
@@ -437,6 +443,12 @@ pub fn may_migrate(
     // that cannot read the disk is the one that fails, but a source that keeps
     // its disks privately is the reason there is nothing to read.
     //
+    // That a node is told so is not enough. What decides is that both have found
+    // the same directory, which a node without the mount has not.
+    //
+    // The image is not asked about. It is what a root disk is made of, and the disk
+    // is made: the guest takes it along, or it is where both reach it.
+    //
     // A guest that boots from a **volume** is exempt, and that is the whole
     // point of booting from one: its root disk is not in either agent's state
     // directory, it is in a pool, and whether the destination can open it is a
@@ -459,6 +471,12 @@ pub fn may_migrate(
                 });
             }
         }
+        if !shares_a_state_directory(from, to) {
+            return Err(Refusal::RootDiskOutOfReach {
+                from: from_id.to_string(),
+                to: to_id.to_string(),
+            });
+        }
     }
 
     let free = free_memory_mib(to);
@@ -467,18 +485,6 @@ pub fn may_migrate(
             node: to_id.to_string(),
             free: format!("{free} MiB"),
             want: format!("{} MiB", instance.spec.memory_mib),
-        });
-    }
-    // A cold move that copies the local root disk carries the complete boot
-    // image with that disk. Requiring a second cached image on the destination
-    // refuses a transfer that already supplies its own bytes.
-    if instance.spec.boot_volume.is_empty()
-        && !copies_local_root
-        && !image_cached_on.iter().any(|n| n == to_id)
-    {
-        return Err(Refusal::DestinationLacksImage {
-            node: to_id.to_string(),
-            image: instance.spec.image.clone(),
         });
     }
     // Passed-through hardware, before the CPU: a guest holding a device
@@ -636,7 +642,6 @@ pub fn evacuate(
     from: &Node,
     guests: &[&Instance],
     others: &[&Node],
-    image_cached_on: &dyn Fn(&str) -> Vec<String>,
     already_moving: &[String],
     // Each guest's ranges against what every node already holds. See
     // [`crate::reconcile::Footprint`].
@@ -659,7 +664,6 @@ pub fn evacuate(
         if already_moving.iter().any(|m| m == &name) {
             continue;
         }
-        let cached = image_cached_on(&guest.spec.image);
         let mut footprint = footprint_of(guest);
         footprint.held.extend(given.iter().cloned());
 
@@ -668,7 +672,7 @@ pub fn evacuate(
         for (at, to) in others.iter().enumerate() {
             let verdict = match out(to) {
                 Some(why) => Err(why),
-                None => may_migrate(guest, from, to, &cached, MigrationMode::Live, &footprint),
+                None => may_migrate(guest, from, to, MigrationMode::Live, &footprint),
             };
             match verdict {
                 Err(why) => refusals.push((to.meta.name.id().to_string(), why)),
@@ -1189,6 +1193,7 @@ mod tests {
                 // where that is possible: one state directory both machines
                 // mount. The disk rule has its own tests below.
                 shared_state: true,
+                shared_state_id: "one-directory".into(),
                 fetching: Vec::new(),
                 capacity: Cap {
                     vcpus: 16,
@@ -1261,10 +1266,8 @@ mod tests {
             ));
             n
         };
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
-        let ask = |from: &Node, to: &Node, mode| {
-            may_migrate(&i, from, to, &cached, mode, &Default::default())
-        };
+        let ask =
+            |from: &Node, to: &Node, mode| may_migrate(&i, from, to, mode, &Default::default());
         for mode in [MigrationMode::Live, MigrationMode::Reboot] {
             assert_eq!(
                 ask(&node("node-a", 16384, "0.1.0"), &refusing("node-b"), mode),
@@ -1285,9 +1288,8 @@ mod tests {
             machine_types: vec!["pc-i440fx-10.0".into()],
             ..Default::default()
         });
-        let cached = vec!["node-b".to_string()];
         let move_of =
-            |guest: &Instance, mode| may_migrate(guest, &a, &b, &cached, mode, &Default::default());
+            |guest: &Instance, mode| may_migrate(guest, &a, &b, mode, &Default::default());
 
         let mut guest = instance(InstanceState::Running, Some("node-a"));
         let refused = move_of(&guest, MigrationMode::Live).unwrap_err();
@@ -1312,14 +1314,12 @@ mod tests {
     fn a_migration_is_refused_before_it_costs_anything() {
         let i = instance(InstanceState::Running, Some("node-a"));
         let a = node("node-a", 16384, "0.1.0");
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
 
         assert!(
             may_migrate(
                 &i,
                 &a,
                 &node("node-b", 16384, "0.1.0"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             )
@@ -1329,14 +1329,7 @@ mod tests {
         // Every one of these is knowable without touching a hypervisor, and
         // every one of them would otherwise fail after the memory was copied.
         assert_eq!(
-            may_migrate(
-                &i,
-                &a,
-                &a,
-                &cached,
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&i, &a, &a, MigrationMode::Live, &Default::default()),
             Err(Refusal::AlreadyThere {
                 node: "node-a".into()
             })
@@ -1346,34 +1339,15 @@ mod tests {
                 &i,
                 &a,
                 &node("node-b", 1024, "0.1.0"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             ),
             Err(Refusal::DestinationTooSmall { .. })
         ));
-        assert!(matches!(
-            may_migrate(
-                &i,
-                &a,
-                &node("node-b", 16384, "0.1.0"),
-                &["node-a".to_string()],
-                MigrationMode::Live,
-                &Default::default()
-            ),
-            Err(Refusal::DestinationLacksImage { .. })
-        ));
         let mut draining = node("node-b", 16384, "0.1.0");
         draining.spec.schedulable = false;
         assert!(matches!(
-            may_migrate(
-                &i,
-                &a,
-                &draining,
-                &cached,
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&i, &a, &draining, MigrationMode::Live, &Default::default()),
             Err(Refusal::DestinationDraining { .. })
         ));
     }
@@ -1395,7 +1369,6 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
         });
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
 
         let mut smaller = node("node-b", 16384, "1.0.0");
         smaller.status.cpu = Some(crate::cpu::NodeCpu {
@@ -1411,7 +1384,6 @@ mod tests {
             &i,
             &node("node-a", 16384, "1.0.0"),
             &smaller,
-            &cached,
             MigrationMode::Live,
             &Default::default(),
         ) else {
@@ -1440,7 +1412,6 @@ mod tests {
             arch: "x86_64".into(),
             flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
         });
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
 
         let mut bigger = node("node-b", 16384, "1.0.0");
         bigger.status.cpu = Some(crate::cpu::NodeCpu {
@@ -1461,7 +1432,6 @@ mod tests {
             &i,
             &node("node-a", 16384, "1.0.0"),
             &bigger,
-            &cached,
             MigrationMode::Live,
             &Default::default(),
         ) else {
@@ -1483,7 +1453,6 @@ mod tests {
     fn an_unreported_guest_cpu_moves_only_between_identical_machines() {
         let i = instance(InstanceState::Running, Some("node-a"));
         assert!(i.status.cpu.is_none());
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
 
         // The fixture's nodes are the same machine: provably safe.
         assert!(
@@ -1491,7 +1460,6 @@ mod tests {
                 &i,
                 &node("node-a", 16384, "1.0.0"),
                 &node("node-b", 16384, "1.0.0"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             )
@@ -1513,7 +1481,6 @@ mod tests {
                 &i,
                 &node("node-a", 16384, "1.0.0"),
                 &other,
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             ),
@@ -1534,7 +1501,6 @@ mod tests {
             arch: "x86_64".into(),
             flags: ["sse4_2", "avx2"].iter().map(|s| s.to_string()).collect(),
         });
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
 
         let mut ch = node("node-b", 16384, "1.0.0");
         ch.status.cpu = Some(crate::cpu::NodeCpu {
@@ -1550,7 +1516,6 @@ mod tests {
             &i,
             &node("node-a", 16384, "1.0.0"),
             &ch,
-            &cached,
             MigrationMode::Live,
             &Default::default(),
         ) else {
@@ -1565,13 +1530,11 @@ mod tests {
         // Outside it the transfer fails at the far end, after everything
         // expensive has already happened.
         let i = instance(InstanceState::Running, Some("node-a"));
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
         assert!(matches!(
             may_migrate(
                 &i,
                 &node("node-a", 16384, "0.1.0"),
                 &node("node-b", 16384, "2.0.0"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             ),
@@ -1583,7 +1546,6 @@ mod tests {
                 &i,
                 &node("node-a", 16384, "1.0.0"),
                 &node("node-b", 16384, "2.0.0"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             )
@@ -1596,7 +1558,6 @@ mod tests {
                 &i,
                 &node("node-a", 16384, "dev"),
                 &node("node-b", 16384, "?"),
-                &cached,
                 MigrationMode::Live,
                 &Default::default()
             )
@@ -1612,7 +1573,6 @@ mod tests {
                 &stopped,
                 &node("node-a", 16384, "0.1.0"),
                 &node("node-b", 16384, "0.1.0"),
-                &["node-b".to_string()],
                 MigrationMode::Live,
                 &Default::default()
             ),
@@ -1631,18 +1591,12 @@ mod tests {
     fn a_guest_holding_a_device_is_not_live_migrated_and_is_told_what_would_work() {
         let mut i = instance(InstanceState::Running, Some("node-a"));
         i.status.devices = vec!["0000:41:00.0".into()];
-        let cached = vec!["node-a".to_string(), "node-b".to_string()];
         let a = node("node-a", 16384, "1.0.0");
         let b = node("node-b", 16384, "1.0.0");
 
-        let Err(Refusal::HoldsDevices { devices }) = may_migrate(
-            &i,
-            &a,
-            &b,
-            &cached,
-            MigrationMode::Live,
-            &Default::default(),
-        ) else {
+        let Err(Refusal::HoldsDevices { devices }) =
+            may_migrate(&i, &a, &b, MigrationMode::Live, &Default::default())
+        else {
             panic!("a guest holding a PCI device was cleared for live migration");
         };
         assert_eq!(devices, "0000:41:00.0");
@@ -1654,29 +1608,14 @@ mod tests {
 
         // Post-copy is no better: it still has to carry device state.
         assert_eq!(
-            may_migrate(
-                &i,
-                &a,
-                &b,
-                &cached,
-                MigrationMode::PostCopy,
-                &Default::default(),
-            ),
+            may_migrate(&i, &a, &b, MigrationMode::PostCopy, &Default::default(),),
             Err(Refusal::PostCopyNotAvailable)
         );
 
         // Reboot stops the guest, so there is no device state to carry and the
         // guest picks up the destination's hardware when it starts again.
         assert!(
-            may_migrate(
-                &i,
-                &a,
-                &b,
-                &cached,
-                MigrationMode::Reboot,
-                &Default::default()
-            )
-            .is_ok(),
+            may_migrate(&i, &a, &b, MigrationMode::Reboot, &Default::default()).is_ok(),
             "a reboot migration was refused for a guest holding a device"
         );
     }
@@ -1699,18 +1638,10 @@ mod tests {
         let mut two = instance(InstanceState::Running, Some("node-a"));
         two.meta.name = ResourceName::parse("projects/p1/instances/i2").unwrap();
 
-        let cached = |_: &str| {
-            vec![
-                "node-a".to_string(),
-                "node-b".to_string(),
-                "node-c".to_string(),
-            ]
-        };
         let (going, stuck) = evacuate(
             &from,
             &[&one, &two],
             &[&tight, &roomy],
-            &cached,
             &[],
             &|_| Default::default(),
             &|_| None,
@@ -1738,12 +1669,10 @@ mod tests {
                 guest
             })
             .collect();
-        let cached = |_: &str| ["node-b", "node-c", "node-d"].map(String::from).to_vec();
         let (going, stuck) = evacuate(
             &from,
             &guests.iter().collect::<Vec<_>>(),
             &others.iter().collect::<Vec<_>>(),
-            &cached,
             &[],
             &|_| Default::default(),
             &|_| None,
@@ -1778,7 +1707,6 @@ mod tests {
             &from,
             &guests.iter().collect::<Vec<_>>(),
             &others.iter().collect::<Vec<_>>(),
-            &|_| vec!["node-b".into(), "node-c".into()],
             &[],
             &|_| Default::default(),
             &|_| None,
@@ -1814,16 +1742,8 @@ mod tests {
     fn a_guest_is_not_moved_onto_another_projects_overlapping_range() {
         let i = instance(InstanceState::Running, Some("node-a"));
         let (a, b) = (first_hop("node-a", 16384), first_hop("node-b", 65536));
-        let cached = ["node-a".to_string(), "node-b".to_string()];
         assert_eq!(
-            may_migrate(
-                &i,
-                &a,
-                &b,
-                &cached,
-                MigrationMode::Live,
-                &overlapping_on("node-b")
-            ),
+            may_migrate(&i, &a, &b, MigrationMode::Live, &overlapping_on("node-b")),
             Err(Refusal::SubnetOverlapsOnNode {
                 node: "node-b".into(),
                 subnet: "projects/p1/subnets/s".into(),
@@ -1837,7 +1757,6 @@ mod tests {
                 &i,
                 &a,
                 &fabric,
-                &cached,
                 MigrationMode::Live,
                 &overlapping_on("node-b")
             ),
@@ -1854,9 +1773,8 @@ mod tests {
             interface: "eth0".into(),
             range: "10.0.0.0/16".into(),
         }];
-        let cached = ["node-a".to_string(), "node-b".to_string()];
         let footprint = overlapping_on("node-z");
-        let asked = |to: &Node| may_migrate(&i, &a, to, &cached, MigrationMode::Live, &footprint);
+        let asked = |to: &Node| may_migrate(&i, &a, to, MigrationMode::Live, &footprint);
         assert_eq!(
             asked(&b),
             Err(Refusal::SubnetOverlapsNodeNetwork {
@@ -1892,7 +1810,6 @@ mod tests {
                 &from,
                 &guests.iter().collect::<Vec<_>>(),
                 &others.iter().collect::<Vec<_>>(),
-                &|_| vec!["node-b".into(), "node-c".into()],
                 &[],
                 &footprint,
                 &|_| None,
@@ -1921,14 +1838,13 @@ mod tests {
             "",
             1,
         ));
-        let cached: Vec<String> = ["node-a", "node-b", "node-c"].map(String::from).to_vec();
         let footprint = |has_rules: bool| crate::reconcile::Footprint {
             has_rules,
             ..Default::default()
         };
         let verdict = |has_rules: bool| {
             let mode = MigrationMode::Live;
-            may_migrate(&guest, &from, &roomy, &cached, mode, &footprint(has_rules))
+            may_migrate(&guest, &from, &roomy, mode, &footprint(has_rules))
         };
         assert_eq!(verdict(false), Ok(()));
         assert_eq!(
@@ -1942,7 +1858,6 @@ mod tests {
             &from,
             &[&guest],
             &[&roomy, &tight],
-            &|_| cached.clone(),
             &[],
             &|_| footprint(true),
             &|_| None,
@@ -1958,18 +1873,10 @@ mod tests {
         let roomy = first_hop("node-c", 65536);
         let tight = first_hop("node-b", 16384);
         let i = instance(InstanceState::Running, Some("node-a"));
-        let cached = |_: &str| {
-            vec![
-                "node-a".to_string(),
-                "node-b".to_string(),
-                "node-c".to_string(),
-            ]
-        };
         let (going, stuck) = evacuate(
             &from,
             &[&i],
             &[&roomy, &tight],
-            &cached,
             &[],
             &|_| overlapping_on("node-c"),
             &|_| None,
@@ -1986,13 +1893,11 @@ mod tests {
         let to = node("node-b", 65536, "1.0.0");
         let i = instance(InstanceState::Running, Some("node-a"));
         let name = i.meta.name.to_string();
-        let cached = |_: &str| vec!["node-a".to_string(), "node-b".to_string()];
 
         let (going, _) = evacuate(
             &from,
             &[&i],
             &[&to],
-            &cached,
             std::slice::from_ref(&name),
             &|_| Default::default(),
             &|_| None,
@@ -2003,15 +1908,9 @@ mod tests {
         );
 
         // Without that, it is offered.
-        let (going, _) = evacuate(
-            &from,
-            &[&i],
-            &[&to],
-            &cached,
-            &[],
-            &|_| Default::default(),
-            &|_| None,
-        );
+        let (going, _) = evacuate(&from, &[&i], &[&to], &[], &|_| Default::default(), &|_| {
+            None
+        });
         assert_eq!(going.len(), 1);
     }
 
@@ -2031,12 +1930,10 @@ mod tests {
         bound.meta.name = ResourceName::parse("projects/p1/instances/i2").unwrap();
         bound.status.devices = vec!["0000:41:00.0".into()];
 
-        let cached = |_: &str| vec!["node-a".to_string(), "node-b".to_string()];
         let (going, stuck) = evacuate(
             &from,
             &[&movable, &bound],
             &[&to],
-            &cached,
             &[],
             &|_| Default::default(),
             &|_| None,
@@ -2077,7 +1974,6 @@ mod tests {
         };
         let closed = crate::maintenance::closed_now(&[window], now);
         let guest = instance(InstanceState::Running, Some("node-a"));
-        let cached = |_: &str| ["a", "b", "c"].map(|n| format!("node-{n}")).to_vec();
         type Broken = fn(&mut Node);
         let cases: [(Broken, bool, &str); 5] = [
             (|_| {}, true, "a new fan"),
@@ -2098,7 +1994,6 @@ mod tests {
                 &from,
                 &[&guest],
                 &[&small, &large],
-                &cached,
                 &[],
                 &|_| Default::default(),
                 &|to| out_of_service(to, closed, now),
@@ -2112,23 +2007,21 @@ mod tests {
 
     /// With nowhere to go, every node's verdict is kept.
     ///
-    /// "No host found" sends an operator hunting. "node-b is draining, node-c
-    /// does not have the image" is two things they can fix.
+    /// "No host found" sends an operator hunting. "node-b is draining, node-c does not
+    /// reach the disk" is two things they can fix.
     #[test]
     fn a_guest_with_nowhere_to_go_keeps_every_nodes_reason() {
         let from = node("node-a", 16384, "1.0.0");
         let mut draining = node("node-b", 65536, "1.0.0");
         draining.spec.schedulable = false;
-        let without_image = node("node-c", 65536, "1.0.0");
+        let mut unmounted = node("node-c", 65536, "1.0.0");
+        unmounted.status.shared_state_id = "another-directory".into();
 
         let i = instance(InstanceState::Running, Some("node-a"));
-        // Only the source has it.
-        let cached = |_: &str| vec!["node-a".to_string()];
         let (going, stuck) = evacuate(
             &from,
             &[&i],
-            &[&draining, &without_image],
-            &cached,
+            &[&draining, &unmounted],
             &[],
             &|_| Default::default(),
             &|_| None,
@@ -2146,7 +2039,7 @@ mod tests {
         assert!(
             reasons
                 .iter()
-                .any(|r| matches!(r, Refusal::DestinationLacksImage { .. })),
+                .any(|r| matches!(r, Refusal::RootDiskOutOfReach { .. })),
             "{reasons:?}"
         );
     }
@@ -2350,11 +2243,6 @@ mod tests {
         assert!(c.message.contains("interrupted"), "{}", c.message);
     }
 
-    /// Both nodes hold the image, so nothing downstream of the disk rule fires.
-    fn cached() -> Vec<String> {
-        vec!["node-a".to_string(), "node-b".to_string()]
-    }
-
     /// **A guest that boots from a volume is not tied to a filesystem.**
     ///
     /// The refusal above is about a root disk that is a file in the agent's own
@@ -2376,14 +2264,7 @@ mod tests {
         b.status.shared_state = false;
 
         assert_eq!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Ok(()),
             "a guest whose root disk is in a pool was told it lives on a filesystem"
         );
@@ -2392,14 +2273,7 @@ mod tests {
         // exemption is the boot volume and not something that went slack.
         let plain = instance(InstanceState::Running, Some("node-a"));
         assert!(matches!(
-            may_migrate(
-                &plain,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&plain, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
     }
@@ -2422,15 +2296,8 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
 
-        let refusal = may_migrate(
-            &guest,
-            &a,
-            &b,
-            &cached(),
-            MigrationMode::Live,
-            &Default::default(),
-        )
-        .expect_err("a guest was cleared to leave its disk behind");
+        let refusal = may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default())
+            .expect_err("a guest was cleared to leave its disk behind");
         assert!(
             matches!(refusal, Refusal::RootDiskIsNotShared { .. }),
             "{refusal:?}"
@@ -2454,14 +2321,7 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
         assert!(matches!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
     }
@@ -2474,71 +2334,24 @@ mod tests {
         a.status.shared_state = false;
         b.status.shared_state = false;
         a.status.local_migration_targets = vec!["node-b".into()];
-        assert!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            )
-            .is_ok()
-        );
-        assert!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &[],
-                MigrationMode::Reboot,
-                &Default::default()
-            )
-            .is_ok(),
-            "the copied root disk includes the image; the destination needs no separate cache"
-        );
+        assert!(may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()).is_ok());
         assert!(matches!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
         a.status.local_migration_targets = vec!["node-c".into()];
-        assert!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            )
-            .is_err()
-        );
+        assert!(may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()).is_err());
     }
 
     #[test]
-    fn a_shared_boot_volume_needs_no_separate_image_cache_for_live_migration() {
+    fn a_guest_without_an_image_moves_with_its_boot_volume() {
         let mut guest = instance(InstanceState::Running, Some("node-a"));
         guest.spec.image.clear();
         guest.spec.boot_volume = "projects/p1/volumes/boot".into();
         let from = node("node-a", 16384, "0.1.0");
         let to = node("node-b", 16384, "0.1.0");
         assert!(
-            may_migrate(
-                &guest,
-                &from,
-                &to,
-                &[],
-                MigrationMode::Live,
-                &Default::default()
-            )
-            .is_ok(),
+            may_migrate(&guest, &from, &to, MigrationMode::Live, &Default::default()).is_ok(),
             "a boot volume supplies the guest's image bytes on both hosts"
         );
     }
@@ -2558,18 +2371,43 @@ mod tests {
             b.status.shared_state = destination;
             assert!(
                 matches!(
-                    may_migrate(
-                        &guest,
-                        &a,
-                        &b,
-                        &cached(),
-                        MigrationMode::Live,
-                        &Default::default()
-                    ),
+                    may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
                     Err(Refusal::RootDiskIsNotShared { .. })
                 ),
                 "source={source} destination={destination} was cleared"
             );
+        }
+    }
+
+    /// Told to share is one thing, reaching the same directory another: a node
+    /// without the mount has found a directory of its own there.
+    #[test]
+    fn the_directory_both_have_found_decides_and_not_the_setting() {
+        let guest = instance(InstanceState::Running, Some("node-a"));
+        let mut from_a_volume = guest.clone();
+        from_a_volume.spec.boot_volume = "projects/p1/volumes/root".into();
+        let cases = [
+            ("one", "one", true),
+            ("one", "another", false),
+            ("one", "", false),
+            ("", "one", false),
+            ("", "", false),
+        ];
+        for (source, destination, reaches) in cases {
+            let mut a = node("node-a", 16384, "0.1.0");
+            let mut b = node("node-b", 16384, "0.1.0");
+            a.status.shared_state_id = source.into();
+            b.status.shared_state_id = destination.into();
+            for mode in [MigrationMode::Live, MigrationMode::Reboot] {
+                let may = |guest| may_migrate(guest, &a, &b, mode, &Default::default());
+                let refused = matches!(may(&guest), Err(Refusal::RootDiskOutOfReach { .. }));
+                assert_eq!(refused, !reaches, "{source:?} {destination:?} {mode:?}");
+                assert_eq!(may(&guest).is_ok(), reaches);
+                assert_eq!(may(&from_a_volume), Ok(()));
+            }
+            a.status.local_migration_targets = vec!["node-b".into()];
+            let copied = may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default());
+            assert_eq!(copied, Ok(()), "a disk that is copied needs no reach");
         }
     }
 
@@ -2582,14 +2420,7 @@ mod tests {
         let b = node("node-b", 16384, "0.1.0");
         assert!(a.status.shared_state && b.status.shared_state);
         assert_eq!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Ok(())
         );
     }
@@ -2623,36 +2454,22 @@ mod tests {
 
         assert!(
             matches!(
-                may_migrate(
-                    &guest,
-                    &a,
-                    &b,
-                    &cached(),
-                    MigrationMode::Live,
-                    &Default::default()
-                ),
+                may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
                 Err(Refusal::DestinationCpuIncompatible { .. })
             ),
             "a live move onto a different processor was allowed"
         );
         assert_eq!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
             Ok(()),
             "a cold move was refused for a reason that only applies to a live one"
         );
     }
 
     #[test]
-    fn a_cold_move_still_needs_the_bytes_and_the_room() {
+    fn a_cold_move_still_needs_the_disk_and_the_room() {
         // Everything upstream of the CPU still holds: a guest that arrives
-        // somewhere without its image or without room to run is a guest that
+        // somewhere without its disk or without room to run is a guest that
         // was stopped for nothing.
         let guest = instance(InstanceState::Running, Some("node-a"));
         let a = node("node-a", 16384, "0.1.0");
@@ -2662,23 +2479,16 @@ mod tests {
                 &guest,
                 &a,
                 &tiny,
-                &cached(),
                 MigrationMode::Reboot,
                 &Default::default()
             ),
             Err(Refusal::DestinationTooSmall { .. })
         ));
-        let b = node("node-b", 16384, "0.1.0");
+        let mut b = node("node-b", 16384, "0.1.0");
+        b.status.shared_state_id = "another-directory".into();
         assert!(matches!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &[],
-                MigrationMode::Reboot,
-                &Default::default()
-            ),
-            Err(Refusal::DestinationLacksImage { .. })
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
+            Err(Refusal::RootDiskOutOfReach { .. })
         ));
     }
 
@@ -2697,25 +2507,11 @@ mod tests {
         cpu.flags.remove("sse4_2");
         cpu.presented_flags.remove("sse4_2");
         assert!(matches!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::GuestCpuUnknown { .. })
         ));
         assert_eq!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
             Ok(())
         );
     }
@@ -2730,25 +2526,11 @@ mod tests {
         let a = node("node-a", 16384, "0.1.0");
         let b = node("node-b", 16384, "0.1.0");
         assert!(matches!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Live,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::HoldsDevices { .. })
         ));
         assert_eq!(
-            may_migrate(
-                &guest,
-                &a,
-                &b,
-                &cached(),
-                MigrationMode::Reboot,
-                &Default::default()
-            ),
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
             Ok(())
         );
     }

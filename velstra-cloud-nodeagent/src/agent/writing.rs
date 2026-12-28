@@ -27,6 +27,18 @@ use crate::{
 impl Agent {
     // ---- the node's own object ------------------------------------------
 
+    /// Which directory the guests are in, for a node that shares it. Asked every
+    /// time, because the storage may come off.
+    async fn shared_state_id(&self) -> String {
+        if !self.config.shared_state {
+            return String::new();
+        }
+        self.vmm.state_dir_id().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "no guest can be moved from here or to here for now");
+            String::new()
+        })
+    }
+
     /// Report capacity and a heartbeat on this node's own object.
     ///
     /// `allocated` is counted from the instances this node holds rather than
@@ -138,6 +150,7 @@ impl Agent {
         // deciding whether a guest can move reads a fact rather than a
         // configuration file it has no access to.
         next.status.shared_state = self.config.shared_state;
+        next.status.shared_state_id = self.shared_state_id().await;
         next.status.local_migration_targets = self
             .config
             .disk_transfer

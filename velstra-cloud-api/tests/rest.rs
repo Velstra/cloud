@@ -1166,6 +1166,7 @@ async fn explain_placement_answers_with_the_chain_of_rejections() {
             // them, so what these tests are about is what they say they are
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
+            shared_state_id: "one-directory".into(),
             vmm: "qemu".into(),
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
@@ -1982,6 +1983,7 @@ async fn two_nodes(h: &Harness) {
                 // that; the disk rule itself is tested in the model, where the
                 // node objects are built by hand.
                 shared_state: true,
+                shared_state_id: "one-directory".into(),
                 fetching: Vec::new(),
                 pci_devices: Vec::new(),
                 cpu: Some(a_cpu()),
@@ -2040,6 +2042,7 @@ async fn two_nodes(h: &Harness) {
             // them, so what these tests are about is what they say they are
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
+            shared_state_id: "one-directory".into(),
             vmm: "qemu".into(),
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
@@ -2983,12 +2986,10 @@ async fn a_destination_error_does_not_hide_an_expired_migration() {
 }
 
 #[tokio::test]
-async fn a_destination_without_the_image_is_refused_with_the_sentence() {
-    // The headline case for asking first. Neither VMM ships the guest's disk,
-    // so a destination without the image cannot even start its receiver — and
-    // finding that out from the far end happens after the memory has been
-    // copied, which is the most expensive moment to fail. The operator is told
-    // now, on the control they would change.
+async fn a_destination_that_does_not_reach_the_disk_is_refused_with_the_sentence() {
+    // The headline case for asking first. A destination that is told to share its
+    // directory and has not mounted it cannot even start its receiver. The operator
+    // is told now, on the control they would change.
     let h = Harness::new();
     two_nodes(&h).await;
     running_guest(&h).await;
@@ -3018,6 +3019,7 @@ async fn a_destination_without_the_image_is_refused_with_the_sentence() {
             // them, so what these tests are about is what they say they are
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
+            shared_state_id: "a-directory-of-its-own".into(),
             vmm: "qemu".into(),
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),
@@ -3061,8 +3063,8 @@ async fn a_destination_without_the_image_is_refused_with_the_sentence() {
     assert_eq!(refused.field(), "spec.toNode");
     let message = refused.body["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("node-c") && message.contains("projects/p1/images/sha256-abc"),
-        "the refusal did not say which node was missing which image: {message}"
+        message.contains("node-c does not reach the guest's root disk"),
+        "{message}"
     );
 
     // Nothing was written. This is the whole claim of checking first.
@@ -4064,6 +4066,7 @@ async fn a_ceph_cluster_naming_a_disk_that_is_not_free_is_refused_with_the_reaso
             // them, so what these tests are about is what they say they are
             // about — capacity, an image, a CPU — and not the disk rule.
             shared_state: true,
+            shared_state_id: "one-directory".into(),
             vmm: "qemu".into(),
             hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                 version: "11.1.2".into(),

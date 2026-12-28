@@ -63,12 +63,6 @@ pub struct EvacuationController {
     /// So a guest is not handed to a first-hop node whose segments its range
     /// overlaps — the same rule the scheduler applies. See [`Footprint`].
     wires: Wires,
-    /// Read only to turn an image's name into the name its bytes are filed
-    /// under. The aggregate itself still comes from the nodes.
-    images: TypedStore<
-        velstra_cloud_model::resources::ImageSpec,
-        velstra_cloud_model::resources::ImageStatus,
-    >,
     /// The cell's maintenance windows. A window with `drain` set says the same
     /// thing `spec.evacuate` says, for a stretch of time somebody chose in
     /// advance — and it says it without writing that field, so the operator
@@ -87,17 +81,12 @@ impl EvacuationController {
         instances: TypedStore<InstanceSpec, InstanceStatus>,
         nodes: TypedStore<NodeSpec, NodeStatus>,
         migrations: TypedStore<MigrationSpec, MigrationStatus>,
-        images: TypedStore<
-            velstra_cloud_model::resources::ImageSpec,
-            velstra_cloud_model::resources::ImageStatus,
-        >,
     ) -> Self {
         Self {
             wires: Wires::beside(&instances),
             instances,
             nodes,
             migrations,
-            images,
             windows: None,
         }
     }
@@ -265,23 +254,6 @@ impl Reconciler for EvacuationController {
             .filter(|n| n.meta.name.id() != here && !n.meta.is_deleting())
             .collect();
 
-        // Which nodes hold which image, added up from what each node reports
-        // about itself. Never the image collection: which nodes hold a copy is
-        // an aggregate, and an aggregate is not a fact anybody owns.
-        // Through the image object, because a node files bytes under their
-        // digest and an object's name is a name. Comparing the two directly
-        // answered "nobody has it" for every image, and an evacuation then moved
-        // nothing at all — the machine stayed full with the window open.
-        let images = self.images.list().await?;
-        let cached = |image: &str| {
-            images
-                .iter()
-                .find(|i| i.meta.name.to_string() == image)
-                .and_then(|i| velstra_cloud_model::images::stored_name(&i.spec.digest))
-                .map(|stored| velstra_cloud_model::resources::nodes_holding(&stored, &nodes))
-                .unwrap_or_default()
-        };
-
         let mut moving: Vec<String> = migrations
             .objects
             .iter()
@@ -334,7 +306,7 @@ impl Reconciler for EvacuationController {
         };
         let out = |to: &Node| out_of_service(to, &closed, now);
 
-        let (going, stranded) = evacuate(node, &mine, &others, &cached, &moving, &brings, &out);
+        let (going, stranded) = evacuate(node, &mine, &others, &moving, &brings, &out);
 
         let known = migrations.objects.iter().map(|m| m.meta.name.to_string());
         let unread = migrations.unreadable.iter().map(|m| m.name.clone());
@@ -425,6 +397,7 @@ mod tests {
                 // only possible where a guest can leave its machine at all,
                 // and what happens when it cannot has its own test below.
                 shared_state: true,
+                shared_state_id: "one-directory".into(),
                 vmm: "qemu".into(),
                 hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
                     version: "11.1.2".into(),
@@ -441,12 +414,6 @@ mod tests {
                 },
                 agent_version: "1.0.0".into(),
                 last_heartbeat: Timestamp::now(),
-                // Both hold the image, so the move is not refused for a
-                // reason this check is not about.
-                images: vec![
-                    "sha256-392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca"
-                        .into(),
-                ],
                 cpu: Some(velstra_cloud_model::cpu::NodeCpu {
                     arch: "x86_64".into(),
                     flags: ["sse4_2"].iter().map(|s| s.to_string()).collect(),
@@ -497,38 +464,6 @@ mod tests {
     }
 
     /// The image every guest here runs from, which every node here holds.
-    pub(super) async fn the_image(
-        store: &Arc<dyn Store>,
-    ) -> TypedStore<
-        velstra_cloud_model::resources::ImageSpec,
-        velstra_cloud_model::resources::ImageStatus,
-    > {
-        // The image object itself, because the aggregate is now taken through it:
-        // a node files bytes under their digest, and the name is a name.
-        let images: TypedStore<
-            velstra_cloud_model::resources::ImageSpec,
-            velstra_cloud_model::resources::ImageStatus,
-        > = TypedStore::new(store.clone(), "cell-1", "images");
-        images
-            .create(
-                &velstra_cloud_model::resources::Image::new(
-                    Meta::new(
-                        "projects/p1/images/sha256-abc".parse().unwrap(),
-                        Placement::new("eu", "cell-1"),
-                    ),
-                    velstra_cloud_model::resources::ImageSpec {
-                        digest: "sha256:392d11b010cde76dc82ebe107aa399feff105625fd332b1ba58624426fcba7ca".into(),
-                        ..Default::default()
-                    },
-                    Default::default(),
-                ),
-                &velstra_cloud_model::Writer::controller("test"),
-            )
-            .await
-            .unwrap();
-        images
-    }
-
     async fn fixture(evacuating: bool, guest_holds_device: bool) -> Fixture {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let instances: TypedStore<InstanceSpec, InstanceStatus> =
@@ -556,13 +491,11 @@ mod tests {
             velstra_cloud_model::maintenance::MaintenanceWindowStatus,
         > = TypedStore::new(store.clone(), "cell-1", "maintenance-windows");
 
-        let images = the_image(&store).await;
-
         Fixture {
             nodes: nodes.clone(),
             migrations: migrations.clone(),
             windows: windows.clone(),
-            controller: EvacuationController::new(instances, nodes, migrations, images)
+            controller: EvacuationController::new(instances, nodes, migrations)
                 .with_maintenance(windows),
         }
     }

@@ -51,6 +51,7 @@ async fn a_node(cell: &Cell, id: &str, memory_mib: u64, evacuate: bool) {
     let mut status = NodeStatus {
         last_heartbeat: Timestamp::now(),
         shared_state: true,
+        shared_state_id: "one-directory".into(),
         vmm: "qemu".into(),
         hypervisor: Some(velstra_cloud_model::hypervisor::NodeHypervisor {
             version: "11.1.2".into(),
@@ -728,7 +729,6 @@ async fn evacuated(cell: &Cell) -> Vec<String> {
         cell.of("instances"),
         cell.of("nodes"),
         cell.of("migrations"),
-        cell.of("images"),
     )
     .with_maintenance(cell.of("maintenance-windows"));
     let node: Node = cell.read("nodes", "nodes/a").await;

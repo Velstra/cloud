@@ -18,7 +18,7 @@ use velstra_cloud_model::{
     resources::{Port, PortSpec, PortStatus},
     security::Remote,
 };
-use velstra_cloud_nodeagent::{Agent, Fault};
+use velstra_cloud_nodeagent::{Agent, Fault, Vmm};
 
 const ELSEWHERE: &str = "node-b";
 const MOVE: &str = "projects/p1/migrations/m1";
@@ -394,6 +394,9 @@ async fn an_arriving_guest_gets_no_wire_before_it_can_be_guarded() {
             &[OTHER_PORT],
         )
         .await;
+        // On storage both nodes mount.
+        let made = cell.vmm.create_disk(OTHER, 10, "", Default::default());
+        made.await.unwrap();
         let machine = Machine::new(&format!("arriving-{kind}"));
         first_hop_agent(&cell, &machine).resync().await;
         let good = cell.garble(kind, name).await;
