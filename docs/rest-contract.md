@@ -1069,7 +1069,8 @@ A controller creates a `backup` when nothing this schedule made is younger than
 * An expired copy goes like one that a person deletes: the pool releases the bytes,
   and then the object goes. It stays while a volume names it as its source, as long as
   a delete by hand would be refused, and the schedule's `Ready` says how many there
-  are. A volume that cannot be read keeps the copies of its project it may name.
+  are. That is until the volume is deleted, also when the volume is filled and stands
+  alone. A volume that cannot be read keeps the copies of its project it may name.
 * A copy is a schedule's when it is in the schedule's project, of the volume the
   schedule names, and carries its `meta.uid` in `spec.scheduleUid`. Only the
   schedule writes that, and an operator cannot set or clear it either. A schedule made again under the same name, or given another
