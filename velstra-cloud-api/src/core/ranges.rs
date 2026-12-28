@@ -12,8 +12,9 @@ use velstra_cloud_model::{
     meta::{ResourceName, set_condition},
     migration::Migration,
     network::Cidr,
+    reach::{self, Tied},
     reconcile::{Footprint, LOCAL_NETWORK_DATAPATH},
-    resources::{Instance, Network, Node, Port, Subnet},
+    resources::{Attachment, Instance, Network, Node, Pool, Port, Subnet, Volume},
     segments::{Cell, Segments},
     unread::Unread,
 };
@@ -46,6 +47,25 @@ impl Ranges {
             subnets: read(&self.subnets),
             networks: read(&self.networks),
             nodes,
+        })
+    }
+}
+
+/// See [`velstra_cloud_model::reach`].
+pub(super) struct Disks {
+    attachments: Found<Attachment>,
+    volumes: Found<Volume>,
+    pools: Found<Pool>,
+}
+
+impl Disks {
+    /// The volumes of this guest that only one node reaches, or that it cannot be told.
+    pub fn tied(&self, guest: &Instance) -> ApiResult<Vec<Tied>> {
+        let attachments = read(&self.attachments);
+        let tied = reach::tied(guest, attachments, read(&self.volumes), read(&self.pools));
+        tied.map_err(|unread| {
+            let why = "cannot be read, so it is not known which nodes reach this guest's volumes";
+            ApiError::new(Code::FailedPrecondition, format!("{unread} {why}"))
         })
     }
 }
@@ -219,6 +239,15 @@ impl Api {
     /// Which ranges this guest brings and which each node already holds.
     pub(super) async fn footprint(&self, guest: &Instance, nodes: &[Node]) -> ApiResult<Footprint> {
         footprint_of(&self.ranges(nodes).await?.segments(nodes), guest)
+    }
+
+    /// What it takes to know which nodes reach a guest's volumes.
+    pub(super) async fn disks(&self) -> ApiResult<Disks> {
+        Ok(Disks {
+            attachments: self.every_readable("attachments").await?,
+            volumes: self.every_readable("volumes").await?,
+            pools: self.every_readable("pools").await?,
+        })
     }
 
     /// Say on a subnet that nodes of the cell are on its range themselves.

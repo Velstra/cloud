@@ -82,6 +82,7 @@ mod remembered;
 mod returned;
 mod room;
 mod status;
+mod volumes;
 mod wiring;
 mod writing;
 
@@ -1067,6 +1068,9 @@ impl Agent {
             ));
         }
         crate::places::may_attach(&mine)?;
+        if let Some(only_on) = &mine.spec.only_on {
+            only_on.may_be_opened_on(&mine.spec.volume, &self.config.node)?;
+        }
         Ok(Some(mine.spec.at.clone()))
     }
 
@@ -1798,6 +1802,8 @@ impl Agent {
                         !velstra_cloud_model::ha::taken_from(labels, assigned, holder)
                     });
                     match self.ownership(holder, assigned) {
+                        Ownership::Mine
+                            if self.goes_along(attachment, &host, cell, &moving).await => {}
                         Ownership::Mine => {
                             self.attachment_pass(attachment, &host, cell, pass).await
                         }
@@ -1811,6 +1817,7 @@ impl Agent {
                                     // What the last holder said it had open.
                                     status.attached = false;
                                     status.device = None;
+                                    status.device_options.clear();
                                 },
                                 pass,
                             )
@@ -2949,6 +2956,7 @@ impl Agent {
             next.status.node = None;
             next.status.attached = false;
             next.status.device = None;
+            next.status.device_options.clear();
             self.report(&self.attachments, stored, next, pass).await;
             return;
         }
@@ -3068,6 +3076,8 @@ impl Agent {
         next.status.attached = attached;
         if is_answered {
             next.status.device = host.volumes.get(&volume).cloned();
+            let options = host.device_options.get(&volume).cloned();
+            next.status.device_options = options.unwrap_or_default();
         }
         let ready = match &misplaced {
             Some(why) => {
@@ -3111,6 +3121,9 @@ impl Agent {
                     ));
                 }
                 crate::places::may_attach(attachment)?;
+                if let Some(only_on) = &attachment.spec.only_on {
+                    only_on.may_be_opened_on(volume, &self.config.node)?;
+                }
                 self.vmm
                     .open_volume(
                         instance,

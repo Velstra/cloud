@@ -41,6 +41,7 @@ use super::{
     Agent, Ownership, Pass, Undone,
     power_button::{self, AskedOf},
     status::{fetching_condition, host_condition},
+    volumes::{self, Receives},
 };
 use crate::{
     clock::Moment,
@@ -353,6 +354,14 @@ impl Agent {
                 moving.trouble.insert(name, why);
                 continue;
             }
+            // Nor would it find a volume there that only this node reaches.
+            if running_here
+                && !migration.meta.is_deleting()
+                && let Err(why) = self.its_volumes_reach(migration, &current).await
+            {
+                moving.trouble.insert(name, why);
+                continue;
+            }
 
             // While a cold move is open, a guest that is not running here is one
             // this node has stopped for it, and not one to start again. An open
@@ -540,8 +549,12 @@ impl Agent {
             return;
         }
         // A guest takes its open disks along, by their places.
-        let tied = cell.misplaced.keeps_here(current);
-        let tied = tied.or_else(|| self.is_tied_by_volumes(host, &name));
+        let mut tied = cell.misplaced.keeps_here(current);
+        if tied.is_none() && matches!(step, SourceStep::Announce | SourceStep::Send) {
+            let has_begun = step == SourceStep::Send;
+            let ready = self.has_its_volumes_there(migration, current, host, has_begun);
+            tied = ready.await.err();
+        }
         if step == SourceStep::Announce
             && let Some(why) = tied
         {
@@ -802,43 +815,6 @@ impl Agent {
         }
         pass.actions += 1;
         self.release_wires(current).await
-    }
-
-    /// Hear what an earlier guest has left on the volumes that arrive with this one.
-    /// Its receiver opens them by itself, by what the sender tells it.
-    async fn hear_its_volumes(&self, instance: &Instance) -> Result<(), String> {
-        if !self.vmm.moves_with_volumes() {
-            return Ok(());
-        }
-        let name = instance.meta.name.to_string();
-        let attached = self.cell.attachments_of(&name).await;
-        for attachment in attached.map_err(|e| e.to_string())? {
-            // One that has no place yet, or not its own, is open nowhere.
-            if attachment.spec.at.is_empty() || crate::places::may_attach(&attachment).is_err() {
-                continue;
-            }
-            crate::old_errors::hear(&attachment.spec.at)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// Why a guest cannot be moved live with the volumes that are attached to it.
-    fn is_tied_by_volumes(&self, host: &HostState, instance: &str) -> Option<String> {
-        if self.vmm.moves_with_volumes() {
-            return None;
-        }
-        let open = host.open_disks.get(instance)?;
-        let volumes: Vec<&str> = open.iter().filter_map(|d| d.volume.as_deref()).collect();
-        (!volumes.is_empty()).then(|| {
-            format!(
-                "{} cannot be moved live with this guest by {}. Detach what is attached, or \
-                 create the migration with the mode Reboot",
-                volumes.join(", "),
-                self.vmm.vmm_name()
-            )
-        })
     }
 
     async fn release_wires(&self, instance: &Instance) -> Result<(), String> {
@@ -1223,7 +1199,7 @@ impl Agent {
                         .map_err(Undone::from)
                 }
             };
-            let (outcome, waits) = match outcome {
+            let (mut outcome, waits) = match outcome {
                 Ok(acted) => {
                     pass.actions += usize::from(acted);
                     (Ok(()), None)
@@ -1237,7 +1213,18 @@ impl Agent {
             // the pass where a receiver was started and died again before this
             // line: the URL would be published for something that is not there,
             // and the source would send into nothing.
-            let fresh = match self.look().await {
+            let mut has_its_volumes = !(transfer && self.vmm.receives_with_volumes());
+            let mut fresh = self.look().await;
+            if !has_its_volumes && let Ok(seen) = &fresh {
+                let after = self.look_after(migration, seen.receivers.get(&name)).await;
+                has_its_volumes = after == Ok(Receives::ItsVolumes);
+                if matches!(after, Ok(Receives::Anew) | Err(_)) {
+                    pass.actions += 1;
+                    fresh = self.look().await;
+                }
+                outcome = outcome.and(after.map(|_| ()));
+            }
+            let fresh = match fresh {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     tracing::error!(error = %e, "could not re-read this machine after preparing to receive");
@@ -1289,13 +1276,13 @@ impl Agent {
             next.status.receiver_url = receiver.map(|r| r.url.clone());
             // Not while anything that runs here would be ended as an old copy. Held
             // back here as well as by the source, for a source that is older.
-            next.status.receiver_ready = receiver
-                .is_some_and(|r| r.phase == ReceiverPhase::Waiting)
+            // Nor before it was seen to have the guest's volumes.
+            next.status.receiver_ready = has_its_volumes
+                && receiver.is_some_and(|r| r.phase == ReceiverPhase::Waiting)
                 && !(transfer
                     && instance
                         .as_ref()
                         .is_some_and(|i| handover::is_marked_at_the_destination(migration, i)));
-            let mut outcome = outcome;
             if transfer {
                 let here = self.destination_view(&fresh, &name).await;
                 next.status.receiver_state =
@@ -1312,6 +1299,7 @@ impl Agent {
             // and a memory is the one thing a status may not be — whether the
             // guest arrived is computed from where it runs, not from a count
             // that was left behind.
+            next.status.receiver_volumes = receiver.and_then(volumes::reported);
             next.status.transferred_mib = receiver.map(|r| r.received_mib).unwrap_or(0);
             // Only what this node can say about itself goes in the conditions.
             // Whether the guest has moved is computed by whoever reads the two
@@ -1572,10 +1560,10 @@ impl Agent {
             },
             cloud_init,
         )?;
-        self.hear_its_volumes(instance).await?;
+        let volumes = self.volumes_to_receive(migration, instance).await?;
         let url = self
             .vmm
-            .prepare_receiver(&request, mode)
+            .prepare_receiver(&request, &volumes, mode)
             .await
             .map_err(|e| e.to_string())?;
         if from_node != self.config.node && url.starts_with("unix:") {

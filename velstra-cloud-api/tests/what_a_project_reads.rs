@@ -501,8 +501,9 @@ async fn a_project_still_reads_why() {
 async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
     const MOVES: &str = "it is being moved to another machine, and nothing is done until it is \
                          clear where it runs";
-    const ATTACHED: &str = "a volume that is attached to it keeps it from being moved while it \
-                            runs, and it runs on where it is. Detach the volume to let it move";
+    const ATTACHED: &str = "a volume that is attached to it cannot go along while it runs, and it \
+                            runs on where it is. Detach the volume, or move the guest with the \
+                            mode Reboot";
     const OLD_COPY: &str =
         "it runs on another machine now, and an old copy of it has not ended yet";
     const ENDS_FIRST: &str = "an old copy of it has to end before it is started again";
@@ -555,8 +556,9 @@ async fn a_project_reads_that_its_guest_moves_and_not_where_to() {
             NOT_MOVED,
         ),
         (
-            "projects/p1/volumes/v cannot be moved live with this guest by QEMU. Detach what is \
-             attached, or create the migration with the mode Reboot"
+            "the agent on rack7-hv3 does not say that it takes projects/p1/volumes/v along with \
+             this guest. Update it, detach what is attached, or create the migration with the \
+             mode Reboot"
                 .to_string(),
             ATTACHED,
         ),

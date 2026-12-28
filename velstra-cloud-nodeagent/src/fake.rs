@@ -19,6 +19,7 @@ use std::{
 
 use async_trait::async_trait;
 use velstra_cloud_model::{
+    carried::{Arriving, DeviceOptions},
     handover::ReceiverPhase,
     meta::Timestamp,
     migration::MigrationMode,
@@ -28,8 +29,8 @@ use velstra_cloud_model::{
 
 use crate::{
     host::{
-        Datapath, HostError, HostState, OpenDisk, ProgrammedPort, Receiver, Result, Transfer,
-        VmObservation, VmRequest, Vmm,
+        Datapath, HostError, HostState, OpenDisk, ProgrammedPort, ReceivedVolume, Receiver, Result,
+        Transfer, VmObservation, VmRequest, Vmm,
     },
     hostfs::Layout,
     image_fetch::ImageSource,
@@ -56,6 +57,7 @@ pub enum Fault {
     LimitVolume,
     CloseVolume,
     PrepareReceiver,
+    LimitReceived,
     TearDownReceiver,
     Send,
     CancelSend,
@@ -176,8 +178,12 @@ struct Machine {
     pulled_with_roots: BTreeMap<String, Vec<std::path::PathBuf>>,
     volumes: BTreeMap<String, String>,
     open_disks: BTreeMap<String, Vec<OpenDisk>>,
-    /// Like QEMU, which knows only what a guest was started with.
-    leaves_volumes_behind: bool,
+    /// Like QEMU, whose receiver knows only what it was started with.
+    receives_with_volumes: bool,
+    /// How each open volume is plugged in, where that is said.
+    device_options: BTreeMap<String, DeviceOptions>,
+    /// What each receiver was started with.
+    received: BTreeMap<String, BTreeMap<String, ReceivedVolume>>,
     /// Guests whose hypervisor does not answer what it has open.
     silent_on_disks: BTreeSet<String>,
     /// Guests that do not show their PCI devices as they should, and how.
@@ -505,7 +511,7 @@ impl FakeVmm {
     pub fn vanish(&self, instance: &str) {
         let mut m = self.machine.lock().unwrap();
         m.vms.remove(instance);
-        m.open_disks.remove(instance);
+        m.let_go_of_disks(instance);
     }
 
     /// A disk this guest has open, whoever opened it and when.
@@ -520,8 +526,33 @@ impl FakeVmm {
             .push(disk);
     }
 
-    pub fn leaves_volumes_behind(&self, does: bool) {
-        self.machine.lock().unwrap().leaves_volumes_behind = does;
+    /// Like QEMU: a receiver has the volumes it was started with, and takes no guest
+    /// that has others.
+    pub fn receives_with_volumes(&self, does: bool) {
+        self.machine.lock().unwrap().receives_with_volumes = does;
+    }
+
+    /// The volumes that can be written to on this machine: those of a guest that is
+    /// not on its way out. A receiver that waits has none.
+    pub fn may_write(&self) -> BTreeSet<String> {
+        let m = self.machine.lock().unwrap();
+        let guests = m.vms.iter().filter(|(_, vm)| is_up(vm));
+        let guests = guests.filter(|(guest, _)| !m.landed.contains(*guest));
+        let open = guests.filter_map(|(guest, _)| m.open_disks.get(guest));
+        open.flatten().filter_map(|d| d.volume.clone()).collect()
+    }
+
+    /// The volumes the receiver for this guest was started with.
+    pub fn received(&self, instance: &str) -> BTreeMap<String, ReceivedVolume> {
+        let m = self.machine.lock().unwrap();
+        m.received.get(instance).cloned().unwrap_or_default()
+    }
+
+    /// Another way of being plugged in than any agent here would choose.
+    pub fn is_plugged_in_with(&self, volume: &str, name: &str, value: &str) {
+        let mut m = self.machine.lock().unwrap();
+        let options = m.device_options.entry(volume.to_string()).or_default();
+        options.insert(name.to_string(), value.to_string());
     }
 
     /// Whether the hypervisor of this guest leaves the question for its disks
@@ -730,7 +761,7 @@ impl FakeVmm {
     pub fn acknowledge(&self, instance: &str) {
         let mut m = self.machine.lock().unwrap();
         m.vms.remove(instance);
-        m.open_disks.remove(instance);
+        m.let_go_of_disks(instance);
         m.sending.remove(instance);
         m.landed.remove(instance);
     }
@@ -751,7 +782,7 @@ impl FakeVmm {
         let (sending_to, listening) = {
             let mut m = self.machine.lock().unwrap();
             let ran = m.vms.remove(instance).is_some();
-            m.open_disks.remove(instance);
+            m.let_go_of_disks(instance);
             m.landed.remove(instance);
             m.silent.remove(instance);
             if !ran && !m.receivers.contains_key(instance) {
@@ -957,12 +988,52 @@ impl FakeVmm {
         let far = self
             .far_end(url)
             .ok_or_else(|| HostError::failed(format!("nothing is listening at {url}")))?;
+        let (disks, options, throttled) = {
+            let m = self.machine.lock().unwrap();
+            let disks = m.open_disks.get(instance).cloned().unwrap_or_default();
+            let options = m.device_options.clone();
+            (disks, options, m.throttled.clone())
+        };
         let mut d = far.lock().unwrap();
         if d.receivers.remove(instance).is_none() {
             return Err(HostError::failed(format!(
                 "{url} is not waiting for {instance}"
             )));
         }
+        let started_with = d.received.remove(instance).unwrap_or_default();
+        if d.receives_with_volumes {
+            // What QEMU finds out once the guest has stopped on the source.
+            let its: BTreeMap<_, _> = disks
+                .iter()
+                .filter_map(|disk| disk.volume.as_ref())
+                .map(|volume| (volume, options.get(volume)))
+                .collect();
+            let there: BTreeMap<_, _> = started_with
+                .iter()
+                .map(|(volume, it)| (volume, Some(&it.device_options)))
+                .collect();
+            assert_eq!(
+                its, there,
+                "{instance} is lost: it was sent to another machine"
+            );
+        }
+        for (at, disk) in disks.iter().enumerate() {
+            let Some(volume) = &disk.volume else {
+                continue;
+            };
+            let device = format!("/dev/vd{}", (b'b' + at as u8) as char);
+            d.volumes.insert(volume.clone(), device);
+            if let Some(options) = options.get(volume) {
+                d.device_options.insert(volume.clone(), options.clone());
+            }
+            let limits = match d.receives_with_volumes {
+                true => started_with.get(volume).map(|it| it.limits),
+                false => throttled.get(volume).copied(),
+            };
+            d.throttled
+                .insert(volume.clone(), limits.unwrap_or_default());
+        }
+        d.open_disks.insert(instance.to_string(), disks);
         let pid = {
             d.next_pid += 1;
             d.next_pid
@@ -994,6 +1065,30 @@ impl FakeVmm {
 }
 
 impl Machine {
+    fn let_go_of_disks(&mut self, instance: &str) {
+        for disk in self.open_disks.remove(instance).into_iter().flatten() {
+            if let Some(volume) = disk.volume {
+                self.volumes.remove(&volume);
+                self.throttled.remove(&volume);
+                self.device_options.remove(&volume);
+            }
+        }
+    }
+
+    /// The first slot no other volume of this guest has.
+    fn free_slot(&self, instance: &str) -> String {
+        let open = self.open_disks.get(instance).into_iter().flatten();
+        let taken: BTreeSet<&String> = open
+            .filter_map(|disk| self.device_options.get(disk.volume.as_ref()?))
+            .filter_map(|options| options.get("addr"))
+            .collect();
+        let slots = (6..32).map(|slot| format!("{slot:02x}.0"));
+        slots
+            .into_iter()
+            .find(|slot| !taken.contains(slot))
+            .unwrap()
+    }
+
     /// The source hung up before the guest was here. The receiver is still a
     /// process and will never take anything again, which is what both real ones
     /// come to.
@@ -1058,8 +1153,8 @@ impl Vmm for FakeVmm {
         self.disks_on_disk.lock().unwrap().get(instance).cloned()
     }
 
-    fn moves_with_volumes(&self) -> bool {
-        !self.machine.lock().unwrap().leaves_volumes_behind
+    fn receives_with_volumes(&self) -> bool {
+        self.machine.lock().unwrap().receives_with_volumes
     }
 
     fn vmm_name(&self) -> &'static str {
@@ -1081,6 +1176,11 @@ impl Vmm for FakeVmm {
         // that looks broken, no receiver, no transfer, and that it is there.
         let mut vms = m.vms.clone();
         let mut receivers = m.receivers.clone();
+        if m.receives_with_volumes {
+            for (name, receiver) in &mut receivers {
+                receiver.volumes = Some(m.received.get(name).cloned().unwrap_or_default());
+            }
+        }
         let mut unanswered = BTreeSet::new();
         for name in &m.silent {
             let there = receivers.remove(name).is_some() || vms.contains_key(name);
@@ -1129,6 +1229,10 @@ impl Vmm for FakeVmm {
                 let said = m.volumes.iter().filter(|(volume, _)| !unsaid(volume));
                 said.map(|(volume, device)| (volume.clone(), device.clone()))
                     .collect()
+            },
+            device_options: match m.receives_with_volumes {
+                true => m.device_options.clone(),
+                false => BTreeMap::new(),
             },
             limits: m.throttled.clone(),
             silent_on_disks: m.silent_on_disks.clone(),
@@ -1366,6 +1470,7 @@ impl Vmm for FakeVmm {
             vm.pid = None;
             vm.devices.clear();
         }
+        m.let_go_of_disks(instance);
         m.silent.remove(instance);
         let to = m.sending.remove(instance);
         let landed = m.landed.remove(instance);
@@ -1393,7 +1498,7 @@ impl Vmm for FakeVmm {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Delete, instance)?;
         m.vms.remove(instance);
-        m.open_disks.remove(instance);
+        m.let_go_of_disks(instance);
         m.disks.remove(instance);
         m.disk_gib.remove(instance);
         Ok(())
@@ -1404,7 +1509,7 @@ impl Vmm for FakeVmm {
         instance: &str,
         volume: &str,
         at: &str,
-        _read_only: bool,
+        read_only: bool,
         limits: velstra_cloud_model::throttle::Limits,
     ) -> Result<String> {
         let mut m = self.machine.lock().unwrap();
@@ -1422,6 +1527,9 @@ impl Vmm for FakeVmm {
         }
         let device = format!("/dev/vd{}", (b'b' + m.volumes.len() as u8) as char);
         m.volumes.insert(volume.to_string(), device.clone());
+        let mut options = crate::volume_device::when_attached(read_only);
+        options.insert("addr".into(), m.free_slot(instance));
+        m.device_options.insert(volume.to_string(), options);
         m.open_disks
             .entry(instance.to_string())
             .or_default()
@@ -1452,6 +1560,7 @@ impl Vmm for FakeVmm {
         }
         m.volumes.remove(volume);
         m.throttled.remove(volume);
+        m.device_options.remove(volume);
         Ok(())
     }
 
@@ -1459,7 +1568,12 @@ impl Vmm for FakeVmm {
         Ok(self.machine.lock().unwrap().capacity.clone())
     }
 
-    async fn prepare_receiver(&self, request: &VmRequest, _mode: MigrationMode) -> Result<String> {
+    async fn prepare_receiver(
+        &self,
+        request: &VmRequest,
+        volumes: &[Arriving],
+        _mode: MigrationMode,
+    ) -> Result<String> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::PrepareReceiver, &request.instance)?;
         if let Some(receiver) = m.receivers.get(&request.instance) {
@@ -1481,6 +1595,20 @@ impl Vmm for FakeVmm {
                 "this node already has that guest; receiving it would be the second copy",
             ));
         }
+        if m.receives_with_volumes {
+            // Without the limits, which a hypervisor has to be told apart.
+            let received = volumes.iter().map(|arriving| {
+                let volume = ReceivedVolume {
+                    attachment: arriving.attachment.clone(),
+                    at: arriving.at.clone(),
+                    limits: Default::default(),
+                    device_options: arriving.device_options.clone(),
+                };
+                (arriving.volume.clone(), volume)
+            });
+            let received = received.collect();
+            m.received.insert(request.instance.clone(), received);
+        }
         m.next_port += 1;
         let url = format!("tcp:{}:{}", m.id, m.next_port);
         m.receivers.insert(
@@ -1489,6 +1617,7 @@ impl Vmm for FakeVmm {
                 url: url.clone(),
                 received_mib: 0,
                 phase: ReceiverPhase::Waiting,
+                volumes: None,
             },
         );
         if m.half_made.remove(&request.instance) {
@@ -1499,6 +1628,22 @@ impl Vmm for FakeVmm {
         }
         m.network.listen(&url, &self.machine);
         Ok(url)
+    }
+
+    async fn limit_received(
+        &self,
+        instance: &str,
+        volume: &str,
+        limits: velstra_cloud_model::throttle::Limits,
+    ) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        check(&mut m, Fault::LimitReceived, volume)?;
+        let received = m.received.get_mut(instance);
+        let volume = received.and_then(|volumes| volumes.get_mut(volume));
+        volume
+            .ok_or_else(|| HostError::failed("no such volume"))?
+            .limits = limits;
+        Ok(())
     }
 
     async fn tear_down_receiver(&self, instance: &str) -> Result<()> {
@@ -2212,7 +2357,7 @@ mod tests {
         let uptime = source.started_at("projects/p1/instances/i1");
 
         let url = destination
-            .prepare_receiver(&request(), MigrationMode::Live)
+            .prepare_receiver(&request(), &[], MigrationMode::Live)
             .await
             .unwrap();
         assert!(url.contains("node-b"), "{url}");
@@ -2246,7 +2391,7 @@ mod tests {
         let destination = ready(&wire, "node-b").await;
         source.start(&request()).await.unwrap();
         let url = destination
-            .prepare_receiver(&request(), MigrationMode::Live)
+            .prepare_receiver(&request(), &[], MigrationMode::Live)
             .await
             .unwrap();
         source.fail(
@@ -2284,11 +2429,11 @@ mod tests {
         let wire = FakeNetwork::new();
         let destination = ready(&wire, "node-b").await;
         let first = destination
-            .prepare_receiver(&request(), MigrationMode::Live)
+            .prepare_receiver(&request(), &[], MigrationMode::Live)
             .await
             .unwrap();
         let again = destination
-            .prepare_receiver(&request(), MigrationMode::Live)
+            .prepare_receiver(&request(), &[], MigrationMode::Live)
             .await
             .unwrap();
         assert_eq!(first, again, "a second receiver bound a second port");
@@ -2304,7 +2449,7 @@ mod tests {
         );
         assert!(
             other
-                .prepare_receiver(&request(), MigrationMode::Live)
+                .prepare_receiver(&request(), &[], MigrationMode::Live)
                 .await
                 .is_err()
         );
@@ -2318,7 +2463,7 @@ mod tests {
         let url = {
             let destination = ready(&wire, "node-b").await;
             destination
-                .prepare_receiver(&request(), MigrationMode::Live)
+                .prepare_receiver(&request(), &[], MigrationMode::Live)
                 .await
                 .unwrap()
             // …and the whole machine goes away, the way a node does.

@@ -32,8 +32,16 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   of its project.
 - **Post-copy migration is refused.** The mode stays known, and a console does not offer
   it.
-- **Under QEMU a guest with an attached volume is moved with `Reboot`.** That takes the
-  volume along. A live migration of it waits, and names the volume.
+- **Under QEMU a guest is moved live with the volumes attached to it.** Each one arrives in
+  the same slot of the guest, with the same settings and its limits. Volumes are attached
+  and detached before the guest is sent or after it has arrived. *Upgrading:* the agents of
+  both nodes have to be of this version. Until then a live migration of such a guest waits,
+  and names the volume; `Reboot` takes it along as well.
+- **A guest is moved only to a node that reaches all of its volumes,** in every mode, by a
+  drain too. A pool with a `spec.node` is on that node alone. The refusal is
+  `VolumeOutOfReach` and names the volume and the pool. A node opens no volume of a pool
+  that only another one reaches. *Upgrading:* the node agents ask for this once they and
+  the controllers are of this version.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.

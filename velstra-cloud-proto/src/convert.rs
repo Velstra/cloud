@@ -1568,6 +1568,10 @@ impl From<&resources::AttachmentSpec> for v1::AttachmentSpec {
             at: s.at.clone(),
             read_only: s.read_only,
             limits: (!s.limits.is_unlimited()).then(|| (&s.limits).into()),
+            only_on: s.only_on.as_ref().map(|it| v1::OnlyOn {
+                pool: it.pool.clone(),
+                node: it.node.clone(),
+            }),
         }
     }
 }
@@ -1581,6 +1585,13 @@ impl From<&v1::AttachmentSpec> for resources::AttachmentSpec {
             at: s.at.clone(),
             read_only: s.read_only,
             limits: s.limits.as_ref().map(Into::into).unwrap_or_default(),
+            only_on: s
+                .only_on
+                .as_ref()
+                .map(|it| velstra_cloud_model::reach::OnlyOn {
+                    pool: it.pool.clone(),
+                    node: it.node.clone(),
+                }),
         }
     }
 }
@@ -1593,6 +1604,7 @@ impl From<&resources::AttachmentStatus> for v1::AttachmentStatus {
             attached: s.attached,
             device: s.device.clone(),
             node: s.node.clone(),
+            device_options: s.device_options.clone().into_iter().collect(),
         }
     }
 }
@@ -1605,6 +1617,7 @@ impl From<&v1::AttachmentStatus> for resources::AttachmentStatus {
             attached: s.attached,
             device: s.device.clone(),
             node: s.node.clone(),
+            device_options: s.device_options.clone().into_iter().collect(),
         }
     }
 }
@@ -2007,6 +2020,18 @@ impl From<&migration::MigrationStatus> for v1::MigrationStatus {
                 handover::ReceiverState::Unreported => String::new(),
                 state => format!("{state:?}"),
             },
+            receiver_volumes: s.receiver_volumes.as_ref().map(|volumes| {
+                let volumes = volumes.iter().map(|(name, volume)| {
+                    let volume = v1::ReceiverVolume {
+                        attachment: volume.attachment.clone(),
+                        device_options: volume.device_options.clone().into_iter().collect(),
+                    };
+                    (name.clone(), volume)
+                });
+                v1::ReceiverVolumes {
+                    volumes: volumes.collect(),
+                }
+            }),
         }
     }
 }
@@ -2038,6 +2063,16 @@ impl From<&v1::MigrationStatus> for migration::MigrationStatus {
                     _ => ReceiverState::Unreported,
                 }
             },
+            receiver_volumes: s.receiver_volumes.as_ref().map(|all| {
+                let volumes = all.volumes.iter().map(|(name, volume)| {
+                    let volume = migration::ReceiverVolume {
+                        attachment: volume.attachment.clone(),
+                        device_options: volume.device_options.clone().into_iter().collect(),
+                    };
+                    (name.clone(), volume)
+                });
+                volumes.collect()
+            }),
         }
     }
 }
@@ -2081,6 +2116,7 @@ pub fn destination_of(node: &str, refusal: Option<&migration::Refusal>) -> v1::D
         // the platform, and a console showing it as a capacity or a CPU
         // problem would send somebody to the wrong place entirely.
         Refusal::RootDiskIsNotShared { .. } => "RootDiskIsNotShared",
+        Refusal::VolumeOutOfReach { .. } => "VolumeOutOfReach",
         // The same token placement uses, because it is the same fact about the
         // same node: a console that explains one can explain the other.
         Refusal::SubnetOverlapsOnNode { .. } => "SubnetOverlapsOnNode",

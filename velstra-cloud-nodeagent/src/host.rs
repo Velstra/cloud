@@ -17,10 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use velstra_cloud_model::{
+    carried::{Arriving, DeviceOptions},
     meta::Timestamp,
     migration::MigrationMode,
     resources::{Capacity, InstanceState, NetworkSpec, PortSpec},
     security::ResolvedRule,
+    throttle::Limits,
 };
 
 use crate::image_fetch::ImageSource;
@@ -104,6 +106,20 @@ pub struct Receiver {
     /// How far it has got. A receiver whose transfer failed is of no more use
     /// and must not go on being offered to the source.
     pub phase: velstra_cloud_model::handover::ReceiverPhase,
+    /// The volumes it was started with, by name. `None` where it did not say, and
+    /// where that is not how volumes get here: see [`Vmm::receives_with_volumes`].
+    pub volumes: Option<BTreeMap<String, ReceivedVolume>>,
+}
+
+/// A volume a receiver was started with. It may not be written to before the guest
+/// is there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceivedVolume {
+    /// The uid of the attachment it was opened for.
+    pub attachment: String,
+    pub at: String,
+    pub limits: Limits,
+    pub device_options: DeviceOptions,
 }
 
 /// What one guest's disks have moved since it started.
@@ -180,6 +196,9 @@ pub struct HostState {
     /// The disks each guest has open beside the one this agent keeps for it, and
     /// where they are. As the hypervisor says it, whatever they were opened for.
     pub open_disks: BTreeMap<String, Vec<OpenDisk>>,
+    /// How each volume that was attached to a running guest is plugged in, by the
+    /// name of the volume. As the hypervisor says it, where it is needed at all.
+    pub device_options: BTreeMap<String, DeviceOptions>,
     /// Guests here whose hypervisor runs, or may run, and did not answer that
     /// question. That they are not in `open_disks` says nothing, and neither does it
     /// that a volume of theirs is not in `volumes`. One that has ended is not here:
@@ -404,10 +423,10 @@ pub trait Vmm: Send + Sync + 'static {
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
 
-    /// Whether a guest that is moved live takes the volumes along that were attached
-    /// to it. Where not, its new hypervisor would not know them and refuse the guest.
-    fn moves_with_volumes(&self) -> bool {
-        true
+    /// Whether a receiver has to be started with the volumes that were attached to
+    /// the guest. Otherwise the sender tells it about them.
+    fn receives_with_volumes(&self) -> bool {
+        false
     }
 
     /// Every guest that has a hypervisor process on this machine, arrived or
@@ -595,7 +614,22 @@ pub trait Vmm: Send + Sync + 'static {
     ///
     /// Idempotent. A receiver already listening is success, and the URL it
     /// answers with is the one it is listening on, not the one that was wanted.
-    async fn prepare_receiver(&self, request: &VmRequest, mode: MigrationMode) -> Result<String>;
+    ///
+    /// `volumes` are those that were attached while the guest ran, for a backend that
+    /// [`Self::receives_with_volumes`]. They are open on the source, so nothing may
+    /// be written to them here before the guest has arrived.
+    async fn prepare_receiver(
+        &self,
+        request: &VmRequest,
+        volumes: &[Arriving],
+        mode: MigrationMode,
+    ) -> Result<String>;
+
+    /// Give a volume of a receiver that waits its limits. They belong to the
+    /// hypervisor and do not come with the guest.
+    async fn limit_received(&self, _instance: &str, _volume: &str, _limits: Limits) -> Result<()> {
+        Ok(())
+    }
 
     /// Stop listening. Must never take down a VMM that is by now holding a
     /// guest — on both backends the receiver *becomes* the guest's VMM the

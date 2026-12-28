@@ -668,6 +668,7 @@ async fn attach_once_placed(store: Arc<dyn Store>) {
             at: String::new(),
             read_only: false,
             limits: Default::default(),
+            only_on: None,
         },
         AttachmentStatus::default(),
     );

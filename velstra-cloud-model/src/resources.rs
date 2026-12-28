@@ -2801,6 +2801,12 @@ pub struct AttachmentSpec {
     /// only when the disk is attached.
     #[serde(default)]
     pub limits: crate::throttle::Limits,
+    /// The pool of the volume and its node, when only that node reaches it.
+    ///
+    /// Mirrored here for the reason `at` is, and by the same controller: another node
+    /// may have something of the same name at the same place, and would open that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_on: Option<crate::reach::OnlyOn>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2812,6 +2818,11 @@ pub struct AttachmentStatus {
     /// `/dev/vdb` — what the guest sees, reported by the node.
     pub device: Option<String>,
     pub node: Option<String>,
+    /// How the device is plugged into the guest, as its hypervisor says: the slot,
+    /// the block sizes, the serial number and so on. A node the guest moves to while
+    /// it runs gives it the same device. Empty where that is not needed or not known.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_options: std::collections::BTreeMap<String, String>,
 }
 
 impl Observed for AttachmentStatus {
@@ -3364,6 +3375,7 @@ mod tests {
                 at: String::new(),
                 read_only: false,
                 limits: Default::default(),
+                only_on: None,
             },
             AttachmentStatus::default(),
         );

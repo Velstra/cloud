@@ -191,9 +191,10 @@ from it. The guest, the volume and the attachment are of one project. Anything e
 is not opened, and `HostActions` on the attachment or the guest names the volume.
 The place itself is in the node's log.
 
-A node does not know which pool a place is in. It takes a place in another pool too
-if that carries the full name of the volume, project included, because only a copy
-of the same volume has that name.
+A node takes a place in another pool too if that carries the full name of the volume,
+project included, because only a copy of the same volume has that name. It opens no
+volume of a pool that only another node reaches, whatever is at the place: such an
+attachment carries the pool and its node in `spec.onlyOn`.
 
 A disk that is open somewhere else already stays open, because taking it from a
 running guest can lose data. The alert `disk-out-of-place` fires for its node:

@@ -5687,6 +5687,76 @@ async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
     }
 }
 
+/// A pool with a node is on that machine alone. The other one may have a file of the same
+/// name, so nothing begins that would open it there, by any of the three ways to ask.
+#[tokio::test]
+async fn a_guest_is_moved_only_where_every_one_of_its_volumes_is() {
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let guest = running_guest(&h).await;
+    let volume = "projects/p1/volumes/data";
+    for (pool, node) in [("local", "node-a"), ("shared", "")] {
+        let made = h
+            .post("pools", json!({ "id": pool, "spec": { "node": node } }))
+            .await;
+        assert!(made.status.is_success(), "{:?}", made.body);
+    }
+    let made = h
+        .post(
+            "projects/p1/volumes",
+            json!({ "id": "data", "spec": { "sizeGib": 1, "pool": "local" } }),
+        )
+        .await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+    let attached = h
+        .post(
+            "projects/p1/attachments",
+            json!({ "id": "by-hand", "spec": { "volume": volume, "instance": guest } }),
+        )
+        .await;
+    assert!(attached.status.is_success(), "{:?}", attached.body);
+    let now = velstra_cloud_model::meta::Timestamp::now().0;
+    let drain = json!({ "id": "d", "spec": {
+        "node": "node-a", "startsAt": now, "minutes": 60, "drain": true,
+    }});
+    let made = h.post("maintenance-windows", drain).await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+
+    for mode in ["Live", "Reboot"] {
+        let asked = json!({ "id": "m1", "spec": {
+            "instance": guest, "toNode": "node-b", "mode": mode,
+        }});
+        let refused = h.post("projects/p1/migrations", asked).await;
+        assert_eq!(refused.error_code(), "FAILED_PRECONDITION", "{mode}");
+        assert_eq!(refused.body["error"]["field"], "spec.toNode");
+        let why = refused.body["error"]["message"].as_str().unwrap();
+        for name in [volume, "pools/local", "node-a", "node-b"] {
+            assert!(why.contains(name), "{why}");
+        }
+    }
+    let answer = h.get(&format!("{guest}:explainMigration")).await.body;
+    let there = answer["destinations"].as_array().unwrap();
+    let there = there.iter().find(|d| d["node"] == "node-b").unwrap();
+    assert_eq!(there["why"], "VolumeOutOfReach", "{answer}");
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["willMove"], json!([]), "{told}");
+
+    // In a pool that both reach it is no reason to stay.
+    let volumes = TypedStore::<
+        velstra_cloud_model::resources::VolumeSpec,
+        velstra_cloud_model::resources::VolumeStatus,
+    >::new(h.store.clone(), "cell-1", "volumes");
+    let mut data = volumes.get(volume).await.unwrap().unwrap();
+    data.spec.pool = "shared".into();
+    data.meta.generation += 1;
+    volumes.update(&data, &writer()).await.unwrap();
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["willMove"][0]["instance"], guest, "{told}");
+    let asked = json!({ "id": "m1", "spec": { "instance": guest, "toNode": "node-b" }});
+    let made = h.post("projects/p1/migrations", asked).await;
+    assert!(made.status.is_success(), "{:?}", made.body);
+}
+
 /// A port is one guest's NIC, and the API is where that is said.
 ///
 /// Nothing used to say it, and the failure was silent and total: two instances
