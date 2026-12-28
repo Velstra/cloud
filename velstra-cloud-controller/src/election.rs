@@ -215,19 +215,24 @@ fn lease_key(cell: &str) -> String {
 /// Campaign for leadership until `shutdown`, publishing whether this process
 /// currently leads.
 ///
+/// `name` is for whoever reads the record. The holder is that and something random, so
+/// two processes that are called the same are still two, and a process that is started
+/// again is another one than before: it waits until the lease of one that did not give
+/// it back has run out.
+///
 /// The receiver starts `false`: a process that cannot reach the store has not
 /// won, and starting optimistically is how a partitioned process acts for as
 /// long as it takes to find out otherwise.
 pub fn elect(
     store: Arc<dyn Store>,
     cell: &str,
-    identity: &str,
+    name: &str,
     config: ElectionConfig,
     shutdown: watch::Receiver<bool>,
 ) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
     let key = lease_key(cell);
-    let me = identity.to_string();
+    let me = format!("{name}/{}", uuid::Uuid::new_v4());
     let handle = tokio::spawn(async move {
         campaign(store, key, me, config, tx, shutdown).await;
     });
@@ -499,6 +504,11 @@ mod tests {
             .map(|l| l.holder)
     }
 
+    /// The name a person reads in a holder.
+    fn name_in(holder: &str) -> &str {
+        holder.split('/').next().unwrap()
+    }
+
     /// A store that lets somebody else win the race between this candidate's
     /// read and its write.
     ///
@@ -646,10 +656,27 @@ mod tests {
         // And the store agrees with whichever one thinks it leads.
         let holder = leader_of(&store).await.expect("a lease was written");
         assert_eq!(
-            holder == "a",
+            name_in(&holder) == "a",
             leads_a,
             "the record names a different process"
         );
+    }
+
+    /// Two machines may have the same host name.
+    #[tokio::test(start_paused = true)]
+    async fn only_one_of_two_candidates_with_the_same_name_leads() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (_stop, shutdown) = watch::channel(false);
+        let (one, _h1) = elect(store.clone(), CELL, "host", fast(), shutdown.clone());
+        let (two, _h2) = elect(store.clone(), CELL, "host", fast(), shutdown.clone());
+
+        for _ in 0..8 {
+            tokio::time::sleep(fast().renew).await;
+            let (one, two) = (*one.borrow(), *two.borrow());
+            assert!(one ^ two, "one={one} two={two}");
+        }
+        let holder = leader_of(&store).await.expect("a lease was written");
+        assert_eq!(name_in(&holder), "host", "{holder}");
     }
 
     /// A leader that stops renewing is replaced, and not before the lease is up.
@@ -698,7 +725,8 @@ mod tests {
             died_at.elapsed() >= config.lease,
             "the takeover happened before the lease could have expired"
         );
-        assert_eq!(leader_of(&store).await.as_deref(), Some("b"));
+        let holder = leader_of(&store).await.expect("a lease was written");
+        assert_eq!(name_in(&holder), "b");
     }
 
     /// A leader that shuts down gracefully hands the lease back, so a restart
@@ -914,7 +942,8 @@ mod tests {
             "the challenger never took over the stalled leader's lease"
         );
         assert!(!*a.borrow(), "two processes believe they lead");
-        assert_eq!(leader_of(&plain).await.as_deref(), Some("b"));
+        let holder = leader_of(&plain).await.expect("a lease was written");
+        assert_eq!(name_in(&holder), "b");
     }
 
     /// A leader whose every store call fails stands down with its margin to
@@ -965,7 +994,7 @@ mod tests {
             "a process led on a lease acknowledged after its deadline"
         );
         assert_eq!(
-            leader_of(&plain).await.as_deref(),
+            leader_of(&plain).await.as_deref().map(name_in),
             Some("a"),
             "the late writes never landed, so this proved nothing"
         );

@@ -76,14 +76,12 @@ struct Args {
     #[arg(long, env = "VELSTRA_CONTROLLER_METRICS", default_value = METRICS_ADDR)]
     metrics_addr: String,
 
-    /// What this process calls itself in the leader lease.
+    /// What this process is called in the leader lease.
     ///
-    /// Defaults to the hostname, which is what makes a lease record readable
-    /// during an incident: "which machine is acting" is the first question, and
-    /// a random id answers it with a lookup. Two processes on one host must be
-    /// given distinct identities — the election is correct either way (the
-    /// compare-and-swap does not care what the holder is called), but a lease
-    /// naming a host twice tells an operator nothing.
+    /// Defaults to the host name, which is what makes a lease record readable during
+    /// an incident: "which machine is acting" is the first question. It is only for
+    /// whoever reads it. Every start adds something random, and that tells two
+    /// processes with the same name apart.
     #[arg(long, env = "VELSTRA_IDENTITY")]
     identity: Option<String>,
 
@@ -248,15 +246,13 @@ async fn main() {
     // Exactly one process acts; the others stand ready. Every controller below
     // is gated on this, so a follower holds no watch and no queue — see
     // `runner::run_when_leading`.
-    let identity = args.identity.clone().unwrap_or_else(|| {
-        std::process::Command::new("hostname")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| format!("controller-{}", std::process::id()))
-    });
+    let identity = match args.identity.clone().map_or_else(host_name, Ok) {
+        Ok(identity) => identity,
+        Err(error) => {
+            error!(%error, "cannot read this machine's host name; give a name with --identity");
+            std::process::exit(1);
+        }
+    };
     let (leader, election) = if args.no_leader_election {
         info!("leader election disabled; this process acts unconditionally");
         let (tx, rx) = watch::channel(true);
@@ -375,6 +371,12 @@ async fn main() {
     if failed {
         std::process::exit(1);
     }
+}
+
+/// Asked of the kernel: a program for it may be missing from the path of a service.
+fn host_name() -> std::io::Result<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
+    Ok(name.trim().to_string())
 }
 
 async fn serve_metrics(addr: String, metrics: Metrics, mut shutdown: watch::Receiver<bool>) {

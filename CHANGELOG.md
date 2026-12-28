@@ -36,6 +36,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   The destination does not need the image any more, and makes no disk for a guest that
   arrives. *Upgrading:* such a guest can be moved again once the agents of both nodes are
   upgraded.
+- **Two controllers may have the same name.** Each start adds something random to it in the
+  lease, so one of them leads, whatever the machines are called. A controller that is
+  stopped gives the lease back; after one that ended without that, the next one leads once
+  the lease has run out, 15 seconds by default. The controller does not need the program
+  `hostname` any more.
 - **Post-copy migration is refused.** The mode stays known, and a console does not offer
   it.
 - **Under QEMU a guest is moved live with the volumes attached to it.** Each one arrives in
