@@ -18,6 +18,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, MutexGuard};
 use velstra_cloud_model::{
     carried::Arriving,
     migration::MigrationMode,
@@ -28,7 +29,6 @@ use velstra_cloud_nodeagent::{
     Boot, Layout, QemuVmm, Scope, VmRequest, Vmm, host::Transfer, hostfs::unit_slug,
 };
 
-const GUEST: &str = "projects/p1/instances/qmove1";
 const FIRST: &str = "projects/p1/volumes/first";
 const SECOND: &str = "projects/p1/volumes/second";
 const THIRD: &str = "projects/p1/volumes/third";
@@ -40,6 +40,28 @@ const LIMITS: Limits = Limits {
 /// More than what QEMU sends of a guest once it has stopped it.
 const LAST_BYTES: usize = 256 * 1024;
 const PATIENCE: Duration = Duration::from_secs(40);
+
+/// A name that no guest has, for as long as this process runs.
+fn the_guest() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let random = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let random = random.trim().replace('-', "");
+        format!("projects/p1/instances/qmove-{random}")
+    })
+}
+
+/// The units of guests that systemd knows here. A machine with guests is not one for
+/// this test.
+fn guests_here() -> String {
+    let asked = std::process::Command::new("systemctl")
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .args(["velstra-vm-*", "velstra-in-*", "velstra-send-*"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    String::from_utf8(asked.stdout).unwrap()
+}
 
 fn can_start(guest: &Path) -> bool {
     let on_path = |program: &str| {
@@ -57,7 +79,7 @@ fn can_start(guest: &Path) -> bool {
 
 /// The two units a guest can have here: where it was started, and where it arrives.
 fn unit(prefix: &str) -> String {
-    format!("{prefix}{}.service", unit_slug(GUEST))
+    format!("{prefix}{}.service", unit_slug(the_guest()))
 }
 
 fn systemctl(args: &[&str]) -> String {
@@ -163,6 +185,9 @@ impl Wire {
     }
 }
 
+/// The guests of these tests share a vsock number, so there is one at a time.
+static ALONE: Mutex<()> = Mutex::const_new(());
+
 /// Whatever this test started ends with it.
 struct Ends;
 
@@ -185,10 +210,12 @@ struct Machine {
     another: QemuVmm,
     root: PathBuf,
     _ends: Ends,
+    /// After `_ends`: the next test begins once nothing of this one is left.
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Machine {
-    fn new(root: &Path, guest: &Path) -> Self {
+    fn new(root: &Path, guest: &Path, alone: MutexGuard<'static, ()>) -> Self {
         let layout = Layout {
             run_dir: root.join("run"),
             sockets_dir: Some(root.join("a")),
@@ -215,6 +242,7 @@ impl Machine {
             layout,
             root: root.to_path_buf(),
             _ends: Ends,
+            _alone: alone,
         }
     }
 
@@ -237,13 +265,13 @@ impl Machine {
             .unwrap();
         assert!(made.success());
         self.vmm
-            .open_volume(GUEST, volume, &self.place(volume), read_only, limits)
+            .open_volume(the_guest(), volume, &self.place(volume), read_only, limits)
             .await
             .unwrap();
     }
 
     fn console(&self) -> String {
-        std::fs::read_to_string(self.layout.console(GUEST)).unwrap_or_default()
+        std::fs::read_to_string(self.layout.console(the_guest())).unwrap_or_default()
     }
 
     /// Wait until the guest says this after what it had said by `from`.
@@ -294,7 +322,7 @@ impl Machine {
         let started = Instant::now();
         loop {
             let there = self.another.observe().await.unwrap();
-            let receiver = there.receivers.get(GUEST);
+            let receiver = there.receivers.get(the_guest());
             if let Some(received) = receiver.and_then(|r| r.volumes.as_ref()) {
                 let options: BTreeMap<_, _> = received
                     .iter()
@@ -318,7 +346,7 @@ impl Machine {
 
     async fn send(&self, url: &str) {
         let transfer = Transfer {
-            instance: GUEST.to_string(),
+            instance: the_guest().to_string(),
             url: url.to_string(),
             mode: MigrationMode::Live,
             connections: 1,
@@ -330,7 +358,7 @@ impl Machine {
 
     async fn arrives(&self) {
         let started = Instant::now();
-        while !self.another.observe().await.unwrap().runs(GUEST) {
+        while !self.another.observe().await.unwrap().runs(the_guest()) {
             assert!(
                 started.elapsed() < PATIENCE,
                 "it did not arrive: {}",
@@ -366,7 +394,9 @@ impl Machine {
 
     /// What QEMU says is set for the disk of a volume.
     fn limits_there(&self, volume: &str) -> [Value; 3] {
-        let monitor = self.another_layout().socket(GUEST, "incoming-qmp.sock");
+        let monitor = self
+            .another_layout()
+            .socket(the_guest(), "incoming-qmp.sock");
         let disks = qmp(&monitor, "query-block", json!({}));
         let name = volume.replace('/', "_");
         let its = disks.as_array().unwrap().iter().find(|disk| {
@@ -392,7 +422,7 @@ impl Machine {
 fn a_guest() -> VmRequest {
     VmRequest {
         devices: Vec::new(),
-        instance: GUEST.to_string(),
+        instance: the_guest().to_string(),
         vcpus: 1,
         memory_mib: 512,
         image: "projects/p1/images/i".into(),
@@ -414,11 +444,17 @@ async fn a_guest_with_volumes(root: &Path) -> Option<Machine> {
         eprintln!("skipped: needs root, systemd, /dev/kvm, /dev/vhost-vsock, QEMU and a guest");
         return None;
     }
-    let machine = Machine::new(root, &guest);
+    let alone = ALONE.lock().await;
+    let here = guests_here();
+    if !here.trim().is_empty() {
+        eprintln!("skipped: this machine has guests:\n{here}");
+        return None;
+    }
+    let machine = Machine::new(root, &guest, alone);
     let request = a_guest();
     machine
         .vmm
-        .create_disk(GUEST, 1, &request.image, ImageFormat::Raw)
+        .create_disk(the_guest(), 1, &request.image, ImageFormat::Raw)
         .await
         .unwrap();
     machine.vmm.start(&request).await.unwrap();
@@ -428,7 +464,7 @@ async fn a_guest_with_volumes(root: &Path) -> Option<Machine> {
     machine.says(0, "DISK vdb FIRST..").await;
     machine.attach(SECOND, b"SECOND.", false, LIMITS).await;
     machine.says(0, "DISK vdc SECOND.").await;
-    machine.vmm.close_volume(GUEST, FIRST).await.unwrap();
+    machine.vmm.close_volume(the_guest(), FIRST).await.unwrap();
     machine.attach(THIRD, b"THIRD..", true, none).await;
     machine.says(0, "DISK vdb THIRD..").await;
     Some(machine)
@@ -455,11 +491,11 @@ async fn a_guest_takes_its_volumes_along() {
     let url = machine.receiver(&a_guest()).await;
     machine
         .another
-        .limit_received(GUEST, SECOND, LIMITS)
+        .limit_received(the_guest(), SECOND, LIMITS)
         .await
         .unwrap();
     let there = machine.another.observe().await.unwrap();
-    let received = there.receivers[GUEST].volumes.clone().unwrap();
+    let received = there.receivers[the_guest()].volumes.clone().unwrap();
     assert_eq!(received[SECOND].limits, LIMITS);
     assert!(machine.receiver_may_write().is_empty());
     let wire = Wire::to(&url, &machine.root);
@@ -472,7 +508,7 @@ async fn a_guest_takes_its_volumes_along() {
     machine.end("velstra-vm-");
 
     let here = machine.another.observe().await.unwrap();
-    assert_eq!(here.vms[GUEST].state, InstanceState::Running);
+    assert_eq!(here.vms[the_guest()].state, InstanceState::Running);
     let open: Vec<_> = here.volumes.keys().cloned().collect();
     assert_eq!(open, [SECOND, THIRD]);
     assert_eq!(here.device_options, before);
@@ -483,12 +519,16 @@ async fn a_guest_takes_its_volumes_along() {
     machine.says(said, "DISK vdc SECOND.").await;
     machine.says(said, "DISK vdb THIRD..").await;
     // It is attached here now, and is detached like any other.
-    machine.another.close_volume(GUEST, SECOND).await.unwrap();
+    machine
+        .another
+        .close_volume(the_guest(), SECOND)
+        .await
+        .unwrap();
     assert!(!machine.receiver_may_write().contains("second"));
     let here = machine.another.observe().await.unwrap();
     let open: Vec<_> = here.volumes.keys().cloned().collect();
     assert_eq!(open, [THIRD]);
-    machine.another.delete(GUEST).await.unwrap();
+    machine.another.delete(the_guest()).await.unwrap();
 }
 
 /// The source is gone once it has sent everything. What it sent is enough.
@@ -510,7 +550,7 @@ async fn a_source_that_dies_after_the_handover_takes_no_volume_with_it() {
     assert_eq!(machine.receiver_may_write(), source);
     let said = machine.console().len();
     machine.says(said, "DISK vdc SECOND.").await;
-    machine.another.delete(GUEST).await.unwrap();
+    machine.another.delete(the_guest()).await.unwrap();
 }
 
 /// The last of it never arrives. The receiver does not take a volume for that.
@@ -529,7 +569,7 @@ async fn a_receiver_that_got_only_a_part_never_writes() {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(5) {
         assert!(machine.receiver_may_write().is_empty());
-        assert!(!machine.another.observe().await.unwrap().runs(GUEST));
+        assert!(!machine.another.observe().await.unwrap().runs(the_guest()));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -545,16 +585,16 @@ async fn a_move_that_is_called_off_leaves_the_volumes_where_they_are() {
     let source = machine.source_may_write();
     let url = machine.receiver(&a_guest()).await;
     let slow = json!({ "max-bandwidth": 1 << 20 });
-    let monitor = machine.layout.socket(GUEST, "qmp.sock");
+    let monitor = machine.layout.socket(the_guest(), "qmp.sock");
     qmp(&monitor, "migrate-set-parameters", slow);
     machine.send(&url).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(machine.receiver_may_write().is_empty());
-    machine.vmm.cancel_send(GUEST).await.unwrap();
+    machine.vmm.cancel_send(the_guest()).await.unwrap();
     // It ends by itself when the other side hangs up, and does not answer while it
     // does. An agent asks again in its next pass, and so does this.
     let started = Instant::now();
-    while let Err(why) = machine.another.tear_down_receiver(GUEST).await {
+    while let Err(why) = machine.another.tear_down_receiver(the_guest()).await {
         assert!(started.elapsed() < PATIENCE, "{why}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -566,6 +606,6 @@ async fn a_move_that_is_called_off_leaves_the_volumes_where_they_are() {
     }
     let said = machine.console().len();
     machine.says(said, "DISK vdc SECOND.").await;
-    machine.vmm.close_volume(GUEST, SECOND).await.unwrap();
-    machine.vmm.delete(GUEST).await.unwrap();
+    machine.vmm.close_volume(the_guest(), SECOND).await.unwrap();
+    machine.vmm.delete(the_guest()).await.unwrap();
 }

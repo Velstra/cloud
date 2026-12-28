@@ -24,11 +24,32 @@ use velstra_cloud_nodeagent::{
 };
 use velstra_cloud_store::Store;
 
-const GUEST: &str = "projects/p1/instances/qlimit1";
 const ROOT: &str = "projects/p1/volumes/root";
 const DATA: &str = "projects/p1/volumes/data";
 const LATE: &str = "projects/p1/volumes/late";
 const PATIENCE: Duration = Duration::from_secs(40);
+
+/// A name that no guest has, for as long as this process runs.
+fn the_guest() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let random = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let random = random.trim().replace('-', "");
+        format!("projects/p1/instances/qlimit-{random}")
+    })
+}
+
+/// The units of guests that systemd knows here. A machine with guests is not one for
+/// this test.
+fn guests_here() -> String {
+    let asked = std::process::Command::new("systemctl")
+        .args(["list-units", "--all", "--plain", "--no-legend"])
+        .args(["velstra-vm-*", "velstra-in-*", "velstra-send-*"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    String::from_utf8(asked.stdout).unwrap()
+}
 
 fn can_start(guest: &Path) -> bool {
     let on_path = |program: &str| {
@@ -49,7 +70,7 @@ struct Ends;
 
 impl Ends {
     fn kill() {
-        let unit = format!("velstra-vm-{}.service", unit_slug(GUEST));
+        let unit = format!("velstra-vm-{}.service", unit_slug(the_guest()));
         for args in [
             &["kill", "--signal=SIGKILL", &unit][..],
             &["stop", &unit],
@@ -94,7 +115,7 @@ impl Machine {
             .status();
         assert!(made.unwrap().success());
         let name = format!("projects/p1/attachments/{id}");
-        create_attachment(&self.store, &name, volume, GUEST, "node-a").await;
+        create_attachment(&self.store, &name, volume, the_guest(), "node-a").await;
         let mut stored = read_attachment(&self.store, &name).await;
         stored.spec.at = at.display().to_string();
         stored.spec.limits = limits;
@@ -117,7 +138,7 @@ impl Machine {
     }
 
     fn qmp(&self, command: &str, arguments: Value) -> Value {
-        let socket = self.layout.sockets(GUEST).join("qmp.sock");
+        let socket = self.layout.sockets(the_guest()).join("qmp.sock");
         let stream = UnixStream::connect(&socket).unwrap_or_else(|e| panic!("{socket:?}: {e}"));
         let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
         lines.next().unwrap().unwrap();
@@ -161,12 +182,12 @@ impl Machine {
             let pass = agent.resync().await;
             let vmm = QemuVmm::new(self.layout.clone());
             let host = vmm.observe().await.unwrap();
-            let state = host.vms.get(GUEST).map(|vm| vm.state);
+            let state = host.vms.get(the_guest()).map(|vm| vm.state);
             let is_open = |volume: &str| host.volumes.contains_key(volume);
             if state == Some(InstanceState::Running) && is_open(ROOT) && is_open(DATA) {
                 return;
             }
-            let guest = common::read_instance(&self.store, GUEST).await;
+            let guest = common::read_instance(&self.store, the_guest()).await;
             assert!(
                 started.elapsed() < PATIENCE,
                 "{state:?}, {pass:?}, {:?}",
@@ -194,8 +215,12 @@ async fn a_volume_has_its_limits_for_as_long_as_it_is_open() {
         eprintln!("skipped: no root, no QEMU, no KVM or no guest in VELSTRA_TEST_GUEST");
         return;
     }
+    let here = guests_here();
+    if !here.trim().is_empty() {
+        eprintln!("skipped: this machine has guests:\n{here}");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    Ends::kill();
     let _ends = Ends;
     let root = dir.path().to_path_buf();
     let machine = Machine {
@@ -217,8 +242,8 @@ async fn a_volume_has_its_limits_for_as_long_as_it_is_open() {
         },
         root,
     };
-    create_instance(&machine.store, GUEST, Some("node-a"), None, &[]).await;
-    common::edit_instance(&machine.store, GUEST, |spec| {
+    create_instance(&machine.store, the_guest(), Some("node-a"), None, &[]).await;
+    common::edit_instance(&machine.store, the_guest(), |spec| {
         spec.boot_volume = ROOT.into();
         spec.vcpus = 1;
         spec.memory_mib = 256;
@@ -299,7 +324,7 @@ async fn a_raw_volume_somebody_else_has_is_opened_once_it_is_free(machine: &Mach
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let vmm = QemuVmm::new(machine.layout.clone());
-    let open = || vmm.open_volume(GUEST, LATE, &at, false, limits(40, 0, 0));
+    let open = || vmm.open_volume(the_guest(), LATE, &at, false, limits(40, 0, 0));
     let mut refused = Vec::new();
     for _ in 0..2 {
         refused.push(open().await.map_err(|e| e.to_string()));

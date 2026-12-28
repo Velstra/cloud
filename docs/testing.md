@@ -147,6 +147,7 @@ loop device and the two pools afterwards.
 
 `qemu_moves_a_guest_with_volumes` moves a guest from one QEMU to another on the same
 machine, with volumes in a directory. It needs `/dev/vhost-vsock` as well.
+It and `qemu_limits_a_volume` are skipped on a machine that has guests already.
 
 `a_hypervisor_gives_a_volume_back` prints two `ok:` lines for each hypervisor: a volume goes to the next
 guest only when the first one's hypervisor has closed it, taken off the list or deleted.
