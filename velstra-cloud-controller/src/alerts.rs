@@ -18,6 +18,7 @@
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
 //! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
+//! | `volume-attached-twice` | more than one attachment has been given the place of one volume; it names them |
 //! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point from which its guests may be started elsewhere once somebody confirms that the machine is off ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
@@ -232,6 +233,9 @@ pub const RULES: &[(&str, Severity)] = &[
     // A guest may be writing to what is not its own. It is left that way until
     // somebody decides, so somebody has to know.
     ("disk-out-of-place", Severity::Critical),
+    // Two guests may be writing to one volume. Neither loses it until somebody
+    // decides which one keeps it.
+    ("volume-attached-twice", Severity::Critical),
     // Data is being carried on fewer disks than it should be, or the cluster
     // says it is in trouble. One more failure is the whole point.
     ("ceph-error", Severity::Critical),
@@ -300,6 +304,36 @@ pub struct Transitions {
 /// on it: an operator repairs an object.
 pub fn for_unreadable(objects: &[Unreadable]) -> Vec<Alert> {
     objects.iter().map(cannot_be_read).collect()
+}
+
+/// One alert for each volume that more than one attachment has a place of. A cell can
+/// have those from before a volume named its holder, and none is taken from its guest.
+pub fn for_volumes_attached_twice(
+    attachments: &[velstra_cloud_model::resources::Attachment],
+) -> Vec<Alert> {
+    let mut by_volume: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for attachment in attachments.iter().filter(|a| !a.spec.at.is_empty()) {
+        let said = format!("{} for {}", attachment.meta.name, attachment.spec.instance);
+        by_volume
+            .entry(&attachment.spec.volume)
+            .or_default()
+            .push(said);
+    }
+    let twice = by_volume.into_iter().filter(|(_, held)| held.len() > 1);
+    twice
+        .map(|(volume, mut held)| {
+            held.sort();
+            Alert {
+                rule: "volume-attached-twice",
+                subject: volume.to_string(),
+                message: format!(
+                    "{volume} has more than one attachment: {}. Stop all of these guests but one \
+                     and detach the volume from them",
+                    held.join(", ")
+                ),
+            }
+        })
+        .collect()
 }
 
 fn cannot_be_read(object: &Unreadable) -> Alert {
@@ -2100,6 +2134,7 @@ mod tests {
     fn every_rule_has_a_severity_and_the_loud_ones_are_loud() {
         assert_eq!(severity_of("node-silent"), Severity::Critical);
         assert_eq!(severity_of("ceph-osd-down"), Severity::Critical);
+        assert_eq!(severity_of("volume-attached-twice"), Severity::Critical);
         assert_eq!(severity_of("pool-nearly-full"), Severity::Warning);
         // A rule nobody classified is quiet, not loud: an unclassified rule
         // that woke somebody at three in the morning would be the last time

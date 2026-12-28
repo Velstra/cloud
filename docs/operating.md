@@ -212,6 +212,12 @@ opens the volume's own place or nothing. Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are
 open nowhere else.
 
+A volume belongs to one guest at a time. The alert `volume-attached-twice` fires for a
+volume that already had two attachments before the cell kept to that, and names both
+attachments and their guests. Neither loses the volume by itself. Decide which guest keeps
+it, stop the other one and take the volume off its `spec.volumes`, or delete its
+attachment if that was made by hand. Then check the file system on the volume.
+
 A hypervisor that does not answer says nothing about the disks of its guest. The
 condition and the alert stay as they were until it answers or the guest is started
 again.

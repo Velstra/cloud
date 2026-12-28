@@ -65,6 +65,7 @@ const OWN_WORDS: &[&str] = &[
     "SubnetNotAddressable",
     "Unused",
     "VmFailed",
+    "WaitingForVolumes",
     "WrongPlace",
     // Volumes and their copies.
     "Destroying",
@@ -217,7 +218,8 @@ const NOT_DONE: Phrases = &[
     ("of memory left", "its machine has not enough memory left"),
     (
         "nothing has attached it yet",
-        "its boot volume is not attached yet",
+        "its boot volume is not attached yet. That is done once it is ready and no other guest \
+         has it",
     ),
     (
         "so there is nothing to boot from",

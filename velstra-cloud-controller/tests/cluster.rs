@@ -239,7 +239,7 @@ async fn settled_cell() -> Cell {
         .await
         .unwrap();
 
-    let volume: Volume = Resource::new(
+    let mut volume: Volume = Resource::new(
         meta("projects/p1/volumes/v1"),
         VolumeSpec {
             source_backup: None,
@@ -254,14 +254,6 @@ async fn settled_cell() -> Cell {
             ..Default::default()
         },
     );
-    cell.volumes
-        .create(
-            &volume,
-            &velstra_cloud_model::access::Writer::controller("test"),
-        )
-        .await
-        .unwrap();
-
     let mut attachment: Attachment = Resource::new(
         meta("projects/p1/attachments/a1"),
         AttachmentSpec {
@@ -281,6 +273,18 @@ async fn settled_cell() -> Cell {
         },
     );
     attachment.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+    // Its one attachment has it, and that is written once.
+    let its = velstra_cloud_model::resources::holds(&attachment.meta);
+    let label = velstra_cloud_model::resources::HELD_BY.to_string();
+    volume.meta.labels.insert(label, its);
+    cell.volumes
+        .create(
+            &volume,
+            &velstra_cloud_model::access::Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+
     cell.attachments
         .create(
             &attachment,

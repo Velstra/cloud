@@ -25,20 +25,28 @@
 //! inconvenience, it is data. So this controller marks its own work with
 //! [`MINTED_FOR`] and touches nothing else, for ever.
 
-use tracing::{info, warn};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use tracing::{debug, info, warn};
 use velstra_cloud_model::{
     Resource,
     access::Writer,
     ha,
-    meta::{Meta, ResourceName},
+    meta::{Meta, ResourceName, Timestamp},
     resources::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
-        MINTED_FOR,
+        MINTED_FOR, NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus,
     },
 };
 use velstra_cloud_store::TypedStore;
 
-use crate::{Result, runner::Reconciler};
+use crate::{
+    Result,
+    runner::{Reconciler, Related},
+};
 
 const WHO: &str = "disk";
 
@@ -47,6 +55,12 @@ pub struct DiskController {
     /// Read to answer one question: is the guest this attachment was made for
     /// still there? See [`DiskController::collect_the_abandoned`].
     instances: TypedStore<InstanceSpec, InstanceStatus>,
+    /// Read to answer whether a node that still holds an attachment is off for good.
+    nodes: Option<TypedStore<NodeSpec, NodeStatus>>,
+    /// Attachments that have a volume some guest waits for, and the guests: they are
+    /// looked at again when the attachment is gone. Of the guest's own as well, for as
+    /// long as another one may still be given the volume.
+    waited_for: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
 }
 
 impl DiskController {
@@ -57,7 +71,16 @@ impl DiskController {
         Self {
             attachments,
             instances,
+            nodes: None,
+            waited_for: Arc::default(),
         }
+    }
+
+    /// Without them the hold of a node ends only by its own word, or with the
+    /// recovery of the guest.
+    pub fn with_nodes(mut self, nodes: TypedStore<NodeSpec, NodeStatus>) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 }
 
@@ -160,6 +183,113 @@ impl DiskController {
         Ok(())
     }
 
+    /// Give every attachment of a guest to the node that has the guest.
+    ///
+    /// Ownership follows the guest only after the destination actually claims it.
+    /// This includes attachments created through the API: the minted label
+    /// controls lifecycle, not whether an attached disk follows its guest.
+    /// The old node closes its handle before the new node claims the attachment. One
+    /// that is confirmed to be off closes nothing any more, so its hold ends the way
+    /// its hold on the guest did: when the guest was recovered from it, and also when
+    /// it was lost right after the guest had moved.
+    ///
+    /// One that is on its way out follows as well. A guest that moved while it runs
+    /// took the volume along, and only the node it is on can close it.
+    async fn follow(&self, name: &str, instance: &Instance, node: &str) -> Result<()> {
+        let all = self.attachments.list().await?;
+        let its = all
+            .into_iter()
+            .filter(|a| a.spec.instance == name && is_beside(a, name));
+        for attachment in its {
+            let mut next = attachment.clone();
+            if attachment.spec.node != node {
+                next.spec.node = node.to_string();
+                next.meta.generation += 1;
+                ha::unmark_fenced_from(&mut next.meta.labels, node);
+            }
+            let holder = attachment.status.node.as_deref();
+            if let Some(holder) = holder.filter(|holder| *holder != node)
+                && !ha::taken_from(&next.meta.labels, Some(node), holder)
+                && (ha::taken_from(&instance.meta.labels, Some(node), holder)
+                    || self.is_off(holder).await?)
+            {
+                ha::mark_fenced_from(&mut next.meta.labels, holder);
+            }
+            if next != attachment {
+                let who = Writer::controller(WHO);
+                self.attachments.update(&next, &who).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_off(&self, node: &str) -> Result<bool> {
+        match &self.nodes {
+            Some(nodes) => is_off(nodes, node).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Look at this guest again when this attachment is gone.
+    fn wait_for(&self, attachment: &str, guest: &str) {
+        let mut waited_for = self.lock();
+        let guests = waited_for.entry(attachment.to_string()).or_default();
+        guests.insert(guest.to_string());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
+        self.waited_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget(&self, is_done: impl Fn(&str, &str) -> bool) {
+        self.lock().retain(|attachment, guests| {
+            guests.retain(|guest| !is_done(attachment, guest));
+            !guests.is_empty()
+        });
+    }
+
+    /// The attachment that has this volume, if there is one: of another guest, or this
+    /// guest's own that is still being detached.
+    ///
+    /// A detach is finished first, and then the volume is attached anew: half way
+    /// through, nobody knows whether its node has closed it already.
+    async fn has_it(&self, volume: &str, guest: &str) -> Result<Option<String>> {
+        loop {
+            let all = self.attachments.list().await?;
+            let Some(holder) = all.iter().find(|a| a.spec.volume == volume) else {
+                return Ok(None);
+            };
+            let holder = holder.meta.name.to_string();
+            self.wait_for(&holder, guest);
+            // Asked after that was noted. One that went before is not announced again.
+            if self.attachments.exists(&holder).await? {
+                return Ok(Some(holder));
+            }
+        }
+    }
+
+    /// Have a volume closed, and its attachment go once that is done.
+    ///
+    /// Not deleted here. A node closes what an attachment on its way out names, and
+    /// until it has, the attachment is all that keeps the volume from being given to
+    /// another guest. Only one that no node has taken up is open nowhere.
+    async fn ask_to_let_go(&self, attachment: &Attachment) -> Result<()> {
+        let who = Writer::controller(WHO);
+        if attachment.status.node.is_none() && attachment.meta.finalizers.is_empty() {
+            let name = attachment.meta.name.to_string();
+            let revision = attachment.meta.revision;
+            self.attachments.delete(&name, revision, &who).await?;
+            return Ok(());
+        }
+        let mut next = attachment.clone();
+        next.meta.deleted_at = Some(Timestamp::now());
+        next.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+        self.attachments.update(&next, &who).await?;
+        Ok(())
+    }
+
     /// Every disk this controller attached for a guest that no longer exists.
     ///
     /// Only its own, as everywhere else here: an attachment somebody made by
@@ -170,13 +300,7 @@ impl DiskController {
             if existing.meta.is_deleting() {
                 continue;
             }
-            self.attachments
-                .delete(
-                    &existing.meta.name.to_string(),
-                    existing.meta.revision,
-                    &Writer::controller(WHO),
-                )
-                .await?;
+            self.ask_to_let_go(&existing).await?;
             info!(
                 instance,
                 volume = %existing.spec.volume,
@@ -193,6 +317,22 @@ impl Reconciler for DiskController {
 
     fn name(&self) -> &'static str {
         WHO
+    }
+
+    fn related(&self) -> Vec<Related> {
+        let waited_for = self.waited_for.clone();
+        vec![Related::named(
+            self.attachments.prefix(),
+            move |attachment| {
+                let waited_for = waited_for.lock().unwrap_or_else(PoisonError::into_inner);
+                waited_for
+                    .get(attachment)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect()
+            },
+        )]
     }
 
     /// The other disks of the guest are looked after. See [`boot_first`].
@@ -213,6 +353,7 @@ impl Reconciler for DiskController {
             // yet — leaves an attachment nothing will ever enqueue again, since
             // a resync walks the objects that *exist*. The sweep below is what
             // catches those.
+            self.forget(|_, guest| guest == name);
             return self.detach_all(name).await;
         };
         // A guest on its way out takes its disks with it, now rather than once
@@ -231,7 +372,13 @@ impl Reconciler for DiskController {
         // Deleting the attachment instead puts it in the branch that closes the
         // volume and releases its finalizer, which is the sequence this whole
         // pair of controllers is built around.
+        //
+        // By the node that has the guest, also when it was moved while its
+        // attachments were on their way out: only that one has them open.
         if instance.meta.is_deleting() {
+            if let Some(node) = &instance.status.node {
+                self.follow(name, instance, node).await?;
+            }
             return self.detach_all(name).await;
         }
 
@@ -262,14 +409,30 @@ impl Reconciler for DiskController {
             let Some(attachment) = attachment_name(name, volume) else {
                 continue;
             };
-            if mine.iter().any(|a| a.meta.name.to_string() == attachment) {
+            if let Some(its) = mine.iter().find(|a| a.meta.name.to_string() == attachment)
+                && !its.meta.is_deleting()
+            {
+                // With a place it has the volume, and nobody else is given it.
+                if !its.spec.at.is_empty() {
+                    self.forget(|waited_for, guest| waited_for == attachment && guest == name);
+                }
                 continue;
             }
+            // One volume, one guest. Which of two that ask at the same moment gets it is
+            // not decided here: see `AttachmentController::holder_of`.
+            if let Some(holder) = self.has_it(volume, name).await? {
+                debug!(instance = name, %volume, %holder, "waiting for a volume");
+                continue;
+            }
+            // The other one may be faster, and then this one goes again.
+            self.wait_for(&attachment, name);
             let Ok(parsed) = ResourceName::parse(&attachment) else {
                 continue;
             };
             let mut meta = Meta::new(parsed, instance.meta.placement.clone());
             meta.labels.insert(MINTED_FOR.to_string(), name.to_string());
+            // From the start: a node may open it as soon as its place is known.
+            meta.add_finalizer(NODE_RELEASE_FINALIZER);
             let asked = Resource::new(
                 meta,
                 AttachmentSpec {
@@ -303,38 +466,12 @@ impl Reconciler for DiskController {
             }
         }
 
-        // Ownership follows the guest only after the destination actually claims it.
-        // This includes attachments created through the API: the minted label
-        // controls lifecycle, not whether an attached disk follows its guest.
-        // The old node closes its handle before the new node claims the attachment. One
-        // the guest was recovered from is confirmed to be off and closes nothing any
-        // more, so its hold ends the way its hold on the guest did.
-        for attachment in self
-            .attachments
-            .list()
-            .await?
-            .into_iter()
-            .filter(|a| a.spec.instance == name && is_beside(a, name))
-        {
-            if !attachment.meta.is_deleting() && attachment.spec.node != node {
-                let mut next = attachment.clone();
-                next.spec.node = node.clone();
-                next.meta.generation += 1;
-                ha::unmark_fenced_from(&mut next.meta.labels, &node);
-                if let Some(holder) = attachment.status.node.as_deref()
-                    && ha::taken_from(&instance.meta.labels, Some(&node), holder)
-                {
-                    ha::mark_fenced_from(&mut next.meta.labels, holder);
-                }
-                self.attachments
-                    .update(&next, &Writer::controller(WHO))
-                    .await?;
-            }
-        }
+        self.follow(name, instance, &node).await?;
 
         // Taken off the list: detach. Only ours — an attachment somebody made by
-        // hand is theirs, and removing it would be a detach nobody asked for.
-        for existing in &mine {
+        // hand is theirs, and removing it would be a detach nobody asked for. Read
+        // again, because they may just have been given to another node.
+        for existing in &self.mine(name).await? {
             if instance.spec.volumes.contains(&existing.spec.volume)
                 || existing.spec.volume == instance.spec.boot_volume
             {
@@ -343,13 +480,7 @@ impl Reconciler for DiskController {
             if existing.meta.is_deleting() {
                 continue;
             }
-            self.attachments
-                .delete(
-                    &existing.meta.name.to_string(),
-                    existing.meta.revision,
-                    &Writer::controller(WHO),
-                )
-                .await?;
+            self.ask_to_let_go(existing).await?;
             info!(
                 instance = name,
                 volume = %existing.spec.volume,
@@ -359,6 +490,13 @@ impl Reconciler for DiskController {
 
         Ok(())
     }
+}
+
+/// Whether somebody has confirmed that this node is off.
+pub(crate) async fn is_off(nodes: &TypedStore<NodeSpec, NodeStatus>, node: &str) -> Result<bool> {
+    let name = format!("nodes/{}", node.trim_start_matches("nodes/"));
+    let node = nodes.get(&name).await?;
+    Ok(node.is_some_and(|node| ha::NodeView::of(&node).is_confirmed_off()))
 }
 
 fn is_taken(e: &velstra_cloud_store::typed::TypedError) -> bool {
@@ -495,6 +633,39 @@ pub mod tests {
         assert!(attachments.list().await.unwrap().is_empty());
     }
 
+    /// The node that has it open is asked to close it. Until it has said that it did,
+    /// the attachment is there, and nobody else can have the volume.
+    #[tokio::test]
+    async fn a_disk_that_is_open_stays_attached_until_its_node_has_closed_it() {
+        for is_deleted in [false, true] {
+            let (disk, attachments, instances) = cell().await;
+            guest(&instances, &["projects/p1/volumes/data"], Some("nodes/n1")).await;
+            let mut object = instances.get(GUEST).await.unwrap().unwrap();
+            disk.reconcile(GUEST, Some(&object)).await.unwrap();
+            let mut open = attachments.list().await.unwrap().remove(0);
+            open.status.node = Some("nodes/n1".into());
+            open.status.attached = true;
+            attachments
+                .update(&open, &Writer::agent("nodes/n1"))
+                .await
+                .unwrap();
+
+            match is_deleted {
+                true => object.meta.deleted_at = Some(Timestamp::now()),
+                false => object.spec.volumes.clear(),
+            }
+            for _ in 0..3 {
+                disk.reconcile(GUEST, Some(&object)).await.unwrap();
+            }
+            disk.reconcile(GUEST, None).await.unwrap();
+            let left = attachments.list().await.unwrap();
+            assert_eq!(left.len(), 1, "deleted while the volume is open");
+            assert!(left[0].meta.is_deleting());
+            assert!(left[0].meta.has_finalizer(NODE_RELEASE_FINALIZER));
+            assert!(left[0].status.attached);
+        }
+    }
+
     #[tokio::test]
     async fn taking_a_disk_off_the_list_detaches_it() {
         let (disk, attachments, instances) = cell().await;
@@ -577,6 +748,90 @@ pub mod tests {
                 .map(|a| a.meta.name.to_string())
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod when_a_volume_is_put_back {
+    use std::time::Duration;
+
+    use velstra_cloud_store::{MemoryStore, Store};
+
+    use super::{tests::*, *};
+    use crate::{LoopConfig, Metrics, run};
+
+    #[tokio::test]
+    async fn it_is_attached_anew_as_soon_as_the_detach_is_done() {
+        is_attached_when_the_other_is_gone(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_waits_for_another_one_gets_it_as_soon_as_that_let_go() {
+        is_attached_when_the_other_is_gone(false).await;
+    }
+
+    /// The guest is looked at again when the old attachment, its own or another one's,
+    /// is gone, and not at the next resync. Until then nothing is made for it.
+    async fn is_attached_when_the_other_is_gone(is_its_own: bool) {
+        let raw: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let attachments: TypedStore<AttachmentSpec, AttachmentStatus> =
+            TypedStore::new(raw.clone(), "cell-1", "attachments");
+        let instances = TypedStore::new(raw.clone(), "cell-1", "instances");
+        let disk = DiskController::new(attachments.clone(), instances.clone());
+        let data = "projects/p1/volumes/data";
+        let guest = guest(&instances, &[data], Some("nodes/n1")).await;
+        let name = attachment_name(GUEST, data).unwrap();
+        disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+        let mut old = attachments.get(&name).await.unwrap().unwrap();
+        let test = Writer::controller("test");
+        if !is_its_own {
+            let revision = old.meta.revision;
+            attachments.delete(&name, revision, &test).await.unwrap();
+            old.meta = by_hand("projects/p1/attachments/other-data");
+            old.meta.add_finalizer(NODE_RELEASE_FINALIZER);
+            old.spec.instance = "projects/p1/instances/other".into();
+            attachments.create(&old, &test).await.unwrap();
+            old = attachments.list().await.unwrap().remove(0);
+        }
+        disk.ask_to_let_go(&old).await.unwrap();
+        let held_by = old.meta.name.to_string();
+
+        let config = LoopConfig {
+            resync: Duration::from_secs(3600),
+            rate: Duration::ZERO,
+            ..LoopConfig::default()
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let metrics = Metrics::new();
+        let running = tokio::spawn(run(
+            Arc::new(disk),
+            instances,
+            raw,
+            config,
+            metrics,
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let all = attachments.list().await.unwrap();
+        let [going] = &all[..] else {
+            panic!("{all:#?}");
+        };
+        assert!(going.meta.uid == old.meta.uid && going.meta.is_deleting());
+
+        attachments
+            .delete(&held_by, going.meta.revision, &test)
+            .await
+            .unwrap();
+        let anew = async {
+            while attachments.get(&name).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), anew)
+            .await
+            .expect("nobody attached it again");
+        let _ = stop.send(true);
+        let _ = running.await;
     }
 }
 
@@ -781,6 +1036,67 @@ mod boot_volume_tests {
             disk.reconcile(GUEST, Some(&guest)).await.unwrap();
             let back = attachments.list().await.unwrap().remove(0);
             assert_eq!(ha::fenced_from(&back.meta.labels).count(), 0);
+        }
+    }
+
+    /// The guest took the volume along, so the node it left cannot close it, and must
+    /// not be the one that is asked whether it did.
+    #[tokio::test]
+    async fn a_disk_that_is_being_detached_follows_its_guest_as_well() {
+        for is_deleted in [false, true] {
+            let (disk, attachments, instances) = cell().await;
+            let mut guest = booted_from(&instances, "projects/p1/volumes/root-1", &[]).await;
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            let mut going = attachments.list().await.unwrap().remove(0);
+            going.meta.deleted_at = Some(Timestamp::now());
+            let test = Writer::controller("test");
+            attachments.update(&going, &test).await.unwrap();
+            guest.status.node = Some("nodes/n2".into());
+            guest.meta.deleted_at = is_deleted.then(Timestamp::now);
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            let moved = attachments.list().await.unwrap().remove(0);
+            assert_eq!(moved.spec.node, "nodes/n2");
+            assert!(moved.meta.is_deleting());
+        }
+    }
+
+    /// The guest has moved, and the node it left is lost before it has said that it let
+    /// go. Only once somebody has confirmed that it is off is nobody waiting for that,
+    /// and not any more when it is heard again.
+    #[tokio::test]
+    async fn a_node_that_is_off_does_not_keep_the_disk_of_a_guest_that_left_it() {
+        for (confirmed, is_off) in [(None, false), (Some(41), false), (Some(42), true)] {
+            let (disk, attachments, instances) = cell().await;
+            let store = std::sync::Arc::new(velstra_cloud_store::MemoryStore::new());
+            let nodes = TypedStore::new(store, "cell-1", "nodes");
+            let disk = disk.with_nodes(nodes.clone());
+            let test = Writer::controller("test");
+            let status = NodeStatus {
+                last_heartbeat: Timestamp(42),
+                ..Default::default()
+            };
+            let mut node = Resource::new(meta("nodes/n1"), NodeSpec::default(), status);
+            if let Some(heard) = confirmed {
+                let label = ha::FENCED_HEARTBEAT_LABEL.to_string();
+                node.meta.labels.insert(label, u64::to_string(&heard));
+            }
+            nodes.create(&node, &test).await.unwrap();
+
+            let mut guest = booted_from(&instances, "projects/p1/volumes/root-1", &[]).await;
+            disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            let mut held = attachments.list().await.unwrap().remove(0);
+            held.status.node = Some("nodes/n1".into());
+            let source = Writer::agent("nodes/n1");
+            attachments.update(&held, &source).await.unwrap();
+            guest.status.node = Some("nodes/n2".into());
+            for _ in 0..2 {
+                disk.reconcile(GUEST, Some(&guest)).await.unwrap();
+            }
+            let mut moved = attachments.list().await.unwrap().remove(0);
+            assert_eq!(moved.spec.node, "nodes/n2");
+            moved.status.node = Some("nodes/n2".into());
+            let taken = attachments.update(&moved, &Writer::agent("nodes/n2")).await;
+            assert_eq!(taken.is_ok(), is_off, "{taken:?}");
         }
     }
 

@@ -2385,6 +2385,7 @@ impl Agent {
             set_condition(&mut next.status.conditions, ready);
         }
         cell.misplaced.say_on_guest(&mut next);
+        open_disks::say_what_is_missing(&mut next, &host);
         set_condition(
             &mut next.status.conditions,
             release_condition(released, stored.meta.is_deleting(), acted_on),
