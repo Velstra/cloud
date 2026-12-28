@@ -363,6 +363,23 @@ impl Agent {
                 continue;
             }
 
+            // Nor its own disk, if the storage there is another one.
+            if running_here && !migration.meta.is_deleting() {
+                match self.has_its_root_disk_there(migration, &current).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let to = migration.destination();
+                        let wait = format!("Waiting until {to} has found the root disk");
+                        moving.progress.insert(name, wait);
+                        continue;
+                    }
+                    Err(why) => {
+                        moving.trouble.insert(name, why);
+                        continue;
+                    }
+                }
+            }
+
             // While a cold move is open, a guest that is not running here is one
             // this node has stopped for it, and not one to start again. An open
             // migration is proof that the guest ran here: `may_migrate` refuses
@@ -554,6 +571,16 @@ impl Agent {
             let has_begun = step == SourceStep::Send;
             let ready = self.has_its_volumes_there(migration, current, host, has_begun);
             tied = ready.await.err();
+        }
+        if step == SourceStep::Announce && tied.is_none() {
+            tied = match self.has_its_root_disk_there(migration, current).await {
+                Ok(true) => None,
+                Ok(false) => Some(format!(
+                    "{to} has another disk at the place of this guest's root disk; see that both \
+                     nodes mount the same storage. The guest stays here"
+                )),
+                Err(why) => Some(why),
+            };
         }
         if step == SourceStep::Announce
             && let Some(why) = tied
@@ -1165,8 +1192,10 @@ impl Agent {
             } else {
                 DestinationStep::Nothing
             };
+            let has_its_disk = self.has_the_root_disk(migration, instance.as_ref()).await;
             let outcome = match step {
-                DestinationStep::Nothing => Ok(false),
+                DestinationStep::Nothing => has_its_disk.map(|()| false),
+                DestinationStep::Listen if has_its_disk.is_err() => has_its_disk.map(|()| false),
                 DestinationStep::Listen => {
                     self.prepare_to_receive(
                         migration,
@@ -1433,24 +1462,6 @@ impl Agent {
             return Err(stranger.to_string());
         }
         self.has_memory_for(instance, host, cell).await?;
-
-        // On storage both machines mount. One that does not answer is an error here
-        // as well.
-        let has_disk = !instance.spec.boot_volume.is_empty()
-            || self
-                .vmm
-                .root_disk_gib(name)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some();
-        if !has_disk {
-            // None is made. The guest arrives with what it has in memory of the disk
-            // it runs from, and another one, new from its image, is not that.
-            return Err(format!(
-                "the root disk of {name} is not in this node's state directory; see that the \
-                 shared storage is mounted here"
-            ));
-        }
 
         // Node-scoped lists still assign these ports to the source; the pass
         // has asked for them by name.

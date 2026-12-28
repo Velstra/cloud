@@ -2296,7 +2296,12 @@ name into it, `instances/.state-id`, and every agent reports the name it finds a
 `node.status.sharedStateId`. A guest moves only between two nodes that report the same
 one. A node where the storage is not mounted finds another name, or none.
 Leave the file out when you copy such a directory: the copy is another one, and gets a name
-of its own.
+of its own. For the same reason a machine image must not contain it, just as it must not
+contain `/etc/machine-id`.
+
+Each move looks once more. The destination writes the move into the directory of the guest,
+beside its root disk, before it listens or, with `Reboot`, before the guest is stopped. The
+source leaves the guest where it is until it has read that there.
 
 What is shared is the disks, never the sockets. A guest's monitor, its console
 lines and an arriving transfer are made in `/run/velstra-guests/<guest>/`, which

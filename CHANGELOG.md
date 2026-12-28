@@ -36,6 +36,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   The destination does not need the image any more, and makes no disk for a guest that
   arrives. *Upgrading:* such a guest can be moved again once the agents of both nodes are
   upgraded.
+- **A guest leaves its node only once the destination has found its root disk.** The
+  destination writes the move down beside the disk, and the source reads it there. A
+  machine image must not contain `instances/.state-id`, as with `/etc/machine-id`.
+- **A share without hard links** can hold the state directory of several nodes.
 - **Two controllers may have the same name.** Each start adds something random to it in the
   lease, so one of them leads, whatever the machines are called. A controller that is
   stopped gives the lease back; after one that ended without that, the next one leads once
