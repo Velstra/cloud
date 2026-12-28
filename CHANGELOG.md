@@ -292,6 +292,22 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Fixed
 
+- **A volume has one guest at a time, also in `spec.volumes`.** The API refuses a volume
+  that another guest has, lists or boots from, with `FAILED_PRECONDITION`, when a guest is
+  created or changed. If two guests list one volume already, one of them gets it.
+  The volume names its attachment in the label `volume.velstra.io/held-by`, which only the
+  cell writes. A guest that waits for a volume runs without it, says so in the condition
+  `VolumesAttached`, and gets the volume as soon as it is free.
+  *Upgrading:* a volume that already has two attachments stays with both guests, and the
+  new alert `volume-attached-twice` names them. Stop one of the guests and take the volume
+  off its list. Upgrade the node agents as well: `VolumesAttached` is theirs, and with
+  Cloud Hypervisor only the new agent waits until the volume is closed.
+- **A volume is free only once its node has closed it.** That holds when it is taken off a
+  guest's `spec.volumes` and when the guest is deleted: the attachment stays until the node
+  that has the guest has closed the volume, and no other guest gets the volume before.
+  A volume that is put back on the list meanwhile is detached first and then attached anew.
+  If the node is lost, the attachment goes with the guest to another node, or goes once the
+  guest is gone and the node is confirmed off (`velstra.io/fenced-heartbeat`).
 - **A volume has the limits of its attachment for as long as it is open (QEMU).** The
   node compares what QEMU says a disk may take with the limits of the volume and the
   ceiling of its pool, and sets them again where they differ. That holds for an attached

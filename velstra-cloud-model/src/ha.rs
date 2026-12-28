@@ -268,6 +268,12 @@ impl NodeView {
             fenced_heartbeat: confirmed_heartbeat(&node.meta.labels),
         }
     }
+
+    /// Whether an operator has confirmed that it is off, and nothing was heard of it
+    /// since. What it held then, it holds no more.
+    pub fn is_confirmed_off(&self) -> bool {
+        self.last_heartbeat.0 != 0 && self.fenced_heartbeat == Some(self.last_heartbeat)
+    }
 }
 
 /// One guest, as this decision sees it.
@@ -338,7 +344,7 @@ pub fn may_recover(
             need_s: need_ms / 1000,
         });
     }
-    if node.fenced_heartbeat != Some(node.last_heartbeat) || node.last_heartbeat.0 == 0 {
+    if !node.is_confirmed_off() {
         return Err(NotRecoverable::FenceNotConfirmed {
             node: node.name.clone(),
         });

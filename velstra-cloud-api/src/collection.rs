@@ -31,7 +31,7 @@ use crate::{
     shape,
 };
 
-/// Refuse a change to a label that says which node may run a guest.
+/// Refuse a change to a label that says who may run a guest or open a volume.
 ///
 /// One sent back exactly as it is stored is no change: a client that reads an
 /// object, alters something else and writes all of it back must go on working.
@@ -43,7 +43,7 @@ pub(crate) fn refuse_labels_of_the_cell(
         return Ok(());
     };
     for (label, value) in sent {
-        if velstra_cloud_model::handover::is_kept_by_the_cell(label)
+        if velstra_cloud_model::handover::is_written_by_the_cell(label)
             && value.as_str() != stored.get(label).map(String::as_str)
         {
             return Err(written_by_the_cell(label));
@@ -53,8 +53,12 @@ pub(crate) fn refuse_labels_of_the_cell(
 }
 
 pub(crate) fn written_by_the_cell(label: &str) -> ApiError {
+    let what = match label == velstra_cloud_model::resources::HELD_BY {
+        true => "which attachment has the volume",
+        false => "which node may run a guest",
+    };
     ApiError::invalid(format!(
-        "{label} is written by the cell alone: it says which node may run a guest"
+        "{label} is written by the cell alone: it says {what}"
     ))
     .at("meta.labels")
 }
