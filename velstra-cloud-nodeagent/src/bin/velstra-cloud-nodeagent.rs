@@ -314,6 +314,16 @@ struct Args {
     #[arg(long)]
     boot_firmware: Option<PathBuf>,
 
+    /// The same for Cloud Hypervisor, which has none of its own. Not used with
+    /// another hypervisor, or when `--boot-firmware` or `--boot-kernel` says
+    /// something else. The same path on every node a guest can be moved to.
+    #[arg(
+        long,
+        env = velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE_KEY,
+        default_value = velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE
+    )]
+    cloud_hypervisor_firmware: PathBuf,
+
     /// Run guests as this user's own units (`systemd-run --user`) instead of
     /// system units.
     ///
@@ -535,7 +545,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cmdline: args.boot_cmdline.clone(),
             initrd: args.boot_initrd.clone(),
         },
-        None => Boot::Firmware(args.boot_firmware.clone()),
+        None => Boot::Firmware(args.boot_firmware.clone().or_else(|| {
+            matches!(args.vmm, VmmKind::CloudHypervisor)
+                .then(|| args.cloud_hypervisor_firmware.clone())
+        })),
     };
     let layout = Layout {
         run_dir: args.state_dir.join("instances"),

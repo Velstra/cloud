@@ -367,12 +367,14 @@
       # inside the VM. Returns the image's slug.
       publishZeroImage = ''
         def publish_zero_image(machine, project, auth, ct, api):
-            digest = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+            machine.succeed("dd if=/dev/zero of=/root/zero.raw bs=1M count=8 status=none")
+            return publish_image(machine, project, auth, ct, api, "/root/zero.raw")
+
+        def publish_image(machine, project, auth, ct, api, path):
+            digest = machine.succeed(f"sha256sum < {path}").split()[0]
+            size = int(machine.succeed(f"stat -L -c %s {path}"))
             slug = f"sha256-{digest}"
-            machine.succeed(
-                "mkdir -p /srv/images && "
-                "dd if=/dev/zero of=/srv/images/guest.raw bs=1M count=8 status=none"
-            )
+            machine.succeed(f"mkdir -p /srv/images && cp -L {path} /srv/images/guest.raw")
             machine.succeed(
                 "ip link add image-src type dummy && "
                 "ip addr add ${testImageServer}/32 dev image-src && "
@@ -389,7 +391,7 @@
                 f"curl -fsS -X POST {auth} {ct}"
                 f" -d '{{\"id\": \"{slug}\", \"spec\": {{"
                 f"\"digest\": \"sha256:{digest}\", \"format\": \"Raw\","
-                f" \"sizeBytes\": 8388608,"
+                f" \"sizeBytes\": {size},"
                 f" \"sourceUrl\": \"http://${testImageServer}/guest.raw\"}}}}'"
                 f" {api}/projects/{project}/images"
             )
@@ -877,6 +879,15 @@
                     f"curl -fsS {auth} {api}/nodes/node-1 | grep -q vcpus",
                     timeout=120,
                 )
+
+            with subtest("nobody reaches the ports for arriving guests unless told"):
+                node.succeed(
+                    "systemd-run --unit=arrivals ${pkgs.python3}/bin/python3 -m http.server 4900"
+                )
+                node.wait_until_succeeds("ss -ltn | grep -q :4900")
+                cell.succeed("ping -c 1 node")
+                cell.fail("curl -sS --max-time 5 http://node:4900/")
+                node.succeed("systemctl stop arrivals")
 
             with subtest("nobody else reaches the store"):
                 cell.succeed("curl -fsS http://127.0.0.1:2379/version")
@@ -1906,6 +1917,23 @@
                     timeout=300,
                 )
           '';
+        };
+        # The same with Cloud Hypervisor, and with the unit as the module ships it:
+        # nothing is replaced, so the guest boots its own disk with the firmware
+        # the module brings.
+        #
+        # The other two machines are for the ports a guest arrives at.
+        #   nix build .#checks.x86_64-linux.guest-cloud-hypervisor -L
+        guest-cloud-hypervisor = import ./nix/guest-cloud-hypervisor-check.nix {
+          inherit
+            pkgs
+            velstra-cloud
+            controlPlaneNode
+            publishZeroImage
+            testImageServer
+            diskWithImages
+            ;
+          nodeModule = self.nixosModules.node;
         };
         # A machine taken out of service on purpose, end to end: the API accepts
         # a window, the scheduler stops placing on the node while it is open,

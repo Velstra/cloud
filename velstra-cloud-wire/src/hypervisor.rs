@@ -6,7 +6,7 @@
 //! script because nothing of the new package is on the machine yet, and a test
 //! there holds its number to this one.
 
-use std::fmt;
+use std::{fmt, path::Path};
 
 use crate::probe;
 
@@ -22,6 +22,16 @@ pub const CLOUD_HYPERVISOR_REFUSED: Version = Version {
     major: 55,
     minor: 0,
 };
+
+/// Where a node has the firmware that Cloud Hypervisor boots guests with.
+///
+/// The same place on every machine, also on NixOS. A guest takes the path along
+/// when it is moved, and the hypervisor opens the file again whenever the guest
+/// reboots.
+pub const CLOUD_HYPERVISOR_FIRMWARE: &str = "/usr/share/cloud-hypervisor/CLOUDHV.fd";
+
+/// The line of the seed that names another place.
+pub const CLOUD_HYPERVISOR_FIRMWARE_KEY: &str = "VELSTRA_CLOUD_HYPERVISOR_FIRMWARE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -42,6 +52,18 @@ impl fmt::Display for Version {
 /// what it would do with a guest.
 pub fn check_cloud_hypervisor(binary: &str) -> Result<Version, String> {
     judge(&ask(binary)?).map_err(|why| format!("{binary}: {why}"))
+}
+
+/// Whether there is a firmware at `place`. The error is a sentence for an operator.
+pub fn check_firmware(place: &Path) -> Result<(), String> {
+    match std::fs::metadata(place) {
+        Ok(file) if file.is_file() && file.len() > 0 => Ok(()),
+        _ => Err(format!(
+            "{} is no firmware, and Cloud Hypervisor has none of its own to boot a guest with; \
+             docs/install.md says where to get one",
+            place.display()
+        )),
+    }
 }
 
 fn ask(binary: &str) -> Result<String, String> {
@@ -161,5 +183,26 @@ mod tests {
         assert!(other.contains("does not name"), "{other}");
         let failing = check_cloud_hypervisor("false").unwrap_err();
         assert!(failing.contains("failed"), "{failing}");
+    }
+
+    #[test]
+    fn firmware_is_a_file_with_something_in_it() {
+        let dir = std::env::temp_dir().join(format!("velstra-firmware-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = dir.join("CLOUDHV.fd");
+
+        for (what, make) in [("missing", false), ("empty", true)] {
+            if make {
+                std::fs::write(&place, "").unwrap();
+            }
+            let why = check_firmware(&place).expect_err(what);
+            assert!(why.contains(&place.display().to_string()), "{why}");
+            assert!(why.contains("docs/install.md"), "{why}");
+        }
+        assert!(check_firmware(&dir).is_err(), "a directory");
+
+        std::fs::write(&place, "bytes").unwrap();
+        assert_eq!(check_firmware(&place), Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

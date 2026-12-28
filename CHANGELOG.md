@@ -191,6 +191,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 
 ### Added
 
+- **Moving guests between NixOS nodes is set in the module:** `sharedState`, and
+  `migrationPeers` or `migrationInterfaces` for who may reach ports 4900 to 4950. All are
+  off by default. See `docs/local-disk-migration.md`.
 - **A QEMU guest keeps its machine type.** The scheduler gives a new guest the newest
   one that every node has, in `spec.machineType`. It stays over restarts and
   upgrades, and an operator can raise it. `status.hypervisor` says on a node which
@@ -326,6 +329,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   `nix/programs.json` lists the programs, and a check looks for each of them. The Debian
   package suggests `lvm2`, `rsync`, `openssh-client` and `frr`.
 - The docs say that a Ceph cluster is deployed on Debian nodes only.
+- **A node with Cloud Hypervisor has a firmware to boot guests with.** The NixOS module
+  brings it, and `docs/install.md` says where Debian gets it. Without one the node reports
+  `GuestsCanStart=False`, and `setup` writes nothing. *Upgrading:* put it on every Debian
+  node with Cloud Hypervisor that is not told to boot guests with a kernel.
 - A volume that a running QEMU guest could not get is closed again, and attaching it
   works as soon as it is free.
 - etcd and the API can be named with an IPv6 address over TLS, as in

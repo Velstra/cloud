@@ -9,7 +9,7 @@ use std::{
 
 use velstra_cloud_model::{migration::MigrationMode, throttle::Limits};
 use velstra_cloud_nodeagent::{
-    CloudHypervisorVmm, Layout, QemuVmm, VmRequest, Vmm, old_errors::hear,
+    Boot, CloudHypervisorVmm, Layout, QemuVmm, VmRequest, Vmm, old_errors::hear,
 };
 
 const GUEST: &str = "projects/p1/instances/i1";
@@ -50,6 +50,8 @@ async fn refusal(hypervisor: &str, way: &str, tools: &Path, disk: &Path) -> Stri
         run_dir: root.path().join("disks"),
         sockets_dir: Some(root.path().join("run")),
         binary: tools.join(hypervisor).display().to_string(),
+        // Something to boot with, which nothing here ever reads.
+        boot: Boot::Firmware(Some(tools.join("plain.raw"))),
         ..Layout::default()
     };
     let vmm: Box<dyn Vmm> = match hypervisor {

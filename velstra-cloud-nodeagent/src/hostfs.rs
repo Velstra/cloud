@@ -65,7 +65,7 @@ impl Scope {
 /// actually started. Cloud Hypervisor's `--kernel` accepts either a Linux kernel
 /// or a firmware blob; QEMU's `-kernel` accepts **only** a kernel, and a
 /// firmware belongs on `-bios`. So the default — Cloud Hypervisor's
-/// `hypervisor-fw` — was being passed to QEMU as if it were a Linux kernel.
+/// firmware — was being passed to QEMU as if it were a Linux kernel.
 ///
 /// The observable result, on this machine, with a stock Alpine cloud image:
 /// nothing at all. No boot, and — because a directly-booted kernel gets no
@@ -166,7 +166,7 @@ impl Default for Layout {
             binary: "cloud-hypervisor".to_string(),
             scope: Scope::System,
             boot: Boot::Firmware(Some(PathBuf::from(
-                "/usr/share/cloud-hypervisor/hypervisor-fw",
+                velstra_cloud_wire::hypervisor::CLOUD_HYPERVISOR_FIRMWARE,
             ))),
             disk_gib: 0,
             migration_address: None,
