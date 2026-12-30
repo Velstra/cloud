@@ -1271,6 +1271,14 @@
                 # Beside the node's other state, which outlives a reboot.
                 assert "--state-dir /var/lib/velstra/fabric-agent" in argv, argv
 
+            with subtest("the agent this flake ships answers the start script as the stub does"):
+                # The script asks it for an option by leaving out the value.
+                agent = "${fabricAgent}/bin/velstra run"
+                refused = node.fail(f"{agent} --state-dir 2>&1")
+                assert "unexpected argument" not in refused, refused
+                refused = node.fail(f"{agent} --no-such-option 2>&1")
+                assert "unexpected argument" in refused, refused
+
             with subtest("HTTPS fabric passes a separate data-plane identity"):
                 node.succeed(
                     f"printf '{seed}VELSTRA_FABRIC=https://fab:50052\n"

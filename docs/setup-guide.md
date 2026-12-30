@@ -175,6 +175,8 @@ Velstra Cloud is tested with Fabric 0.7.1. During the upgrade it works with cont
 2. Then replace the agents, one node at a time. Put the node into maintenance and wait until no guest is on it, install the new executable, restart `velstra-fabric-agent`, and take the node back into service.
 3. Add new nodes with the agent of 0.7 only.
 
+On NixOS and on the appliance the agent is part of the node's system. Replace the controllers before you update the first node, and update each node while no guest is on it.
+
 An upgrade of the Cloud package restarts the agent and the packaged controller service too. On a node that still has the agent of 0.6, do it while no guest is there.
 
 ## Route requests across cells
