@@ -15,7 +15,10 @@
 //!   migrations it took part in. On the node that confirmation ends with its
 //!   next heartbeat; the other side may be told after that;
 //! * that a guest may return to a node it was once taken from, by taking the mark
-//!   of that off the guest. See [`handover::is_free_of_the_old_copy`].
+//!   of that off the guest. See [`handover::is_free_of_the_old_copy`];
+//! * the end of a record. One of a move that is over is deleted once it has been kept
+//!   long enough, and a deleted one goes when no node has a disk any more that it stands
+//!   for. When that is, is [`velstra_cloud_model::migration_record`]'s.
 //!
 //! It writes no conditions and enforces no deadline. What a migration is doing
 //! is [`migration_condition`](velstra_cloud_model::migration::migration_condition),
@@ -30,13 +33,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use velstra_cloud_model::{
     access::Writer,
     ha,
     handover::{self, MIGRATION_FINALIZER},
+    meta::Timestamp,
     migration::{Migration, MigrationSpec, MigrationStatus, arrived, should_reassign},
-    resources::{DesiredState, Instance, InstanceSpec, InstanceStatus, NodeSpec, NodeStatus},
+    migration_record::{runs_out_at, waits_for_a_disk},
+    resources::{DesiredState, Instance, InstanceSpec, InstanceStatus, Node, NodeSpec, NodeStatus},
 };
 use velstra_cloud_store::{TypedStore, prefix_for};
 
@@ -118,8 +123,19 @@ impl MigrationController {
         name: &str,
         migration: &Migration,
         instance: Option<&Instance>,
+        now: Timestamp,
     ) -> Result<()> {
         if !handover::may_forget(migration, instance) {
+            return Ok(());
+        }
+        let source = self.node(migration.source()).await?;
+        let destination = self.node(migration.destination()).await?;
+        let (from, to) = (source.as_ref(), destination.as_ref());
+        if let Some(node) = waits_for_a_disk(migration, instance, from, to, now) {
+            debug!(
+                migration = name,
+                node, "deleted, and kept until that node has nothing left of the guest's disk"
+            );
             return Ok(());
         }
         if handover::is_guarded(&migration.meta) {
@@ -136,6 +152,29 @@ impl MigrationController {
                 .await?;
             info!(migration = name, "gone");
         }
+        Ok(())
+    }
+
+    async fn node(&self, id: &str) -> Result<Option<Node>> {
+        Ok(self.nodes.get(&format!("nodes/{id}")).await?)
+    }
+
+    /// Delete the record of a move that is over once it has been kept long enough.
+    async fn clear_away(
+        &self,
+        name: &str,
+        migration: &Migration,
+        guest_exists: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        if runs_out_at(migration, guest_exists).is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        let mut next = migration.clone();
+        next.meta.deleted_at = Some(now);
+        let who = Writer::controller(WHO);
+        self.migrations.update(&next, &who).await?;
+        info!(migration = name, "the record of a move that is over goes");
         Ok(())
     }
 
@@ -168,7 +207,7 @@ impl MigrationController {
             if !is_asked || next.meta.labels.contains_key(label) {
                 continue;
             }
-            let Some(node) = self.nodes.get(&format!("nodes/{node}")).await? else {
+            let Some(node) = self.node(node).await? else {
                 continue;
             };
             if let Some(heartbeat) = handover::proven_dead(&node) {
@@ -246,6 +285,17 @@ impl Reconciler for MigrationController {
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Migration>) -> Result<()> {
+        self.reconcile_at(name, object, Timestamp::now()).await
+    }
+}
+
+impl MigrationController {
+    async fn reconcile_at(
+        &self,
+        name: &str,
+        object: Option<&Migration>,
+        now: Timestamp,
+    ) -> Result<()> {
         let Some(migration) = object else {
             self.forget(name);
             return Ok(());
@@ -321,17 +371,21 @@ impl Reconciler for MigrationController {
         }
 
         if migration.meta.is_deleting() {
-            return self.let_go(name, migration, instance.as_ref()).await;
+            return self.let_go(name, migration, instance.as_ref(), now).await;
         }
 
-        if instance.map(|i| arrived(migration, &i)).unwrap_or(false) {
+        if instance.as_ref().is_some_and(|i| arrived(migration, i)) {
             // Nothing more can happen to it; stop waking it when its instance
             // moves.
             self.forget(name);
         }
-        Ok(())
+        self.clear_away(name, migration, instance.is_some(), now)
+            .await
     }
 }
+
+#[cfg(test)]
+mod record_tests;
 
 #[cfg(test)]
 mod tests {

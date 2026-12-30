@@ -1946,6 +1946,64 @@ async fn a_collection_nobody_serves_is_a_404_rather_than_an_empty_list() {
 
 // ---- migration -----------------------------------------------------------
 
+/// Who reads a move sees that the source still has the guest's disk, and only while it
+/// says so.
+#[tokio::test]
+async fn a_move_says_that_its_source_still_has_the_old_disk() {
+    use velstra_cloud_model::{access::Writer, meta::Timestamp, migration, resources};
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let guest = running_guest(&h).await;
+    let spec = migration::MigrationSpec {
+        instance: guest.clone(),
+        from_node: "node-a".into(),
+        to_node: "node-b".into(),
+        mode: migration::MigrationMode::Reboot,
+        ..Default::default()
+    };
+    let status = migration::MigrationStatus {
+        completed_at: Some(Timestamp(1)),
+        ..Default::default()
+    };
+    let at = ResourceName::parse("projects/p1/migrations/m1").unwrap();
+    let meta = Meta::new(at, Placement::new("eu-central", "cell-1"));
+    let migrations: TypedStore<migration::MigrationSpec, migration::MigrationStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "migrations");
+    let done = Resource::new(meta, spec, status);
+    let who = Writer::controller("test");
+    migrations.create(&done, &who).await.unwrap();
+
+    let nodes: TypedStore<resources::NodeSpec, resources::NodeStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "nodes");
+    let other = "projects/p1/instances/other".to_string();
+    for (left, is_said) in [
+        (None, false),
+        (Some(vec![other]), false),
+        (Some(vec![guest]), true),
+    ] {
+        let mut source = nodes.get("nodes/node-a").await.unwrap().unwrap();
+        source.status.old_disks = left.clone();
+        let agent = Writer::agent("node-a");
+        nodes.update(&source, &agent).await.unwrap();
+        let answer = h.get("projects/p1/migrations/m1").await.body;
+        let conditions = answer["status"]["conditions"].as_array().unwrap();
+        let mut said = conditions.iter().filter(|c| c["kind"] == "OldDiskGone");
+        assert_eq!(
+            said.next().map(|c| c["reason"].clone()),
+            is_said.then(|| json!("StillThere")),
+            "{left:?}: {answer}"
+        );
+    }
+
+    // It is a hint. A node that cannot be read takes no migration away.
+    let spoiled = json!({ "meta": { "name": "nodes/node-a" }, "spec": 7 }).to_string();
+    let expect = velstra_cloud_store::Expect::Any;
+    let key = "/cell-1/nodes/nodes/node-a";
+    h.store.put(key, spoiled.into(), expect).await.unwrap();
+    let answer = h.get("projects/p1/migrations/m1").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
 /// A cell with two nodes an operator could move a guest between: one holding
 /// the image and one that does not, so the picker has something to say about
 /// each.

@@ -39,6 +39,7 @@ use velstra_cloud_model::{
 use super::{
     Agent, Ownership, Pass,
     closed::{NotReady, say_on_the_migration},
+    left_disks::say_whether_the_copy_is_gone,
     power_button::{self, AskedOf},
     root_disk,
     status::host_condition,
@@ -169,6 +170,7 @@ impl Agent {
     ) -> Moving {
         let mut moving = Moving::default();
         let migrations = &cell.migrations;
+        self.clear_left_disks(cell, host, pass).await;
         self.disk_copies.lock().unwrap().retain(|uid, task| {
             let keep = migrations
                 .iter()
@@ -183,35 +185,6 @@ impl Agent {
                 continue;
             }
             progress::step(&format!("moving {}", migration.guest()));
-            // A cold move leaves a private root-disk copy behind on its source.
-            // Keep that copy until the destination has recorded completion, so
-            // an interrupted handover can still recover here. After the receipt,
-            // reclaim it only if this node no longer owns or runs the guest.
-            if migration.source() == self.config.node
-                && migration.mode() == MigrationMode::Reboot
-                && !self.config.shared_state
-                && migration.status.completed_at.is_some()
-                && !host
-                    .vms
-                    .get(migration.guest())
-                    .is_some_and(|vm| vm.state == InstanceState::Running)
-                && let Ok(Some(_)) = self.vmm.root_disk_gib(migration.guest()).await
-                && let Ok(Some(current)) = self.cell.instance(migration.guest()).await
-                && current
-                    .status
-                    .node
-                    .as_deref()
-                    .is_some_and(|node| node != self.config.node)
-                && current.spec.node.as_deref() != Some(self.config.node.as_str())
-            {
-                match self.vmm.delete(migration.guest()).await {
-                    Ok(()) => pass.actions += 1,
-                    Err(error) => {
-                        tracing::warn!(instance = %migration.guest(), %error, "could not reclaim migrated source disk");
-                        pass.failures += 1;
-                    }
-                }
-            }
             if migration.source() != self.config.node
                 || migration.destination() == self.config.node
                 || migration.status.completed_at.is_some()
@@ -279,6 +252,13 @@ impl Agent {
             if handover::is_transfer(migration) {
                 self.give_up_live(migration, cell, &current, host, &mut moving, pass)
                     .await;
+                continue;
+            }
+            if migration.meta.is_deleting() {
+                // Its record stays for the disk it may have left. The guest is one like any
+                // other again.
+                self.forget_the_copy(migration);
+                self.handover_asked.lock().unwrap().remove(&name);
                 continue;
             }
             if begun.is_some() {
@@ -1054,6 +1034,8 @@ impl Agent {
         next.status.started_at = None;
         next.status.transfer = None;
         next.status.on_node_loss = None;
+        // The addresses of this machine's slots. The next one gives its own.
+        next.status.devices = Vec::new();
         next.status.addresses = Vec::new();
         next.status.observed_generation = stored.meta.generation;
         set_condition(
@@ -1308,6 +1290,10 @@ impl Agent {
                 _ => {}
             }
 
+            if !transfer && migration.meta.is_deleting() {
+                let left = self.left_disks.lock().expect("never poisoned");
+                say_whether_the_copy_is_gone(&mut next, left.as_ref());
+            }
             next.status.node = Some(self.config.node.clone());
             next.status.observed_generation = migration.meta.generation;
             let arrived = instance

@@ -924,6 +924,24 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
     if let Some(ended) = ended_by_a_filter(migration, instance) {
         return ended;
     }
+    let from = Some(migration.source());
+    if !handover::is_transfer(migration)
+        && migration.meta.is_deleting()
+        && instance.spec.node.as_deref() == from
+    {
+        return Condition::new(
+            "Moved",
+            ConditionStatus::Unknown,
+            "Cancelling",
+            &format!(
+                "the guest stays on {}; waiting for {} to say that no copy of its disk is left \
+                 there",
+                migration.source(),
+                migration.destination()
+            ),
+            at,
+        );
+    }
     // Checked after arrival, never before: a guest that landed on second 3601
     // landed. Only a migration that is still not there has run out of time.
     // Checked before a destination error: a persistent failure must not leave
@@ -2269,6 +2287,15 @@ mod tests {
         let stopping = migration_condition(&m, Some(&i), 0);
         assert_eq!(stopping.reason, "StoppingSource");
         assert!(stopping.message.contains("node-a"), "{}", stopping.message);
+
+        // Deleted, its record is there for the copy, however long that takes.
+        i.spec.node = Some("node-a".into());
+        let mut deleted = m.clone();
+        deleted.meta.deleted_at = Some(Timestamp(1));
+        let waits = migration_condition(&deleted, Some(&i), u64::MAX);
+        assert_eq!(waits.reason, "Cancelling");
+        assert_eq!(waits.status, ConditionStatus::Unknown);
+        assert!(waits.message.contains("node-b"), "{}", waits.message);
 
         i.status.node = None;
         let handover = migration_condition(&m, Some(&i), 1);

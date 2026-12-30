@@ -1,0 +1,291 @@
+//! What a move with a restart leaves of a guest's root disk on a machine that does not
+//! have the guest: when it is deleted, and what is said while it is there.
+
+mod common;
+
+use common::*;
+use velstra_cloud_model::{
+    Writer,
+    meta::{ConditionStatus, Timestamp},
+    migration::{MigrationMode, MigrationStatus},
+    migration_record::COPY_GONE,
+    resources::{ImageFormat, InstanceState},
+};
+use velstra_cloud_nodeagent::{Agent, FakeDatapath, FakeNetwork, FakeVmm, Vmm, fake::Fault};
+
+const A: &str = "node-a";
+const B: &str = "node-b";
+const GUEST: &str = "projects/p1/instances/i1";
+const PORT: &str = "projects/p1/ports/a";
+const MOVE: &str = "projects/p1/migrations/m1";
+const BACK: &str = "projects/p1/migrations/back";
+const COLD: MigrationMode = MigrationMode::Reboot;
+
+struct Machine {
+    agent: Agent,
+    vmm: FakeVmm,
+}
+
+impl Machine {
+    async fn has_a_disk(&self) -> bool {
+        self.vmm.root_disk_gib(GUEST).await.unwrap().is_some()
+    }
+
+    /// As a copy that has come to its end.
+    async fn gets_a_disk(&self) {
+        let made = self.vmm.create_disk(GUEST, 10, IMAGE, ImageFormat::Raw);
+        made.await.unwrap();
+    }
+}
+
+/// Two machines, each with disks of its own, and a guest that runs on the first.
+struct Cell {
+    store: std::sync::Arc<dyn velstra_cloud_store::Store>,
+    a: Machine,
+    b: Machine,
+}
+
+impl Cell {
+    async fn new() -> Self {
+        let store = store();
+        create_port(&store, PORT, "10.0.0.5/24", A).await;
+        create_instance(&store, GUEST, Some(A), Some(A), &[PORT]).await;
+        let network = FakeNetwork::new();
+        let machine = |id| {
+            let vmm = network.host(id);
+            vmm.loses_the_shared_storage();
+            let agent = node_agent(store.clone(), id, &vmm, &FakeDatapath::new());
+            Machine { agent, vmm }
+        };
+        let (a, b) = (machine(A), machine(B));
+        create_node(&store, A).await;
+        create_node(&store, B).await;
+        let cell = Self { store, a, b };
+        cell.a.agent.resync().await;
+        assert!(cell.a.vmm.is_running(GUEST));
+        cell
+    }
+
+    async fn asks(&self, name: &str, from: &str, to: &str) {
+        let status = MigrationStatus::default();
+        create_migration(&self.store, name, GUEST, from, to, COLD, status).await;
+    }
+
+    /// Both nodes and the controller, until the guest runs on `to`.
+    async fn arrives(&self, name: &str, to: &str) {
+        for _ in 0..8 {
+            self.both().await;
+            let guest = read_instance(&self.store, GUEST).await;
+            if guest.status.node.is_none() && guest.spec.node.as_deref() != Some(to) {
+                reassign_instance(&self.store, GUEST, to).await;
+            }
+        }
+        let done = read_migration(&self.store, name).await;
+        assert!(done.status.completed_at.is_some(), "{:?}", done.status);
+    }
+
+    async fn both(&self) {
+        self.a.agent.resync().await;
+        self.b.agent.resync().await;
+    }
+
+    async fn named_by(&self, node: &str) -> Option<Vec<String>> {
+        read_node(&self.store, node).await.status.old_disks
+    }
+
+    async fn says_of_the_copy(&self) -> Option<ConditionStatus> {
+        let migration = read_migration(&self.store, MOVE).await;
+        let mut said = migration.status.conditions.iter();
+        said.find(|c| c.kind == COPY_GONE).map(|c| c.status)
+    }
+
+    async fn guest_is_gone(&self) {
+        let revision = read_instance(&self.store, GUEST).await.meta.revision;
+        let who = Writer::controller("test");
+        let all = instances(&self.store);
+        all.delete(GUEST, revision, &who).await.unwrap();
+    }
+
+    /// What its node reports of the guest.
+    async fn guest_is_reported(&self, state: InstanceState, started_at: Option<Timestamp>) {
+        let mut guest = read_instance(&self.store, GUEST).await;
+        guest.status.state = state;
+        guest.status.started_at = started_at;
+        let holder = Writer::agent(guest.status.node.as_deref().unwrap());
+        let all = instances(&self.store);
+        all.update(&guest, &holder).await.unwrap();
+    }
+}
+
+fn just(guest: &str) -> Option<Vec<String>> {
+    Some(vec![guest.to_string()])
+}
+
+#[tokio::test]
+async fn an_old_disk_that_cannot_be_deleted_is_named_until_it_is_gone() {
+    for is_gone in [false, true] {
+        let cell = Cell::new().await;
+        assert_eq!(cell.named_by(A).await, Some(vec![]), "it is the guest's");
+        cell.asks(MOVE, A, B).await;
+        cell.a.vmm.fail(Fault::Delete, GUEST, "device is busy");
+        cell.arrives(MOVE, B).await;
+        if is_gone {
+            cell.guest_is_gone().await;
+        }
+        for _ in 0..2 {
+            assert!(cell.a.agent.resync().await.failures > 0);
+            assert_eq!(cell.named_by(A).await, just(GUEST));
+        }
+        cell.a.vmm.heal(Fault::Delete, GUEST);
+        cell.a.agent.resync().await;
+        assert!(!cell.a.has_a_disk().await);
+        assert_eq!(cell.named_by(A).await, Some(vec![]));
+    }
+}
+
+/// While the guest is on its way back it is still the other node's, and its disk may be
+/// here already. It is the only one there will be.
+#[tokio::test]
+async fn a_disk_that_comes_back_is_not_taken_for_the_one_that_was_left() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    cell.arrives(MOVE, B).await;
+    assert!(!cell.a.has_a_disk().await);
+
+    cell.asks(BACK, B, A).await;
+    cell.a.gets_a_disk().await;
+    for _ in 0..3 {
+        cell.a.agent.resync().await;
+        assert!(cell.a.has_a_disk().await);
+        assert_eq!(cell.named_by(A).await, Some(vec![]));
+    }
+    cell.arrives(BACK, A).await;
+    assert!(cell.a.vmm.is_running(GUEST));
+    assert!(cell.a.has_a_disk().await);
+    assert!(!cell.b.has_a_disk().await);
+}
+
+/// It came back, and another node has it now although no move took it there. What is
+/// here is newer than what the first move left.
+#[tokio::test]
+async fn a_disk_is_not_old_because_the_guest_had_once_left() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    cell.arrives(MOVE, B).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cell.asks(BACK, B, A).await;
+    cell.arrives(BACK, A).await;
+
+    // Each step by who may write it: let go, assigned to another one, taken.
+    let is_held_by = async |holder: Option<&str>, writer| {
+        let mut guest = read_instance(&cell.store, GUEST).await;
+        guest.status.node = holder.map(Into::into);
+        let all = instances(&cell.store);
+        all.update(&guest, &writer).await.unwrap();
+    };
+    is_held_by(None, Writer::agent(A)).await;
+    reassign_instance(&cell.store, GUEST, "node-c").await;
+    is_held_by(Some("node-c"), Writer::agent("node-c")).await;
+    cell.a.vmm.vanish(GUEST);
+    for _ in 0..3 {
+        cell.a.agent.resync().await;
+    }
+    assert!(cell.a.has_a_disk().await);
+    assert_eq!(cell.named_by(A).await, just(GUEST));
+}
+
+/// The copy of a move that was deleted stays until the guest has shown that it does
+/// without: its node may be gone, and its disk with it.
+#[tokio::test]
+async fn a_copy_goes_once_the_guest_was_started_again_where_it_is() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    for _ in 0..2 {
+        cell.b.agent.resync().await;
+    }
+    cell.b.gets_a_disk().await;
+    request_delete_migration(&cell.store, MOVE).await;
+
+    // It is said to run, as before it went down for the move. Or to be down.
+    let before = Some(Timestamp(1));
+    for (state, since) in [
+        (InstanceState::Running, before),
+        (InstanceState::Stopped, None),
+        (InstanceState::Unknown, None),
+    ] {
+        cell.guest_is_reported(state, since).await;
+        cell.b.agent.resync().await;
+        assert!(cell.b.has_a_disk().await, "{state:?}");
+        assert_eq!(cell.named_by(B).await, just(GUEST), "{state:?}");
+        assert_eq!(cell.says_of_the_copy().await, Some(ConditionStatus::False));
+    }
+
+    let after = Some(Timestamp(Timestamp::now().0 + 1));
+    cell.guest_is_reported(InstanceState::Running, after).await;
+    cell.b.vmm.fail(Fault::Delete, GUEST, "device is busy");
+    cell.b.agent.resync().await;
+    assert_eq!(cell.says_of_the_copy().await, Some(ConditionStatus::False));
+    cell.b.vmm.heal(Fault::Delete, GUEST);
+    cell.b.agent.resync().await;
+    assert!(!cell.b.has_a_disk().await);
+    assert_eq!(cell.named_by(B).await, Some(vec![]));
+    assert_eq!(cell.says_of_the_copy().await, Some(ConditionStatus::True));
+}
+
+/// A node that was asked before anything was copied says so, and the source has the
+/// guest as if nothing had been asked.
+#[tokio::test]
+async fn a_move_that_is_deleted_before_anything_was_copied_leaves_nothing() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    cell.b.agent.resync().await;
+    request_delete_migration(&cell.store, MOVE).await;
+    for _ in 0..3 {
+        cell.both().await;
+    }
+    assert_eq!(cell.says_of_the_copy().await, Some(ConditionStatus::True));
+    assert!(cell.a.vmm.is_running(GUEST));
+    assert_eq!(cell.a.vmm.count(Fault::Stop, GUEST), 0);
+}
+
+/// What cannot be read is no reason to delete anything, nor to say that it is gone.
+#[tokio::test]
+async fn a_disk_nobody_can_tell_about_is_named() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    cell.a.vmm.fail(Fault::Delete, GUEST, "device is busy");
+    cell.arrives(MOVE, B).await;
+    cell.a.vmm.heal(Fault::Delete, GUEST);
+
+    // The first look of this agent already meets a disk that does not answer.
+    let again = node_agent(cell.store.clone(), A, &cell.a.vmm, &FakeDatapath::new());
+    cell.a.vmm.disk_answers(GUEST, false);
+    again.resync().await;
+    assert_eq!(cell.named_by(A).await, just(GUEST));
+    cell.a.vmm.disk_answers(GUEST, true);
+
+    // A move nobody can read, of this guest or of one it does not name.
+    let key = format!("/{CELL}/migrations/{MOVE}");
+    let stored = cell.store.get(&key).await.unwrap().unwrap().value;
+    let spoiled = |instance: serde_json::Value| {
+        let mut object: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        object["spec"]["mode"] = "Teleport".into();
+        object["spec"]["instance"] = instance;
+        serde_json::to_vec(&object).unwrap()
+    };
+    let expect = velstra_cloud_store::Expect::Any;
+    for (instance, named) in [(GUEST.into(), just(GUEST)), (7.into(), None)] {
+        cell.store
+            .put(&key, spoiled(instance), expect)
+            .await
+            .unwrap();
+        let again = node_agent(cell.store.clone(), A, &cell.a.vmm, &FakeDatapath::new());
+        again.resync().await;
+        assert!(cell.a.has_a_disk().await);
+        assert_eq!(cell.named_by(A).await, named);
+    }
+    cell.store.put(&key, stored, expect).await.unwrap();
+    cell.a.agent.resync().await;
+    assert!(!cell.a.has_a_disk().await);
+    assert_eq!(cell.named_by(A).await, Some(vec![]));
+}

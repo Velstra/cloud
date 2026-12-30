@@ -427,6 +427,11 @@ impl CellView {
             .map(|migration| format!("{migration} may be moving it and cannot be read"))
     }
 
+    /// The moves nobody could read that may be from or to this node.
+    pub fn unread_moves(&self) -> impl Iterator<Item = &Unread> {
+        self.unread_migrations.values()
+    }
+
     /// Whether this migration is only what it once was. It still stands for a
     /// transfer that may be under way — nothing of it is taken down — and
     /// nothing is done for it.

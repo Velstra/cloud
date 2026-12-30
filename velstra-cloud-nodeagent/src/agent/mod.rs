@@ -74,6 +74,7 @@ mod firewall;
 mod guarding;
 mod hardware;
 mod known;
+mod left_disks;
 mod members;
 mod migrate;
 mod open_disks;
@@ -606,6 +607,9 @@ pub struct Agent {
     /// right — level-triggered, and a power button pressed twice costs nothing
     /// where pressing it four times a second for ever does.
     handover_asked: std::sync::Mutex<BTreeMap<String, power_button::Asked>>,
+    /// What cold moves have left here, as the last pass has found it. `None` until one
+    /// has looked.
+    left_disks: std::sync::Mutex<Option<left_disks::LeftDisks>>,
     disk_copies: std::sync::Mutex<BTreeMap<String, tokio::task::JoinHandle<Result<(), String>>>>,
     /// The last reason a moving guest was warned about, so that a pass every
     /// two seconds does not repeat it.
@@ -699,6 +703,7 @@ impl Agent {
             warned_about_node: AtomicBool::new(false),
             sink: None,
             handover_asked: std::sync::Mutex::new(BTreeMap::new()),
+            left_disks: std::sync::Mutex::new(None),
             disk_copies: std::sync::Mutex::new(BTreeMap::new()),
             said_about: std::sync::Mutex::new(BTreeMap::new()),
             asked_at: std::sync::Mutex::new(BTreeMap::new()),

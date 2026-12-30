@@ -60,6 +60,7 @@ mod fields;
 mod grants;
 mod half_done;
 mod image_servers;
+mod left_disks;
 mod maintenance;
 mod monitors;
 mod offboarding;
@@ -6447,6 +6448,9 @@ impl Api {
         let instance = self.instance_of(migration.guest()).await?;
         let condition = self.moved(&migration, instance.as_ref()).await?;
         set_condition(&mut migration.status.conditions, condition);
+        if let Some(left) = self.old_disk_left_by(&migration).await? {
+            set_condition(&mut migration.status.conditions, left);
+        }
         *document = serde_json::to_value(&migration)?;
         Ok(())
     }

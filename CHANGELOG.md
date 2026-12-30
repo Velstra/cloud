@@ -83,6 +83,18 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   can be moved this way too, and one that is wanted stopped arrives stopped. `Live` needs
   a guest that runs. *Upgrading:* a source with this version waits for a destination that
   has it too. Upgrade the destination, or delete the migration.
+- **Finished migrations are deleted after seven days.** Open ones stay. The record of a
+  `Reboot` between nodes with disks of their own stays until the node says that nothing is
+  left of the disk the guest does not use any more. *Upgrading:* the first pass of the new
+  controller deletes older records; export them before if you need them. Those of a
+  `Reboot`, also deleted ones, wait for node agents with this version, so upgrade the
+  agents first.
+- **A node accounts for the root disk that a move with `Reboot` leaves on it.** That is the
+  old one of a guest that has left, or the copy of a move that was deleted on the way. The
+  node deletes it when the guest needs it no more, lists it in `status.oldDisks` until
+  then, and the alert `old-disk-left` names the node. A guest that moves back to a node
+  keeps the disk it brings. *Upgrading:* a receiver that filters alerts by the name of the
+  rule needs the new one.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.

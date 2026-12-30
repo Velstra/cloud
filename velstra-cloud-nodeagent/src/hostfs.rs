@@ -251,6 +251,15 @@ fn size_of_disk(path: &Path) -> Result<Option<u64>> {
     }
 }
 
+/// Whether a guest's directory has its root disk, or a copy of one that is on its way
+/// here or was given up. See [`crate::disk_transfer`].
+pub async fn has_some_of_a_disk(dir: &Path) -> Result<bool> {
+    let names = dir_names(dir).await?;
+    Ok(names
+        .iter()
+        .any(|name| name == ROOT_DISK || crate::disk_transfer::is_a_copy(name)))
+}
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// What the files of a guest say about it.
@@ -1441,6 +1450,25 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 
 #[cfg(test)]
 mod tests {
+    /// A copy that never came to its end is somebody's data as much as a whole disk.
+    #[tokio::test]
+    async fn a_copy_that_was_given_up_counts_as_some_of_a_disk() {
+        let root = tempfile::tempdir().unwrap();
+        for (file, counts) in [
+            ("root.raw", true),
+            ("root.0190-ab.incoming", true),
+            ("console.log", false),
+            ("root.raw.old", false),
+        ] {
+            let dir = root.path().join(file);
+            assert!(!super::has_some_of_a_disk(&dir).await.unwrap(), "{file}");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(file), "x").unwrap();
+            let has = super::has_some_of_a_disk(&dir).await.unwrap();
+            assert_eq!(has, counts, "{file}");
+        }
+    }
+
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
     /// `localhost` stands in for the machine's own name, which `/etc/hosts`

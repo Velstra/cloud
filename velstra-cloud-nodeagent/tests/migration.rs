@@ -1059,6 +1059,23 @@ async fn a_guest_that_went_down_for_a_cold_move_is_handed_over() {
     assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
 }
 
+/// The addresses are those of this machine's slots. Taken along, they would be other
+/// devices on the next one, or none.
+#[tokio::test]
+async fn a_guest_does_not_take_its_devices_addresses_along() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let mut guest = read_instance(&cell.store, I1).await;
+    guest.status.devices = vec!["0000:01:00.0".into()];
+    let here = velstra_cloud_model::access::Writer::agent(SOURCE);
+    instances(&cell.store).update(&guest, &here).await.unwrap();
+
+    cell.destination_listens().await;
+    cell.source.resync().await;
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node, None, "it was let go");
+    assert_eq!(guest.status.devices, Vec::<String>::new());
+}
+
 /// The source stops nothing before the destination has said that it takes the guest,
 /// and a destination that says nothing has not said so.
 #[tokio::test]

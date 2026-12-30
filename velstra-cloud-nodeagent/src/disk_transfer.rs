@@ -87,7 +87,7 @@ impl Config {
             return Err(HostError::failed("invalid disk transfer identity"));
         }
         let dir = peer.run_dir.join(crate::hostfs::slug(instance));
-        let partial = dir.join(format!("root.{uid}.incoming"));
+        let partial = dir.join(format!("{COPY_BEGINS}{uid}{COPY_ENDS}"));
         let target = dir.join("root.raw");
         let host = format!("{}@{}", peer.user, peer.host);
         let ssh = self.ssh();
@@ -147,6 +147,15 @@ impl Config {
             })?
     }
 }
+
+const COPY_BEGINS: &str = "root.";
+const COPY_ENDS: &str = ".incoming";
+
+/// Whether a file beside a guest's root disk is a copy that has not come to its end.
+pub fn is_a_copy(file: &str) -> bool {
+    file.starts_with(COPY_BEGINS) && file.ends_with(COPY_ENDS)
+}
+
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }

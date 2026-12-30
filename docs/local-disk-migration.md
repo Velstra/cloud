@@ -38,6 +38,10 @@ Check the target is listed and allowed. In the instance's **Migrate** menu selec
 
 The source retains ownership until the copy succeeds. A failed copy leaves the guest stopped on the source with the reported error. Inspect peer access and free space before deciding to retry or cancel. A restarted agent can repeat an unfinished copy from the stopped disk.
 
+Deleting the migration starts the guest on the source again. What was copied by then is deleted on the destination once the guest runs. A copy of a guest that is stopped stays until the guest was started once, because the copy may be the better one.
+
+Once the guest has arrived, the source deletes its old disk. If it cannot, `status.oldDisks` of the node names the guest and the migration stays. See [the disk of a guest that has moved](operating.md#when-a-node-keeps-the-disk-of-a-guest-that-has-moved).
+
 Live migration of shared-storage guests is a different path. TCP transfers require `VELSTRA_MIGRATION_ADDRESS` and trusted certificates under `VELSTRA_MIGRATION_TLS_DIR` on both nodes. See [migration modes and admission](rest-contract.md#migrations).
 
 ## Configure shared-storage live migration separately

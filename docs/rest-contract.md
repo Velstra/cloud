@@ -2439,7 +2439,7 @@ asked:
 | `Transferring` | `Unknown` | memory is moving; `status.transferredMib` says how much |
 | `HandingOver` | `Unknown` | the guest runs on the destination and the source is giving it up, or has and the destination has not claimed it yet |
 | `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |
-| `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer |
+| `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer, or that no copy of the disk is left there |
 | `NotMoved` | `False` | the transfer ended without moving the guest; it is on the source |
 | `Arrived` | `True` | it is running on the destination, or is there and wanted stopped |
 | `Timeout` | `False` | it did not finish within `spec.timeoutS`, and it says where the guest is now |
@@ -2459,6 +2459,28 @@ object stays until both have reported, because only then is it certain where the
 guest is: usually on the source, and on the destination if it had arrived by
 then. See [Operations](operations.md#a-live-migration-that-does-not-end) for one
 that stays longer.
+
+**The record of a move is kept for seven days once it is over**, and then it is
+deleted. A move that is not finished is never deleted by itself, however old it is:
+until somebody deletes it, its guest is moved by no other one, and the room at its
+destination stays taken. The one exception is a move whose guest does not exist any
+more. It counts as over at its deadline.
+
+After a `Reboot` between nodes with disks of their own, one root disk is left that
+nobody needs: the old one on the source once the guest has arrived, or a copy on the
+destination of a move that was deleted on the way. The node there deletes it. It does
+so with the old one once the destination has reported the guest, and with the copy
+once the guest was started again on its own node, which shows that the disk there is
+fine. While such a disk is there
+
+- the node lists its guest in `status.oldDisks`. Without the field it has not looked
+  yet, or cannot tell;
+- the alert `old-disk-left` fires for the node;
+- a finished migration has the condition `OldDiskGone` with `False` and the reason
+  `StillThere`; a deleted one has `CopyGone` with the same, and says `Cancelling`;
+- the migration stays, also when it is deleted or older than seven days, because the
+  node knows by it whose disk that is. It goes a minute after the end of the move at
+  the earliest.
 
 ## Watching
 
@@ -2753,8 +2775,9 @@ and one that is being emptied itself. A migration you create yourself may still
 name a node in a window.
 
 The migrations are named `<guest>-off-<node>`, and with a number from the second time
-on: `<guest>-off-<node>-2`. A finished migration is kept as a record until somebody
-deletes it, and it keeps no guest from being moved again.
+on: `<guest>-off-<node>-2`. A finished migration is kept as a record for seven days,
+and it keeps no guest from being moved again. One that is still open does:
+`:explainMaintenance` names it under `moving`, with what it waits for.
 
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that

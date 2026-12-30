@@ -454,6 +454,10 @@ impl From<&resources::NodeStatus> for v1::NodeStatus {
             local_migration_targets: s.local_migration_targets.clone(),
             hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
+            old_disks: s
+                .old_disks
+                .clone()
+                .map(|instances| v1::OldDisks { instances }),
             reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
             last_heartbeat: millis(s.last_heartbeat),
@@ -1040,6 +1044,7 @@ impl From<&v1::NodeStatus> for resources::NodeStatus {
             local_migration_targets: s.local_migration_targets.clone(),
             hypervisor: s.hypervisor.as_ref().map(Into::into),
             host_networks: s.host_networks.iter().map(Into::into).collect(),
+            old_disks: s.old_disks.as_ref().map(|left| left.instances.clone()),
             reached_at: s.reached_at.clone(),
             fetching: s.fetching.clone(),
             last_heartbeat: timestamp(s.last_heartbeat),

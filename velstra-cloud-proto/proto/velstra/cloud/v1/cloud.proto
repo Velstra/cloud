@@ -441,6 +441,13 @@ message NodeStatus {
   // Which directory `shared_state` is about: two nodes with the same one reach the
   // same disks. Empty when the node shares none, or cannot read it at the moment.
   string shared_state_id = 25;
+  // The guests that are not this node's and of which it still has a root disk after a
+  // cold move. Absent while the node has not said.
+  OldDisks old_disks = 26;
+}
+
+message OldDisks {
+  repeated string instances = 1;
 }
 
 message NodeHypervisor {

@@ -118,6 +118,12 @@ function movedWords(r, f) {
       why: c.message || "One of the two nodes has not said yet where the guest is.",
     };
   }
+  if (reason === "AskingDestination") {
+    return {
+      kind: "unreported", word: "Asking " + f.to,
+      why: c.message || f.to + " has not said yet whether it can start the guest.",
+    };
+  }
   // Not while a guest is arriving: a receiver that has one takes no other, and
   // is not ready any more.
   if (!f.ready && reason !== "Transferring" && reason !== "HandingOver") {

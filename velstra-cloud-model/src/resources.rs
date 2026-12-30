@@ -1222,6 +1222,14 @@ pub struct NodeStatus {
     /// public address may be one of these: the machines would lose each other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reached_at: Vec<String>,
+    /// The guests that are not this node's and of which it still has a root disk after a
+    /// cold move: the old one of a guest that has left, or the copy of one that did not
+    /// come. It is named until it is gone. See [`crate::migration_record`].
+    ///
+    /// `None` from a node that has not looked yet, cannot tell, or is too old to: that is
+    /// not "none are left".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_disks: Option<Vec<String>>,
     /// Images this node is fetching right now, by the name the bytes are filed
     /// under. See [`nodes_fetching`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

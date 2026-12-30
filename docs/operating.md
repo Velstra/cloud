@@ -127,6 +127,25 @@ over the node, and its capacity is not counted as free where it takes nobody. Th
 explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
 is on the node already waits there: move it by hand, or repair the node.
 
+## When a node keeps the disk of a guest that has moved
+
+The alert `old-disk-left` names a node that has a root disk of a guest that is not its
+own, after a migration with `Reboot`: the old one of a guest that has left, or a copy of
+one that did not come because the migration was deleted. To see them all:
+
+```bash
+velstra get nodes --json | jq -r '.[] | select(.status.oldDisks // [] | length > 0)
+  | "\(.meta.name): \(.status.oldDisks | join(", "))"'
+```
+
+The agent tries to delete an old disk with every pass and logs why it cannot; usually the
+directory is not writable, or something holds the disk open. A copy waits until its guest
+was started again where it is. If the guest cannot be started there because its disk is
+gone, the copy is the disk to go on with: do not remove it before you have looked.
+
+The record of the migration stays as long as the disk does. Before a node leaves the cell
+for good, look here first: once it is deleted, nothing says any more what is on it.
+
 ## When a subnet overlaps a network of the node
 
 On a node that is its guests' first hop, every subnet is a route in the node's own

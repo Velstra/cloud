@@ -427,6 +427,12 @@ pub trait Vmm: Send + Sync + 'static {
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
 
+    /// Whether anything of a root disk of this guest is here: the disk itself, or a copy
+    /// that has not come to its end.
+    async fn has_some_of_its_disk(&self, instance: &str) -> Result<bool> {
+        Ok(self.root_disk_gib(instance).await?.is_some())
+    }
+
     /// The name of the directory the guests are in. Every node that reaches the same
     /// one is told the same. An error when its storage does not say.
     async fn state_dir_id(&self) -> Result<String>;

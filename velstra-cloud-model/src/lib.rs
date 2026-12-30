@@ -39,6 +39,7 @@ pub mod mask;
 pub mod members;
 pub mod meta;
 pub mod migration;
+pub mod migration_record;
 pub mod network;
 pub mod numbers;
 pub mod pci;
