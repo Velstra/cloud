@@ -135,7 +135,11 @@ To take Fabric off a node, keep to this order. The last step takes the filters a
    sudo /usr/local/libexec/velstra-fabric-agent release-datapath
    ```
 
-On a machine that is also a control plane, Cloud's controller reads `VELSTRA_FABRIC` from the same file and uses Fabric for the whole cell. Leave the settings there as long as the cell has Fabric.
+   That is the path on Debian. On NixOS the agent is in the Nix store: `systemctl status --full velstra-fabric-agent` shows its path, `/nix/store/…/bin/velstra`, as long as it runs, so note it before you stop it. The `velstra` on the `PATH` there is the Cloud CLI.
+
+In a cell that keeps Fabric, a node without it is not on the tenant networks, so do not let it take guests again.
+
+Fabric cannot be taken off a machine that is also a control plane while the cell has Fabric: Cloud's controller reads `VELSTRA_FABRIC` from the same file. Do not follow these steps there.
 
 An agent refuses the configuration of another cluster, for example after the controllers were set up anew. To let it follow them, stop it, make it forget the old one and start it again. Name the directory: without the option the command looks in `/var/lib/velstra` and finds nothing there. Guests' ports stay closed until the new configuration names them.
 
@@ -145,7 +149,7 @@ sudo /usr/local/libexec/velstra-fabric-agent forget-configuration --state-dir /v
 sudo systemctl start velstra-fabric-agent
 ```
 
-On NixOS the directory is `/var/lib/velstra/fabric-agent`, unless the node has another state directory.
+On NixOS the directory is `/var/lib/velstra/fabric-agent`, unless the node has another state directory, and the agent has the path that `systemctl status` shows.
 
 ### Run the Fabric controller on a Debian control plane
 
