@@ -18,7 +18,7 @@ use velstra_cloud_fabric::{Connected, pb};
 use velstra_cloud_model::{
     access::Writer,
     loadbalancer::{Listener, LoadBalancerSpec, LoadBalancerStatus, Protocol},
-    meta::condition,
+    meta::{Timestamp, condition},
     public::Delivery,
     references::NOT_OF_THIS_PROJECT,
     resources::*,
@@ -207,9 +207,11 @@ async fn a_router_keeps_its_own_legs() {
         .put("routers", ROUTER, all, RouterStatus::default())
         .await;
 
-    // Nothing is put there that was not.
+    // Nothing is put there that was not. What may be there from before is guarded.
     sweep(&c, &routers).await.unwrap();
     assert_eq!(site.routed().await, []);
+    let router = routers.get(ROUTER).await.unwrap().unwrap();
+    assert!(router.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
 
     program(&c, &routers, ROUTER).await;
     assert_eq!(site.routed().await[0].networks, [7101, 7102, 7103]);
@@ -225,6 +227,19 @@ async fn a_router_keeps_its_own_legs() {
     change(&routers, ROUTER, |router| *router = spec(&[BLUE, GREEN])).await;
     settle(&c, &routers, ROUTER, "Routed").await;
     assert_eq!(site.routed().await[0].networks, [7101, 7102]);
+
+    // Deleted while it names one of them, it goes like any other.
+    change(&routers, ROUTER, |router| *router = spec(&[BLUE, THEIRS])).await;
+    settle(&c, &routers, ROUTER, "Routed").await;
+    let mut router = routers.get(ROUTER).await.unwrap().unwrap();
+    router.meta.deleted_at = Some(Timestamp::now());
+    let writer = Writer::controller("test");
+    routers.update(&router, &writer).await.unwrap();
+    for _ in 0..2 {
+        sweep(&c, &routers).await.unwrap();
+    }
+    assert_eq!(site.routed().await, []);
+    assert!(routers.get(ROUTER).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -12,21 +12,21 @@
 
 use std::{path::PathBuf, process::Child, sync::Arc, time::Duration};
 
-use velstra_cloud_controller::{
-    network::NetworkController, router::RouterController, runner::Reconciler, sweep,
-};
+use velstra_cloud_controller::{network::NetworkController, router::RouterController, sweep};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
-    meta::{Meta, Placement, ResourceName},
+    meta::{Meta, Placement, ResourceName, Timestamp},
     network::{gateway_mac_for, l3_vni_for},
     resources::{
-        NetworkSpec, NetworkStatus, Resource, RouterSpec, RouterStatus, SubnetSpec, SubnetStatus,
+        FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Resource, RouterSpec, RouterStatus,
+        SubnetSpec, SubnetStatus,
     },
 };
 use velstra_cloud_store::{MemoryStore, Store, TypedStore};
 
 const CELL: &str = "cell-1";
 const ROUTER: &str = "projects/p1/routers/core";
+const EDGE: &str = "projects/p1/routers/edge";
 const BLUE: (&str, u32) = ("projects/p1/networks/blue", 6001);
 const GREEN: (&str, u32) = ("projects/p1/networks/green", 6002);
 
@@ -71,8 +71,14 @@ fn port_is_free(port: u16) -> bool {
 
 impl Fabric {
     async fn start(binary: &PathBuf) -> Option<Self> {
+        Self::member(binary, 20971, &["--bootstrap"]).await
+    }
+
+    /// One member of a cluster. Without `--bootstrap` it waits for a leader that it
+    /// never hears of, and answers reads from the little it knows.
+    async fn member(binary: &PathBuf, listen: u16, more: &[&str]) -> Option<Self> {
         // Its own ports, so every fixture in this crate can exist at once.
-        let (listen, admin, raft) = (20971, 20972, 20973);
+        let (admin, raft) = (listen + 1, listen + 2);
         for port in [listen, admin, raft] {
             assert!(
                 port_is_free(port),
@@ -91,7 +97,6 @@ impl Fabric {
                 "1",
                 "--peer",
                 &format!("1=127.0.0.1:{raft}"),
-                "--bootstrap",
                 "--listen",
                 &format!("127.0.0.1:{listen}"),
                 "--admin-listen",
@@ -99,6 +104,7 @@ impl Fabric {
                 "--raft-listen",
                 &format!("127.0.0.1:{raft}"),
             ])
+            .args(more)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -122,6 +128,43 @@ fn meta(name: &str) -> Meta {
         ResourceName::parse(name).unwrap(),
         Placement::new("eu-central", CELL),
     )
+}
+
+type Routers = TypedStore<RouterSpec, RouterStatus>;
+
+async fn create_router(routers: &Routers, name: &str, networks: &[&str]) {
+    let spec = RouterSpec {
+        networks: networks.iter().map(|n| n.to_string()).collect(),
+    };
+    routers
+        .create(
+            &Resource::new(meta(name), spec, RouterStatus::default()),
+            &velstra_cloud_model::access::Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+}
+
+/// What the API does with a delete: the record stays until its finalizers are off.
+async fn mark_deleted(routers: &Routers, name: &str) {
+    let mut router = routers.get(name).await.unwrap().unwrap();
+    assert!(router.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+    router.meta.deleted_at = Some(Timestamp::now());
+    routers
+        .update(
+            &router,
+            &velstra_cloud_model::access::Writer::controller("test"),
+        )
+        .await
+        .unwrap();
+}
+
+/// The names of the routed contexts the fabric holds.
+async fn routed(fabric: &Fabric) -> Vec<String> {
+    let mut client = velstra_cloud_fabric::connect(&fabric.admin).await.unwrap();
+    let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await.unwrap();
+    let known = known.into_inner().ip_vrfs;
+    known.into_iter().map(|vrf| vrf.name).collect()
 }
 
 #[tokio::test]
@@ -179,19 +222,7 @@ async fn a_router_makes_two_tenant_networks_route_on_the_real_fabric() {
             .await
             .unwrap();
     }
-    routers
-        .create(
-            &Resource::new(
-                meta(ROUTER),
-                RouterSpec {
-                    networks: vec![BLUE.0.into(), GREEN.0.into()],
-                },
-                RouterStatus::default(),
-            ),
-            &velstra_cloud_model::access::Writer::controller("test"),
-        )
-        .await
-        .unwrap();
+    create_router(&routers, ROUTER, &[BLUE.0, GREEN.0]).await;
 
     let mut client = velstra_cloud_fabric::connect(&fabric.admin).await.unwrap();
     assert!(
@@ -221,6 +252,7 @@ async fn a_router_makes_two_tenant_networks_route_on_the_real_fabric() {
         Some(fabric.admin.clone()),
     );
 
+    sweep(&router_controller, &routers).await.unwrap(); // install release guard
     sweep(&router_controller, &routers).await.unwrap();
     let early = routers.get(ROUTER).await.unwrap().unwrap();
     assert!(
@@ -279,27 +311,54 @@ async fn a_router_makes_two_tenant_networks_route_on_the_real_fabric() {
         "a second pass created a second routed context"
     );
 
-    // And deleting the router retires the routed context. It needs nothing from
-    // the record that just went, because the number is a function of the name —
-    // which is the payoff of deriving it rather than allocating one.
-    router_controller
-        .reconcile(ROUTER, None)
-        .await
-        .expect("retiring a deleted router");
+    // A deleted router stays until the fabric has let its routed context go. A
+    // fabric that does not answer has not.
+    mark_deleted(&routers, ROUTER).await;
+    let disconnected = RouterController::new(
+        raw.clone(),
+        CELL,
+        networks.clone(),
+        Some("http://127.0.0.1:20974".into()),
+    );
+    sweep(&disconnected, &routers).await.unwrap();
+    let kept = routers.get(ROUTER).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+    assert_eq!(routed(&fabric).await, [ROUTER]);
+
+    // Nor has a member that does not list it, because it is not up to date.
+    let behind = Fabric::member(&binary, 20975, &[]).await.unwrap();
+    assert!(routed(&behind).await.is_empty());
+    let asks_it = Some(behind.admin.clone());
+    let asks_it = RouterController::new(raw.clone(), CELL, networks.clone(), asks_it);
+    sweep(&asks_it, &routers).await.unwrap();
+    let kept = routers.get(ROUTER).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+
+    sweep(&router_controller, &routers).await.unwrap(); // release guard
     assert!(
-        client
-            .list_ip_vrfs(pb::ListIpVrfsRequest {})
-            .await
-            .unwrap()
-            .into_inner()
-            .ip_vrfs
-            .is_empty(),
+        routed(&fabric).await.is_empty(),
         "the fabric still routes a tenant whose router is gone"
     );
-    // Twice, because a resync will do exactly that: removing one the fabric does
-    // not have must be quiet, not an error.
-    router_controller
-        .reconcile(ROUTER, None)
-        .await
-        .expect("a second pass over a router that is already gone");
+    sweep(&router_controller, &routers).await.unwrap(); // delete record
+    assert!(routers.get(ROUTER).await.unwrap().is_none());
+
+    // Numbers come from names, so two routers can want the same one. The fabric
+    // refuses the second, and deleting that one takes nothing from the first.
+    let first = pb::IpVrfSpec {
+        l3_vni: l3_vni_for(EDGE),
+        name: ROUTER.into(),
+        gateway_mac: gateway_mac_for(ROUTER),
+        networks: vec![BLUE.1],
+    };
+    client.add_ip_vrf(first).await.unwrap();
+    create_router(&routers, EDGE, &[GREEN.0]).await;
+    sweep(&router_controller, &routers).await.unwrap(); // install release guard
+    sweep(&router_controller, &routers).await.unwrap();
+    let refused = routers.get(EDGE).await.unwrap().unwrap();
+    assert!(format!("{:?}", refused.status.conditions).contains("Refused"));
+    mark_deleted(&routers, EDGE).await;
+    sweep(&router_controller, &routers).await.unwrap(); // release guard
+    sweep(&router_controller, &routers).await.unwrap(); // delete record
+    assert!(routers.get(EDGE).await.unwrap().is_none());
+    assert_eq!(routed(&fabric).await, [ROUTER]);
 }

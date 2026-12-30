@@ -227,6 +227,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   See *Upgrade Fabric from 0.6 to 0.7* in `docs/setup-guide.md`.
 - **A node is known to Fabric as soon as its agent runs,** not only once it gets its first
   port. So Fabric's agent has a configuration when the first guest arrives.
+- **A deleted router stays until Fabric has taken its routing away.** Until then the record
+  has `deletedAt`, and in a cell that is started without its Fabric the condition `Routed`
+  says `CleanupUnavailable`. *Upgrading:* a router that is deleted before the new
+  controller has seen it can stay in Fabric. Create a router of the same name and delete
+  it, or remove its IP-VRF by hand.
 - A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
