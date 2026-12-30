@@ -75,7 +75,13 @@ fn port_is_free(port: u16) -> bool {
 
 impl Fabric {
     async fn start(binary: &PathBuf) -> Option<Self> {
-        let (listen, admin, raft) = (20991, 20992, 20993);
+        Self::member(binary, 20991, &["--bootstrap"]).await
+    }
+
+    /// One member of a cluster. Without `--bootstrap` it waits for a leader that it
+    /// never hears of, and answers reads from the little it knows.
+    async fn member(binary: &PathBuf, listen: u16, more: &[&str]) -> Option<Self> {
+        let (admin, raft) = (listen + 1, listen + 2);
         for port in [listen, admin, raft] {
             assert!(
                 port_is_free(port),
@@ -94,7 +100,6 @@ impl Fabric {
                 "1",
                 "--peer",
                 &format!("1=127.0.0.1:{raft}"),
-                "--bootstrap",
                 "--listen",
                 &format!("127.0.0.1:{listen}"),
                 "--admin-listen",
@@ -102,6 +107,7 @@ impl Fabric {
                 "--raft-listen",
                 &format!("127.0.0.1:{raft}"),
             ])
+            .args(more)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -415,6 +421,24 @@ async fn a_load_balancer_is_programmed_follows_its_spec_and_is_torn_down() {
         )
         .await
         .unwrap();
+
+    // A member that lists no services, because it is not up to date, has not let them go.
+    let behind = Fabric::member(&binary, 20978, &[]).await.unwrap();
+    let asks_it = LoadBalancerController::new(
+        raw.clone(),
+        CELL,
+        balancers.clone(),
+        networks.clone(),
+        subnets.clone(),
+        ports.clone(),
+        velstra_cloud_store::TypedStore::new(raw.clone(), CELL, "nodes"),
+        floating.clone(),
+        Some(behind.admin.clone()),
+    );
+    sweep(&asks_it, &balancers).await.unwrap();
+    let kept = balancers.get(LB).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+
     sweep(&c, &balancers).await.unwrap();
 
     let services = client

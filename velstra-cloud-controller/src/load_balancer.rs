@@ -349,7 +349,7 @@ impl LoadBalancerController {
             // cell forever.
             return Ok(());
         };
-        let mut client = velstra_cloud_fabric::connect(&endpoint)
+        let mut client = velstra_cloud_fabric::connect_up_to_date(&endpoint)
             .await
             .map_err(|e| e.to_string())?;
         let (held, alien) = self

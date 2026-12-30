@@ -124,6 +124,14 @@ pub async fn is_up_to_date(client: &mut Connected) -> Result<(), Box<Status>> {
     taken.map(drop).map_err(Box::new)
 }
 
+/// Connect to a controller whose lists are complete. See [`is_up_to_date`].
+pub async fn connect_up_to_date(configured: &str) -> Result<Connected, ConnectError> {
+    let mut client = connect(configured).await?;
+    let complete = is_up_to_date(&mut client).await;
+    complete.map_err(|e| e.message().to_string())?;
+    Ok(client)
+}
+
 async fn connect_one(endpoint: &str, connect_timeout_s: u64) -> Result<Connected, ConnectError> {
     // Fabric is part of a reconciliation pass, so an unreachable daemon must
     // become a reported failure instead of stopping heartbeats, migrations and
