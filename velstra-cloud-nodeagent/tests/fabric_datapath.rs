@@ -63,6 +63,25 @@ fn the_srv6_overlay_was_actually_tested() {
     );
 }
 
+/// Set where a case that needs the fabric controller has to run.
+const CONTROLLER: &str = "VELSTRA_FABRIC_REQUIRED";
+/// Set where a case that makes taps has to run.
+const TAPS: &str = "VELSTRA_NETNS_REQUIRED";
+
+const NOT_BUILT: &str = "build the fabric controller first (cargo build in ../fabric)";
+const NOT_UP: &str = "the fabric controller would not start on its ports";
+const NO_TAPS: &str = "no CAP_NET_ADMIN here — run under `unshare -Urn`";
+
+/// A case that cannot run says so, and fails where it has to run: a skipped test
+/// prints `ok` like one that proved something.
+fn skip(has_to_run: &str, why: &str) {
+    assert!(
+        std::env::var_os(has_to_run).is_none(),
+        "{has_to_run} is set: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn controller_binary() -> Option<PathBuf> {
     for candidate in [
         "../../fabric/target/debug/velstra-controller",
@@ -402,15 +421,15 @@ fn rule(protocol: Protocol, from: u16, to: u16) -> ResolvedRule {
 #[tokio::test]
 async fn a_port_with_rules_reaches_the_fabric() {
     let Some(binary) = controller_binary() else {
-        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        skip(CONTROLLER, NOT_BUILT);
         return;
     };
     if !may_make_a_tap() {
-        eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+        skip(TAPS, NO_TAPS);
         return;
     }
     let Some(fabric) = Fabric::start(&binary).await else {
-        eprintln!("skipped: the fabric controller would not start on its ports");
+        skip(CONTROLLER, NOT_UP);
         return;
     };
     let mut client = fabric.client().await.expect("a client");
@@ -677,7 +696,7 @@ async fn a_rule_the_fabric_cannot_key_leaves_no_port_behind() {
     // on the fabric with three of its four rules in force is open where its
     // author believes it is closed.
     if !may_make_a_tap() {
-        eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+        skip(TAPS, NO_TAPS);
         return;
     }
     let datapath = FabricDatapath::new(
@@ -733,7 +752,7 @@ async fn a_rule_the_fabric_cannot_key_leaves_no_port_behind() {
 #[tokio::test]
 async fn an_address_the_node_keeps_free_is_given_to_no_guest() {
     if !may_make_a_tap() {
-        eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+        skip(TAPS, NO_TAPS);
         return;
     }
     let keeping = Arc::new(Keeping::new(Told {
@@ -811,7 +830,7 @@ async fn an_address_the_node_keeps_free_is_given_to_no_guest() {
 #[tokio::test]
 async fn a_member_on_a_fabric_is_asked_on_its_own_wire() {
     let Some(binary) = controller_binary() else {
-        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        skip(CONTROLLER, NOT_BUILT);
         return;
     };
     if !in_a_namespace("a_member_on_a_fabric_is_asked_on_its_own_wire") {
@@ -930,11 +949,11 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
     // would have derived — which is also the only handle `unprogram` has on the
     // fabric's port id.
     let Some(binary) = controller_binary() else {
-        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        skip(CONTROLLER, NOT_BUILT);
         return;
     };
     let Some(fabric) = Fabric::start_on(&binary, 20911).await else {
-        eprintln!("skipped: the fabric controller would not start on its ports");
+        skip(CONTROLLER, NOT_UP);
         return;
     };
     let mut client = fabric.client().await.expect("a client");
@@ -1143,11 +1162,11 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
 #[tokio::test]
 async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
     let Some(binary) = controller_binary() else {
-        eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+        skip(CONTROLLER, NOT_BUILT);
         return;
     };
     let Some(fabric) = Fabric::start_on(&binary, 20921).await else {
-        eprintln!("skipped: the fabric controller did not come up");
+        skip(CONTROLLER, NOT_UP);
         return;
     };
     let mut client = fabric.client().await.expect("a client");
@@ -1309,15 +1328,15 @@ struct TwoNodes {
 impl TwoNodes {
     async fn new(base: u16, prefix: &str, address: &str) -> Option<Self> {
         let Some(binary) = controller_binary() else {
-            eprintln!("skipped: build the fabric controller first (cargo build in ../fabric)");
+            skip(CONTROLLER, NOT_BUILT);
             return None;
         };
         if !may_make_a_tap() {
-            eprintln!("skipped: no CAP_NET_ADMIN here — run under `unshare -Urn`");
+            skip(TAPS, NO_TAPS);
             return None;
         }
         let Some(fabric) = Fabric::start_on(&binary, base).await else {
-            eprintln!("skipped: the fabric controller would not start on its ports");
+            skip(CONTROLLER, NOT_UP);
             return None;
         };
         fabric

@@ -21,7 +21,7 @@ name: CI
 #   nix-vm   — the flake's checks that boot a NixOS machine, one job each.
 #              Nightly and on demand: each builds a system closure and boots it,
 #              which on a two-vCPU hosted runner is tens of minutes even warm.
-#   fabric-main — the vendored Fabric contract and the SRv6 case against
+#   fabric-main — the vendored Fabric contract and the datapath cases against
 #              Fabric's moving main. Nightly and on demand, never on a pull
 #              request: a merge gate is tested against the Fabric revision
 #              pinned in `ci/fabric.rev`, so an unchanged Cloud commit gets the
@@ -222,24 +222,14 @@ jobs:
           cargo test -p velstra-cloud-store --test etcd --locked
 
       # The firewall of a first-hop node, judged by packets between network
-      # namespaces, and a guest's disk on a device that fails. As root, because
-      # the runner's user may make neither; without it these tests skip in the
-      # step above.
-      - name: a guest's rules and its disk, with the real kernel
+      # namespaces, a guest's disk on a device that fails, and ports on the Fabric
+      # controller built above. As root, because the runner's user may make none of
+      # it; without it these tests skip in the step above.
+      - name: a guest's rules, its ports and its disk, with the real kernel
         run: |
           sudo apt-get install -y nftables dmsetup
-          for suite in local_filter guest_isolation node_networks balancer_members old_writes; do
-            # cargo also names the package's own programs, which the test needs.
-            bin=$(cargo test -p velstra-cloud-nodeagent --test "$suite" --locked \
-              --no-run --message-format=json | jq -r --arg suite "$suite" \
-              'select(.reason == "compiler-artifact" and .target.name == $suite
-                and (.target.kind | index("test"))) | .executable // empty')
-            if [ ! -x "$bin" ]; then
-              echo "::error::no single test binary for $suite: $bin"
-              exit 1
-            fi
-            sudo env VELSTRA_NETNS_REQUIRED=1 VELSTRA_BLOCK_REQUIRED=1 "$bin"
-          done
+          ci/test-as-root.sh local_filter guest_isolation node_networks balancer_members \
+            old_writes fabric_datapath
 
   console:
     name: browser suite
@@ -832,7 +822,7 @@ jobs:
   # Every merge gate above tests against the revision pinned in
   # `ci/fabric.rev`. This is the other half of that bargain: a nightly look at
   # whether Cloud still agrees with what Fabric is doing *now* — the vendored
-  # proto byte for byte, and the SRv6 case against main's controller. Red here
+  # proto byte for byte, and the datapath against main's controller. Red here
   # means "refresh the vendored contract and move the pin", in one reviewed
   # change; it never blocks a pull request, because it does not run on one.
   # Both checks run even when the first fails, so one red run says everything
@@ -867,9 +857,12 @@ jobs:
             --manifest-path "$GITHUB_WORKSPACE/../fabric/Cargo.toml"
           test -x "$GITHUB_WORKSPACE/../fabric/target/debug/velstra-controller"
 
-      - name: The SRv6 case against Fabric main's controller
+      # As root like in the gate, or the cases with a tap would skip.
+      - name: The datapath against Fabric main's controller
         if: ${{ !cancelled() }}
-        run: cargo test -p velstra-cloud-nodeagent --test fabric_datapath --locked -- --nocapture
+        run: |
+          sudo apt-get install -y nftables
+          ci/test-as-root.sh fabric_datapath
 
   store-outage:
     name: etcd member cut off under load (${{ matrix.etcd }})
