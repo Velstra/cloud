@@ -667,8 +667,9 @@
             "type": "string"
           },
           "subnet": {
-            "description": "The name of a `subnets` object. Where the address comes from. Left empty, the cell's public pool answers — IPv4 first. Naming a subnet is how you choose v6, or a particular pool.",
-            "type": "string"
+            "description": "The name of a `subnets` object. Where the address comes from. Left empty, the cell's public pool answers — IPv4 first. Naming a subnet is how you choose v6, or a particular pool. It stays the same: for another subnet, create a new address. Settable at creation only.",
+            "type": "string",
+            "x-at-creation": true
           }
         },
         "type": "object"

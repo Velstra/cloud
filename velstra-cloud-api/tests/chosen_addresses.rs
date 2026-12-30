@@ -10,7 +10,10 @@ use velstra_cloud_api::{Api, ApiError, Code, Identity, StaticTokenVerifier};
 use velstra_cloud_model::{
     access::Writer,
     meta::{Meta, Placement, ResourceName},
-    resources::{HostNetwork, NodeSpec, NodeStatus, Resource, SubnetSpec, SubnetStatus},
+    resources::{
+        FloatingIpSpec, FloatingIpStatus, HostNetwork, NodeSpec, NodeStatus, Resource, SubnetSpec,
+        SubnetStatus,
+    },
 };
 use velstra_cloud_store::{Expect, MemoryStore, Store, TypedStore, key_for};
 
@@ -198,6 +201,57 @@ async fn a_public_address_of_another_project_is_not_chosen() {
         let beside = make(&api, OURS, kind, "beside", beside).await;
         assert_eq!(beside.is_ok(), others_are_free, "{beside:?}");
     }
+}
+
+/// Its address is one of that subnet, and may be in use on a node.
+#[tokio::test]
+async fn a_floating_ip_with_an_address_keeps_its_subnet() {
+    let (store, api) = cell().await;
+    let second = subnet("networks/public", "198.51.100.0/24", "198.51.100.1");
+    make(&api, "", "subnets", "other", second).await.unwrap();
+    const FIP: &str = "projects/p1/floatingips/web";
+    let spec = json!({"subnet": PUBLIC});
+    make(&api, OURS, "floatingips", "web", spec).await.unwrap();
+    let change = async |spec: Value| {
+        let body = json!({ "spec": spec });
+        api.patch(&name(FIP), &body, None, &who(TENANT))
+            .await
+            .map(drop)
+    };
+    let refused = |answer: Result<(), ApiError>| {
+        let refused = answer.unwrap_err();
+        assert_eq!(refused.code, Code::InvalidArgument, "{}", refused.message);
+        assert_eq!(refused.field.as_deref(), Some("spec.subnet"));
+        let says = "Create a new floating IP in the other subnet";
+        assert!(refused.message.contains(says), "{}", refused.message);
+    };
+
+    // It has none yet.
+    change(json!({"subnet": "subnets/other"})).await.unwrap();
+    change(json!({"subnet": PUBLIC, "address": "203.0.113.7"}))
+        .await
+        .unwrap();
+
+    refused(change(json!({"subnet": "subnets/other"})).await);
+    let both = json!({"subnet": "subnets/other", "address": "198.51.100.7"});
+    refused(change(both).await);
+    refused(change(json!({"subnet": "subnets/other", "address": null})).await);
+    // The same one again, and another address of it.
+    change(json!({"subnet": PUBLIC, "address": "203.0.113.8"}))
+        .await
+        .unwrap();
+
+    // Given up, and still where it was put to use.
+    change(json!({"address": null})).await.unwrap();
+    let all: TypedStore<FloatingIpSpec, FloatingIpStatus> =
+        TypedStore::new(store.clone(), CELL, "floatingips");
+    let mut fip = all.get(FIP).await.unwrap().unwrap();
+    assert_eq!(fip.spec.address, None);
+    fip.status.associated = "203.0.113.8".into();
+    let value = serde_json::to_vec(&fip).unwrap();
+    let key = key_for(CELL, "floatingips", FIP);
+    store.put(&key, value, Expect::Any).await.unwrap();
+    refused(change(json!({"subnet": "subnets/other"})).await);
 }
 
 /// The address of a balancer in a public range is a public address.

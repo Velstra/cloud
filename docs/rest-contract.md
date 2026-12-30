@@ -2970,6 +2970,9 @@ POST /api/v1/projects/p1/floatingips
   across a live migration. An address whose `port` is changed is taken off the old
   port first; with an empty `port` it is kept and bound to nothing.
 
+`subnet` cannot be changed once there is an address (`InvalidArgument` at
+`spec.subnet`). For an address of another subnet, create a new floating IP.
+
 A guest holding a public address **defaults out through it**. Leaving the
 default on the tenant gateway would send replies from the public address out of
 a door they cannot return through.

@@ -3117,10 +3117,11 @@ const FLOATING_IP_FIELDS: &[Field] = &[
         advanced: true,
         help: "Where the address comes from. Left empty, the cell's public \
                pool answers — IPv4 first. Naming a subnet is how you choose \
-               v6, or a particular pool.",
+               v6, or a particular pool. It stays the same: for another \
+               subnet, create a new address.",
         when_empty: "",
         derived: false,
-        at_creation: false,
+        at_creation: true,
     },
     Field {
         key: "address",
