@@ -217,6 +217,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   Other volumes of the pool go on. A pool agent turns zeroing on in a thin pool
   that has it off. Volumes that exist are left as they are. *Upgrading:* the
   machine of an LVM pool needs `blkdiscard` (`util-linux`).
+- **Velstra Cloud is tested with Fabric 0.7.1.** The packaged services keep the state of
+  Fabric's programs apart from what machines may share: the agent's last configuration in
+  `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state
+  directory, and the controller's in `/var/lib/velstra-fabric-controller`. *Upgrading:*
+  replace Fabric's controllers before its agents, and the agents on nodes without guests.
+  See *Upgrade Fabric from 0.6 to 0.7* in `docs/setup-guide.md`.
 - A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of

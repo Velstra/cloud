@@ -6,8 +6,16 @@ set -euo pipefail
 script=$1
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/argv"\n' "$dir" >"$dir/controller"
-chmod +x "$dir/controller"
+# controller OPTION...: install one that knows these beside those of every version.
+controller() {
+  cat >"$dir/controller" <<FAKE
+#!/bin/sh
+case "\$*" in *--help*) echo "$*"; exit ;; esac
+printf '%s\n' "\$@" > "$dir/argv"
+FAKE
+  chmod +x "$dir/controller"
+}
+controller
 
 # run NAME=VALUE...: the script with only these settings.
 run() {
@@ -53,6 +61,13 @@ starts "a member of a cluster" \
 starts "the member that founds it" \
   "serve --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 $tls_args --node-id 2 --raft-listen 127.0.0.1:50053 --raft-dir /state/raft --raft-tls-domain fabric --bootstrap --admin-cn cloud --peer 1=10.0.10.11:50053 --peer 2=10.0.10.12:50053 --raft-peer-cn c1" \
   "${tls[@]}" "${cluster[@]}" RAFT_CNS=c1 RAFT_TLS_NAME=fabric BOOTSTRAP=1
+
+controller --state-dir
+starts "one that keeps more keeps it in the same place" \
+  'serve --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 --topology /state/topology.toml --state-dir /state'
+starts "also as a member of a cluster" \
+  "serve --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 $tls_args --node-id 2 --raft-listen 127.0.0.1:50053 --raft-dir /state/raft --state-dir /state --admin-cn cloud --peer 1=10.0.10.11:50053 --peer 2=10.0.10.12:50053 --raft-peer-cn c1" \
+  "${tls[@]}" "${cluster[@]}" RAFT_CNS=c1
 
 for door in LISTEN ADMIN_LISTEN; do
   for address in 10.0.0.1:1 0.0.0.0:1 '[::]:1' '[2001:db8::1]:1'; do

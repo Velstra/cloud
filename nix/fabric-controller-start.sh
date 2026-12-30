@@ -99,6 +99,13 @@ else
   esac
 fi
 
+# A controller of Fabric 0.7 also keeps the configurations set with `admin set`,
+# elsewhere by default, where the unit does not let it write. One of 0.6 does not
+# know the option.
+if "$controller" serve --help 2>/dev/null | grep -q -- '--state-dir'; then
+  set -- "$@" --state-dir "$state"
+fi
+
 # Split on purpose: `each` let nothing through that the shell would expand.
 set -f
 # shellcheck disable=SC2086

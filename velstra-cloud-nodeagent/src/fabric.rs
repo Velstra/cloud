@@ -1016,6 +1016,8 @@ impl Datapath for FabricDatapath {
                 // XDP ingress on the tap is traffic leaving the guest; TC
                 // egress is traffic entering it. The two defaults differ.
                 default_action: pb::Action::Pass as i32,
+                inbound_default: pb::InboundDefault::Drop as i32,
+                // The same for a fabric that does not know the field above.
                 egress_default_drop: true,
                 drop_icmp: false,
                 stateful: true,
@@ -1059,6 +1061,11 @@ impl Datapath for FabricDatapath {
                 // for one identity is every frame dropped and a network that
                 // looks like it simply does not work.
                 mac: spec.mac.clone(),
+                // The policy above says it already. With a name here, a port that is
+                // there with another group would be refused; it is bound below.
+                security_group: None,
+                // A guest's port. The cloud's own router is not a guest.
+                router: false,
             })
             .await
             .map_err(|e| HostError::failed(format!("creating {port} on the fabric: {e}")))?

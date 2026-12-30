@@ -328,6 +328,7 @@ impl Fabric {
             .expect("the agent-facing channel")
             .watch_config(pb::NodeRequest {
                 node_id: node.into(),
+                has_config: false,
             })
             .await
             .expect("watching this node's config")
@@ -407,6 +408,8 @@ async fn a_port_with_rules_reaches_the_fabric() {
             subnet: "10.20.0.0/24".into(),
             default_action: pb::Action::Drop as i32,
             drop_icmp: false,
+            inbound_default: pb::InboundDefault::Unspecified as i32,
+            strict_link_local: false,
         })
         .await
         .expect("declaring the network");
@@ -812,6 +815,8 @@ async fn a_member_on_a_fabric_is_asked_on_its_own_wire() {
         subnet: "10.0.0.0/24".into(),
         default_action: pb::Action::Drop as i32,
         drop_icmp: false,
+        inbound_default: pb::InboundDefault::Unspecified as i32,
+        strict_link_local: false,
     };
     let mut client = fabric.client().await.unwrap();
     client.add_network(declared).await.unwrap();
@@ -925,6 +930,8 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
             subnet: "10.30.0.0/24".into(),
             default_action: pb::Action::Drop as i32,
             drop_icmp: false,
+            inbound_default: pb::InboundDefault::Unspecified as i32,
+            strict_link_local: false,
         })
         .await
         .expect("declaring the network");
@@ -955,6 +962,7 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
             stateful: true,
             blocklist: Vec::new(),
             rules: Vec::new(),
+            inbound_default: pb::InboundDefault::Unspecified as i32,
         })
         .await
         .expect("declaring the group");
@@ -966,6 +974,8 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
             ip: "10.30.0.9".into(),
             policy: None,
             mac: Some("02:ab:cd:ef:00:09".into()),
+            security_group: None,
+            router: false,
         })
         .await
         .expect("creating the port")
@@ -1047,6 +1057,7 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
             stateful: true,
             blocklist: Vec::new(),
             rules: Vec::new(),
+            inbound_default: pb::InboundDefault::Unspecified as i32,
         })
         .await
         .unwrap();
@@ -1058,6 +1069,8 @@ async fn unprogramming_a_port_leaves_the_fabric_holding_nothing() {
             ip: "10.30.0.9".into(),
             policy: None,
             mac: Some("02:ab:cd:ef:00:09".into()),
+            security_group: None,
+            router: false,
         })
         .await
         .unwrap()
@@ -1130,6 +1143,8 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
             subnet: "10.40.0.0/24".into(),
             default_action: pb::Action::Drop as i32,
             drop_icmp: false,
+            inbound_default: pb::InboundDefault::Unspecified as i32,
+            strict_link_local: false,
         })
         .await
         .expect("declaring the network");
@@ -1168,6 +1183,8 @@ async fn a_node_that_states_a_locator_is_served_an_srv6_overlay() {
             ip: "10.40.0.9".into(),
             policy: None,
             mac: Some("02:ab:cd:ef:00:09".into()),
+            security_group: None,
+            router: false,
         })
         .await
         .expect("creating the port");
@@ -1229,6 +1246,7 @@ async fn every_config_of(
         .expect("the agent-facing channel")
         .watch_config(pb::NodeRequest {
             node_id: node.into(),
+            has_config: false,
         })
         .await
         .expect("watching this node's config")
@@ -1305,6 +1323,8 @@ impl TwoNodes {
                 subnet: "10.20.0.0/24".into(),
                 default_action: pb::Action::Drop as i32,
                 drop_icmp: false,
+                inbound_default: pb::InboundDefault::Unspecified as i32,
+                strict_link_local: false,
             })
             .await
             .expect("declaring the network");
@@ -1487,6 +1507,8 @@ async fn a_port_that_is_not_the_guests_is_not_taken_over() {
             mac: Some("02:ab:cd:ef:00:08".into()),
             ip: "10.20.0.27".into(),
             policy: None,
+            security_group: None,
+            router: false,
         })
         .await
         .expect_err("one address for two ports");

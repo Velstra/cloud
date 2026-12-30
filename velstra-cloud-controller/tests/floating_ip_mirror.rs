@@ -259,6 +259,8 @@ async fn a_floating_ip_reaches_a_port_and_follows_when_it_is_moved() {
                 ip: address.into(),
                 policy: None,
                 mac: None,
+                security_group: None,
+                router: false,
             })
             .await
             .unwrap_or_else(|e| panic!("creating the fabric port for {id}: {e}"));
@@ -553,6 +555,8 @@ async fn a_routed_address_is_bound_to_the_port_rather_than_translated() {
             ip: "10.40.0.10".into(),
             policy: None,
             mac: None,
+            security_group: None,
+            router: false,
         })
         .await
         .expect("creating the fabric port");

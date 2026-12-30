@@ -417,7 +417,11 @@ impl Reconciler for NetworkController {
             // own group. A network whose default were `pass` would let anything
             // the per-port groups had not thought of straight through.
             default_action: pb::Action::Drop as i32,
+            // Said as well, although it follows from the line above.
+            inbound_default: pb::InboundDefault::Drop as i32,
             drop_icmp: false,
+            // A guest may choose its link-local address itself, as many systems do.
+            strict_link_local: false,
         };
         // The subnet as an object of its own, not only as the network's range.
         //

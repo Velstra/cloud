@@ -334,6 +334,8 @@ let
     RestartSec=2
     RuntimeDirectory=velstra
     RuntimeDirectoryMode=0700
+    StateDirectory=velstra-fabric-agent
+    StateDirectoryMode=0700
     EnvironmentFile=-/etc/velstra/node.env
     ${roleGuard "hypervisor"}ExecCondition=/usr/lib/velstra-cloud/fabric-agent-start --check
     ExecStart=/usr/lib/velstra-cloud/fabric-agent-start

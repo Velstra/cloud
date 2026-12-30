@@ -65,4 +65,12 @@ if [ "$check_mode" = --check ]; then
   exit 0
 fi
 
+# Where the agent keeps its last configuration, which it applies at its next
+# start before a controller answers. Without this it would be /var/lib/velstra,
+# which machines of a cell may share. An agent of Fabric 0.6 keeps nothing and
+# does not know the option.
+if "$agent" run --help 2>/dev/null | grep -q -- '--state-dir'; then
+  set -- "$@" --state-dir "${STATE_DIRECTORY:-/var/lib/velstra-fabric-agent}"
+fi
+
 exec "$agent" "$@"
