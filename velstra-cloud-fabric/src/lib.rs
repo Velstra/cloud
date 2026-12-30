@@ -111,6 +111,19 @@ pub async fn connect(configured: &str) -> Result<Connected, ConnectError> {
     Err(format!("no writable fabric controller: {last}").into())
 }
 
+/// Whether what this controller lists is complete: ask before a missing entry counts
+/// as gone.
+///
+/// A member of a cluster lists what it knows, and says neither that it follows nor
+/// that it is still catching up. A write is taken by the leader only, and answered
+/// after everything before it is applied. This one changes nothing: no routed context
+/// has the number 0.
+pub async fn is_up_to_date(client: &mut Connected) -> Result<(), Box<Status>> {
+    let nothing = pb::RemoveIpVrfRequest { l3_vni: 0 };
+    let taken = client.remove_ip_vrf(nothing).await;
+    taken.map(drop).map_err(Box::new)
+}
+
 async fn connect_one(endpoint: &str, connect_timeout_s: u64) -> Result<Connected, ConnectError> {
     // Fabric is part of a reconciliation pass, so an unreachable daemon must
     // become a reported failure instead of stopping heartbeats, migrations and

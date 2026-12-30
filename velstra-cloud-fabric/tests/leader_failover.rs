@@ -7,9 +7,10 @@ use std::{
 };
 
 use velstra_cloud_fabric::{
-    connect,
+    connect, is_up_to_date,
     pb::{
-        Action, LeaderRequest, NetworkSpec, velstra_orchestrator_client::VelstraOrchestratorClient,
+        Action, IpVrfSpec, LeaderRequest, ListIpVrfsRequest, NetworkSpec,
+        velstra_orchestrator_client::VelstraOrchestratorClient,
     },
 };
 
@@ -112,6 +113,23 @@ async fn cloud_selects_the_new_leader_after_fabric_failover() {
         .await
         .expect("write through selected leader");
 
+    cloud
+        .add_ip_vrf(IpVrfSpec {
+            l3_vni: 9,
+            name: "routed-before-failover".into(),
+            gateway_mac: "02:00:00:00:00:09".into(),
+            networks: vec![4101],
+        })
+        .await
+        .expect("route through selected leader");
+
+    // Only the one that leads can say that its lists are complete.
+    for (i, port) in admin.iter().enumerate() {
+        let url = format!("http://127.0.0.1:{port}");
+        let mut member = connect(&url).await.expect("connect to one member");
+        assert_eq!(is_up_to_date(&mut member).await.is_ok(), i == first);
+    }
+
     let (_, mut failed) = children.remove(children.iter().position(|(i, _)| *i == first).unwrap());
     failed.0.kill().unwrap();
     failed.0.wait().unwrap();
@@ -119,6 +137,10 @@ async fn cloud_selects_the_new_leader_after_fabric_failover() {
     let mut cloud = connect(&endpoints)
         .await
         .expect("discover replacement leader");
+    is_up_to_date(&mut cloud).await.expect("the new leader");
+    let known = cloud.list_ip_vrfs(ListIpVrfsRequest {}).await.unwrap();
+    let known = known.into_inner().ip_vrfs;
+    assert_eq!(known.len(), 1, "the new leader lists what the old one took");
     cloud
         .add_network(NetworkSpec {
             vni: 4102,

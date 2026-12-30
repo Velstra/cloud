@@ -173,6 +173,8 @@ async fn retire(endpoint: &str, name: &str) -> std::result::Result<(), String> {
     let mut client = velstra_cloud_fabric::connect(endpoint)
         .await
         .map_err(|e| e.to_string())?;
+    let complete = velstra_cloud_fabric::is_up_to_date(&mut client).await;
+    complete.map_err(|e| e.message().to_string())?;
     let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await;
     let known = known.map_err(|e| e.message().to_string())?.into_inner();
     let Some(routed) = known.ip_vrfs.into_iter().find(|vrf| vrf.name == name) else {
@@ -194,6 +196,10 @@ impl Reconciler for RouterController {
     /// Its own legs stay on the fabric, as far as they are there.
     async fn take_off(&self, router: &Router, stranger: &Stranger) -> Result<()> {
         if let Some(endpoint) = &self.fabric {
+            // It may be on the fabric from before, and its own legs stay there.
+            if self.guard(router).await? {
+                return Ok(());
+            }
             let own = self.own_vnis(router).await?;
             if let Err(error) = keep_only(endpoint, router, &own).await {
                 warn!(router = %router.meta.name, %error, "cannot take the leg off the fabric yet");
@@ -245,10 +251,7 @@ impl Reconciler for RouterController {
         };
 
         // Before anything is on the fabric, so that a delete cannot leave it there.
-        if finalizer_step(&router.meta, FABRIC_RELEASE_FINALIZER) == FinalizerStep::Add {
-            let mut next = router.clone();
-            next.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
-            self.routers.update(&next, &Writer::controller(WHO)).await?;
+        if self.guard(router).await? {
             return Ok(());
         }
 
@@ -312,6 +315,17 @@ impl Reconciler for RouterController {
 }
 
 impl RouterController {
+    /// Put the guard on, if it is not there. Whether this wrote the record.
+    async fn guard(&self, router: &Router) -> Result<bool> {
+        if finalizer_step(&router.meta, FABRIC_RELEASE_FINALIZER) != FinalizerStep::Add {
+            return Ok(false);
+        }
+        let mut next = router.clone();
+        next.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
+        self.routers.update(&next, &Writer::controller(WHO)).await?;
+        Ok(true)
+    }
+
     /// Take a deleted router off the fabric, then its guard, then the record.
     async fn let_go(&self, router: &Router) -> Result<()> {
         let name = router.meta.name.to_string();

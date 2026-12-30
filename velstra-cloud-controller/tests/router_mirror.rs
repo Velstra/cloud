@@ -71,8 +71,14 @@ fn port_is_free(port: u16) -> bool {
 
 impl Fabric {
     async fn start(binary: &PathBuf) -> Option<Self> {
+        Self::member(binary, 20971, &["--bootstrap"]).await
+    }
+
+    /// One member of a cluster. Without `--bootstrap` it waits for a leader that it
+    /// never hears of, and answers reads from the little it knows.
+    async fn member(binary: &PathBuf, listen: u16, more: &[&str]) -> Option<Self> {
         // Its own ports, so every fixture in this crate can exist at once.
-        let (listen, admin, raft) = (20971, 20972, 20973);
+        let (admin, raft) = (listen + 1, listen + 2);
         for port in [listen, admin, raft] {
             assert!(
                 port_is_free(port),
@@ -91,7 +97,6 @@ impl Fabric {
                 "1",
                 "--peer",
                 &format!("1=127.0.0.1:{raft}"),
-                "--bootstrap",
                 "--listen",
                 &format!("127.0.0.1:{listen}"),
                 "--admin-listen",
@@ -99,6 +104,7 @@ impl Fabric {
                 "--raft-listen",
                 &format!("127.0.0.1:{raft}"),
             ])
+            .args(more)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -318,6 +324,15 @@ async fn a_router_makes_two_tenant_networks_route_on_the_real_fabric() {
     let kept = routers.get(ROUTER).await.unwrap().expect("the record went");
     assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
     assert_eq!(routed(&fabric).await, [ROUTER]);
+
+    // Nor has a member that does not list it, because it is not up to date.
+    let behind = Fabric::member(&binary, 20975, &[]).await.unwrap();
+    assert!(routed(&behind).await.is_empty());
+    let asks_it = Some(behind.admin.clone());
+    let asks_it = RouterController::new(raw.clone(), CELL, networks.clone(), asks_it);
+    sweep(&asks_it, &routers).await.unwrap();
+    let kept = routers.get(ROUTER).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
 
     sweep(&router_controller, &routers).await.unwrap(); // release guard
     assert!(
