@@ -201,3 +201,33 @@ async fn a_record_is_not_kept_for_a_node_that_is_gone() {
     nodes.delete("nodes/a", revision, &test()).await.unwrap();
     assert!(!records.is_kept(RUN_OUT).await);
 }
+
+/// Two controllers, of which one does not know yet that it leads no more and that the
+/// move was deleted. Its source has the guest again, so it is not given away.
+#[tokio::test]
+async fn a_guest_the_source_has_taken_back_is_not_assigned_by_a_former_leader() {
+    for is_back in [true, false] {
+        let cell = Records::new().await;
+        cell.moved(MigrationMode::Reboot, false).await;
+        let mut guest = cell.0.instances.get(GUEST).await.unwrap().unwrap();
+        guest.spec.node = Some("a".into());
+        guest.meta.generation += 1;
+        cell.0.instances.update(&guest, &test()).await.unwrap();
+        let read_before = cell.0.migrations.get(MOVE).await.unwrap().unwrap();
+        let mut deleted = read_before.clone();
+        deleted.meta.deleted_at = Some(Timestamp(OVER));
+        cell.0.migrations.update(&deleted, &test()).await.unwrap();
+        if is_back {
+            let mut guest = cell.0.instances.get(GUEST).await.unwrap().unwrap();
+            guest.status.node = Some("a".into());
+            let source = Writer::agent("a");
+            cell.0.instances.update(&guest, &source).await.unwrap();
+        }
+        let now = Timestamp(OVER);
+        let _ = cell.0.reconcile_at(MOVE, Some(&read_before), now).await;
+        let guest = cell.0.instances.get(GUEST).await.unwrap().unwrap();
+        // Before that nobody has it, and whoever writes first decides.
+        let to = if is_back { "a" } else { "b" };
+        assert_eq!(guest.spec.node.as_deref(), Some(to), "{is_back}");
+    }
+}

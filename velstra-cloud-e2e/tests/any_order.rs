@@ -4,7 +4,8 @@
 //! Three nodes with their agents, the controllers and two guests. At random,
 //! guests are moved, nodes lose their connection or their power, agents end and
 //! start again with or without what they had written down, objects become
-//! unreadable, lists are answered from an old copy, operators fence a machine or
+//! unreadable, lists are answered from an old copy, a controller that leads no more acts
+//! once again on what it has read, operators fence a machine or
 //! change what is to become of a guest whose node is lost, and time passes. The
 //! nodes share the directory their guests are kept in. After every single event the machines are looked at. The
 //! numbers are the same every time, so a walk that fails fails again:
@@ -25,7 +26,8 @@ use std::{
 use common::Line;
 use velstra_cloud_controller::{
     evacuation::EvacuationController, instance::InstanceController, migration::MigrationController,
-    recovery::RecoveryController, scheduler::Scheduler, status::StatusWriter, sweep,
+    recovery::RecoveryController, runner::Reconciler, scheduler::Scheduler, status::StatusWriter,
+    sweep,
 };
 use velstra_cloud_model::{
     Writer, ha,
@@ -158,6 +160,8 @@ struct Walk {
     /// what it was.
     unreadable: BTreeMap<String, (&'static str, serde_json::Value)>,
     moves: usize,
+    /// The moves as the last controller has read them.
+    read_before: Vec<Migration>,
     counts: Counts,
     said: Vec<String>,
 }
@@ -173,6 +177,8 @@ struct Counts {
     stopped_themselves: usize,
     /// While the node that had the guest was not heard.
     changed_too_late: usize,
+    /// Acted on by a former leader after they had been deleted.
+    too_late: usize,
 }
 
 impl Walk {
@@ -237,6 +243,7 @@ impl Walk {
             dice: Dice(seed),
             unreadable: BTreeMap::new(),
             moves: 0,
+            read_before: Vec::new(),
             counts: Counts::default(),
             said: vec![format!("walk {seed}")],
         };
@@ -395,6 +402,9 @@ impl Walk {
 
     /// One of the controllers looks at everything it looks at.
     async fn controller(&mut self, which: u64) {
+        if which == 1 {
+            self.read_before = self.migrations.list().await.unwrap();
+        }
         let (what, done) = match which {
             0 => (
                 "instance",
@@ -430,6 +440,30 @@ impl Walk {
             _ => ("scheduler", self.schedule().await),
         };
         self.note(&format!("{what} ({done})")).await;
+    }
+
+    /// It does not know yet that it leads no more, nor what has become of the moves since
+    /// it has read them.
+    async fn a_former_leader_goes_on(&mut self) {
+        self.say("** a former leader goes on");
+        let former = MigrationController::new(
+            self.instances.clone(),
+            self.migrations.clone(),
+            self.nodes.clone(),
+            CELL,
+        );
+        for old in std::mem::take(&mut self.read_before) {
+            let name = old.meta.name.to_string();
+            let done = former.reconcile(&name, Some(&old)).await.is_ok();
+            let is_deleted_since = match self.migrations.get(&name).await {
+                Ok(Some(now)) => now.meta.is_deleting() && !old.meta.is_deleting(),
+                _ => true,
+            };
+            self.counts.too_late += usize::from(is_deleted_since);
+            self.note(&format!("the former leader, {name} ({done})"))
+                .await;
+            self.check();
+        }
     }
 
     /// The real one: what recovery leaves behind has to be something it can place.
@@ -549,7 +583,7 @@ impl Walk {
     async fn step(&mut self) {
         let at = self.dice.below(3) as usize;
         let guest = GUESTS[self.dice.below(2) as usize].0;
-        match self.dice.below(46) {
+        match self.dice.below(48) {
             0..=8 => self.pass(at).await,
             9..=15 => {
                 let which = self.dice.below(4);
@@ -584,6 +618,7 @@ impl Walk {
             39 | 40 => self.lose_a_node(at).await,
             41 | 42 => self.comes_back(at).await,
             43 | 44 => self.change_the_policy(guest).await,
+            45 | 46 => self.a_former_leader_goes_on().await,
             _ => {
                 let behind = self.dice.below(2) as usize;
                 self.say(format!("** lists for {}: {behind} behind", NODES[at]));
@@ -1213,6 +1248,7 @@ async fn no_order_of_events_runs_a_guest_twice_or_loses_one() {
                 total.fenced_with_power_on += counts.fenced_with_power_on;
                 total.stopped_themselves += counts.stopped_themselves;
                 total.changed_too_late += counts.changed_too_late;
+                total.too_late += counts.too_late;
             }
             Err(e) => failed.push(names[&e.id()]),
         }
@@ -1227,7 +1263,8 @@ async fn no_order_of_events_runs_a_guest_twice_or_loses_one() {
                 && total.moved_back > often
                 && total.fenced_with_power_on > often
                 && total.stopped_themselves > often
-                && total.changed_too_late > often,
+                && total.changed_too_late > often
+                && total.too_late > often,
             "these walks do not go where anything can happen: {total:?}"
         );
     }

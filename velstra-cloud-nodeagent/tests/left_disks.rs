@@ -248,6 +248,39 @@ async fn a_move_that_is_deleted_before_anything_was_copied_leaves_nothing() {
     assert_eq!(cell.a.vmm.count(Fault::Stop, GUEST), 0);
 }
 
+/// A controller that leads no more may assign the guest to the destination from what it
+/// has read before the move was deleted. Then the guest is there, and the move is over
+/// like any other.
+#[tokio::test]
+async fn a_guest_that_is_assigned_although_the_move_was_deleted_leaves_nothing_behind() {
+    let cell = Cell::new().await;
+    cell.asks(MOVE, A, B).await;
+    let guest = || read_instance(&cell.store, GUEST);
+    for _ in 0..8 {
+        if guest().await.status.node.is_none() {
+            break;
+        }
+        cell.b.agent.resync().await;
+        cell.a.agent.resync().await;
+    }
+    assert_eq!(guest().await.status.node, None, "it was let go");
+    cell.b.gets_a_disk().await;
+
+    request_delete_migration(&cell.store, MOVE).await;
+    reassign_instance(&cell.store, GUEST, B).await;
+    for _ in 0..4 {
+        cell.both().await;
+    }
+    assert!(cell.b.vmm.is_running(GUEST));
+    assert!(!cell.a.vmm.is_running(GUEST));
+    let over = read_migration(&cell.store, MOVE).await.status.completed_at;
+    assert!(over.is_some(), "the guest has arrived");
+    assert!(cell.b.has_a_disk().await, "the only one there is");
+    assert!(!cell.a.has_a_disk().await);
+    assert_eq!(cell.named_by(A).await, Some(vec![]));
+    assert_eq!(cell.named_by(B).await, Some(vec![]));
+}
+
 /// What cannot be read is no reason to delete anything, nor to say that it is gone.
 #[tokio::test]
 async fn a_disk_nobody_can_tell_about_is_named() {
