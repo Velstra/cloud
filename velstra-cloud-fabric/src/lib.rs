@@ -31,7 +31,7 @@ pub type Connected = Client<tonic::transport::Channel>;
 
 /// Re-exported so a caller can name a refusal without depending on tonic
 /// directly: every method on [`Connected`] fails with one.
-pub use tonic::Status;
+pub use tonic::{Code, Status};
 
 /// Connect to the fabric's orchestrator.
 ///

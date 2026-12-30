@@ -6,8 +6,11 @@ use std::{
     time::Duration,
 };
 
+#[allow(dead_code)] // each test binary uses its own part of it
 pub struct Fabric {
     child: Child,
+    /// Where the agents of the nodes ask.
+    pub nodes: String,
     pub admin: String,
 }
 
@@ -53,6 +56,7 @@ impl Fabric {
             .unwrap();
         let fabric = Self {
             child,
+            nodes: format!("http://{}", at(base)),
             admin: format!("http://{}", at(base + 1)),
         };
         for _ in 0..80 {

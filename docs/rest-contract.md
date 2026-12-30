@@ -3012,7 +3012,11 @@ POST /api/v1/projects/p1/floatingips
   a `/32` (or `/128`) with an on-link next hop, `169.254.1.1`, which is in no
   subnet anybody declared — that is what frees the address from any L2 segment,
   so the same configuration is correct on every hypervisor and stays correct
-  across a live migration.
+  across a live migration. An address whose `port` is changed is taken off the old
+  port first; with an empty `port` it is kept and bound to nothing.
+
+`subnet` cannot be changed once there is an address (`InvalidArgument` at
+`spec.subnet`). For an address of another subnet, create a new floating IP.
 
 A guest holding a public address **defaults out through it**. Leaving the
 default on the tenant gateway would send replies from the public address out of

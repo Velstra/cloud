@@ -3337,9 +3337,9 @@
     "required": false,
     "advanced": true,
     "whenEmpty": "",
-    "help": "Where the address comes from. Left empty, the cell's public pool answers — IPv4 first. Naming a subnet is how you choose v6, or a particular pool.",
+    "help": "Where the address comes from. Left empty, the cell's public pool answers — IPv4 first. Naming a subnet is how you choose v6, or a particular pool. It stays the same: for another subnet, create a new address.",
     "derived": false,
-    "atCreation": false
+    "atCreation": true
    },
    {
     "key": "address",

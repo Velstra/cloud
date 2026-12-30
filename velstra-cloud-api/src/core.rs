@@ -5060,6 +5060,10 @@ impl Api {
                 self.refuse_a_port_two_guests_would_share(name, spec)
                     .await?;
             }
+            // First, or the answer would be that the address is not one of the new subnet.
+            if name.collection() == "floatingips" {
+                self.refuse_another_subnet(name, spec).await?;
+            }
             // The same rule on the way in as on creation. Merged onto what is
             // stored, because a patch that moves only the address still has to
             // be judged against the subnet the object already names.
