@@ -124,7 +124,18 @@ On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, 
 
 The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place.
 
-To take Fabric off a node, remove the settings that begin with `VELSTRA_FABRIC` from its `node.env`, or the next boot starts the agent again with the configuration it kept. Then stop `velstra-fabric-agent` and run the agent's executable with `release-datapath`.
+To take Fabric off a node, keep to this order. The last step takes the filters away, so no guest may be left on the node by then.
+
+1. Put the node into maintenance and wait until no guest is on it. Keep it there until the end.
+2. Remove the settings that begin with `VELSTRA_FABRIC` from its `node.env`, or the next boot starts the agent again with the configuration it kept. Then restart `velstra-cloud-nodeagent`, so that it stops using Fabric.
+3. Stop Fabric's agent and take its filters out of the kernel:
+
+   ```sh
+   sudo systemctl stop velstra-fabric-agent
+   sudo /usr/local/libexec/velstra-fabric-agent release-datapath
+   ```
+
+On a machine that is also a control plane, Cloud's controller reads `VELSTRA_FABRIC` from the same file and uses Fabric for the whole cell. Leave the settings there as long as the cell has Fabric.
 
 An agent refuses the configuration of another cluster, for example after the controllers were set up anew. To let it follow them, stop it, make it forget the old one and start it again. Name the directory: without the option the command looks in `/var/lib/velstra` and finds nothing there. Guests' ports stay closed until the new configuration names them.
 
