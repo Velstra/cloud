@@ -37,7 +37,10 @@
 let
   # As lines of a unit.
   guestPorts = lib.concatStringsSep "\n" (
-    lib.mapAttrsToList (name: value: "Environment=${name}=${value}") (import ./guest-ports.nix)
+    lib.mapAttrsToList (name: value: "Environment=${name}=${value}") (
+      # Not in /var/lib/velstra, which machines of a cell may share.
+      import ./guest-ports.nix { keptIn = "/var/lib"; }
+    )
   );
   # One unit per role, each conditional on the role being in the seed.
   #

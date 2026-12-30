@@ -6,7 +6,8 @@
 //!
 //! An agent of Fabric 0.6 cannot say that. Whoever starts the agent knows which one it
 //! is, and leaves a file with the path of its socket only if it can. The file stays when
-//! that agent stops, so one that is merely not running is not taken for an old one.
+//! that agent stops and when the machine is started again, so one that is merely not
+//! running is not taken for an old one.
 
 use std::{
     io::ErrorKind,
@@ -49,8 +50,9 @@ pub struct FabricAgent {
     named_in: PathBuf,
     /// Until when no port is waited for.
     impatient_until: Mutex<Option<Instant>>,
-    /// Until when the agent is not asked, because it did not answer a moment ago.
-    silent_until: Mutex<Option<Instant>>,
+    /// Until when the agent is not asked, because it did not answer a moment ago, and
+    /// what went wrong then.
+    silent_until: Mutex<Option<(Instant, String)>>,
 }
 
 impl FabricAgent {
@@ -115,16 +117,22 @@ impl FabricAgent {
     /// question and says nothing costs a whole second, so the next ports of a pass do not
     /// ask it again.
     async fn said_of(&self, socket: &Path, tap: &str) -> (String, bool) {
-        if is_before(&self.silent_until) {
-            return ("it was asked a moment ago".to_string(), false);
+        let silent = self.silent_until.lock().expect("never poisoned").clone();
+        if let Some((until, why)) = silent {
+            // The same words, or the condition of a port would change from pass to pass.
+            if Instant::now() < until {
+                return (why, false);
+            }
         }
         match ask(socket, tap).await {
             Ok(said) => (said, true),
             Err(e) => {
+                let why = e.to_string();
                 if e.kind() == ErrorKind::TimedOut {
-                    set(&self.silent_until, FOR_ONE_ANSWER);
+                    let until = Instant::now() + FOR_ONE_ANSWER;
+                    *self.silent_until.lock().expect("never poisoned") = Some((until, why.clone()));
                 }
-                (e.to_string(), false)
+                (why, false)
             }
         }
     }
@@ -221,11 +229,14 @@ mod tests {
         let _silent = tokio::net::UnixListener::bind(&socket).unwrap();
         let agent = FabricAgent::named_in(file);
         let began = Instant::now();
+        let mut said = std::collections::BTreeSet::new();
         for port in 0..20 {
-            let tap = format!("vt{port}");
+            let tap = format!("vt{port}-");
             let wanted = Wanted::Filtered;
-            agent.vouches_for(&tap, wanted, true).await.unwrap_err();
+            let refused = agent.vouches_for(&tap, wanted, true).await.unwrap_err();
+            said.insert(refused.to_string().replace(&tap, "it "));
         }
+        assert_eq!(said.len(), 1, "{said:?}");
         let took = began.elapsed();
         assert!(took >= FOR_A_NEW_PORT, "{took:?}");
         assert!(took < FOR_A_NEW_PORT + 3 * FOR_ONE_ANSWER, "{took:?}");

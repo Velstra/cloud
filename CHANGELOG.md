@@ -103,8 +103,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   and under Cloud Hypervisor once the port is open. A live migration waits 60 seconds before
   it sends anything, and then ends with the guest where it was: `Moved` names the node and
   the port, with the reason `PortNotFiltered`. The packaged services turn this on if the
-  agent can say it; with an agent of 0.6 nothing changes. *Upgrading:* on such a node, interfaces whose names
-  begin with `vt` belong to guests. Rename others that do, such as `vti0`.
+  agent can say it; with an agent of 0.6 nothing changes. *Upgrading:* on such a node,
+  interfaces whose names begin with `vt` belong to guests. Rename others that do, such as
+  `vti0`.
 - **The port of a guest that is moved live follows as soon as the guest runs on the
   destination,** also with Fabric. When a move fails, the guest has its port on the source,
   also if it had arrived for a moment and the destination was restarted.

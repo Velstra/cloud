@@ -26,7 +26,7 @@
 let
   cfg = config.velstra.cloud.node;
   addresses = import ./addresses.nix { inherit lib; };
-  guestPorts = import ./guest-ports.nix;
+  guestPorts = import ./guest-ports.nix { keptIn = cfg.stateDir; };
 
   # Who may send a guest here: each interface or address that was named, or with
   # both what matches both. Nobody if neither is.
