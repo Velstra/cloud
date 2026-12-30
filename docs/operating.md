@@ -61,7 +61,7 @@ velstra explain projects p1 quota
 
 The maintenance report lists affected guests. The migration report lists potential destinations with reasons. The quota report distinguishes project limits from physical capacity. A VM that owns a PCI device may need a maintenance outage.
 
-Create a **Maintenance window** for a particular node, start time and duration. A window with `drain=false` blocks new placements while existing guests continue. With `drain=true`, check the migration report and wait for guests to move before touching the host.
+Create a **Maintenance window** for a particular node, start time and duration. A window with `drain=false` blocks new placements while existing guests continue. With `drain=true`, check the migration report and wait for guests to move before touching the host. A guest whose destination goes on refusing it is offered to another node after ten minutes; the maintenance report says what each one waits for.
 
 ## When a host disappears
 

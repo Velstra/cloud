@@ -33,9 +33,9 @@ use tracing::{info, warn};
 use velstra_cloud_model::{
     access::Writer,
     handover::{is_open, may_be_open},
-    meta::{Meta, ResourceName},
+    meta::{Meta, ResourceName, Timestamp},
     migration::{
-        Handover, MigrationMode, MigrationSpec, MigrationStatus, evacuate, out_of_service,
+        Handover, MigrationMode, MigrationSpec, MigrationStatus, Refusal, evacuate, out_of_service,
     },
     reconcile::Footprint,
     resources::{
@@ -75,6 +75,8 @@ pub struct EvacuationController {
             velstra_cloud_model::maintenance::MaintenanceWindowStatus,
         >,
     >,
+    /// See [`refused`].
+    refused: refused::Refused,
 }
 
 impl EvacuationController {
@@ -90,6 +92,7 @@ impl EvacuationController {
             nodes,
             migrations,
             windows: None,
+            refused: Default::default(),
         }
     }
 
@@ -190,13 +193,18 @@ impl EvacuationController {
 /// more than once. So the first name nobody has is taken, and that is the same one
 /// for everybody who read the same list.
 fn migration_name(guest: &Instance, from: &str, taken: &BTreeSet<String>) -> Option<ResourceName> {
-    let project = guest.meta.name.parent()?;
-    let first = format!("{project}/migrations/{}-off-{from}", guest.meta.name.id());
+    let first = first_name(guest, from)?;
     let later = (2..).map(|n| format!("{first}-{n}"));
     let name = std::iter::once(first.clone())
         .chain(later)
         .find(|name| !taken.contains(name))?;
     ResourceName::parse(&name).ok()
+}
+
+fn first_name(guest: &Instance, from: &str) -> Option<String> {
+    let project = guest.meta.name.parent()?;
+    let id = guest.meta.name.id();
+    Some(format!("{project}/migrations/{id}-off-{from}"))
 }
 
 impl Reconciler for EvacuationController {
@@ -248,6 +256,9 @@ impl Reconciler for EvacuationController {
         if mine.is_empty() {
             return Ok(());
         }
+        let now = Timestamp::now();
+        self.give_up_what_is_refused(&here, &migrations.objects, &mine, now)
+            .await?;
 
         // What an earlier pass sent there, or somebody else did, is not room.
         let nodes = with_promises(self.nodes.list().await?, read(&all), read(&migrations));
@@ -307,12 +318,19 @@ impl Reconciler for EvacuationController {
 
         // A failed read fails the pass here too: a guest that waits for the next one
         // is better off than one on a machine about to be switched off.
-        let now = velstra_cloud_model::meta::Timestamp::now();
         let closed = match &self.windows {
             Some(windows) => crate::scheduler::closed_by(&windows.list_accounted().await?, now),
             None => Vec::new(),
         };
-        let out = |to: &Node| out_of_service(to, &closed, now);
+        let out = |guest: &Instance, to: &Node| {
+            let node = to.meta.name.id();
+            let guest = guest.meta.name.to_string();
+            let refuses = self.refused.has_refused(&guest, node, now);
+            let refusal = || Refusal::DestinationNotReady {
+                node: node.to_string(),
+            };
+            out_of_service(to, &closed, now).or_else(|| refuses.then(refusal))
+        };
 
         let (going, stranded) = evacuate(node, &mine, &others, &moving, &brings, &out);
 
@@ -356,6 +374,8 @@ fn is_taken(e: &velstra_cloud_store::typed::TypedError) -> bool {
         )
     )
 }
+
+mod refused;
 
 #[cfg(test)]
 mod cell_tests;

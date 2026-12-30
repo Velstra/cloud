@@ -670,7 +670,7 @@ pub fn evacuate(
     // [`crate::reconcile::Footprint`].
     footprint_of: &dyn Fn(&Instance) -> crate::reconcile::Footprint,
     // See [`out_of_service`].
-    out: &dyn Fn(&Node) -> Option<Refusal>,
+    out: &dyn Fn(&Instance, &Node) -> Option<Refusal>,
 ) -> (Vec<Handover>, Vec<Stranded>) {
     let mut going = Vec::new();
     let mut stuck = Vec::new();
@@ -693,7 +693,7 @@ pub fn evacuate(
         let mut refusals = Vec::new();
         let mut best: Option<(usize, u64)> = None;
         for (at, to) in others.iter().enumerate() {
-            let verdict = match out(to) {
+            let verdict = match out(guest, to) {
                 Some(why) => Err(why),
                 None => may_migrate(guest, from, to, MigrationMode::Live, &footprint),
             };
@@ -1744,7 +1744,7 @@ mod tests {
             &[&tight, &roomy],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert!(stuck.is_empty(), "{stuck:?}");
@@ -1775,7 +1775,7 @@ mod tests {
             &others.iter().collect::<Vec<_>>(),
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         let sent = |id: &str| going.iter().filter(|h| h.to_node == id).count();
         assert_eq!([sent("node-b"), sent("node-c"), sent("node-d")], [4, 3, 1]);
@@ -1809,7 +1809,7 @@ mod tests {
             &others.iter().collect::<Vec<_>>(),
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         let to: Vec<&str> = going.iter().map(|h| h.to_node.as_str()).collect();
@@ -1913,7 +1913,7 @@ mod tests {
                 &others.iter().collect::<Vec<_>>(),
                 &[],
                 &footprint,
-                &|_| None,
+                &|_, _| None,
             );
             let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
             (to, stuck.len())
@@ -1955,7 +1955,7 @@ mod tests {
                 &[&roomy, &tight],
                 &[],
                 &|_| on(node),
-                &|_| None,
+                &|_, _| None,
             );
             let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
             (to, stuck.len())
@@ -2009,7 +2009,7 @@ mod tests {
             &[&roomy, &tight],
             &[],
             &|_| footprint(true),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going[0].to_node, "node-b");
@@ -2028,7 +2028,7 @@ mod tests {
             &[&roomy, &tight],
             &[],
             &|_| overlapping_on("node-c"),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going.len(), 1);
@@ -2049,7 +2049,7 @@ mod tests {
             &[&to],
             std::slice::from_ref(&name),
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(
             going.is_empty(),
@@ -2057,9 +2057,14 @@ mod tests {
         );
 
         // Without that, it is offered.
-        let (going, _) = evacuate(&from, &[&i], &[&to], &[], &|_| Default::default(), &|_| {
-            None
-        });
+        let (going, _) = evacuate(
+            &from,
+            &[&i],
+            &[&to],
+            &[],
+            &|_| Default::default(),
+            &|_, _| None,
+        );
         assert_eq!(going.len(), 1);
     }
 
@@ -2085,7 +2090,7 @@ mod tests {
             &[&to],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert_eq!(going.len(), 1, "{going:?}");
@@ -2145,7 +2150,7 @@ mod tests {
                 &[&small, &large],
                 &[],
                 &|_| Default::default(),
-                &|to| out_of_service(to, closed, now),
+                &|_, to| out_of_service(to, closed, now),
             );
             let why = out_of_service(&large, closed, now).map(|r| r.to_string());
             assert!(why.clone().unwrap_or_default().contains(said), "{why:?}");
@@ -2173,7 +2178,7 @@ mod tests {
             &[&draining, &unmounted],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert!(going.is_empty());

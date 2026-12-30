@@ -2779,6 +2779,12 @@ on: `<guest>-off-<node>-2`. A finished migration is kept as a record for seven d
 and it keeps no guest from being moved again. One that is still open does:
 `:explainMaintenance` names it under `moving`, with what it waits for.
 
+If the destination of such a migration has refused the guest for ten minutes and
+nothing has been sent, the control plane deletes the migration, and offers the guest to
+the other nodes once both ends have said that nothing has moved. It passes over the node
+that refused for that guest for an hour, or until another controller leads. A migration
+you created yourself is never deleted that way.
+
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that
 machine — and `:explainMaintenance` says which node refused for what. Turning

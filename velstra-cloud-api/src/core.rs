@@ -8311,7 +8311,7 @@ impl Api {
                 &others,
                 &moving,
                 &footprint_of,
-                &|to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
+                &|_, to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
             )
         } else {
             (Vec::new(), Vec::new())
