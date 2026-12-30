@@ -1198,10 +1198,17 @@
                 # agent does — a stub that exited would make "the unit is
                 # active" untestable.
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
-                  if [ "$*" = 'run --state-dir' ]; then
-                    echo "error: one of the values isn't valid for an argument" >&2
-                    exit 2
-                  fi
+                  case "$*" in
+                    'run --state-dir' | 'run --query-socket' | 'run --guest-prefix')
+                      test -e /var/lib/velstra/velstra-fabric-agent-socket || echo "$2" >> /run/asked-without-the-file
+                      if [ -e /run/fabric-0.6 ] && [ "$*" != 'run --query-socket' ]; then
+                        echo "error: unexpected argument found" >&2
+                      else
+                        echo "error: one of the values isn't valid for an argument" >&2
+                      fi
+                      exit 2
+                      ;;
+                  esac
                   echo "$@" > /run/fabric-agent-argv.new
                   mv /run/fabric-agent-argv.new /run/fabric-agent-argv
                   exec sleep infinity
@@ -1271,11 +1278,58 @@
                 # Beside the node's other state, which outlives a reboot.
                 assert "--state-dir /var/lib/velstra/fabric-agent" in argv, argv
 
+            with subtest("the node agent learns where to ask about a new port"):
+                assert "--query-socket /run/velstra/query.sock --guest-prefix vt" in argv, argv
+                said = node.succeed("cat /var/lib/velstra/velstra-fabric-agent-socket").strip()
+                assert said == "/run/velstra/query.sock", said
+                # The socket can change the firewall. Only root gets to it.
+                assert node.succeed("stat -c '%a %U' /run/velstra").strip() == "700 root"
+                # Both units have the same prefix and the same file.
+                environment = [
+                    sorted(
+                        word
+                        for word in node.succeed(
+                            f"systemctl show -p Environment --value {unit}"
+                        ).split()
+                        if word.startswith(("VELSTRA_TAP_PREFIX=", "VELSTRA_FABRIC_AGENT_SOCKET_FILE="))
+                    )
+                    for unit in ("velstra-fabric-agent", "velstra-cloud-nodeagent")
+                ]
+                assert len(environment[0]) == 2 and environment[0] == environment[1], environment
+
+            with subtest("the node agent can read that at any moment of a restart"):
+                node.succeed("rm /run/asked-without-the-file /run/fabric-agent-argv")
+                node.succeed("systemctl restart velstra-fabric-agent.service")
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
+                node.fail("test -e /run/asked-without-the-file")
+
+            with subtest("and after a reboot, before the agent has run"):
+                node.succeed("cp /var/lib/velstra/node.env /var/lib/velstra/with-fabric.env")
+                node.succeed(f"printf '{seed}' > /var/lib/velstra/node.env")
+                node.shutdown()
+                node.wait_for_unit("multi-user.target")
+                node.fail("test -e /run/fabric-agent-argv")
+                said = node.succeed("cat /var/lib/velstra/velstra-fabric-agent-socket").strip()
+                assert said == "/run/velstra/query.sock", said
+                node.succeed("mv /var/lib/velstra/with-fabric.env /var/lib/velstra/node.env")
+                node.succeed("systemctl restart velstra-fabric-agent.service")
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
+
+            with subtest("an agent of 0.6 is asked nothing"):
+                node.succeed("touch /run/fabric-0.6; rm /run/fabric-agent-argv")
+                node.succeed("systemctl restart velstra-fabric-agent.service")
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
+                argv = node.succeed("cat /run/fabric-agent-argv").strip()
+                assert "--query-socket" not in argv and "--guest-prefix" not in argv, argv
+                node.fail("test -e /var/lib/velstra/velstra-fabric-agent-socket")
+                node.succeed("rm /run/fabric-0.6")
+
             with subtest("the agent this flake ships answers the start script as the stub does"):
                 # The script asks it for an option by leaving out the value.
                 agent = "${fabricAgent}/bin/velstra run"
-                refused = node.fail(f"{agent} --state-dir 2>&1")
-                assert "unexpected argument" not in refused, refused
+                for option in ("--state-dir", "--query-socket", "--guest-prefix"):
+                    refused = node.fail(f"{agent} {option} 2>&1")
+                    assert "unexpected argument" not in refused, refused
                 refused = node.fail(f"{agent} --no-such-option 2>&1")
                 assert "unexpected argument" in refused, refused
 
@@ -2609,10 +2663,12 @@
               grep -q 'not installed' fabric-out
               cat > fabric-fake <<'FAKE'
               #!/bin/sh
-              if [ "$*" = 'run --state-dir' ]; then
-                echo "error: ''${FAKE_REFUSAL:-unexpected argument found}" >&2
-                exit 2
-              fi
+              case "$*" in
+                'run --state-dir' | 'run --query-socket' | 'run --guest-prefix')
+                  echo "error: ''${FAKE_REFUSAL:-unexpected argument found}" >&2
+                  exit 2
+                  ;;
+              esac
               printf '%s\n' "$@" > fabric-argv
               FAKE
               chmod +x fabric-fake
@@ -2644,6 +2700,36 @@
               grep -qx -- '--state-dir' fabric-argv
               grep -qx '/state/agent' fabric-argv
               grep -qx 'StateDirectory=velstra-fabric-agent' fab
+              # Where the node agent asks about a new port, if this agent can say.
+              # Both units have the prefix of the guests' taps from one place.
+              grep -qx 'ExecStartPre=/usr/lib/velstra-cloud/fabric-agent-start --offer' fab
+              grep -qx 'RuntimeDirectoryMode=0700' fab
+              dpkg-deb --fsys-tarfile "$deb" | tar -xO ./lib/systemd/system/velstra-cloud-nodeagent.service > nodeagent-unit
+              grep '^Environment=' fab > fab-environment
+              grep '^Environment=' nodeagent-unit | cmp - fab-environment
+              grep -qx 'Environment=VELSTRA_TAP_PREFIX=vt' fab-environment
+              grep -qx 'Environment=VELSTRA_FABRIC_AGENT_SOCKET_FILE=/var/lib/velstra-fabric-agent-socket' \
+                fab-environment
+              offers() {
+                rm -f fabric-argv
+                for step in --offer ""; do
+                  VELSTRA_FABRIC_AGENT_SOCKET_FILE="$PWD/offered" VELSTRA_TAP_PREFIX=vt \
+                    VELSTRA_FABRIC_AGENT_BINARY="$PWD/fabric-fake" \
+                    VELSTRA_FABRIC_CONTROL=http://fab:50051 VELSTRA_FABRIC_UNDERLAY=eth1 VELSTRA_NODE=node-1 \
+                    ./fabric-start $step
+                done
+              }
+              FAKE_REFUSAL="one of the values isn't valid for an argument" offers
+              grep -qx '/run/velstra/query.sock' offered
+              grep -qx -- '--query-socket' fabric-argv
+              grep -qx '/run/velstra/query.sock' fabric-argv
+              grep -A1 -x -- '--guest-prefix' fabric-argv | grep -qx vt
+              # An older one takes its place.
+              FAKE_REFUSAL= offers
+              if [ -e offered ] || grep -q -- '--guest-prefix' fabric-argv; then
+                echo "an agent that cannot say whether a port is filtered is asked" >&2
+                exit 1
+              fi
               if VELSTRA_FABRIC_AGENT_BINARY="$PWD/fabric-fake" \
                 VELSTRA_FABRIC_CONTROL=https://fab:50051 VELSTRA_FABRIC_UNDERLAY=eth1 VELSTRA_NODE=node-1 \
                 ./fabric-start > fabric-out 2>&1; then

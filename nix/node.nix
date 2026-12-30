@@ -26,6 +26,7 @@
 let
   cfg = config.velstra.cloud.node;
   addresses = import ./addresses.nix { inherit lib; };
+  guestPorts = import ./guest-ports.nix { keptIn = cfg.stateDir; };
 
   # Who may send a guest here: each interface or address that was named, or with
   # both what matches both. Nobody if neither is.
@@ -608,7 +609,8 @@ in
       };
       # `node.env` is read after this, and wins.
       environment =
-        addresses.environment cfg
+        guestPorts
+        // addresses.environment cfg
         // lib.optionalAttrs cfg.sharedState { VELSTRA_SHARED_STATE = "1"; };
       # All resolved by name. Which programs these are, and who else has to have
       # them, is in ./programs.json; the `programs` check looks for each of them.
@@ -733,6 +735,11 @@ in
         RequiresMountsFor = [ cfg.stateDir ];
       };
       path = [ pkgs.iproute2 ];
+      environment = guestPorts // {
+        VELSTRA_FABRIC_AGENT_BINARY = "${cfg.fabricAgent}/bin/velstra";
+      };
+      # Done before the node agent starts, which is ordered after this unit.
+      preStart = "${pkgs.runtimeShell} ${./fabric-agent-start.sh} --offer";
       serviceConfig = {
         EnvironmentFile = "${cfg.stateDir}/node.env";
         Restart = "on-failure";
@@ -781,7 +788,6 @@ in
       # orchestrator under that id, and a config fetched under a second name
       # would be a config for a host nobody registered.
       script = ''
-        export VELSTRA_FABRIC_AGENT_BINARY=${cfg.fabricAgent}/bin/velstra
         # On the data partition, so that it is still there after a reboot.
         export STATE_DIRECTORY=${cfg.stateDir}/fabric-agent
         exec ${pkgs.runtimeShell} ${./fabric-agent-start.sh}

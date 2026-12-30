@@ -65,12 +65,37 @@ if [ "$check_mode" = --check ]; then
   exit 0
 fi
 
+# The agent has no help text to look an option up in, but it refuses one without a
+# value, and says there if it does not know it.
+knows() {
+  ! "$agent" run "$1" 2>&1 | grep -q 'unexpected argument'
+}
+
+# Before the agent starts, and so before the node agent does: tell the node agent
+# where to ask whether a port is filtered. One of Fabric 0.6 cannot say that, and
+# without the file a new port is set up at once.
+offer=${VELSTRA_FABRIC_AGENT_SOCKET_FILE:-}
+if [ "$check_mode" = --offer ]; then
+  [ -n "$offer" ] || exit 0
+  # Asked first, and the file replaced in one step: a port made while it is gone would be
+  # set up at once, and this runs at each restart of the agent.
+  if [ -n "${VELSTRA_TAP_PREFIX:-}" ] && knows --query-socket && knows --guest-prefix; then
+    echo "${RUNTIME_DIRECTORY:-/run/velstra}/query.sock" > "$offer.new"
+    mv "$offer.new" "$offer"
+  else
+    rm -f "$offer"
+  fi
+  exit 0
+fi
+if [ -n "$offer" ] && [ -s "$offer" ]; then
+  set -- "$@" --query-socket "$(cat "$offer")" --guest-prefix "$VELSTRA_TAP_PREFIX"
+fi
+
 # Where the agent keeps its last configuration, which it applies at its next
 # start before a controller answers. Without this it would be /var/lib/velstra,
 # which machines of a cell may share. An agent of Fabric 0.6 keeps nothing and
-# does not know the option. The agent has no help text to look it up in, but it
-# refuses the option without a value, and says there if it does not know it.
-if ! "$agent" run --state-dir 2>&1 | grep -q 'unexpected argument'; then
+# does not know the option.
+if knows --state-dir; then
   set -- "$@" --state-dir "${STATE_DIRECTORY:-/var/lib/velstra-fabric-agent}"
 fi
 

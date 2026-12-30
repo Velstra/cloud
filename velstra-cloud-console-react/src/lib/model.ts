@@ -75,7 +75,7 @@ export function verdict(r: Resource, c?: Collection): {
   // Its computed Moved condition can still explain a source/receiver problem;
   // showing Creating in that case hides the only useful feedback.
   if (named === "Moved" && ready?.status === "Unknown" &&
-      ["SourceError", "DestinationError", "DestinationUnreachable"].includes(ready.reason ?? "")) {
+      ["SourceError", "DestinationError", "DestinationUnreachable", "PortNotFiltered"].includes(ready.reason ?? "")) {
     return { kind: "drifting", word: "Retrying", busy: true, reason: ready.reason, detail: ready.message };
   }
   // A guest that nothing has reported on yet is being made, and "not reported"

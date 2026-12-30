@@ -2424,6 +2424,8 @@ asked:
 | `reason` | `status` | what it means |
 |---|---|---|
 | `PreparingReceiver` | `Unknown` | the destination is not listening yet |
+| `PortNotFiltered` | `Unknown` | the destination waits until Fabric's agent there confirms the filter of the named port; nothing has been sent |
+| `PortNotFiltered` | `False` | that took longer than 60 seconds, which ended the move; the guest stays on the source |
 | `Transferring` | `Unknown` | memory is moving; `status.transferredMib` says how much |
 | `HandingOver` | `Unknown` | the guest runs on the destination and the source is giving it up, or has and the destination has not claimed it yet |
 | `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |

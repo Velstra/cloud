@@ -25,9 +25,10 @@ use velstra_cloud_model::{
     security::{Direction, PortRange, Protocol, ResolvedRule},
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, Datapath,
+    Agent, AgentConfig, Datapath, HostError,
     datapath::TapDatapath,
     fabric::{FabricDatapath, METADATA_ROUTE_METRIC, METADATA_ROUTE_PROTOCOL, Underlay, pb},
+    fabric_agent::FabricAgent,
     keeping::{Keeping, Told},
 };
 use velstra_cloud_store::TypedStore;
@@ -1617,5 +1618,151 @@ async fn a_port_is_taken_from_a_node_that_was_fenced() {
     assert_eq!(cell.ports().await[0].host, "node-b");
     cell.source.observe().await.unwrap();
     assert!(left_over(&cell.source).is_empty());
+    let _ = cell.destination.unprogram(PORT).await;
+}
+
+/// Fabric's agent, as far as a new port asks it. It says `answers` one after the
+/// other and then the last one for ever, and notes whether the tap was up.
+struct SaysOf {
+    named_in: PathBuf,
+    was_up: Arc<std::sync::Mutex<Vec<bool>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl SaysOf {
+    fn new(answers: &'static [&'static str]) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("query.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let named_in = dir.path().join("socket");
+        std::fs::write(&named_in, socket.to_str().unwrap()).unwrap();
+        let was_up = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = was_up.clone();
+        tokio::spawn(async move {
+            let (mut next, last) = (0, answers.len() - 1);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                let tap = line.trim().strip_prefix("port ").expect("the question");
+                noted.lock().unwrap().push(is_up(tap));
+                stream
+                    .write_all(format!("{}\n", answers[next]).as_bytes())
+                    .await
+                    .unwrap();
+                next = last.min(next + 1);
+            }
+        });
+        Self {
+            named_in,
+            was_up,
+            _dir: dir,
+        }
+    }
+
+    fn agent(&self) -> FabricAgent {
+        FabricAgent::named_in(self.named_in.clone())
+    }
+
+    fn questions(&self) -> usize {
+        self.was_up.lock().unwrap().len()
+    }
+}
+
+fn is_up(tap: &str) -> bool {
+    let flags = std::fs::read_to_string(format!("/sys/class/net/{tap}/flags")).unwrap();
+    u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap() & 1 == 1
+}
+
+#[tokio::test]
+async fn a_new_port_is_down_until_its_rules_are_in_force() {
+    let Some(mut cell) = TwoNodes::new(21071, "vh", "10.20.0.41").await else {
+        return;
+    };
+    let says = SaysOf::new(&["missing", "waiting: its hooks", "closed", "filtered"]);
+    cell.source = cell.source.asking(says.agent());
+    let tap = cell
+        .source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming the port");
+    assert_eq!(*says.was_up.lock().unwrap(), [false; 4]);
+    assert!(is_up(&tap));
+    assert!(cell.source.observe().await.unwrap().contains_key(PORT));
+
+    // A port that is up is nobody's to ask about, and stays up.
+    cell.source
+        .program(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("programming it again");
+    assert_eq!(says.questions(), 4);
+    assert!(is_up(&tap));
+    cell.source.unprogram(PORT).await.expect("and taking it");
+}
+
+#[tokio::test]
+async fn a_port_that_is_not_filtered_stays_down() {
+    let Some(mut cell) = TwoNodes::new(21171, "vj", "10.20.0.42").await else {
+        return;
+    };
+    let says = SaysOf::new(&["waiting: another program has the place of the hook"]);
+    cell.source = cell.source.asking(says.agent());
+    let program = || {
+        cell.source
+            .program(PORT, &cell.spec, &cell.network, &cell.rules)
+    };
+    // Everything else is done, and the guest may be told of its tap.
+    let HostError::Unfiltered { tap, why } = program().await.expect_err("it is not filtered")
+    else {
+        panic!("it says that something else is wrong");
+    };
+    assert!(why.contains("another program has the place"), "{why}");
+    assert_eq!(cell.ports().await[0].tap, tap);
+    let asked = says.questions();
+    assert!(!is_up(&tap) && asked > 10, "{asked}");
+    assert!(!cell.source.observe().await.unwrap().contains_key(PORT));
+    // It is not forgotten either, and goes if no guest is to have it any more.
+    assert!(cell.source.left_over().contains(PORT));
+
+    // The next passes ask once each and hold up nobody.
+    program().await.expect_err("still not");
+    assert_eq!(says.questions(), asked + 1);
+    assert!(!is_up(&tap));
+    cell.source.unprogram(PORT).await.expect("and taking it");
+}
+
+/// Its port is on the node it comes from, so nothing has rules for it here yet.
+#[tokio::test]
+async fn a_receiver_has_a_port_through_which_nothing_passes() {
+    let Some(mut cell) = TwoNodes::new(21271, "vg", "10.20.0.43").await else {
+        return;
+    };
+    let says = SaysOf::new(&["waiting: seen a moment ago", "closed"]);
+    cell.destination = cell.destination.asking(says.agent());
+    let tap = cell
+        .destination
+        .prepare_incoming(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("a wire for the receiver");
+    assert_eq!(*says.was_up.lock().unwrap(), [false; 2]);
+    assert!(is_up(&tap));
+    assert!(cell.ports().await.is_empty(), "nobody asked for a port");
+    cell.destination
+        .unprogram(PORT)
+        .await
+        .expect("and taking it");
+
+    // An agent of Fabric 0.6 leaves no file, and is not asked.
+    std::fs::remove_file(&says.named_in).unwrap();
+    let tap = cell
+        .destination
+        .prepare_incoming(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("a wire as before");
+    assert!(is_up(&tap));
+    assert_eq!(says.questions(), 2);
     let _ = cell.destination.unprogram(PORT).await;
 }

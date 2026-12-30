@@ -71,7 +71,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    meta::{Meta, ResourceName, Timestamp},
+    meta::{Condition, ConditionStatus, Meta, ResourceName, Timestamp},
     migration::{Migration, MigrationMode},
     resources::{Instance, Node},
     unread::{Told, Unread},
@@ -210,6 +210,53 @@ pub fn overdue(migration: &Migration, now: Timestamp) -> bool {
                 .saturating_add(u64::from(migration.spec.timeout_s) * 1000)
 }
 
+/// For how long a destination waits for the filters of the guest's ports.
+///
+/// Fabric's agent needs about two seconds for a new port. The wait comes before the
+/// receiver listens, so the guest runs on at the source all the while.
+pub const FILTER_CONFIRMED_WITHIN_MS: u64 = 60_000;
+
+/// On a live migration, from the destination: whether the filters of the guest's ports
+/// are confirmed there. Only there while it waits for one, and after it gave up.
+pub const PORTS_FILTERED_CONDITION: &str = "PortsFiltered";
+
+/// The reason of that condition, and of `Moved` because of it.
+pub const PORT_NOT_FILTERED: &str = "PortNotFiltered";
+
+/// What the destination says when the filter of `port` is not confirmed.
+///
+/// `Unknown` while it waits. `last_transition` is when that began, whichever port it was
+/// for, so an agent that is restarted goes on waiting and does not begin again. `False`
+/// once the time is up, which ends the transfer.
+pub fn filter_condition(migration: &Migration, port: &str, now: Timestamp) -> Condition {
+    let began = crate::meta::condition(&migration.status.conditions, PORTS_FILTERED_CONDITION)
+        .filter(|c| c.status == ConditionStatus::Unknown)
+        .map_or(now, |c| c.last_transition);
+    let is_over = now.0.saturating_sub(began.0) >= FILTER_CONFIRMED_WITHIN_MS;
+    let (status, last_transition) = match is_over {
+        true => (ConditionStatus::False, now),
+        false => (ConditionStatus::Unknown, began),
+    };
+    let to = migration.destination();
+    Condition {
+        last_transition,
+        ..Condition::new(
+            PORTS_FILTERED_CONDITION,
+            status,
+            PORT_NOT_FILTERED,
+            &format!("Fabric's agent on {to} has not confirmed the filter of port {port}"),
+            migration.meta.generation,
+        )
+    }
+}
+
+/// Whether the destination has waited long enough for a filter. Nothing was sent then,
+/// and nothing will be.
+fn gave_up_on_a_filter(migration: &Migration) -> bool {
+    crate::meta::condition(&migration.status.conditions, PORTS_FILTERED_CONDITION)
+        .is_some_and(|c| c.status == ConditionStatus::False)
+}
+
 /// Whether a node is known to be down, as opposed to not being heard from.
 pub fn proven_dead(node: &Node) -> Option<Timestamp> {
     crate::ha::confirmed_heartbeat(&node.meta.labels)
@@ -304,6 +351,7 @@ fn unwanted(migration: &Migration, instance: Option<&Instance>, now: Timestamp) 
         || is_of_another_project(migration)
         || instance.is_none_or(|i| i.meta.is_deleting())
         || overdue(migration, now)
+        || gave_up_on_a_filter(migration)
 }
 
 /// The migration whose transfer of this guest has begun and is not settled.

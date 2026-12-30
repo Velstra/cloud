@@ -41,6 +41,10 @@ pub enum HostError {
     /// itself. Asking again later is how to go on.
     #[error("{0}")]
     Waiting(String),
+    /// Everything else about the port is done. It stays closed because nobody has
+    /// confirmed its filter, and its tap is left down.
+    #[error("{why}")]
+    Unfiltered { tap: String, why: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -441,6 +445,12 @@ pub trait Vmm: Send + Sync + 'static {
         false
     }
 
+    /// Whether a tap that is down stays down when a guest starts on it. One that sets it
+    /// up itself would open a port whose filter is not confirmed.
+    fn leaves_ports_down(&self) -> bool {
+        false
+    }
+
     /// Every guest that has a hypervisor process on this machine, arrived or
     /// not. From the kernel, and without waiting for anything.
     fn guests_alive(&self) -> Vec<String>;
@@ -817,8 +827,8 @@ pub trait Datapath: Send + Sync + 'static {
 
     async fn unprogram(&self, port: &str) -> Result<()>;
 
-    /// The ports that have a wire on this node and are on another one, or on none,
-    /// as the last [`Datapath::observe`] saw it. That one does not name them: a
+    /// The ports that have a wire on this node and are on another one, or on none, or
+    /// are not open yet, as the last [`Datapath::observe`] saw it. That one does not name them: a
     /// guest here would need its port made first.
     ///
     /// A guest that arrives has one until it runs. What is left of a guest that
