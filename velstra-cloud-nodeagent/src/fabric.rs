@@ -949,6 +949,11 @@ impl Datapath for FabricDatapath {
             ));
         }
         translate_all(rules)?;
+        // What [`Self::program`] would refuse is refused now: a source that stops a guest
+        // for this node, or sends it here, does not get it back.
+        if let Some(ip) = spec.address.as_deref().and_then(Self::guest_v4) {
+            self.check_address(ip, &self.taps.tap_for(port)).await?;
+        }
         // The source still owns the address. An unadvertised tap is enough for
         // QEMU's receiver; normal reconciliation activates it after handover.
         let is_new = !self.taps.is_there(port).await;

@@ -12,7 +12,7 @@ use velstra_cloud_model::{
     unread::{Told, Unread},
 };
 
-use super::{Agent, reading::CellView};
+use super::{Agent, reading::CellView, taking::Arrival};
 use crate::host::HostState;
 
 /// What these guests take of this machine, and the ones nobody could read.
@@ -42,9 +42,14 @@ impl Agent {
     pub(super) async fn has_memory_for(
         &self,
         guest: &Instance,
-        host: &HostState,
-        cell: &CellView,
+        on_its_way: &Arrival<'_>,
     ) -> Result<(), String> {
+        let Arrival {
+            host,
+            cell,
+            accepted,
+            ..
+        } = *on_its_way;
         let node = self.config.node.as_str();
         let capacity = self.vmm.capacity().await.map_err(|e| {
             format!("{node} cannot say how much memory it has, so it takes no guest: {e}")
@@ -54,10 +59,12 @@ impl Agent {
             moves.any(|m| m.guest() == name && m.destination() == node)
         };
         let is_coming = |name: &str| {
-            host.receivers.contains_key(name) || (host.vms.contains_key(name) && arriving(name))
+            host.receivers.contains_key(name)
+                || accepted.contains(name)
+                || (host.vms.contains_key(name) && arriving(name))
         };
-        // Each guest that is this node's, each it is listening for, and each that is
-        // here already and still has to be handed over.
+        // Each guest that is this node's, each it is listening for or has said it will
+        // start, and each that is here already and still has to be handed over.
         let promised: Vec<&Instance> = cell
             .instances
             .iter()

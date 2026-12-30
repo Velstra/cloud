@@ -53,6 +53,13 @@
 //! A deleted migration stays until `Closed` and `Stayed` are both there, or
 //! until the guest has been handed over; see [`may_forget`].
 //!
+//! # A move with a restart
+//!
+//! Nothing is copied from memory, so there is no receiver. Instead the destination
+//! says beforehand whether it takes the guest ([`TAKES_THE_GUEST`]): it has the memory,
+//! the disk is there and the ports are set up. Until it has, the guest is the source's
+//! like any other. Then the source stops it, copies its disk if need be, and lets go.
+//!
 //! # What counts as evidence
 //!
 //! Only a positive statement: about the process from whatever supervises it, or
@@ -73,7 +80,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     meta::{Condition, ConditionStatus, Meta, ResourceName, Timestamp},
     migration::{Migration, MigrationMode},
-    resources::{Instance, Node},
+    resources::{Instance, InstanceState, Node},
     unread::{Told, Unread},
 };
 
@@ -315,6 +322,32 @@ pub fn may_take_up_a_cold_move(
     absent: bool,
 ) -> bool {
     absent || was_given(migration, instance)
+}
+
+/// The condition by which a destination says whether it can start the guest of a cold
+/// move.
+pub const TAKES_THE_GUEST: &str = "TakesTheGuest";
+
+/// Whether the destination has said that it takes the guest of this cold move. The source
+/// stops nothing and gives nothing away before that. No answer is not one.
+pub fn is_accepted(migration: &Migration) -> bool {
+    let said = crate::meta::condition(&migration.status.conditions, TAKES_THE_GUEST);
+    migration.status.node.as_deref() == Some(migration.destination())
+        && said.is_some_and(|c| c.status == ConditionStatus::True)
+}
+
+/// Whether the destination of a cold move has to say, or say again, whether it takes the
+/// guest: for as long as the source has it.
+///
+/// A yes stands once the guest is down there. Its disk is on the way then, and a source
+/// that was told no would start the guest again beside the copy.
+pub fn has_to_answer(migration: &Migration, instance: &Instance) -> bool {
+    let is_down = instance.status.state != InstanceState::Running;
+    !is_transfer(migration)
+        && migration.status.completed_at.is_none()
+        && !migration.meta.is_deleting()
+        && instance.status.node.as_deref() == Some(migration.source())
+        && !(is_down && is_accepted(migration))
 }
 
 fn source_fenced(migration: &Migration) -> bool {

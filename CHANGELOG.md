@@ -76,6 +76,13 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   would say where, it waits with `VolumesUnreadable` and the name of that object. A guest
   with a volume that only its lost node reaches is not recovered to another one: it is
   started there once the node is back, and `:explainRecovery` says so.
+- **A move with `Reboot` asks the destination before it stops the guest.** The destination
+  says in the condition `TakesTheGuest` whether it has the memory and can set up the
+  guest's ports. Until it says yes the guest stays the source's: it runs on, or is started
+  again there, and `Moved` has the reason `AskingDestination`. A guest that does not run
+  can be moved this way too, and one that is wanted stopped arrives stopped. `Live` needs
+  a guest that runs. *Upgrading:* a source with this version waits for a destination that
+  has it too. Upgrade the destination, or delete the migration.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.

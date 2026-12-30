@@ -2384,8 +2384,17 @@ and one that is being deleted is open until it is gone.
 
 **`Reboot` is not a transfer.** No receiver is opened and nothing crosses a
 wire: the source stops the guest, lets go by the same handover every mode uses,
-and the destination starts it from the same disk. `downtimeMs` and `connections`
-say nothing about one. `timeoutS` does: it is how long the guest is given to
+and the destination starts it from the same disk. The source stops nothing before
+the destination has said that it takes the guest. The destination looks at its
+memory, makes the guest's ports ready with their rules, and answers with the
+condition `TakesTheGuest` in the migration's status. While that is `False` or
+missing, the guest is the source's as before: it runs on, and one that goes down is
+started again there. The destination looks again with every pass. Its yes stands once
+the guest is down on the source. It says nothing about disk space or devices.
+
+A guest that does not run can be moved in this mode, and in no other. One with
+`desiredState: "Stopped"` arrives stopped. `downtimeMs` and `connections`
+say nothing about a `Reboot`. `timeoutS` does: it is how long the guest is given to
 shut down politely. Stopping it is an ACPI power button — a *request* — and a
 guest that ignores one would hold the migration open for ever, so when the time
 is up the source takes it down and says so.
@@ -2401,8 +2410,8 @@ The price is stated and not hidden: the guest is off for the length of a boot.
 the destination is draining, has less free memory than the guest, does not hold
 the image, or runs an agent too many versions away. Each is a
 `FAILED_PRECONDITION` naming the field an operator would change — `spec.toNode`
-for a destination that cannot receive, `spec.instance` for a guest that is not
-running — with a sentence saying which node lacks what. Nothing is created when
+for a destination that cannot receive, `spec.instance` for a guest that is to move
+live and is not running — with a sentence saying which node lacks what. Nothing is created when
 one of those answers comes back. This is the point: the far end refusing after a
 gigabyte of memory has been copied is the same refusal, an hour later.
 
@@ -2423,6 +2432,7 @@ asked:
 
 | `reason` | `status` | what it means |
 |---|---|---|
+| `AskingDestination` | `Unknown` | `Reboot` only: the destination has not said yet that it takes the guest, which stays where it is |
 | `PreparingReceiver` | `Unknown` | the destination is not listening yet |
 | `PortNotFiltered` | `Unknown` | the destination waits until Fabric's agent there confirms the filter of the named port; nothing has been sent |
 | `PortNotFiltered` | `False` | that took longer than 60 seconds, which ended the move; the guest stays on the source |
@@ -2431,7 +2441,7 @@ asked:
 | `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |
 | `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer |
 | `NotMoved` | `False` | the transfer ended without moving the guest; it is on the source |
-| `Arrived` | `True` | it is running on the destination |
+| `Arrived` | `True` | it is running on the destination, or is there and wanted stopped |
 | `Timeout` | `False` | it did not finish within `spec.timeoutS`, and it says where the guest is now |
 | `NoSuchInstance` | `False` | the instance it names does not exist |
 

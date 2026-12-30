@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use common::*;
 use velstra_cloud_model::{
     access::Writer,
+    handover::TAKES_THE_GUEST,
     loadbalancer::{Listener, LoadBalancerSpec, LoadBalancerStatus, Protocol as Service},
     meta::{Condition, ConditionStatus, condition},
     migration::{MigrationMode, MigrationStatus},
@@ -268,6 +269,32 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
     if !in_a_namespace("the_second_of_two_arrivals_on_one_range_is_not_taken") {
         return;
     }
+    let (first, second) = two_arrivals_on_one_range(MigrationMode::Live).await;
+    assert!(first.receiver_ready, "{:?}", first.conditions);
+    assert!(!second.receiver_ready);
+    let said = format!("{:?}", second.conditions);
+    assert!(said.contains("already in use on this node"), "{said}");
+}
+
+/// The same for guests that are to be stopped for it: the second runs on.
+#[tokio::test]
+async fn the_second_of_two_cold_moves_on_one_range_is_refused() {
+    if !in_a_namespace("the_second_of_two_cold_moves_on_one_range_is_refused") {
+        return;
+    }
+    let (first, second) = two_arrivals_on_one_range(MigrationMode::Reboot).await;
+    let answer = |status: &MigrationStatus| {
+        let said = condition(&status.conditions, TAKES_THE_GUEST);
+        said.expect("it was asked").clone()
+    };
+    assert_eq!(answer(&first).status, ConditionStatus::True);
+    let said = answer(&second);
+    assert_eq!(said.status, ConditionStatus::False);
+    let why = "already in use on this node";
+    assert!(said.message.contains(why), "{}", said.message);
+}
+
+async fn two_arrivals_on_one_range(mode: MigrationMode) -> (MigrationStatus, MigrationStatus) {
     let mut site = Site::new().await;
     let from = "node-b";
     let machines = FakeNetwork::new();
@@ -297,7 +324,7 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
         let made = source.create_disk(guest, 1, "image", ImageFormat::Raw);
         made.await.unwrap();
         hosts.push(Host::behind(&format!("w{}", tap_of(port)), &mac_of(port)));
-        let (mode, status) = (MigrationMode::Live, MigrationStatus::default());
+        let status = MigrationStatus::default();
         create_migration(&site.store, migration, guest, from, NODE, mode, status).await;
     }
     let agent = first_hop(&site.store, &site.vmm);
@@ -306,12 +333,9 @@ async fn the_second_of_two_arrivals_on_one_range_is_not_taken() {
     }
     let first = read_migration(&site.store, "projects/p1/migrations/a").await;
     let second = read_migration(&site.store, "projects/p2/migrations/b").await;
-    assert!(first.status.receiver_ready, "{:?}", first.status.conditions);
-    assert!(!second.status.receiver_ready);
-    let said = format!("{:?}", second.status.conditions);
-    assert!(said.contains("already in use on this node"), "{said}");
     let bridges = says("ip -o link show type bridge");
     assert_eq!(bridges.lines().count(), 1, "{bridges}");
+    (first.status, second.status)
 }
 
 /// Where the cell's store is, behind the router of the node.

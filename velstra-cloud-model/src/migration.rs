@@ -410,11 +410,9 @@ pub fn may_migrate(
         }
         _ => {}
     }
-    // A stopped guest has nothing to transfer; moving it is a spec change, not
-    // a migration, and saying so is kinder than starting a receiver for it.
-    if instance.spec.desired_state == DesiredState::Running
-        && instance.status.state != InstanceState::Running
-    {
+    // A guest that is down has no memory to transfer. A cold move needs none: it is how
+    // a guest leaves a machine that cannot start it.
+    if mode != MigrationMode::Reboot && instance.status.state != InstanceState::Running {
         return Err(Refusal::NotRunning {
             state: instance.status.state,
         });
@@ -762,9 +760,18 @@ fn versions_compatible(from: &str, to: &str) -> bool {
 /// stored flag that could say otherwise, so a migration cannot report success
 /// for a guest that is not there, nor keep saying "in progress" about one that
 /// arrived.
+///
+/// A guest that is wanted stopped arrives stopped, which only a cold move can do.
 pub fn arrived(migration: &Migration, instance: &Instance) -> bool {
-    instance.status.node.as_deref() == Some(migration.destination())
-        && instance.status.state == InstanceState::Running
+    let is_as_wanted = match instance.status.state {
+        InstanceState::Running => true,
+        InstanceState::Stopped => {
+            !handover::is_transfer(migration)
+                && instance.spec.desired_state == DesiredState::Stopped
+        }
+        _ => false,
+    };
+    is_as_wanted && instance.status.node.as_deref() == Some(migration.destination())
 }
 
 /// On a live migration, from the destination: the guest arrived, ended there
@@ -886,11 +893,14 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             "Moved",
             ConditionStatus::True,
             "Arrived",
-            &format!(
-                "running on {}{}",
-                migration.destination(),
-                restarted(migration)
-            ),
+            &match instance.status.state {
+                InstanceState::Running => format!(
+                    "running on {}{}",
+                    migration.destination(),
+                    restarted(migration)
+                ),
+                _ => format!("on {}, and stopped", migration.destination()),
+            },
             at,
         );
     }
@@ -985,6 +995,13 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
                      once {to} has said that nothing of it is left there",
                     migration.source(),
                     to = migration.destination(),
+                ),
+            ),
+            Some(node) if node == migration.source() && !handover::is_accepted(migration) => (
+                "AskingDestination",
+                format!(
+                    "{} has not said yet whether it can start the guest; it stays on {node}",
+                    migration.destination()
                 ),
             ),
             Some(node) if node == migration.source() => (
@@ -2242,6 +2259,13 @@ mod tests {
         m.spec.mode = MigrationMode::Reboot;
         let mut i = instance(InstanceState::Running, Some("node-a"));
 
+        let asking = migration_condition(&m, Some(&i), 0);
+        assert_eq!(asking.reason, "AskingDestination");
+        assert!(asking.message.contains("node-b"), "{}", asking.message);
+
+        m.status.node = Some("node-b".into());
+        let said = |status| Condition::new(handover::TAKES_THE_GUEST, status, "Ready", "", 1);
+        m.status.conditions = vec![said(ConditionStatus::True)];
         let stopping = migration_condition(&m, Some(&i), 0);
         assert_eq!(stopping.reason, "StoppingSource");
         assert!(stopping.message.contains("node-a"), "{}", stopping.message);
