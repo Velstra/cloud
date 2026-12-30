@@ -232,6 +232,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   says `CleanupUnavailable`. *Upgrading:* a router that is deleted before the new
   controller has seen it can stay in Fabric. Create a router of the same name and delete
   it, or remove its IP-VRF by hand.
+- **A deleted floating IP or load balancer stays until Fabric's leader has let go of it.**
+  A routed address is taken off its port first.
 - A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of

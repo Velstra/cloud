@@ -146,7 +146,7 @@ async fn keep_only(
     router: &Router,
     own: &BTreeSet<u32>,
 ) -> std::result::Result<(), String> {
-    let mut client = velstra_cloud_fabric::connect(endpoint)
+    let mut client = velstra_cloud_fabric::connect_up_to_date(endpoint)
         .await
         .map_err(|e| e.to_string())?;
     let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await;
@@ -170,11 +170,9 @@ async fn keep_only(
 /// By its name and not by the number derived from it: another router may hold that
 /// number, and then the fabric has refused this one.
 async fn retire(endpoint: &str, name: &str) -> std::result::Result<(), String> {
-    let mut client = velstra_cloud_fabric::connect(endpoint)
+    let mut client = velstra_cloud_fabric::connect_up_to_date(endpoint)
         .await
         .map_err(|e| e.to_string())?;
-    let complete = velstra_cloud_fabric::is_up_to_date(&mut client).await;
-    complete.map_err(|e| e.message().to_string())?;
     let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await;
     let known = known.map_err(|e| e.message().to_string())?.into_inner();
     let Some(routed) = known.ip_vrfs.into_iter().find(|vrf| vrf.name == name) else {

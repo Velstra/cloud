@@ -78,6 +78,12 @@ impl Fabric {
     /// one port — and the loser would silently test against the winner's,
     /// which is the failure the assertion below is about.
     async fn start(binary: &PathBuf, base: u16) -> Option<Self> {
+        Self::member(binary, base, &["--bootstrap"]).await
+    }
+
+    /// One member of a cluster. Without `--bootstrap` it waits for a leader that it
+    /// never hears of, and answers reads from the little it knows.
+    async fn member(binary: &PathBuf, base: u16, more: &[&str]) -> Option<Self> {
         let (listen, admin, raft) = (base, base + 1, base + 2);
         for port in [listen, admin, raft] {
             assert!(
@@ -97,7 +103,6 @@ impl Fabric {
                 "1",
                 "--peer",
                 &format!("1=127.0.0.1:{raft}"),
-                "--bootstrap",
                 "--listen",
                 &format!("127.0.0.1:{listen}"),
                 "--admin-listen",
@@ -105,6 +110,7 @@ impl Fabric {
                 "--raft-listen",
                 &format!("127.0.0.1:{raft}"),
             ])
+            .args(more)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -426,6 +432,23 @@ async fn a_floating_ip_reaches_a_port_and_follows_when_it_is_moved() {
         )
         .await
         .unwrap();
+
+    // A member that does not list the address, because it is not up to date, has not
+    // let it go.
+    let behind = Fabric::member(&binary, 20988, &[]).await.unwrap();
+    let asks_it = FloatingIpController::new(
+        raw.clone(),
+        CELL,
+        floating.clone(),
+        subnets.clone(),
+        ports.clone(),
+        TypedStore::new(raw.clone(), CELL, "load-balancers"),
+        Some(behind.admin.clone()),
+    );
+    sweep(&asks_it, &floating).await.unwrap();
+    let kept = floating.get(FIP).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+
     sweep(&c, &floating).await.unwrap();
 
     assert!(
@@ -631,6 +654,21 @@ async fn a_routed_address_is_bound_to_the_port_rather_than_translated() {
     };
     let node = Resource::new(meta("nodes/n2"), NodeSpec::default(), status);
     let revision = nodes.create(&node, &writer).await.unwrap();
+    // A member that does not list the port, because it is not up to date, has not taken
+    // the address from it.
+    let behind = Fabric::member(&binary, 20968, &[]).await.unwrap();
+    let asks_it = FloatingIpController::new(
+        raw.clone(),
+        CELL,
+        floating.clone(),
+        subnets.clone(),
+        ports.clone(),
+        TypedStore::new(raw.clone(), CELL, "load-balancers"),
+        Some(behind.admin.clone()),
+    );
+    sweep(&asks_it, &floating).await.unwrap();
+    let kept = floating.get(FIP).await.unwrap().unwrap();
+    assert_eq!(kept.status.associated, "10.40.0.2");
     sweep(&c, &floating).await.unwrap();
     let after = floating.get(FIP).await.unwrap().unwrap();
     let said = format!("{:?}", after.status.conditions);
@@ -642,4 +680,32 @@ async fn a_routed_address_is_bound_to_the_port_rather_than_translated() {
     let after = floating.get(FIP).await.unwrap().unwrap();
     let said = format!("{:?}", after.status.conditions);
     assert!(said.contains("Held By The Guest"), "{said}");
+
+    // The record of a deleted one stays until the port has let the address go.
+    let mut deleting = after;
+    deleting.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+    floating.update(&deleting, &writer).await.unwrap();
+    sweep(&asks_it, &floating).await.unwrap();
+    let kept = floating.get(FIP).await.unwrap().expect("the record went");
+    assert!(kept.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+    sweep(&c, &floating).await.unwrap();
+    let gone = floating.get(FIP).await.unwrap().unwrap();
+    assert!(!gone.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+
+    // As if that pass had ended before it could write the record: the next one gets on.
+    let mut again = gone;
+    again.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
+    floating.update(&again, &writer).await.unwrap();
+    sweep(&c, &floating).await.unwrap();
+    let gone = floating.get(FIP).await.unwrap().unwrap();
+    assert!(!gone.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+
+    let known = client.list_ports(pb::ListPortsRequest {}).await.unwrap();
+    let again = pb::BindPortSubnetRequest {
+        port_id: known.into_inner().ports[0].id.clone(),
+        subnet_id: SUBNET.into(),
+        ip: "10.40.0.2".into(),
+    };
+    let again = client.bind_port_subnet(again).await;
+    again.expect("the fabric still holds the address");
 }
