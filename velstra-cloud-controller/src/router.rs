@@ -26,10 +26,14 @@ use std::{collections::BTreeSet, sync::Arc};
 use tracing::{info, warn};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
+    access::Writer,
     meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
     network::{gateway_mac_for, l3_vni_for},
+    reconcile::{FinalizerStep, finalizer_step},
     references::{NOT_OF_THIS_PROJECT, Stranger},
-    resources::{NetworkSpec, NetworkStatus, Router, RouterSpec, RouterStatus},
+    resources::{
+        FABRIC_RELEASE_FINALIZER, NetworkSpec, NetworkStatus, Router, RouterSpec, RouterStatus,
+    },
 };
 use velstra_cloud_store::TypedStore;
 
@@ -50,6 +54,7 @@ pub struct RouterController {
     /// — so its condition goes through the narrow path that lets a controller
     /// write `status` on an object nobody holds. See [`crate::status`].
     say: StatusWriter<RouterSpec, RouterStatus>,
+    routers: TypedStore<RouterSpec, RouterStatus>,
     networks: TypedStore<NetworkSpec, NetworkStatus>,
     /// Where the fabric's orchestrator answers. `None` disables mirroring, which
     /// is what a cell with no data plane wants: the control plane works and
@@ -65,7 +70,8 @@ impl RouterController {
         fabric: Option<String>,
     ) -> Self {
         Self {
-            say: StatusWriter::new(store, cell, "routers", WHO),
+            say: StatusWriter::new(store.clone(), cell, "routers", WHO),
+            routers: TypedStore::new(store, cell, "routers"),
             networks,
             fabric: fabric.map(Arc::from),
         }
@@ -159,6 +165,28 @@ async fn keep_only(
     gone.map(drop).map_err(|e| e.message().to_string())
 }
 
+/// Remove the routed context of this name, if the fabric has one.
+///
+/// By its name and not by the number derived from it: another router may hold that
+/// number, and then the fabric has refused this one.
+async fn retire(endpoint: &str, name: &str) -> std::result::Result<(), String> {
+    let mut client = velstra_cloud_fabric::connect(endpoint)
+        .await
+        .map_err(|e| e.to_string())?;
+    let known = client.list_ip_vrfs(pb::ListIpVrfsRequest {}).await;
+    let known = known.map_err(|e| e.message().to_string())?.into_inner();
+    let Some(routed) = known.ip_vrfs.into_iter().find(|vrf| vrf.name == name) else {
+        return Ok(());
+    };
+    let l3_vni = routed.l3_vni;
+    let gone = client
+        .remove_ip_vrf(pb::RemoveIpVrfRequest { l3_vni })
+        .await;
+    gone.map_err(|e| e.message().to_string())?;
+    info!(router = %name, l3_vni, "retired the routed context");
+    Ok(())
+}
+
 impl Reconciler for RouterController {
     type Spec = RouterSpec;
     type Status = RouterStatus;
@@ -182,32 +210,12 @@ impl Reconciler for RouterController {
 
     async fn reconcile(&self, name: &str, object: Option<&Router>) -> Result<()> {
         let Some(router) = object else {
-            // Gone — and this is the one teardown that needs nothing from the
-            // record that just disappeared, because the number to retire is a
-            // function of the name. No finalizer, no id to have remembered:
-            // deriving paid for itself here.
-            //
-            // Removing one the fabric does not have is not an error there, so a
-            // second pass over a router that is already gone is quiet.
-            let Some(endpoint) = self.fabric.clone() else {
-                return Ok(());
-            };
-            let l3_vni = l3_vni_for(name);
-            match velstra_cloud_fabric::connect(&endpoint).await {
-                Ok(mut client) => {
-                    if let Err(status) = client
-                        .remove_ip_vrf(pb::RemoveIpVrfRequest { l3_vni })
-                        .await
-                    {
-                        warn!(router = %name, error = %status, "the fabric kept the routed context");
-                    } else {
-                        info!(router = %name, l3_vni, "retired the routed context");
-                    }
-                }
-                Err(e) => warn!(router = %name, error = %e, "cannot reach the fabric"),
-            }
+            // The finalizer below means the fabric had let go before the record went.
             return Ok(());
         };
+        if router.meta.is_deleting() {
+            return self.let_go(router).await;
+        }
         let Some(endpoint) = self.fabric.clone() else {
             // A cell with no fabric is a supported configuration, not an
             // unfinished one — and this controller is a router's *only*
@@ -235,6 +243,14 @@ impl Reconciler for RouterController {
                 )
                 .await;
         };
+
+        // Before anything is on the fabric, so that a delete cannot leave it there.
+        if finalizer_step(&router.meta, FABRIC_RELEASE_FINALIZER) == FinalizerStep::Add {
+            let mut next = router.clone();
+            next.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
+            self.routers.update(&next, &Writer::controller(WHO)).await?;
+            return Ok(());
+        }
 
         let vnis = match self.vnis_for(router).await? {
             Ok(vnis) => vnis,
@@ -296,6 +312,33 @@ impl Reconciler for RouterController {
 }
 
 impl RouterController {
+    /// Take a deleted router off the fabric, then its guard, then the record.
+    async fn let_go(&self, router: &Router) -> Result<()> {
+        let name = router.meta.name.to_string();
+        let writer = Writer::controller(WHO);
+        if finalizer_step(&router.meta, FABRIC_RELEASE_FINALIZER) == FinalizerStep::Delete {
+            let revision = router.meta.revision;
+            self.routers.delete(&name, revision, &writer).await?;
+            return Ok(());
+        }
+        if !router.meta.has_finalizer(FABRIC_RELEASE_FINALIZER) {
+            return Ok(());
+        }
+        let Some(endpoint) = &self.fabric else {
+            let why = "Fabric is not configured, so the router cannot be taken off it yet";
+            let (no, reason) = (ConditionStatus::False, "CleanupUnavailable");
+            return self.say(router, no, reason, why, None).await;
+        };
+        if let Err(error) = retire(endpoint, &name).await {
+            warn!(router = %name, %error, "waiting to take the router off the fabric");
+            return Ok(());
+        }
+        let mut next = router.clone();
+        next.meta.remove_finalizer(FABRIC_RELEASE_FINALIZER);
+        self.routers.update(&next, &writer).await?;
+        Ok(())
+    }
+
     /// Record what happened on the router itself, and write only when it
     /// changed — a settled object must cost nothing.
     async fn say(
@@ -497,6 +540,26 @@ mod tests {
             .unwrap()
             .expect_err("an empty router was mirrored anyway");
         assert!(why.contains("nothing to route"), "{why}");
+    }
+
+    /// What the fabric held for a router may still be there when a cell is started
+    /// without its fabric, so the record says that and stays.
+    #[tokio::test]
+    async fn a_mirrored_router_is_not_let_go_without_its_fabric() {
+        let (raw, routers, nets) = stores();
+        let mut r = router(&["projects/p1/networks/n1"]);
+        r.meta.add_finalizer(FABRIC_RELEASE_FINALIZER);
+        r.meta.deleted_at = Some(velstra_cloud_model::meta::Timestamp::now());
+        routers.create(&r, &Writer::controller(WHO)).await.unwrap();
+        let c = RouterController::new(raw, CELL, nets, None);
+
+        crate::sweep(&c, &routers).await.unwrap();
+
+        let name = "projects/p1/routers/r1";
+        let after = routers.get(name).await.unwrap().expect("the record went");
+        assert!(after.meta.has_finalizer(FABRIC_RELEASE_FINALIZER));
+        let said = condition(&after.status.conditions, ROUTED).unwrap();
+        assert_eq!(said.reason, "CleanupUnavailable", "{said:?}");
     }
 
     /// **With no fabric, a router says so — it does not fall silent.**
