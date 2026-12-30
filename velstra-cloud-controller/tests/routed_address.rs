@@ -121,7 +121,9 @@ impl Routed {
         let told = client.get_config(node).await.ok()?.into_inner();
         let has_it = |i: &pb::InterfaceAssignment| i.bind_addresses.iter().any(|a| a == address);
         let its = told.interfaces.into_iter().filter(has_it);
-        Some(its.map(|i| i.name).collect())
+        let mut its: Vec<String> = its.map(|i| i.name).collect();
+        its.sort();
+        Some(its)
     }
 
     async fn remove_from_fabric(&mut self, tap: &str) {
@@ -203,6 +205,28 @@ async fn an_address_that_is_somebody_elses_by_now_stays_there() {
     program(&me.controller, &me.floating, FIP).await;
     me.is_held_by("10.41.0.21", &[OWN]).await;
     me.is_held_by(ADDRESS, &[OTHER]).await;
+}
+
+/// An address that was given up goes to a new port as its own. The last guest loses it,
+/// and the port keeps it.
+#[tokio::test]
+async fn an_address_that_is_a_ports_own_by_now_is_the_ports() {
+    let Some(mut me) = Routed::new(20957).await else {
+        return;
+    };
+    change(&me.floating, FIP, |fip| {
+        fip.address = Some("10.41.0.21".into())
+    })
+    .await;
+    me.site
+        .port("projects/p1/ports/new", ADDRESS, "vt-new")
+        .await;
+    me.is_held_by(ADDRESS, &["vt-new", OWN]).await;
+    for _ in 0..2 {
+        assert_eq!(me.settled().await, "Held By The Guest");
+        me.is_held_by("10.41.0.21", &[OWN]).await;
+        me.is_held_by(ADDRESS, &["vt-new"]).await;
+    }
 }
 
 /// Bound to another port, and stopped before that was written down. The next controller

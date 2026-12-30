@@ -6,7 +6,7 @@
 //! pass would write. Otherwise the address is taken from whoever has it, and bound then.
 //! Whatever a pass that was interrupted has left there, the next one puts it right.
 
-use velstra_cloud_fabric::{Code, Connected, connect_up_to_date};
+use velstra_cloud_fabric::{Code, Connected, connect, connect_up_to_date, is_up_to_date};
 use velstra_cloud_model::network::host_address;
 
 use super::*;
@@ -17,6 +17,12 @@ const NOT_ALLOCATED: &str = "was not allocated in subnet";
 const ALREADY_ALLOCATED: &str = "is already allocated in subnet";
 /// Not "Forwarding": nothing forwards.
 const BOUND: &str = "Held By The Guest";
+/// Reason and message of an address that no port has. An older controller had other words
+/// for it, and did not always take the address from the last port.
+const KEPT: (&str, &str) = (
+    "Held",
+    "allocated and bound to no port, so it is kept for later",
+);
 
 /// Whether the address may be bound to a port, as far as the record goes. One that is
 /// translated has the id that Fabric gave it.
@@ -31,15 +37,16 @@ fn on(port: &Port, address: &str) -> String {
     format!("{name} has it besides {address}")
 }
 
-/// Whether the record says that this very address was bound for this very request.
-fn is_known_to_be_bound(fip: &FloatingIp, message: &str) -> bool {
+/// Whether the record says this, and says it of this very request. `at` is the address
+/// that is bound then.
+fn is_on_record(fip: &FloatingIp, (reason, message): (&str, &str), at: &str) -> bool {
     let said = condition(&fip.status.conditions, ALLOCATED);
     said.is_some_and(|said| {
         said.status == ConditionStatus::True
-            && said.reason == BOUND
+            && said.reason == reason
             && said.message == message
             && said.observed_generation == fip.meta.generation
-    }) && fip.status.associated == fip.spec.address.as_deref().unwrap_or_default()
+    }) && fip.status.associated == at
 }
 
 impl FloatingIpController {
@@ -64,9 +71,17 @@ impl FloatingIpController {
             (Some(port), Some(own)) => on(port, own),
             _ => String::new(),
         };
-        let is_bound = !message.is_empty() && is_known_to_be_bound(fip, &message);
+        let is_bound = !message.is_empty() && is_on_record(fip, (BOUND, &message), address);
+        if fip.spec.port.is_empty() && is_on_record(fip, KEPT, "") {
+            return Ok(());
+        }
 
-        let mut client = match connect_up_to_date(endpoint).await {
+        let client = match is_bound {
+            // The bind below is taken by the leader only, so it needs no write before it.
+            true => connect(endpoint).await,
+            false => connect_up_to_date(endpoint).await,
+        };
+        let mut client = match client {
             Ok(client) => client,
             Err(error) => {
                 warn!(floating_ip = %fip.meta.name, %error, "cannot reach the fabric");
@@ -81,9 +96,8 @@ impl FloatingIpController {
         }
         let nothing = Some((String::new(), String::new()));
         if fip.spec.port.is_empty() {
-            let why = "allocated and bound to nothing, which is an address kept for later";
-            let held = ConditionStatus::True;
-            return self.settle(fip, held, "Held", why, nothing).await;
+            let (held, (reason, why)) = (ConditionStatus::True, KEPT);
+            return self.settle(fip, held, reason, why, nothing).await;
         }
         let (port, own) = match (wanted, own) {
             (Some(port), Some(own)) => (port, own),
@@ -99,6 +113,10 @@ impl FloatingIpController {
         let port_id = match self.id_on_fabric(&mut client, &port, &own).await? {
             Ok(Some(id)) => id,
             Ok(None) => {
+                if let Err(error) = is_up_to_date(&mut client).await {
+                    warn!(floating_ip = %fip.meta.name, %error, "cannot ask the fabric");
+                    return Ok(());
+                }
                 let why = format!("the fabric has no port for {} yet", port.meta.name);
                 let no = ConditionStatus::False;
                 return self.settle(fip, no, "NoPort", &why, nothing).await;
