@@ -6,6 +6,9 @@
 # They make taps, network namespaces and device-mapper devices, which the user of a
 # CI runner may not. Without root these cases skip, and a skipped case prints `ok`.
 # So each suite is built as this user, and only the built test runs as root.
+#
+# Run it on a machine that is thrown away afterwards, as a CI runner is: a case that
+# fails midway can leave taps and routes behind.
 set -euo pipefail
 
 for suite in "$@"; do
