@@ -2293,8 +2293,8 @@ impl Agent {
                         self.closed_ports.note(&port, &shut.why);
                         if !self.vmm.leaves_ports_down() {
                             let why = format!(
-                                "{port} stays closed for now: {}. {} would open it itself, so the \
-                                 guest starts after that",
+                                "{port} stays closed for now: {}. The guest waits for it, because \
+                                 {} opens the ports of a guest as soon as it starts",
                                 shut.why,
                                 self.vmm.vmm_name()
                             );

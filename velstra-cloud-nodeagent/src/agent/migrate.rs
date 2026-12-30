@@ -1205,7 +1205,12 @@ impl Agent {
             let mut next = migration.clone();
             let outcome = match step {
                 DestinationStep::Nothing => has_its_disk.map(|()| false),
-                DestinationStep::Listen if has_its_disk.is_err() => has_its_disk.map(|()| false),
+                DestinationStep::Listen if has_its_disk.is_err() => {
+                    // No port was looked at, so the wait for one is not going on.
+                    let prepared = Err(NotReady::Failed(String::new()));
+                    say_on_the_migration(&mut next, &prepared, Timestamp::now());
+                    has_its_disk.map(|()| false)
+                }
                 DestinationStep::Listen => {
                     let prepared = self
                         .prepare_to_receive(

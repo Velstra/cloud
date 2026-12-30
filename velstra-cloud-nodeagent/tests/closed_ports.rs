@@ -14,9 +14,11 @@ use velstra_cloud_model::{
 use velstra_cloud_nodeagent::{Agent, FakeDatapath, FakeNetwork, FakeVmm, Fault};
 
 const I1: &str = "projects/p1/instances/i1";
+const I2: &str = "projects/p1/instances/i2";
 const M1: &str = "projects/p1/migrations/m1";
 const PORT_A: &str = "projects/p1/ports/port-a";
 const PORT_B: &str = "projects/p1/ports/port-b";
+const PORT_C: &str = "projects/p1/ports/port-c";
 const SOURCE: &str = "node-a";
 const DESTINATION: &str = "node-b";
 const SILENT: &str = "Fabric's agent does not answer";
@@ -130,6 +132,19 @@ async fn a_move_ends_when_the_filter_is_not_confirmed_in_time() {
     cell.passes().await;
     assert_eq!(cell.moved().await.status, ConditionStatus::Unknown);
 
+    // Another reason in between is another wait: only one without a break ends the move.
+    cell.closed.fail(PORT_A, "the fabric is away");
+    cell.passes().await;
+    let conditions = read_migration(&cell.store, M1).await.status.conditions;
+    assert!(
+        conditions
+            .iter()
+            .all(|c| c.kind != PORTS_FILTERED_CONDITION)
+    );
+    cell.closed.heal(PORT_A);
+    cell.passes().await;
+    assert_eq!(cell.moved().await.status, ConditionStatus::Unknown);
+
     // An agent that was replaced goes on with the same wait.
     let destination = node_agent(
         cell.store.clone(),
@@ -217,11 +232,20 @@ async fn a_guest_waits_where_its_hypervisor_would_open_the_port() {
     let guest = read_instance(&store, I1).await;
     let ready = condition(&guest.status.conditions, "Ready");
     assert_eq!(ready.status, ConditionStatus::False);
-    for part in [PORT_A, SILENT, "starts after that"] {
+    for part in [PORT_A, SILENT, "The guest waits for it, because fake opens"] {
         assert!(ready.message.contains(part), "{}", ready.message);
     }
 
+    // Nobody else waits with it: neither one that comes, nor one that is here.
+    create_port(&store, PORT_C, "10.0.0.7/24", SOURCE).await;
+    create_instance(&store, I2, Some(SOURCE), Some(SOURCE), &[PORT_C]).await;
+    agent.resync().await;
+    assert!(vmm.is_running(I2) && !vmm.is_running(I1));
+    let other = read_instance(&store, I2).await;
+    let ready = condition(&other.status.conditions, "Ready");
+    assert_eq!(ready.status, ConditionStatus::True);
+
     datapath.open(PORT_A);
     agent.resync().await;
-    assert!(vmm.is_running(I1));
+    assert!(vmm.is_running(I1) && vmm.is_running(I2));
 }

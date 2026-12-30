@@ -1200,6 +1200,7 @@
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
                   case "$*" in
                     'run --state-dir' | 'run --query-socket' | 'run --guest-prefix')
+                      test -e /run/velstra-fabric-agent-socket || echo "$2" >> /run/asked-without-the-file
                       if [ -e /run/fabric-0.6 ] && [ "$*" != 'run --query-socket' ]; then
                         echo "error: unexpected argument found" >&2
                       else
@@ -1295,6 +1296,12 @@
                     for unit in ("velstra-fabric-agent", "velstra-cloud-nodeagent")
                 ]
                 assert len(environment[0]) == 2 and environment[0] == environment[1], environment
+
+            with subtest("the node agent can read that at any moment of a restart"):
+                node.succeed("rm /run/asked-without-the-file /run/fabric-agent-argv")
+                node.succeed("systemctl restart velstra-fabric-agent.service")
+                node.wait_for_file("/run/fabric-agent-argv", timeout=60)
+                node.fail("test -e /run/asked-without-the-file")
 
             with subtest("an agent of 0.6 is asked nothing"):
                 node.succeed("touch /run/fabric-0.6; rm /run/fabric-agent-argv")

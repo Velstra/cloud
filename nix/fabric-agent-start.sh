@@ -77,10 +77,13 @@ knows() {
 offer=${VELSTRA_FABRIC_AGENT_SOCKET_FILE:-}
 if [ "$check_mode" = --offer ]; then
   [ -n "$offer" ] || exit 0
-  rm -f "$offer"
+  # Asked first, and the file replaced in one step: a port made while it is gone would be
+  # set up at once, and this runs at each restart of the agent.
   if [ -n "${VELSTRA_TAP_PREFIX:-}" ] && knows --query-socket && knows --guest-prefix; then
     echo "${RUNTIME_DIRECTORY:-/run/velstra}/query.sock" > "$offer.new"
     mv "$offer.new" "$offer"
+  else
+    rm -f "$offer"
   fi
   exit 0
 fi
