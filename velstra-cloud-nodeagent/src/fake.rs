@@ -180,6 +180,7 @@ struct Machine {
     open_disks: BTreeMap<String, Vec<OpenDisk>>,
     /// Like QEMU, whose receiver knows only what it was started with.
     receives_with_volumes: bool,
+    leaves_ports_down: bool,
     /// How each open volume is plugged in, where that is said.
     device_options: BTreeMap<String, DeviceOptions>,
     /// What each receiver was started with.
@@ -595,6 +596,11 @@ impl FakeVmm {
     /// that has others.
     pub fn receives_with_volumes(&self, does: bool) {
         self.machine.lock().unwrap().receives_with_volumes = does;
+    }
+
+    /// Like QEMU: a tap that is down stays down when a guest starts on it.
+    pub fn leaves_ports_down(&self, does: bool) {
+        self.machine.lock().unwrap().leaves_ports_down = does;
     }
 
     /// The volumes that can be written to on this machine: those of a guest that is
@@ -1247,6 +1253,10 @@ impl Vmm for FakeVmm {
 
     fn receives_with_volumes(&self) -> bool {
         self.machine.lock().unwrap().receives_with_volumes
+    }
+
+    fn leaves_ports_down(&self) -> bool {
+        self.machine.lock().unwrap().leaves_ports_down
     }
 
     fn vmm_name(&self) -> &'static str {
@@ -1911,6 +1921,8 @@ struct Fabric {
     /// feature existed in for as long as it did.
     rules: BTreeMap<String, Vec<ResolvedRule>>,
     faults: BTreeMap<String, String>,
+    /// The ports whose filter nobody confirms, and what is said of it.
+    closed: BTreeMap<String, String>,
     /// Make reading the datapath fail, the way an unreachable one does. The
     /// pass gives up when this happens, which is the shape self-fencing exists
     /// for and the only way a test can reach it.
@@ -2038,6 +2050,16 @@ impl FakeDatapath {
         self.fabric.lock().unwrap().faults.remove(port);
     }
 
+    /// Do not confirm the filter of this port, until it is opened.
+    pub fn leave_closed(&self, port: &str, why: &str) {
+        let mut fabric = self.fabric.lock().unwrap();
+        fabric.closed.insert(port.to_string(), why.to_string());
+    }
+
+    pub fn open(&self, port: &str) {
+        self.fabric.lock().unwrap().closed.remove(port);
+    }
+
     /// The machine was switched off: no wire is left, and nobody gave the ports
     /// back.
     pub fn lose_the_wires(&self) {
@@ -2146,6 +2168,9 @@ impl Datapath for FakeDatapath {
             fabric.make(host, port, rules)?;
         }
         let tap = tap_of(port);
+        if let Some(why) = f.closed.get(port).cloned() {
+            return Err(HostError::Unfiltered { tap, why });
+        }
         f.taps.insert(port.to_string(), tap.clone());
         f.rules.insert(port.to_string(), rules.to_vec());
         Ok(tap)

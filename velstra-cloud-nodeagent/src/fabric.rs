@@ -826,12 +826,20 @@ impl Datapath for FabricDatapath {
         // restarted from an older topology). Conversely, a fabric port without
         // its host tap is not carried by this machine either.
         let mut carried = self.taps.observe().await?;
-        // One that is down is not programmed yet, and `program` sets it up.
+        let mut left_over = BTreeSet::new();
+        // One that is down is not programmed yet, and `program` sets it up. If no guest
+        // here is to have it any more, it goes.
         if let Some(agent) = &self.agent
             && agent.socket().await?.is_some()
         {
             let down = self.taps.down().await?;
-            carried.retain(|_, local| !down.contains(&local.tap));
+            carried.retain(|port, local| {
+                let is_down = down.contains(&local.tap);
+                if is_down {
+                    left_over.insert(port.clone());
+                }
+                !is_down
+            });
         }
         let mut client = self.client().await?;
         // Before there is a port: Fabric's agent here gets no configuration for a
@@ -852,7 +860,6 @@ impl Datapath for FabricDatapath {
             .filter(|remote| remote.host == self.host)
             .map(|remote| (remote.tap.as_str(), remote))
             .collect();
-        let mut left_over = BTreeSet::new();
         carried.retain(|port, local| {
             let is_here = fabric_by_tap.contains_key(local.tap.as_str());
             if !is_here {

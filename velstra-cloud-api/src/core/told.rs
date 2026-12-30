@@ -35,6 +35,10 @@ const WHERE_IS_UNKNOWN: &str = "it cannot be told at the moment where its volume
 const NOT_READ_BACK: &str = "the copy could not be read back as it was written; the operators of \
                              this cell can read why";
 
+/// Said of a port that is not opened before its rules are in force, and of its guest.
+const NOT_FILTERED: &str = "nothing passes a port before its rules are in force, and that is not \
+                            confirmed yet; it goes on by itself";
+
 /// The reasons whose sentence names the project's own objects and no machine.
 const OWN_WORDS: &[&str] = &[
     // Of any object.
@@ -183,6 +187,7 @@ const VOLUMES_FOLLOW: &str = "the machine it moves to does not have its volumes 
 
 /// Why the machine of an object did not do what is asked of it.
 const NOT_DONE: Phrases = &[
+    (" stays closed for now: ", NOT_FILTERED),
     ("there is no device class ", "there is no such device class"),
     (
         "is not an id of a device class",
@@ -466,6 +471,7 @@ impl Reader {
         let said = match (kind, reason) {
             ("ports", "Programmed") => "programmed and carried",
             ("ports", "NotProgrammed") => "the guest that uses it is not up yet",
+            ("ports", "PortNotFiltered") => NOT_FILTERED,
             // The node's own networks, and what it reaches where.
             ("ports", "AddressRangeOnNode") => ranges::ON_NODE,
             ("ports", "AddressRangeReserved") => ranges::RESERVED,

@@ -79,9 +79,12 @@ impl FabricAgent {
                 Err(e) => format!("does not answer at {}: {e}", socket.display()),
             };
             if !is_new || started.elapsed() >= FOR_A_NEW_PORT {
-                return Err(HostError::failed(format!(
-                    "{tap} stays down until its rules are in force; Fabric's agent {said}"
-                )));
+                return Err(HostError::Unfiltered {
+                    tap: tap.to_string(),
+                    why: format!(
+                        "{tap} stays down until its rules are in force; Fabric's agent {said}"
+                    ),
+                });
             }
             sleep(BETWEEN_QUESTIONS).await;
         }

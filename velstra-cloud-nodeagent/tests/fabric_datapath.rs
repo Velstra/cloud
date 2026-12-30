@@ -25,7 +25,7 @@ use velstra_cloud_model::{
     security::{Direction, PortRange, Protocol, ResolvedRule},
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, Datapath,
+    Agent, AgentConfig, Datapath, HostError,
     datapath::TapDatapath,
     fabric::{FabricDatapath, METADATA_ROUTE_METRIC, METADATA_ROUTE_PROTOCOL, Underlay, pb},
     fabric_agent::FabricAgent,
@@ -1704,7 +1704,7 @@ async fn a_new_port_is_down_until_its_rules_are_in_force() {
 }
 
 #[tokio::test]
-async fn a_port_that_is_not_filtered_stays_down_and_starts_no_guest() {
+async fn a_port_that_is_not_filtered_stays_down() {
     let Some(mut cell) = TwoNodes::new(21171, "vj", "10.20.0.42").await else {
         return;
     };
@@ -1714,11 +1714,18 @@ async fn a_port_that_is_not_filtered_stays_down_and_starts_no_guest() {
         cell.source
             .program(PORT, &cell.spec, &cell.network, &cell.rules)
     };
-    let why = program().await.expect_err("it is not filtered").to_string();
+    // Everything else is done, and the guest may be told of its tap.
+    let HostError::Unfiltered { tap, why } = program().await.expect_err("it is not filtered")
+    else {
+        panic!("it says that something else is wrong");
+    };
     assert!(why.contains("another program has the place"), "{why}");
-    let (tap, asked) = (cell.ports().await[0].tap.clone(), says.questions());
+    assert_eq!(cell.ports().await[0].tap, tap);
+    let asked = says.questions();
     assert!(!is_up(&tap) && asked > 10, "{asked}");
     assert!(!cell.source.observe().await.unwrap().contains_key(PORT));
+    // It is not forgotten either, and goes if no guest is to have it any more.
+    assert!(cell.source.left_over().contains(PORT));
 
     // The next passes ask once each and hold up nobody.
     program().await.expect_err("still not");

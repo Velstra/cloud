@@ -39,6 +39,7 @@ use velstra_cloud_model::{
 
 use super::{
     Agent, Ownership, Pass,
+    closed::{NotReady, say_on_the_migration},
     power_button::{self, AskedOf},
     root_disk,
     status::host_condition,
@@ -46,7 +47,7 @@ use super::{
 };
 use crate::{
     clock::Moment,
-    host::{HostState, Transfer},
+    host::{HostError, HostState, Transfer},
     hostfs::unit_slug,
     progress,
 };
@@ -1201,19 +1202,25 @@ impl Agent {
             let has_its_disk = self
                 .has_the_root_disk(migration, instance.as_ref(), is_to_listen)
                 .await;
+            let mut next = migration.clone();
             let outcome = match step {
                 DestinationStep::Nothing => has_its_disk.map(|()| false),
                 DestinationStep::Listen if has_its_disk.is_err() => has_its_disk.map(|()| false),
                 DestinationStep::Listen => {
-                    self.prepare_to_receive(
-                        migration,
-                        instance.as_ref(),
-                        migration.mode(),
-                        &host,
-                        taps,
-                        cell,
-                    )
-                    .await
+                    let prepared = self
+                        .prepare_to_receive(
+                            migration,
+                            instance.as_ref(),
+                            migration.mode(),
+                            &host,
+                            taps,
+                            cell,
+                        )
+                        .await;
+                    say_on_the_migration(&mut next, &prepared, Timestamp::now());
+                    prepared.map_err(|why| match why {
+                        NotReady::Unfiltered { why, .. } | NotReady::Failed(why) => why,
+                    })
                 }
                 DestinationStep::Close => self.close_receiver(&name).await,
                 DestinationStep::Abandon => {
@@ -1279,7 +1286,6 @@ impl Agent {
                 _ => {}
             }
 
-            let mut next = migration.clone();
             next.status.node = Some(self.config.node.clone());
             next.status.observed_generation = migration.meta.generation;
             if next.status.completed_at.is_none()
@@ -1316,7 +1322,7 @@ impl Agent {
             if transfer {
                 let here = self.destination_view(&fresh, &name).await;
                 next.status.receiver_state =
-                    handover::receiver_state(migration, instance.as_ref(), here, Timestamp::now());
+                    handover::receiver_state(&next, instance.as_ref(), here, Timestamp::now());
                 let is_silent = here.receiver.is_some() && receiver.is_none();
                 if let Some(instance) = instance.as_ref().filter(|_| is_silent && outcome.is_ok())
                     && handover::nothing_was_sent(migration, instance)
@@ -1451,14 +1457,14 @@ impl Agent {
         host: &HostState,
         taps: &BTreeMap<String, String>,
         cell: &super::CellView,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, NotReady> {
         let name = migration.guest();
         let from_node = migration.source();
         let ports = &cell.ports;
         let Some(instance) = instance else {
             // Not an error on the machine — a thing to wait for, said out loud
             // so nobody has to guess which half is late.
-            return Err(format!("{name} is not in this cell's store yet"));
+            return Err(format!("{name} is not in this cell's store yet").into());
         };
         if host.vms.contains_key(name) {
             // Not running, or this node would not have been asked to listen:
@@ -1467,7 +1473,7 @@ impl Agent {
             self.clear_the_name(name).await?;
         }
         if let Some(stranger) = stranger_in(instance) {
-            return Err(stranger.to_string());
+            return Err(stranger.to_string().into());
         }
         self.has_memory_for(instance, host, cell).await?;
 
@@ -1482,10 +1488,11 @@ impl Agent {
             }
             let Some(stored) = ports.get(port) else {
                 self.may_wire(cell, &taps, port)?;
-                return Err(match cell.unread_ports.contains_key(port) {
+                let why = match cell.unread_ports.contains_key(port) {
                     true => format!("{port} cannot be read"),
                     false => format!("{port} is not in the store yet"),
-                });
+                };
+                return Err(why.into());
             };
             // The destination resolves the groups itself rather than being told
             // what the source had: membership is a property of the cell, not of
@@ -1499,7 +1506,13 @@ impl Agent {
                 .datapath
                 .prepare_incoming(port, &stored.spec, network, &rules)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| match e {
+                    HostError::Unfiltered { why, .. } => NotReady::Unfiltered {
+                        port: port.clone(),
+                        why,
+                    },
+                    e => NotReady::Failed(e.to_string()),
+                })?;
             taps.insert(port.clone(), tap);
         }
         // With the wires of whoever else was prepared for in this pass: a segment
@@ -1564,7 +1577,8 @@ impl Agent {
             return Err(format!(
                 "{} has no network migration address; configure one before moving a guest from {}",
                 self.config.node, from_node
-            ));
+            )
+            .into());
         }
         tracing::info!(instance = %name, %url, "listening for a guest");
         Ok(true)

@@ -105,7 +105,7 @@ function movedWords(r, f) {
     return {
       kind: "failing",
       word: reason === "NoSuchInstance" ? "No such instance"
-        : reason === "Timeout" ? "Gave up" : "Refused",
+        : reason === "Timeout" || reason === "PortNotFiltered" ? "Gave up" : "Refused",
       why: c.message || (reason === "Timeout"
         ? "It ran out of time, and says nothing about where the guest is."
         : "The Moved condition is false and says nothing more."),

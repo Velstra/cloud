@@ -824,6 +824,36 @@ fn failed_at_the_destination(migration: &Migration) -> Option<&str> {
         .map(|c| c.message.as_str())
 }
 
+/// What the destination says of a filter that is not confirmed there.
+fn filter_awaited(migration: &Migration) -> Option<&Condition> {
+    let said = crate::meta::condition(
+        &migration.status.conditions,
+        handover::PORTS_FILTERED_CONDITION,
+    );
+    said.filter(|c| handover::is_transfer(migration) && c.status != ConditionStatus::True)
+}
+
+/// The end of a move whose destination waited long enough for such a filter.
+fn ended_by_a_filter(migration: &Migration, instance: &Instance) -> Option<Condition> {
+    let ended = filter_awaited(migration).filter(|c| c.status == ConditionStatus::False)?;
+    let where_it_is = match instance.status.node.as_deref() {
+        Some(node) if node == migration.source() => format!("the guest stays on {node}"),
+        Some(node) => format!("the guest is on {node}"),
+        None => "the guest is on neither node".to_string(),
+    };
+    let message = format!(
+        "{} within {} s; {where_it_is}. Once that agent answers, delete this migration \
+         and create it again",
+        ended.message,
+        handover::FILTER_CONFIRMED_WITHIN_MS / 1000,
+    );
+    let at = migration.meta.generation;
+    Some(Condition {
+        last_transition: ended.last_transition,
+        ..Condition::new("Moved", ended.status, &ended.reason, &message, at)
+    })
+}
+
 /// Current progress until the destination records its completion receipt.
 /// Completion is a historical fact: a later move or deletion of the instance
 /// does not reopen this request. Only the destination writes that receipt.
@@ -881,6 +911,9 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             at,
         );
     }
+    if let Some(ended) = ended_by_a_filter(migration, instance) {
+        return ended;
+    }
     // Checked after arrival, never before: a guest that landed on second 3601
     // landed. Only a migration that is still not there has run out of time.
     // Checked before a destination error: a persistent failure must not leave
@@ -909,6 +942,13 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             ),
             at,
         );
+    }
+    if let Some(waiting) = filter_awaited(migration) {
+        let message = format!("{}; the guest runs on meanwhile", waiting.message);
+        return Condition {
+            last_transition: waiting.last_transition,
+            ..Condition::new("Moved", waiting.status, &waiting.reason, &message, at)
+        };
     }
     if let Some(why) = failed_at_the_destination(migration) {
         return Condition::new(

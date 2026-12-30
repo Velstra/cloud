@@ -60,7 +60,7 @@ use crate::{
     clock::{self, Moment},
     guests,
     guests::GuestRegistry,
-    host::{CloudInitSeed, Datapath, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
+    host::{CloudInitSeed, Datapath, HostError, HostState, Nic, ProgrammedPort, VmRequest, Vmm},
     lease::Lease,
     progress::{self, Progress},
 };
@@ -68,6 +68,7 @@ use crate::{
 mod arrival;
 mod asked;
 mod ceph;
+mod closed;
 mod deadline;
 mod firewall;
 mod guarding;
@@ -88,6 +89,7 @@ mod whose;
 mod wiring;
 mod writing;
 
+use closed::Closed;
 use migrate::Moving;
 use reading::{CellView, Known, NoWire};
 use status::{
@@ -538,6 +540,7 @@ pub struct Agent {
     /// port's own report, and the guests the metadata service and DHCP answer.
     /// See [`crate::localnet::layout`].
     range_in_use: std::sync::Mutex<BTreeMap<String, crate::localnet::InUse>>,
+    closed_ports: closed::ClosedPorts,
     /// The networks this node is on itself, as it last could tell. See [`wiring`].
     host_networks: std::sync::Mutex<Vec<velstra_cloud_model::resources::HostNetwork>>,
     /// The objects whose address this node does not carry, and why. For the log, which
@@ -683,6 +686,7 @@ impl Agent {
             guarding: None,
             keeping: Arc::default(),
             range_in_use: std::sync::Mutex::new(BTreeMap::new()),
+            closed_ports: closed::ClosedPorts::default(),
             host_networks: std::sync::Mutex::new(Vec::new()),
             turned_away: std::sync::Mutex::new(BTreeMap::new()),
             pretended: None,
@@ -909,6 +913,12 @@ impl Agent {
         self.config.console_tls = on;
     }
 
+    /// Whether a port here stays closed until its filter is confirmed. Nobody writes to
+    /// the cell when it is, so the next pass comes soon.
+    pub fn waits_for_a_filter(&self) -> bool {
+        !self.closed_ports.is_empty()
+    }
+
     /// The interval this agent reconciles at — exactly what it was asked for.
     /// The heartbeat runs separately; see [`Agent::heartbeat_interval`].
     pub fn resync_interval(&self) -> std::time::Duration {
@@ -959,6 +969,8 @@ impl Agent {
                     if self.transfer_open.load(Ordering::Relaxed) => Next::Woken,
                 _ = tokio::time::sleep(TRY_AGAIN_AFTER),
                     if self.try_again.load(Ordering::Relaxed) => Next::Woken,
+                _ = tokio::time::sleep(self.config.transfer_poll),
+                    if self.waits_for_a_filter() => Next::Woken,
                 _ = self.arrivals.landed() => Next::Woken,
                 woken = wake.recv() => {
                     if woken.is_some() { Next::Woken } else { Next::Nothing }
@@ -1680,6 +1692,7 @@ impl Agent {
 
         let mut host = host;
         self.mark_held_devices(&mut host, cell);
+        self.closed_ports.forget_all();
 
         // Before a single guest is acted on. A port programmed on an earlier
         // pass — after a restart, say — has a tap and no bridge until somebody
@@ -2155,6 +2168,7 @@ impl Agent {
         // What it waits for that ends by itself. Not a failure, and as little ready.
         let mut waits = None;
         let mut previous: Option<Vec<Action>> = None;
+        let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
         // which is where the status this pass publishes is assembled.
         let mut asked_to_stop_at: Option<velstra_cloud_model::meta::Timestamp> =
@@ -2226,7 +2240,7 @@ impl Agent {
                         // to be programmed again would fail for want of the very
                         // object that is missing.
                         (Some(_), None) => true,
-                        (None, _) => false,
+                        (None, _) => closed.contains_key(p),
                     })
                     .collect::<Vec<_>>(),
                 !stored.spec.boot_volume.is_empty() || disk_gib.is_some(),
@@ -2275,6 +2289,21 @@ impl Agent {
                                 .get_or_insert_with(velstra_cloud_model::meta::Timestamp::now);
                         }
                     }
+                    Err(Undone::Unfiltered(port, shut)) => {
+                        self.closed_ports.note(&port, &shut.why);
+                        if !self.vmm.leaves_ports_down() {
+                            let why = format!(
+                                "{port} stays closed for now: {}. {} would open it itself, so the \
+                                 guest starts after that",
+                                shut.why,
+                                self.vmm.vmm_name()
+                            );
+                            undone = Some(Undone::Failed(why));
+                            break;
+                        }
+                        taps.insert(port.clone(), shut.tap.clone());
+                        closed.insert(port, shut);
+                    }
                     Err(why) => {
                         // The order in `reconcile_instance` is load-bearing, so
                         // a failed step stops the rest: a guest started without
@@ -2295,6 +2324,10 @@ impl Agent {
                     outcome = Err(why);
                     break;
                 }
+                Some(Undone::Unfiltered(_, shut)) => {
+                    outcome = Err(shut.why);
+                    break;
+                }
             }
 
             host = match self.look().await {
@@ -2312,6 +2345,12 @@ impl Agent {
                 }
             };
             taps = taps_of(&programmed);
+            for (port, shut) in &closed {
+                taps.entry(port.clone()).or_insert_with(|| shut.tap.clone());
+            }
+        }
+        if let (Ok(()), None, Some(why)) = (&outcome, &waits, closed::runs_without(&closed)) {
+            outcome = Err(why);
         }
 
         // "Let go" is an observation, not a conclusion drawn from the action
@@ -2530,6 +2569,9 @@ impl Agent {
                     }
                     match self.datapath.program(port, &p.spec, network, &rules).await {
                         Ok(_) => return Ok(self.far_end(cell, port).await?),
+                        Err(HostError::Unfiltered { tap, why }) => {
+                            return Err(Undone::Unfiltered(port.clone(), Closed { tap, why }));
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -3508,6 +3550,8 @@ impl Agent {
             )
         } else if next.status.programmed {
             Condition::ready(stored.meta.generation)
+        } else if let Some(closed) = self.closed_ports.condition(&name, stored.meta.generation) {
+            closed
         } else {
             Condition::new(
                 "Ready",
@@ -3620,6 +3664,8 @@ struct PortFacts<'a> {
 enum Undone {
     /// For something that was begun and ends by itself.
     Waits(String),
+    /// Nothing but the filter of this port, which nobody has confirmed.
+    Unfiltered(String, Closed),
     Failed(String),
 }
 
@@ -3632,7 +3678,7 @@ impl From<String> for Undone {
 impl From<crate::host::HostError> for Undone {
     fn from(error: crate::host::HostError) -> Self {
         match error {
-            crate::host::HostError::Waiting(what) => Self::Waits(what),
+            HostError::Waiting(what) => Self::Waits(what),
             error => Self::Failed(error.to_string()),
         }
     }
