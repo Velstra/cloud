@@ -50,6 +50,17 @@ impl Cell {
             .unwrap();
     }
 
+    /// Store an object as it is, whoever may write which part of it.
+    pub async fn replace<S, T>(&self, kind: &str, with: &Resource<S, T>)
+    where
+        S: serde::Serialize,
+        T: serde::Serialize,
+    {
+        let value = serde_json::to_vec(with).unwrap();
+        self.overwrite(kind, &with.meta.name.to_string(), value)
+            .await;
+    }
+
     /// Put something in its place that this build cannot read.
     pub async fn garble(&self, kind: &str, name: &str) {
         self.overwrite(kind, name, b"{}".to_vec()).await;

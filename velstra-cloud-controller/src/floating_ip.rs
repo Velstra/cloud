@@ -21,8 +21,11 @@
 //! the address reached nothing. Each pass reads the fabric's own answer and
 //! makes it match.
 
+mod routed;
+
 use std::sync::Arc;
 
+use routed::may_be_bound;
 use tracing::{info, warn};
 use velstra_cloud_fabric::pb;
 use velstra_cloud_model::{
@@ -30,11 +33,12 @@ use velstra_cloud_model::{
     ipam::{assign_floating, unaddressable_condition},
     loadbalancer::{LoadBalancerSpec, LoadBalancerStatus},
     meta::{Condition, ConditionStatus, condition, set_condition},
+    public::Delivery,
     reconcile::{FinalizerStep, finalizer_step},
     references::{NOT_OF_THIS_PROJECT, Stranger},
     resources::{
-        FABRIC_RELEASE_FINALIZER, FloatingIp, FloatingIpSpec, FloatingIpStatus, NodeSpec,
-        NodeStatus, Port, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
+        FABRIC_RELEASE_FINALIZER, FloatingIp, FloatingIpSpec, FloatingIpStatus, NetworkSpec,
+        NetworkStatus, NodeSpec, NodeStatus, Port, PortSpec, PortStatus, SubnetSpec, SubnetStatus,
     },
 };
 use velstra_cloud_store::TypedStore;
@@ -45,9 +49,6 @@ use crate::{
     runner::Reconciler,
     status::StatusWriter,
 };
-
-/// What the fabric says of an address that the port does not have.
-const NOT_BOUND: &str = "was not bound to port";
 
 const WHO: &str = "floating-ip";
 
@@ -64,6 +65,8 @@ pub struct FloatingIpController {
     say: StatusWriter<FloatingIpSpec, FloatingIpStatus>,
     subnets: TypedStore<SubnetSpec, SubnetStatus>,
     ports: TypedStore<PortSpec, PortStatus>,
+    /// Read, never written: the number that the fabric knows a port's network by.
+    networks: TypedStore<NetworkSpec, NetworkStatus>,
     /// Read, never written: a load balancer's VIP comes out of the same range,
     /// and a floating IP must never be given one.
     balancers: TypedStore<LoadBalancerSpec, LoadBalancerStatus>,
@@ -84,6 +87,7 @@ impl FloatingIpController {
     ) -> Self {
         Self {
             floating,
+            networks: TypedStore::new(store.clone(), cell, "networks"),
             nodes: TypedStore::new(store.clone(), cell, "nodes"),
             say: StatusWriter::new(store, cell, "floatingips", WHO),
             subnets,
@@ -147,117 +151,6 @@ impl FloatingIpController {
                     self.say.write(fip, &next).await?;
                 }
                 Ok(true)
-            }
-        }
-    }
-
-    /// A routed address, bound to the port as a second address.
-    ///
-    /// The datapath has to accept it as a source from that port and deliver it
-    /// as a destination to it — which is what a bound address *is*, and the
-    /// reason a routed address needs no allocation and no association: there is
-    /// nothing translating, so there is nothing to translate between.
-    ///
-    /// Held and pointing at nothing is a state, not a failure — it is the
-    /// reason the object exists — so an address with no port settles as
-    /// allocated-and-idle rather than being reported as broken.
-    async fn bind_to_port(
-        &self,
-        client: &mut velstra_cloud_fabric::Connected,
-        fip: &FloatingIp,
-        address: &str,
-    ) -> Result<()> {
-        if fip.spec.port.is_empty() {
-            return self
-                .settle(
-                    fip,
-                    ConditionStatus::True,
-                    "Held",
-                    "allocated and bound to nothing, which is an address kept for later",
-                    Some((String::new(), String::new())),
-                )
-                .await;
-        }
-        let Some(port) = self.ports.get(&fip.spec.port).await? else {
-            return self
-                .settle(
-                    fip,
-                    ConditionStatus::False,
-                    "NoPort",
-                    &format!("{} does not exist", fip.spec.port),
-                    None,
-                )
-                .await;
-        };
-        // The fabric's own id for the port, found the same way the translated
-        // path finds it: by the tap and host the port reports, because that is
-        // what the fabric keyed it on when the node created it.
-        let port_id = match self.target(client, &port).await {
-            Ok(Ok((id, _fixed))) => id,
-            Ok(Err(why)) => {
-                return self
-                    .settle(fip, ConditionStatus::False, "NoPort", &why, None)
-                    .await;
-            }
-            Err(status) => {
-                warn!(floating_ip = %fip.meta.name, error = %status, "the fabric would not say");
-                return Ok(());
-            }
-        };
-        // Already bound, as far as this side knows — and "as far as this side
-        // knows" is doing real work in that sentence.
-        //
-        // Everywhere else in this file the fabric is *asked* rather than
-        // remembered, because a fabric that lost an association would otherwise
-        // never be corrected. That is not possible here: the fabric reports one
-        // address per port (`PortInfo.ip`, the fixed one) and offers no call
-        // that lists a port's bound addresses, so there is nothing to compare
-        // against. Re-binding blindly is not an option either — the call is not
-        // idempotent, and the second one is refused as "already allocated",
-        // which would leave every routed address reporting a failure one pass
-        // after it worked.
-        //
-        // So this one fact is remembered. The cost is stated rather than
-        // hidden: a fabric restored from a snapshot older than the binding will
-        // not have it, and nothing here will notice. Clearing `spec.port` and
-        // setting it again re-binds. The fix is a fabric that can list a port's
-        // addresses, and then this becomes a comparison like the rest.
-        if fip.status.associated == address {
-            return Ok(());
-        }
-        match client
-            .bind_port_subnet(pb::BindPortSubnetRequest {
-                port_id,
-                subnet_id: fip.spec.subnet.clone(),
-                ip: address.to_string(),
-            })
-            .await
-        {
-            Ok(_) => {
-                self.settle(
-                    fip,
-                    ConditionStatus::True,
-                    // Not "Forwarding": nothing forwards. The guest holds it.
-                    "Held By The Guest",
-                    "",
-                    Some((String::new(), address.to_string())),
-                )
-                .await
-            }
-            Err(status) => {
-                warn!(
-                    floating_ip = %fip.meta.name,
-                    error = %status,
-                    "the fabric refused to bind the address to the port"
-                );
-                self.settle(
-                    fip,
-                    ConditionStatus::False,
-                    "Refused",
-                    status.message(),
-                    None,
-                )
-                .await
             }
         }
     }
@@ -351,39 +244,17 @@ impl FloatingIpController {
         })
     }
 
-    /// Take the address out of the fabric: off its port if it is routed, or else back to
-    /// the fabric's pool.
+    /// Take the address out of the fabric, in whichever way it is there: this may be asked
+    /// after it was changed from one to the other.
     async fn withdraw(&self, fip: &FloatingIp) -> std::result::Result<(), String> {
-        if fip.spec.delivery != velstra_cloud_model::public::Delivery::Routed {
-            return self.release(fip).await;
-        }
-        let (Some(endpoint), false) = (&self.fabric, fip.status.associated.is_empty()) else {
-            return Ok(());
-        };
-        let port = self.ports.get(&fip.spec.port).await;
-        let Some(port) = port.map_err(|e| e.to_string())? else {
-            // The fabric took it away with the port.
+        self.release(fip).await?;
+        let (Some(endpoint), true) = (&self.fabric, may_be_bound(fip)) else {
             return Ok(());
         };
         let mut client = velstra_cloud_fabric::connect_up_to_date(endpoint)
             .await
             .map_err(|e| e.to_string())?;
-        let target = self.target(&mut client, &port).await;
-        let Ok((port_id, _)) = target.map_err(|e| e.message().to_string())? else {
-            return Ok(());
-        };
-        let bound = pb::UnbindPortAddressRequest {
-            port_id,
-            subnet_id: fip.spec.subnet.clone(),
-            addr: fip.status.associated.clone(),
-        };
-        match client.unbind_port_address(bound).await {
-            Ok(_) => Ok(()),
-            // An earlier pass has done it, and did not get to write it down. A member
-            // that does not lead refuses with the same code and other words.
-            Err(e) if e.message().contains(NOT_BOUND) => Ok(()),
-            Err(e) => Err(e.message().to_string()),
-        }
+        self.unbind(&mut client, fip).await
     }
 
     /// Hand the address back to the fabric, association first.
@@ -555,12 +426,12 @@ impl Reconciler for FloatingIpController {
             // something to answer for its next hop. Saying "no translation
             // path" about a routed address sent people looking for NAT.
             let what = match fip.spec.delivery {
-                velstra_cloud_model::public::Delivery::Routed => {
+                Delivery::Routed => {
                     "the address is allocated; nothing on this cell's datapath answers for \
                      its next hop yet, so the guest is not configured with it until a node \
                      that does holds its port"
                 }
-                velstra_cloud_model::public::Delivery::Nat => {
+                Delivery::Nat => {
                     "the address is allocated; this cell runs no fabric, so no translation \
                      path is programmed for it"
                 }
@@ -570,6 +441,27 @@ impl Reconciler for FloatingIpController {
                 .await;
         };
 
+        // A routed address is a different thing on the fabric, not a variant of
+        // the same one. It is **bound to the port as a second address** — the
+        // guest holds it, so the datapath has to accept it as a source and
+        // deliver it as a destination, which is exactly what a bound address
+        // is. Nothing is allocated as a floating IP and nothing is associated:
+        // there is no translation to set up.
+        let is_routed = fip.spec.delivery == Delivery::Routed;
+        let is_there_as_the_other = match is_routed {
+            true => !fip.status.fabric_id.is_empty(),
+            false => may_be_bound(fip),
+        };
+        if is_there_as_the_other {
+            if let Err(why) = self.withdraw(fip).await {
+                warn!(floating_ip = %name, error = %why, "cannot take back the address yet");
+                return Ok(());
+            }
+        }
+        if is_routed {
+            return self.bind_to_port(&endpoint, fip, &address).await;
+        }
+
         let mut client = match velstra_cloud_fabric::connect(&endpoint).await {
             Ok(client) => client,
             Err(e) => {
@@ -578,16 +470,6 @@ impl Reconciler for FloatingIpController {
                 return Ok(());
             }
         };
-
-        // A routed address is a different thing on the fabric, not a variant of
-        // the same one. It is **bound to the port as a second address** — the
-        // guest holds it, so the datapath has to accept it as a source and
-        // deliver it as a destination, which is exactly what a bound address
-        // is. Nothing is allocated as a floating IP and nothing is associated:
-        // there is no translation to set up.
-        if fip.spec.delivery == velstra_cloud_model::public::Delivery::Routed {
-            return self.bind_to_port(&mut client, fip, &address).await;
-        }
 
         let info = match self.on_fabric(&mut client, fip, &address).await {
             Ok(info) => info,
