@@ -46,6 +46,9 @@ use crate::{
     status::StatusWriter,
 };
 
+/// What the fabric says of an address that the port does not have.
+const NOT_BOUND: &str = "was not bound to port";
+
 const WHO: &str = "floating-ip";
 
 /// The condition this controller owns: whether the address exists and reaches
@@ -348,7 +351,8 @@ impl FloatingIpController {
         })
     }
 
-    /// Take the address out of the fabric while the object stays.
+    /// Take the address out of the fabric: off its port if it is routed, or else back to
+    /// the fabric's pool.
     async fn withdraw(&self, fip: &FloatingIp) -> std::result::Result<(), String> {
         if fip.spec.delivery != velstra_cloud_model::public::Delivery::Routed {
             return self.release(fip).await;
@@ -361,7 +365,7 @@ impl FloatingIpController {
             // The fabric took it away with the port.
             return Ok(());
         };
-        let mut client = velstra_cloud_fabric::connect(endpoint)
+        let mut client = velstra_cloud_fabric::connect_up_to_date(endpoint)
             .await
             .map_err(|e| e.to_string())?;
         let target = self.target(&mut client, &port).await;
@@ -373,8 +377,13 @@ impl FloatingIpController {
             subnet_id: fip.spec.subnet.clone(),
             addr: fip.status.associated.clone(),
         };
-        let gone = client.unbind_port_address(bound).await;
-        gone.map(drop).map_err(|e| e.message().to_string())
+        match client.unbind_port_address(bound).await {
+            Ok(_) => Ok(()),
+            // An earlier pass has done it, and did not get to write it down. A member
+            // that does not lead refuses with the same code and other words.
+            Err(e) if e.message().contains(NOT_BOUND) => Ok(()),
+            Err(e) => Err(e.message().to_string()),
+        }
     }
 
     /// Hand the address back to the fabric, association first.
@@ -393,7 +402,7 @@ impl FloatingIpController {
             // forever.
             return Ok(());
         };
-        let mut client = velstra_cloud_fabric::connect(&endpoint)
+        let mut client = velstra_cloud_fabric::connect_up_to_date(&endpoint)
             .await
             .map_err(|e| e.to_string())?;
         let id = fip.status.fabric_id.clone();
@@ -483,7 +492,7 @@ impl Reconciler for FloatingIpController {
                 }
                 // Let the fabric go first, then the guard: the other order is
                 // the leak this exists to prevent.
-                if let Err(why) = self.release(fip).await {
+                if let Err(why) = self.withdraw(fip).await {
                     warn!(floating_ip = %name, error = %why, "cannot release the address yet");
                     return Ok(());
                 }
