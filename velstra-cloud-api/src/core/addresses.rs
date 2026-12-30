@@ -165,6 +165,32 @@ impl Api {
         Ok(Some(range))
     }
 
+    /// The address of a floating IP is one of its subnet. So the subnet stays while there
+    /// is an address, in the record or still where it was put to use.
+    pub(super) async fn refuse_another_subnet(
+        &self,
+        name: &ResourceName,
+        spec: &Value,
+    ) -> ApiResult<()> {
+        let Some(asked) = spec.get("subnet") else {
+            return Ok(());
+        };
+        let stored: FloatingIp = self.typed(name).await?;
+        let (subnet, status) = (&stored.spec.subnet, &stored.status);
+        let has_none = stored.spec.address.is_none()
+            && status.associated.is_empty()
+            && status.fabric_id.is_empty();
+        if has_none || asked.as_str() == Some(subnet) {
+            return Ok(());
+        }
+        Err(ApiError::invalid(format!(
+            "a floating IP keeps its subnet once it has an address, and this one is of {subnet}. \
+             Create a new floating IP in the other subnet, and delete this one when nothing \
+             uses its address any more"
+        ))
+        .at("spec.subnet"))
+    }
+
     async fn the_subnet_to_pin_in(&self, subnet: &str, pinned: &str) -> ApiResult<Subnet> {
         let name = ResourceName::parse(subnet).map_err(ApiError::from)?;
         let found: ApiResult<Subnet> = self.typed(&name).await;
