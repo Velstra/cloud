@@ -122,7 +122,19 @@ The Cloud orchestrator identity needs authorization for the resources it program
 
 On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, or install it at `/usr/local/libexec/velstra-fabric-agent`. Cloud installs its own CLI as `/usr/bin/velstra`. A host running only local gateway networking needs a route from the LAN to the guest subnet for direct inbound reachability.
 
-The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place. To take Fabric off a node, stop it and run the agent's executable with `release-datapath`.
+The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place.
+
+To take Fabric off a node, remove the settings that begin with `VELSTRA_FABRIC` from its `node.env`, or the next boot starts the agent again with the configuration it kept. Then stop `velstra-fabric-agent` and run the agent's executable with `release-datapath`.
+
+An agent refuses the configuration of another cluster, for example after the controllers were set up anew. To let it follow them, stop it, make it forget the old one and start it again. Name the directory: without the option the command looks in `/var/lib/velstra` and finds nothing there. Guests' ports stay closed until the new configuration names them.
+
+```sh
+sudo systemctl stop velstra-fabric-agent
+sudo /usr/local/libexec/velstra-fabric-agent forget-configuration --state-dir /var/lib/velstra-fabric-agent
+sudo systemctl start velstra-fabric-agent
+```
+
+On NixOS the directory is `/var/lib/velstra/fabric-agent`, unless the node has another state directory.
 
 ### Run the Fabric controller on a Debian control plane
 
