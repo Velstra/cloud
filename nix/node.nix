@@ -782,6 +782,8 @@ in
       # would be a config for a host nobody registered.
       script = ''
         export VELSTRA_FABRIC_AGENT_BINARY=${cfg.fabricAgent}/bin/velstra
+        # On the data partition, so that it is still there after a reboot.
+        export STATE_DIRECTORY=${cfg.stateDir}/fabric-agent
         exec ${pkgs.runtimeShell} ${./fabric-agent-start.sh}
       '';
     };

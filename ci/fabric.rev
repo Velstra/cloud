@@ -11,5 +11,5 @@
 # watched separately by the nightly `fabric-main` job, which never gates a
 # merge.
 #
-# Fabric v0.6.0 (the commit the annotated tag v0.6.0 points to).
-fe35527c10a5177df017a1c695e88fc0d8ec990e
+# Fabric v0.7.1 (the commit the annotated tag v0.7.1 points to).
+110d15ae6fe0fc0b403ff75e63c3b18eabcfcbd0

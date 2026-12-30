@@ -1198,6 +1198,10 @@
                 # agent does — a stub that exited would make "the unit is
                 # active" untestable.
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
+                  if [ "$*" = 'run --state-dir' ]; then
+                    echo "error: one of the values isn't valid for an argument" >&2
+                    exit 2
+                  fi
                   echo "$@" > /run/fabric-agent-argv.new
                   mv /run/fabric-agent-argv.new /run/fabric-agent-argv
                   exec sleep infinity
@@ -1264,6 +1268,8 @@
                 # to: the orchestrator is told about this host under that id.
                 assert "--node-id node-1" in argv, argv
                 assert "--iface eth1" in argv, f"underlay must receive tunneled traffic: {argv}"
+                # Beside the node's other state, which outlives a reboot.
+                assert "--state-dir /var/lib/velstra/fabric-agent" in argv, argv
 
             with subtest("HTTPS fabric passes a separate data-plane identity"):
                 node.succeed(
@@ -2595,6 +2601,10 @@
               grep -q 'not installed' fabric-out
               cat > fabric-fake <<'FAKE'
               #!/bin/sh
+              if [ "$*" = 'run --state-dir' ]; then
+                echo "error: ''${FAKE_REFUSAL:-unexpected argument found}" >&2
+                exit 2
+              fi
               printf '%s\n' "$@" > fabric-argv
               FAKE
               chmod +x fabric-fake
@@ -2613,6 +2623,19 @@
               for want in '--controller' 'https://fab:50051' '--iface' 'eth1' '--tls-ca' '/run/ca.pem' '--tls-cert' '/run/node.pem' '--tls-key' '/run/node.key'; do
                 grep -qx -- "$want" fabric-argv
               done
+              # Its configuration is kept apart from what machines may share, by an
+              # agent that keeps one. An older one does not know the option.
+              if grep -q -- '--state-dir' fabric-argv; then
+                echo "an agent that keeps no configuration is told where to" >&2
+                exit 1
+              fi
+              FAKE_REFUSAL="one of the values isn't valid for an argument" STATE_DIRECTORY=/state/agent \
+                VELSTRA_FABRIC_AGENT_BINARY="$PWD/fabric-fake" \
+                VELSTRA_FABRIC_CONTROL=http://fab:50051 VELSTRA_FABRIC_UNDERLAY=eth1 VELSTRA_NODE=node-1 \
+                ./fabric-start
+              grep -qx -- '--state-dir' fabric-argv
+              grep -qx '/state/agent' fabric-argv
+              grep -qx 'StateDirectory=velstra-fabric-agent' fab
               if VELSTRA_FABRIC_AGENT_BINARY="$PWD/fabric-fake" \
                 VELSTRA_FABRIC_CONTROL=https://fab:50051 VELSTRA_FABRIC_UNDERLAY=eth1 VELSTRA_NODE=node-1 \
                 ./fabric-start > fabric-out 2>&1; then

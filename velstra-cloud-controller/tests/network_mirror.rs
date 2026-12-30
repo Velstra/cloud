@@ -202,6 +202,8 @@ async fn a_tenant_network_reaches_the_fabric_without_anybody_declaring_it() {
         // No opinion: fabric derives it from the address, which is what a caller
         // without a platform-assigned MAC gets.
         mac: None,
+        security_group: None,
+        router: false,
     };
 
     let before = client.create_port(port("tap-before")).await;
@@ -354,6 +356,8 @@ async fn an_old_subnet_under_the_number_goes_when_the_network_has_two_of_its_own
             subnet: "10.30.0.0/24".into(),
             default_action: pb::Action::Drop as i32,
             drop_icmp: false,
+            inbound_default: pb::InboundDefault::Unspecified as i32,
+            strict_link_local: false,
         })
         .await
         .unwrap();

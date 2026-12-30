@@ -247,6 +247,8 @@ async fn a_load_balancer_is_programmed_follows_its_spec_and_is_torn_down() {
                 ip: address.into(),
                 policy: None,
                 mac: None,
+                security_group: None,
+                router: false,
             })
             .await
             .unwrap_or_else(|e| panic!("creating the fabric port for {id}: {e}"));

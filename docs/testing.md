@@ -37,6 +37,16 @@ cargo +nightly fmt --all -- --check
 Do not set `VELSTRA_ETCD_OPTIONAL` or `VELSTRA_FABRIC_OPTIONAL` in a qualification
 run. They allow missing fixtures locally, not evidence that those cases passed.
 
+Some suites of the node agent make taps, network namespaces and block devices. As
+an ordinary user these cases skip, and a skipped case prints `ok`. CI runs them
+with `ci/test-as-root.sh SUITE...`, where a case that cannot run is a failure. The
+Fabric cases also run without root:
+
+```sh
+unshare -Urn env VELSTRA_NETNS_REQUIRED=1 VELSTRA_FABRIC_REQUIRED=1 \
+  cargo test -p velstra-cloud-nodeagent --test fabric_datapath --locked
+```
+
 ## API contract checks
 
 ```sh

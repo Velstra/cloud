@@ -107,6 +107,7 @@ async fn cloud_selects_the_new_leader_after_fabric_failover() {
             subnet: "10.41.0.0/24".into(),
             default_action: Action::Drop as i32,
             drop_icmp: false,
+            ..Default::default()
         })
         .await
         .expect("write through selected leader");
@@ -125,6 +126,7 @@ async fn cloud_selects_the_new_leader_after_fabric_failover() {
             subnet: "10.42.0.0/24".into(),
             default_action: Action::Drop as i32,
             drop_icmp: false,
+            ..Default::default()
         })
         .await
         .expect("write through replacement leader");

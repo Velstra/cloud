@@ -120,6 +120,8 @@ impl Site {
             ip: address.into(),
             policy: None,
             mac: None,
+            security_group: None,
+            router: false,
         };
         self.client.create_port(port).await.unwrap();
     }

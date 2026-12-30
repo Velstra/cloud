@@ -122,6 +122,8 @@ The Cloud orchestrator identity needs authorization for the resources it program
 
 On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, or install it at `/usr/local/libexec/velstra-fabric-agent`. Cloud installs its own CLI as `/usr/bin/velstra`. A host running only local gateway networking needs a route from the LAN to the guest subnet for direct inbound reachability.
 
+The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place. To take Fabric off a node, stop it and run the agent's executable with `release-datapath`.
+
 ### Run the Fabric controller on a Debian control plane
 
 The package brings `velstra-fabric-controller.service`; the controller itself comes from Fabric. Install it at `/usr/local/libexec/velstra-fabric-controller`, or name another absolute path in `VELSTRA_FABRIC_CONTROLLER_BINARY`. Then write its settings, starting from the packaged example:
@@ -152,6 +154,16 @@ sudo ss -ltnp | grep velstra
 The three addresses must be in the list. If one is missing, the reason is in `journalctl -u velstra-fabric-controller`.
 
 The state is in `/var/lib/velstra-fabric-controller`. Back it up, and do not put it on storage that the machines share.
+
+### Upgrade Fabric from 0.6 to 0.7
+
+Velstra Cloud is tested with Fabric 0.7.1. During the upgrade it works with controllers of 0.6 as well. Read Fabric's [Upgrade from 0.6](https://github.com/Velstra/fabric/blob/v0.7.1/docs/agent.md#upgrade-from-06) first: it says which network cards and interfaces need a setting.
+
+1. Replace the controllers, one after the other, those that do not lead first. Restart `velstra-fabric-controller` after each and wait until its `admin list` shows the nodes and a leader.
+2. Then replace the agents, one node at a time. Put the node into maintenance and wait until no guest is on it, install the new executable, restart `velstra-fabric-agent`, and take the node back into service.
+3. Add new nodes with the agent of 0.7 only.
+
+An upgrade of the Cloud package restarts the agent and the packaged controller service too. On a node that still has the agent of 0.6, do it while no guest is there.
 
 ## Route requests across cells
 
