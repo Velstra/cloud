@@ -305,6 +305,33 @@ impl Fabric {
             .is_ok_and(|r| r.into_inner().leader)
     }
 
+    /// This node's config stream, asked for again while the controller is not ready.
+    ///
+    /// Right after its start a controller gives out nothing until it knows that
+    /// what it has is current, and says `Unavailable`. An agent asks again then.
+    /// Any other refusal is an answer.
+    async fn watch(&self, node: &str) -> tonic::Streaming<pb::NodeConfig> {
+        let mut control = self.control().await.expect("the agent-facing channel");
+        let ask = async {
+            loop {
+                let request = pb::NodeRequest {
+                    node_id: node.into(),
+                    has_config: false,
+                };
+                match control.watch_config(request).await {
+                    Ok(stream) => return stream.into_inner(),
+                    Err(status) if status.code() == tonic::Code::Unavailable => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(status) => panic!("watching the config of {node}: {status}"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), ask)
+            .await
+            .unwrap_or_else(|_| panic!("the controller was not ready for {node} in time"))
+    }
+
     /// The config `node` is served, once it reflects the port on `tap`.
     ///
     /// Not asked once, straight after the write: in cluster mode the fabric
@@ -322,17 +349,7 @@ impl Fabric {
     /// derivation that adds it is the one that adds everything else the port
     /// brings.
     async fn served_with(&self, node: &str, tap: &str) -> pb::NodeConfig {
-        let mut stream = self
-            .control()
-            .await
-            .expect("the agent-facing channel")
-            .watch_config(pb::NodeRequest {
-                node_id: node.into(),
-                has_config: false,
-            })
-            .await
-            .expect("watching this node's config")
-            .into_inner();
+        let mut stream = self.watch(node).await;
         let mut last = None;
         let derived = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(config) = stream.message().await.expect("this node's config stream") {
@@ -1240,17 +1257,7 @@ async fn every_config_of(
     fabric: &Fabric,
     node: &str,
 ) -> tokio::sync::mpsc::UnboundedReceiver<pb::NodeConfig> {
-    let mut stream = fabric
-        .control()
-        .await
-        .expect("the agent-facing channel")
-        .watch_config(pb::NodeRequest {
-            node_id: node.into(),
-            has_config: false,
-        })
-        .await
-        .expect("watching this node's config")
-        .into_inner();
+    let mut stream = fabric.watch(node).await;
     let (tell, configs) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok(Some(config)) = stream.message().await {
