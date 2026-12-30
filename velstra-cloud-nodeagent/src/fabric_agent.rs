@@ -3,8 +3,16 @@
 //! The agent learns of a tap only once it exists. So a new tap is left down, and
 //! is set up when the agent says that its rules are in force.
 //! Its answers are described in Fabric's `docs/agent.md`.
+//!
+//! An agent of Fabric 0.6 cannot say that. Whoever starts the agent knows which one it
+//! is, and leaves a file with the path of its socket only if it can. An agent that is
+//! merely not running is not taken for an old one.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,12 +41,26 @@ pub enum Wanted {
 }
 
 pub struct FabricAgent {
-    socket: PathBuf,
+    named_in: PathBuf,
 }
 
 impl FabricAgent {
-    pub fn at(socket: PathBuf) -> Self {
-        Self { socket }
+    /// The agent whose socket is named in `file`.
+    pub fn named_in(file: PathBuf) -> Self {
+        Self { named_in: file }
+    }
+
+    /// Where to ask, or `None` if this agent cannot say whether a port is filtered.
+    /// Read anew each time: the agent may be replaced while this process runs.
+    pub async fn socket(&self) -> Result<Option<PathBuf>> {
+        match tokio::fs::read_to_string(&self.named_in).await {
+            Ok(path) => Ok(Some(PathBuf::from(path.trim()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(HostError::failed(format!(
+                "reading {}: {e}",
+                self.named_in.display()
+            ))),
+        }
     }
 
     /// Return once `tap` may be set up, or say why it may not.
@@ -48,10 +70,13 @@ impl FabricAgent {
     pub async fn vouches_for(&self, tap: &str, wanted: Wanted, is_new: bool) -> Result<()> {
         let started = Instant::now();
         loop {
-            let said = match self.ask(tap).await {
+            let Some(socket) = self.socket().await? else {
+                return Ok(());
+            };
+            let said = match ask(&socket, tap).await {
                 Ok(said) if may_go_up(&said, wanted) => return Ok(()),
                 Ok(said) => format!("says `{said}`"),
-                Err(e) => format!("does not answer at {}: {e}", self.socket.display()),
+                Err(e) => format!("does not answer at {}: {e}", socket.display()),
             };
             if !is_new || started.elapsed() >= FOR_A_NEW_PORT {
                 return Err(HostError::failed(format!(
@@ -61,20 +86,20 @@ impl FabricAgent {
             sleep(BETWEEN_QUESTIONS).await;
         }
     }
+}
 
-    async fn ask(&self, tap: &str) -> std::io::Result<String> {
-        let question = async {
-            let mut stream = UnixStream::connect(&self.socket).await?;
-            stream.write_all(format!("port {tap}\n").as_bytes()).await?;
-            let mut said = String::new();
-            stream
-                .take(LONGEST_ANSWER)
-                .read_to_string(&mut said)
-                .await?;
-            Ok(said.trim().to_string())
-        };
-        timeout(FOR_ONE_ANSWER, question).await?
-    }
+async fn ask(socket: &Path, tap: &str) -> std::io::Result<String> {
+    let question = async {
+        let mut stream = UnixStream::connect(socket).await?;
+        stream.write_all(format!("port {tap}\n").as_bytes()).await?;
+        let mut said = String::new();
+        stream
+            .take(LONGEST_ANSWER)
+            .read_to_string(&mut said)
+            .await?;
+        Ok(said.trim().to_string())
+    };
+    timeout(FOR_ONE_ANSWER, question).await?
 }
 
 /// Only the word before the first colon is for programs. One that is not known
@@ -118,7 +143,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_that_is_not_there_vouches_for_nothing() {
-        let agent = FabricAgent::at("/nowhere/query.sock".into());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("socket");
+        let agent = FabricAgent::named_in(file.clone());
+        // One that cannot say it is not asked.
+        let wanted = Wanted::Filtered;
+        agent.vouches_for("vt1", wanted, true).await.unwrap();
+
+        std::fs::write(&file, "/nowhere/query.sock\n").unwrap();
         let why = agent
             .vouches_for("vt1", Wanted::FilteredOrClosed, false)
             .await

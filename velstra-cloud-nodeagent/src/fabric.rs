@@ -827,7 +827,9 @@ impl Datapath for FabricDatapath {
         // its host tap is not carried by this machine either.
         let mut carried = self.taps.observe().await?;
         // One that is down is not programmed yet, and `program` sets it up.
-        if self.agent.is_some() {
+        if let Some(agent) = &self.agent
+            && agent.socket().await?.is_some()
+        {
             let down = self.taps.down().await?;
             carried.retain(|_, local| !down.contains(&local.tap));
         }

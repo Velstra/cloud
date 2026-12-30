@@ -1624,7 +1624,7 @@ async fn a_port_is_taken_from_a_node_that_was_fenced() {
 /// Fabric's agent, as far as a new port asks it. It says `answers` one after the
 /// other and then the last one for ever, and notes whether the tap was up.
 struct SaysOf {
-    socket: PathBuf,
+    named_in: PathBuf,
     was_up: Arc<std::sync::Mutex<Vec<bool>>>,
     _dir: tempfile::TempDir,
 }
@@ -1635,6 +1635,8 @@ impl SaysOf {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("query.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let named_in = dir.path().join("socket");
+        std::fs::write(&named_in, socket.to_str().unwrap()).unwrap();
         let was_up = Arc::new(std::sync::Mutex::new(Vec::new()));
         let noted = was_up.clone();
         tokio::spawn(async move {
@@ -1655,14 +1657,14 @@ impl SaysOf {
             }
         });
         Self {
-            socket,
+            named_in,
             was_up,
             _dir: dir,
         }
     }
 
     fn agent(&self) -> FabricAgent {
-        FabricAgent::at(self.socket.clone())
+        FabricAgent::named_in(self.named_in.clone())
     }
 
     fn questions(&self) -> usize {
@@ -1745,4 +1747,15 @@ async fn a_receiver_has_a_port_through_which_nothing_passes() {
         .unprogram(PORT)
         .await
         .expect("and taking it");
+
+    // An agent of Fabric 0.6 leaves no file, and is not asked.
+    std::fs::remove_file(&says.named_in).unwrap();
+    let tap = cell
+        .destination
+        .prepare_incoming(PORT, &cell.spec, &cell.network, &cell.rules)
+        .await
+        .expect("a wire as before");
+    assert!(is_up(&tap));
+    assert_eq!(says.questions(), 2);
+    let _ = cell.destination.unprogram(PORT).await;
 }

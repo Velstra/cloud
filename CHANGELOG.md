@@ -96,9 +96,13 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   the lost node is confirmed off. That node takes neither back when it returns, and no
   open migration gives the guest back to it. The guest can be moved back later.
 - **A port is created together with its security groups.**
-- **A new port is set up once its rules are in force.** With `--fabric-agent-socket` the
-  node agent leaves a new tap down until Fabric's agent on the machine says that it is
-  filtered, and the guest starts after that.
+- **A new port is set up once its rules are in force.** On a node with Fabric 0.7 a new tap
+  is down until Fabric's agent says that it is filtered, and the guest starts after that. A
+  guest that arrives by a live migration gets a port through which nothing passes until
+  then. If the agent does not answer, the guest waits, and a migration ends at its deadline
+  with the guest where it was. The packaged services turn this on if the agent can say it;
+  with an agent of 0.6 nothing changes. *Upgrading:* on such a node, interfaces whose names
+  begin with `vt` belong to guests. Rename others that do, such as `vti0`.
 - **The port of a guest that is moved live follows as soon as the guest runs on the
   destination,** also with Fabric. When a move fails, the guest has its port on the source,
   also if it had arrived for a moment and the destination was restarted.

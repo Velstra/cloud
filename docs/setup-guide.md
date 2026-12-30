@@ -124,6 +124,8 @@ On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, 
 
 The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place.
 
+With that agent, a new port stays down until its filters are in force. The packaged services pass the agent `--query-socket` and `--guest-prefix`, and tell the node agent where the socket is. If the agent does not answer, a new guest waits, and a live migration to this node ends at its deadline with the guest where it was. The reason is in the conditions. Only root can use the socket. All interfaces whose names begin with `vt` are guests' ports to the agent, and it closes those that no configuration names. Give your own interfaces other names.
+
 To take Fabric off a node, keep to this order. The last step takes the filters away, so no guest may be left on the node by then.
 
 1. Put the node into maintenance and wait until no guest is on it. Keep it there until the end.

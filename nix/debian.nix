@@ -35,6 +35,10 @@
   version,
 }:
 let
+  # As lines of a unit.
+  guestPorts = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (name: value: "Environment=${name}=${value}") (import ./guest-ports.nix)
+  );
   # One unit per role, each conditional on the role being in the seed.
   #
   # `ExecCondition` rather than `ConditionPathExists`: the question is not
@@ -210,6 +214,7 @@ let
       # that do have it somewhere else. Found by installing the package in a
       # systemd container and reading the unit's own journal.
       pre = ''
+        ${guestPorts}
         ExecStartPre=-/usr/sbin/ip link add vmeta0 type dummy
         ExecStartPre=-/usr/sbin/ip addr add 169.254.169.254/32 dev vmeta0
         ExecStartPre=-/usr/sbin/ip link set vmeta0 up
@@ -336,8 +341,10 @@ let
     RuntimeDirectoryMode=0700
     StateDirectory=velstra-fabric-agent
     StateDirectoryMode=0700
+    ${guestPorts}
     EnvironmentFile=-/etc/velstra/node.env
     ${roleGuard "hypervisor"}ExecCondition=/usr/lib/velstra-cloud/fabric-agent-start --check
+    ExecStartPre=/usr/lib/velstra-cloud/fabric-agent-start --offer
     ExecStart=/usr/lib/velstra-cloud/fabric-agent-start
     AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN
     CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN

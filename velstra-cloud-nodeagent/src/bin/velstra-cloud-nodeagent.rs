@@ -380,7 +380,7 @@ struct Args {
     /// Two agents on **one machine** are the exception that proves it: they need
     /// two prefixes to stay out of each other's way, and a guest with a NIC
     /// cannot be migrated between them anyway, because there is only one device.
-    #[arg(long, default_value = "vt")]
+    #[arg(long, env = "VELSTRA_TAP_PREFIX", default_value = "vt")]
     tap_prefix: String,
 
     /// Be the far end of the wire: hold each segment's gateway, and let its
@@ -507,10 +507,13 @@ struct Args {
     #[arg(long)]
     fabric_srv6_locator: Option<String>,
 
-    /// The `--query-socket` of Fabric's agent on this machine. A new port is then
-    /// left down until that agent says that its rules are in force.
-    #[arg(long, env = "VELSTRA_FABRIC_AGENT_SOCKET")]
-    fabric_agent_socket: Option<PathBuf>,
+    /// A file with the path of the `--query-socket` of Fabric's agent on this machine.
+    /// While it is there, a new port is left down until that agent says that its rules
+    /// are in force. Whoever starts the agent writes the file, or takes it away if the
+    /// agent cannot say that. The agent's `--guest-prefix` has to be the prefix above,
+    /// or no guest arrives here by a live migration.
+    #[arg(long, env = "VELSTRA_FABRIC_AGENT_SOCKET_FILE")]
+    fabric_agent_socket_file: Option<PathBuf>,
 }
 
 /// Which systemd scope guests run in.
@@ -682,8 +685,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let taps = TapDatapath::new(&args.tap_prefix, args.tap_owner);
             let fabric = FabricDatapath::new(taps, endpoint, &args.node, underlay);
-            let fabric = match &args.fabric_agent_socket {
-                Some(socket) => fabric.asking(FabricAgent::at(socket.clone())),
+            let fabric = match &args.fabric_agent_socket_file {
+                Some(file) => fabric.asking(FabricAgent::named_in(file.clone())),
                 None => fabric,
             };
             Arc::new(fabric.keeping_free(keeping.clone()))
