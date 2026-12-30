@@ -68,8 +68,9 @@ fi
 # Where the agent keeps its last configuration, which it applies at its next
 # start before a controller answers. Without this it would be /var/lib/velstra,
 # which machines of a cell may share. An agent of Fabric 0.6 keeps nothing and
-# does not know the option.
-if "$agent" run --help 2>/dev/null | grep -q -- '--state-dir'; then
+# does not know the option. The agent has no help text to look it up in, but it
+# refuses the option without a value, and says there if it does not know it.
+if ! "$agent" run --state-dir 2>&1 | grep -q 'unexpected argument'; then
   set -- "$@" --state-dir "${STATE_DIRECTORY:-/var/lib/velstra-fabric-agent}"
 fi
 

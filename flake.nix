@@ -1198,7 +1198,10 @@
                 # agent does — a stub that exited would make "the unit is
                 # active" untestable.
                 fabricAgent = pkgs.writeShellScriptBin "velstra" ''
-                  case "$*" in *--help*) echo --state-dir; exit ;; esac
+                  if [ "$*" = 'run --state-dir' ]; then
+                    echo "error: one of the values isn't valid for an argument" >&2
+                    exit 2
+                  fi
                   echo "$@" > /run/fabric-agent-argv.new
                   mv /run/fabric-agent-argv.new /run/fabric-agent-argv
                   exec sleep infinity
@@ -2598,7 +2601,10 @@
               grep -q 'not installed' fabric-out
               cat > fabric-fake <<'FAKE'
               #!/bin/sh
-              case "$*" in *--help*) echo "$FAKE_OPTIONS"; exit ;; esac
+              if [ "$*" = 'run --state-dir' ]; then
+                echo "error: ''${FAKE_REFUSAL:-unexpected argument found}" >&2
+                exit 2
+              fi
               printf '%s\n' "$@" > fabric-argv
               FAKE
               chmod +x fabric-fake
@@ -2623,7 +2629,7 @@
                 echo "an agent that keeps no configuration is told where to" >&2
                 exit 1
               fi
-              FAKE_OPTIONS=--state-dir STATE_DIRECTORY=/state/agent \
+              FAKE_REFUSAL="one of the values isn't valid for an argument" STATE_DIRECTORY=/state/agent \
                 VELSTRA_FABRIC_AGENT_BINARY="$PWD/fabric-fake" \
                 VELSTRA_FABRIC_CONTROL=http://fab:50051 VELSTRA_FABRIC_UNDERLAY=eth1 VELSTRA_NODE=node-1 \
                 ./fabric-start
