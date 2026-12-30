@@ -122,7 +122,30 @@ The Cloud orchestrator identity needs authorization for the resources it program
 
 On Debian, point `VELSTRA_FABRIC_AGENT_BINARY` at the actual Fabric executable, or install it at `/usr/local/libexec/velstra-fabric-agent`. Cloud installs its own CLI as `/usr/bin/velstra`. A host running only local gateway networking needs a route from the LAN to the guest subnet for direct inbound reachability.
 
-The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place. To take Fabric off a node, stop it and run the agent's executable with `release-datapath`.
+The agent of Fabric 0.7 keeps its last configuration and applies it at its next start, before a controller answers. On Debian it is in `/var/lib/velstra-fabric-agent`, on NixOS in `fabric-agent` below the node's state directory. Do not share it between machines. Stopping that agent leaves its filters in place.
+
+To take Fabric off a node, keep to this order. The last step takes the filters away, so no guest may be left on the node by then.
+
+1. Put the node into maintenance and wait until no guest is on it. Keep it there until the end.
+2. Remove the settings that begin with `VELSTRA_FABRIC` from its `node.env`, or the next boot starts the agent again with the configuration it kept. Then restart `velstra-cloud-nodeagent`, so that it stops using Fabric.
+3. Stop Fabric's agent and take its filters out of the kernel:
+
+   ```sh
+   sudo systemctl stop velstra-fabric-agent
+   sudo /usr/local/libexec/velstra-fabric-agent release-datapath
+   ```
+
+On a machine that is also a control plane, Cloud's controller reads `VELSTRA_FABRIC` from the same file and uses Fabric for the whole cell. Leave the settings there as long as the cell has Fabric.
+
+An agent refuses the configuration of another cluster, for example after the controllers were set up anew. To let it follow them, stop it, make it forget the old one and start it again. Name the directory: without the option the command looks in `/var/lib/velstra` and finds nothing there. Guests' ports stay closed until the new configuration names them.
+
+```sh
+sudo systemctl stop velstra-fabric-agent
+sudo /usr/local/libexec/velstra-fabric-agent forget-configuration --state-dir /var/lib/velstra-fabric-agent
+sudo systemctl start velstra-fabric-agent
+```
+
+On NixOS the directory is `/var/lib/velstra/fabric-agent`, unless the node has another state directory.
 
 ### Run the Fabric controller on a Debian control plane
 
@@ -162,6 +185,8 @@ Velstra Cloud is tested with Fabric 0.7.1. During the upgrade it works with cont
 1. Replace the controllers, one after the other, those that do not lead first. Restart `velstra-fabric-controller` after each and wait until its `admin list` shows the nodes and a leader.
 2. Then replace the agents, one node at a time. Put the node into maintenance and wait until no guest is on it, install the new executable, restart `velstra-fabric-agent`, and take the node back into service.
 3. Add new nodes with the agent of 0.7 only.
+
+On NixOS and on the appliance the agent is part of the node's system. Replace the controllers before you update the first node, and update each node while no guest is on it.
 
 An upgrade of the Cloud package restarts the agent and the packaged controller service too. On a node that still has the agent of 0.6, do it while no guest is there.
 
