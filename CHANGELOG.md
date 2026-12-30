@@ -223,6 +223,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   directory, and the controller's in `/var/lib/velstra-fabric-controller`. *Upgrading:*
   replace Fabric's controllers before its agents, and the agents on nodes without guests.
   See *Upgrade Fabric from 0.6 to 0.7* in `docs/setup-guide.md`.
+- **A node is known to Fabric as soon as its agent runs,** not only once it gets its first
+  port. So Fabric's agent has a configuration when the first guest arrives.
 - A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of

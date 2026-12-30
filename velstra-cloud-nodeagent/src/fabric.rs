@@ -803,6 +803,13 @@ impl Datapath for FabricDatapath {
         // its host tap is not carried by this machine either.
         let mut carried = self.taps.observe().await?;
         let mut client = self.client().await?;
+        // Before there is a port: Fabric's agent here gets no configuration for a
+        // node that nobody has declared, and asks again only after a pause. The
+        // first guest would wait for that. If it fails, what is here is looked at
+        // all the same; programming a port tries again and says why.
+        if let Err(error) = self.declare_host(&mut client).await {
+            tracing::warn!(%error, "this node is not known to the fabric yet");
+        }
         let fabric_ports = client
             .list_ports(pb::ListPortsRequest {})
             .await

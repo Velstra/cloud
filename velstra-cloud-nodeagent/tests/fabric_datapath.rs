@@ -1406,6 +1406,10 @@ async fn a_port_moves_with_its_guest_and_keeps_its_rules() {
         .expect("a wire for the receiver");
     assert_eq!(cell.ports().await, before, "moved before the guest arrived");
 
+    // It has had no port yet. The first look of its agent makes it known, or
+    // Fabric's agent there would get no config to watch.
+    let carried = cell.destination.observe().await.expect("a first look");
+    assert!(carried.is_empty(), "{carried:?}");
     let mut configs = every_config_of(&cell.fabric, "node-b").await;
     let is_here = (cell.destination)
         .take_over(PORT, spec, network, &["node-a"])
