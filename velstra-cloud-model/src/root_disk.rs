@@ -10,23 +10,35 @@ use crate::{
     resources::Instance,
 };
 
-/// The condition of a guest whose root disk a node has seen. It goes with the guest from
-/// node to node and is never taken back.
+/// What the nodes know of the root disk of a guest. It goes with the guest from node to
+/// node. True once a node has seen the disk, and never taken back.
 pub const ROOT_DISK: &str = "RootDisk";
 
-/// Note that the root disk of this guest is there. Said once, so it changes nothing when
-/// it has been noted before.
-pub fn note(guest: &mut Instance) {
-    if had_one(guest) {
-        return;
-    }
-    let at_generation = guest.meta.generation;
-    let made = Condition::new(ROOT_DISK, ConditionStatus::True, "Made", "", at_generation);
-    set_condition(&mut guest.status.conditions, made);
+/// The reason while none was made yet. Only then is one made.
+const NOT_MADE: &str = "NotMade";
+
+/// Note whether the root disk of this guest is where the guest is.
+///
+/// One that a move has brought here (`has_arrived`) without a word about its disk comes
+/// from a node that says nothing of it. Then it counts as one that had a disk: an old
+/// agent that could not make one is rarer than one that left the disk behind.
+///
+/// Says nothing again that is noted already, as every change wakes who watches the guest.
+pub fn note(guest: &mut Instance, is_here: bool, has_arrived: bool) {
+    let before = condition(&guest.status.conditions, ROOT_DISK);
+    let (status, reason) = match (is_here, before) {
+        (true, Some(before)) if before.status == ConditionStatus::True => return,
+        (true, _) => (ConditionStatus::True, "Made"),
+        (false, Some(_)) => return,
+        (false, None) if has_arrived => (ConditionStatus::False, "NotFound"),
+        (false, None) => (ConditionStatus::Unknown, NOT_MADE),
+    };
+    let said = Condition::new(ROOT_DISK, status, reason, "", guest.meta.generation);
+    set_condition(&mut guest.status.conditions, said);
 }
 
 fn had_one(guest: &Instance) -> bool {
-    condition(&guest.status.conditions, ROOT_DISK).is_some()
+    condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason != NOT_MADE)
 }
 
 /// Whether this guest has a root disk, and it is not where the guest is.
@@ -63,7 +75,7 @@ mod tests {
         let meta = Meta::new(name, Placement::new("eu", "cell-1"));
         let mut guest = Instance::new(meta, spec, InstanceStatus::default());
         if had_a_disk {
-            note(&mut guest);
+            note(&mut guest, true, false);
         }
         guest
     }
@@ -127,7 +139,35 @@ mod tests {
         let mut noted = guest(true);
         let before = noted.clone();
         noted.meta.generation += 1;
-        note(&mut noted);
-        assert_eq!(noted.status, before.status);
+        for is_here in [true, false] {
+            note(&mut noted, is_here, false);
+            assert_eq!(noted.status, before.status);
+        }
+    }
+
+    #[test]
+    fn one_that_has_none_yet_gets_it_also_after_a_move() {
+        let mut guest = guest(false);
+        note(&mut guest, false, false);
+        for has_arrived in [false, true] {
+            note(&mut guest, false, has_arrived);
+            assert!(!is_elsewhere(&guest, false));
+        }
+        note(&mut guest, true, true);
+        assert!(is_elsewhere(&guest, false));
+    }
+
+    /// The node it comes from has said nothing of the disk.
+    #[test]
+    fn one_that_a_move_brought_without_a_word_had_a_disk() {
+        let mut guest = guest(false);
+        note(&mut guest, false, true);
+        assert!(is_elsewhere(&guest, false));
+        // And the record of the move may be gone by the next pass.
+        note(&mut guest, false, false);
+        assert!(is_elsewhere(&guest, false));
+        note(&mut guest, true, false);
+        let said = condition(&guest.status.conditions, ROOT_DISK).unwrap();
+        assert_eq!(said.status, ConditionStatus::True);
     }
 }

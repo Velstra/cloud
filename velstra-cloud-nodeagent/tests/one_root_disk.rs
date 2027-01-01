@@ -6,13 +6,19 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use velstra_cloud_model::{ConditionStatus, resources::DesiredState};
+use velstra_cloud_model::{
+    ConditionStatus, Writer,
+    meta::Timestamp,
+    migration::{MigrationMode, MigrationStatus},
+    resources::DesiredState,
+};
 use velstra_cloud_nodeagent::{Agent, AgentConfig, FakeDatapath, FakeVmm, Vmm, fake::Fault};
 
 const A: &str = "node-a";
 const B: &str = "node-b";
 const GUEST: &str = "projects/p1/instances/i1";
 const PORT: &str = "projects/p1/ports/a";
+const MOVE: &str = "projects/p1/migrations/m1";
 
 /// Two machines, each with disks of its own.
 struct Cell {
@@ -48,12 +54,31 @@ impl Cell {
     async fn is_given_to_b(&self) {
         let mut guest = read_instance(&self.store, GUEST).await;
         guest.status.node = None;
-        let writer = velstra_cloud_model::Writer::agent(A);
+        let writer = Writer::agent(A);
         instances(&self.store)
             .update(&guest, &writer)
             .await
             .unwrap();
         reassign_instance(&self.store, GUEST, B).await;
+    }
+
+    /// A move to the second one that is over.
+    async fn has_a_record_of_its_move(&self) {
+        let status = MigrationStatus {
+            node: Some(B.into()),
+            completed_at: Some(Timestamp::now()),
+            ..Default::default()
+        };
+        create_migration(
+            &self.store,
+            MOVE,
+            GUEST,
+            A,
+            B,
+            MigrationMode::Reboot,
+            status,
+        )
+        .await;
     }
 
     async fn stays_down_on_b(&self) {
@@ -114,13 +139,35 @@ async fn a_guest_that_was_never_started_keeps_its_disk_too() {
 /// A guest whose node could not make it a disk has lost nothing.
 #[tokio::test]
 async fn a_guest_that_never_had_a_disk_gets_one_wherever_it_comes() {
-    let cell = Cell::new().await;
-    cell.a.0.fail(Fault::Disk, GUEST, "no room");
-    cell.a.1.resync().await;
-    assert!(!cell.a.0.is_running(GUEST));
-    cell.is_given_to_b().await;
-    for _ in 0..3 {
-        cell.b.1.resync().await;
+    for is_moved in [false, true] {
+        let cell = Cell::new().await;
+        cell.a.0.fail(Fault::Disk, GUEST, "no room");
+        cell.a.1.resync().await;
+        assert!(!cell.a.0.is_running(GUEST));
+        if is_moved {
+            cell.has_a_record_of_its_move().await;
+        }
+        cell.is_given_to_b().await;
+        for _ in 0..3 {
+            cell.b.1.resync().await;
+        }
+        assert!(cell.b.0.is_running(GUEST), "moved: {is_moved}");
     }
-    assert!(cell.b.0.is_running(GUEST));
+}
+
+/// The agent it comes from is an older one: it has let the guest go without its disk, and
+/// without a word about it. The record of the move does not have to stay.
+#[tokio::test]
+async fn a_guest_that_an_older_agent_gave_away_gets_no_new_one_either() {
+    let mut cell = Cell::new().await;
+    cell.has_a_record_of_its_move().await;
+    cell.is_given_to_b().await;
+    cell.stays_down_on_b().await;
+
+    let record = read_migration(&cell.store, MOVE).await;
+    let who = Writer::controller("test");
+    let all = migrations(&cell.store);
+    all.delete(MOVE, record.meta.revision, &who).await.unwrap();
+    cell.b.1 = agent(&cell.store, B, &cell.b.0);
+    cell.stays_down_on_b().await;
 }

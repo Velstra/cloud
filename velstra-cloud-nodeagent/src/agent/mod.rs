@@ -52,7 +52,7 @@ use velstra_cloud_model::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
-    root_disk::{is_elsewhere, why_it_stays_down},
+    root_disk as guests_disk,
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -2176,6 +2176,8 @@ impl Agent {
         let mut waits = None;
         // Whether its root disk is here. Not asked of one that boots from a volume.
         let mut has_its_disk = None;
+        let mut is_disk_elsewhere = false;
+        let has_arrived = cell.has_moved_here(stored, &self.config.node);
         let mut previous: Option<Vec<Action>> = None;
         let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
@@ -2229,6 +2231,10 @@ impl Agent {
             } else {
                 None
             };
+            if let Some(is_here) = has_its_disk {
+                guests_disk::note(&mut observed, is_here, has_arrived);
+                is_disk_elsewhere = guests_disk::is_elsewhere(&observed, is_here);
+            }
             let actions = reconcile_instance(
                 &observed,
                 // By digest, because that is what the bytes are stored under:
@@ -2364,11 +2370,8 @@ impl Agent {
         if let (Ok(()), None, Some(why)) = (&outcome, &waits, closed::runs_without(&closed)) {
             outcome = Err(why);
         }
-        if outcome.is_ok()
-            && !stored.meta.is_deleting()
-            && has_its_disk.is_some_and(|is_here| is_elsewhere(stored, is_here))
-        {
-            outcome = Err(why_it_stays_down(stored));
+        if outcome.is_ok() && is_disk_elsewhere && !stored.meta.is_deleting() {
+            outcome = Err(guests_disk::why_it_stays_down(stored));
         }
 
         // "Let go" is an observation, not a conclusion drawn from the action
@@ -2383,8 +2386,8 @@ impl Agent {
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
         next.status.on_node_loss = Some(stored.spec.on_node_loss);
-        if has_its_disk == Some(true) {
-            velstra_cloud_model::root_disk::note(&mut next);
+        if let Some(is_here) = has_its_disk {
+            guests_disk::note(&mut next, is_here, has_arrived);
         }
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as

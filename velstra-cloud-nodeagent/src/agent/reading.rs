@@ -427,6 +427,14 @@ impl CellView {
             .map(|migration| format!("{migration} may be moving it and cannot be read"))
     }
 
+    /// Whether there is a record of a move that was to bring this guest to this node. For
+    /// one that is this node's by now, that move has brought it.
+    pub fn has_moved_here(&self, guest: &Instance, node: &str) -> bool {
+        let name = guest.meta.name.to_string();
+        let mut moves = self.migrations.iter();
+        moves.any(|m| m.guest() == name && m.destination() == node)
+    }
+
     /// The moves nobody could read that may be from or to this node.
     pub fn unread_moves(&self) -> impl Iterator<Item = &Unread> {
         self.unread_migrations.values()
