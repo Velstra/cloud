@@ -451,6 +451,42 @@ async fn a_disk_nobody_can_tell_about_is_named() {
     assert_eq!(cell.named_by(A).await, Some(vec![]));
 }
 
+/// A guest counts as deleted only if the cell says that there is none. Here the list of this
+/// node does not have it, and asked for by its name it does not answer.
+#[tokio::test]
+async fn a_guest_that_cannot_be_read_is_not_one_that_was_deleted() {
+    let brittle = Brittle::wrapping(store());
+    let cell = Cell::on(brittle.clone()).await;
+    cell.asks(MOVE, A, B).await;
+    cell.a.vmm.fail(Fault::Delete, GUEST, "device is busy");
+    cell.arrives(MOVE, B).await;
+    cell.a.vmm.heal(Fault::Delete, GUEST);
+    let tried = cell.a.vmm.count(Fault::Delete, GUEST);
+
+    brittle.lag_behind_on(GUEST);
+    brittle.refuse(GUEST);
+    for agent in [&cell.a.agent, &cell.a_again()] {
+        agent.resync().await;
+        assert!(cell.a.has_a_disk().await);
+        assert_eq!(cell.a.vmm.count(Fault::Delete, GUEST), tried);
+        assert_eq!(cell.named_by(A).await, just(GUEST));
+    }
+    // That it is not in the list says nothing either.
+    brittle.refuse_nothing();
+    cell.guest_is_reported(InstanceState::Unknown, None).await;
+    let mut guest = read_instance(&cell.store, GUEST).await;
+    guest.status.node = None;
+    let (all, holder) = (instances(&cell.store), Writer::agent(B));
+    all.update(&guest, &holder).await.unwrap();
+    cell.a.agent.resync().await;
+    assert!(cell.a.has_a_disk().await, "nobody has it at the moment");
+
+    brittle.catch_up();
+    cell.guest_is_gone().await;
+    cell.a.agent.resync().await;
+    assert!(!cell.a.has_a_disk().await);
+}
+
 /// On storage both nodes have, what is beside the guest is the disk it runs from. Told of
 /// it, a node names nothing. Not told, it names it, and deletes it just as little.
 #[tokio::test]
