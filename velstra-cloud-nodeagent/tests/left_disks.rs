@@ -48,6 +48,11 @@ impl Machine {
         self.vmm.has_a_copy(GUEST, &migration.meta.uid);
     }
 
+    async fn gets_a_disk_nobody_marked(&self) {
+        let made = self.vmm.create_disk(GUEST, 20, "", Default::default());
+        made.await.unwrap();
+    }
+
     /// As the source of a copy that has come to its end.
     async fn has_sent_its_disk(&self, by: &str) {
         let migration = read_migration(&self.store, by).await;
@@ -207,9 +212,15 @@ impl Cell {
     /// Both nodes and the controller, until the guest runs on `to`.
     async fn arrives(&self, name: &str, to: &str) {
         self.is_let_go().await;
+        let (source, destination) = match to {
+            A => (&self.b, &self.a),
+            _ => (&self.a, &self.b),
+        };
         if self.marks {
-            let source = if to == A { &self.b } else { &self.a };
             source.has_sent_its_disk(name).await;
+            destination.gets_a_disk(name).await;
+        } else if self.own.is_some() {
+            destination.gets_a_disk_nobody_marked().await;
         }
         reassign_instance(&self.store, GUEST, to).await;
         for _ in 0..4 {

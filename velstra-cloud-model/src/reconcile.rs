@@ -201,13 +201,17 @@ pub fn reconcile_instance(
     // whose disk is there starts without it: the cached copy may be gone, and
     // the place it came from may be too. A boot volume already contains the
     // guest's boot bytes, and need not have an image resource at all.
-    let image_ready = disk_present || !instance.spec.boot_volume.is_empty() || image_cached;
+    //
+    // Nor is a new one made of it for a guest whose disk is somewhere else.
+    let is_elsewhere = crate::root_disk::is_elsewhere(instance, disk_present);
+    let needs_disk = !disk_present && !is_elsewhere;
+    let image_ready = !needs_disk || !instance.spec.boot_volume.is_empty() || image_cached;
     if !image_ready {
         actions.push(Action::PullImage {
             digest: instance.spec.image.clone(),
         });
     }
-    if !disk_present {
+    if needs_disk {
         actions.push(Action::CreateDisk {
             instance: name.clone(),
             gib: instance.spec.root_disk_gib,
@@ -241,6 +245,7 @@ pub fn reconcile_instance(
 
     match (instance.spec.desired_state, instance.status.state) {
         (DesiredState::Running, InstanceState::Running) => {}
+        (DesiredState::Running, _) if is_elsewhere => {}
         (DesiredState::Running, InstanceState::Failed) => actions.push(Action::RestartCrashedVm {
             instance: name.clone(),
         }),

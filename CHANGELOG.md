@@ -96,6 +96,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   A guest that boots from a volume needs neither. *Upgrading:* nodes that share the
   directory of their guests without `VELSTRA_SHARED_STATE=1` are refused; set it on each of
   them.
+- **A guest gets a root disk from its image once.** From then on its condition `RootDisk` is
+  true. A node that is given such a guest and does not find the disk makes no other: the
+  guest stays down, `HostActions` says so, and it starts as soon as the disk is there. That
+  is also so for a guest with `onNodeLoss: restart` whose disk was only on the lost node,
+  and for one whose disk was removed from its node. *Upgrading:* nothing to do. See *When a
+  guest is without its root disk* in `docs/operating.md`.
 - **Finished migrations are deleted after seven days.** Open ones stay. The record of a
   `Reboot` between nodes with disks of their own stays until the node says that nothing is
   left of the disk the guest does not use any more. *Upgrading:* the first pass of the new

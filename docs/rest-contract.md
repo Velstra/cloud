@@ -2830,8 +2830,8 @@ See `operations.md` for the fencing and reconciliation procedure.
 A node whose `fenceAfterS` is zero — the default — is **never recovered from**.
 
 A guest opts in with `spec.onNodeLoss: "restart"` (default `"leave"`). Only for
-one whose storage every node can reach: a guest on local storage started
-elsewhere is an empty machine wearing a familiar name.
+one whose storage every node can reach: a guest whose root disk is only on the lost
+node gets no new one elsewhere. It stays down there, and `HostActions` says so.
 
 Why a guest has or has not come back is answered, never written onto it — the
 agent on its node owns that status, and two writers on one object is the thing

@@ -160,6 +160,24 @@ stays on the source and is started there again if it was down.
 Restart the agent after that, and create the migration again. A guest that boots from a
 volume needs neither of the two.
 
+## When a guest is without its root disk
+
+A guest gets one root disk, made from its image when a node takes it for the first time.
+Its condition `RootDisk` is true from then on, on whatever node it is. If the disk is not
+there, the guest stays down, and `HostActions` on it says that its root disk is not on this
+node. No new disk is made, because it would hold nothing of what the guest has written.
+
+- If the guests are on shared storage, see that it is mounted at the same path on that node.
+- If the disk is on another node, copy `root.raw` to the guest's directory under
+  `/var/lib/velstra/instances` on the node that has the guest now. Make sure first that
+  nothing runs from it any more.
+- If the disk is lost or nothing on it matters, delete the guest and create it again. The new
+  one gets a new disk.
+
+The guest starts with one of the next passes, without anything else to do. A guest with
+`onNodeLoss: restart` needs shared storage or a boot volume for the same reason: with a disk
+on the lost node alone it is assigned to another one and stays down there.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its

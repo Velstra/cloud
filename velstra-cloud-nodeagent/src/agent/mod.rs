@@ -52,6 +52,7 @@ use velstra_cloud_model::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
+    root_disk::{is_elsewhere, why_it_stays_down},
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -2173,6 +2174,8 @@ impl Agent {
         let mut outcome = Ok(());
         // What it waits for that ends by itself. Not a failure, and as little ready.
         let mut waits = None;
+        // Whether its root disk is here. Not asked of one that boots from a volume.
+        let mut has_its_disk = None;
         let mut previous: Option<Vec<Action>> = None;
         let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
@@ -2214,7 +2217,10 @@ impl Agent {
 
             let disk_gib = if stored.spec.boot_volume.is_empty() {
                 match self.vmm.root_disk_gib(&name).await {
-                    Ok(gib) => gib,
+                    Ok(gib) => {
+                        has_its_disk = Some(gib.is_some());
+                        gib
+                    }
                     Err(why) => {
                         outcome = Err(why.to_string());
                         break;
@@ -2358,6 +2364,12 @@ impl Agent {
         if let (Ok(()), None, Some(why)) = (&outcome, &waits, closed::runs_without(&closed)) {
             outcome = Err(why);
         }
+        if outcome.is_ok()
+            && !stored.meta.is_deleting()
+            && has_its_disk.is_some_and(|is_here| is_elsewhere(stored, is_here))
+        {
+            outcome = Err(why_it_stays_down(stored));
+        }
 
         // "Let go" is an observation, not a conclusion drawn from the action
         // list: this node holds nothing of the object when no guest of it is
@@ -2371,6 +2383,9 @@ impl Agent {
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
         next.status.on_node_loss = Some(stored.spec.on_node_loss);
+        if has_its_disk == Some(true) {
+            velstra_cloud_model::root_disk::note(&mut next);
+        }
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as
         // somebody is waiting on a shutdown.

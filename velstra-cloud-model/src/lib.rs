@@ -54,6 +54,7 @@ pub mod release;
 pub mod resources;
 pub mod rollout;
 pub mod room;
+pub mod root_disk;
 pub mod routing;
 pub mod security;
 pub mod segments;
