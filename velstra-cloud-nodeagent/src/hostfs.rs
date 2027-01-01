@@ -26,6 +26,7 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
+    disk_transfer::DiskHere,
     file_calls::on_file_within,
     host::{HostError, Result, VmRequest},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
@@ -251,13 +252,10 @@ fn size_of_disk(path: &Path) -> Result<Option<u64>> {
     }
 }
 
-/// Whether a guest's directory has its root disk, or a copy of one that is on its way
-/// here or was given up. See [`crate::disk_transfer`].
-pub async fn has_some_of_a_disk(dir: &Path) -> Result<bool> {
+/// What a guest's directory has of its root disk. See [`crate::disk_transfer`].
+pub async fn disk_here(dir: &Path) -> Result<Option<DiskHere>> {
     let names = dir_names(dir).await?;
-    Ok(names
-        .iter()
-        .any(|name| name == ROOT_DISK || crate::disk_transfer::is_a_copy(name)))
+    Ok(DiskHere::among(ROOT_DISK, names.iter().map(String::as_str)))
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -1452,20 +1450,32 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 mod tests {
     /// A copy that never came to its end is somebody's data as much as a whole disk.
     #[tokio::test]
-    async fn a_copy_that_was_given_up_counts_as_some_of_a_disk() {
+    async fn a_directory_says_what_it_has_of_a_disk() {
         let root = tempfile::tempdir().unwrap();
-        for (file, counts) in [
-            ("root.raw", true),
-            ("root.0190-ab.incoming", true),
-            ("console.log", false),
-            ("root.raw.old", false),
-        ] {
-            let dir = root.path().join(file);
-            assert!(!super::has_some_of_a_disk(&dir).await.unwrap(), "{file}");
+        for (at, (files, whole, copies)) in [
+            (&["root.raw"][..], Some(true), &[][..]),
+            (&["root.0190-ab.incoming"], Some(false), &["0190-ab"]),
+            (
+                &["root.raw", "root.0190-ab.copied"],
+                Some(true),
+                &["0190-ab"],
+            ),
+            (&["root.0190-ab.leaving", "console.log"], None, &[]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.path().join(at.to_string());
+            assert_eq!(super::disk_here(&dir).await.unwrap(), None);
             std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join(file), "x").unwrap();
-            let has = super::has_some_of_a_disk(&dir).await.unwrap();
-            assert_eq!(has, counts, "{file}");
+            for file in files {
+                std::fs::write(dir.join(file), "x").unwrap();
+            }
+            let here = super::disk_here(&dir).await.unwrap();
+            assert_eq!(here.as_ref().map(|here| here.is_whole), whole, "{files:?}");
+            let is_copy = |uid: &str| here.as_ref().is_some_and(|here| here.is_copy_of(uid));
+            assert_eq!(is_copy("0190-ab"), !copies.is_empty(), "{files:?}");
+            assert_eq!(is_copy("another"), whole == Some(false), "{files:?}");
         }
     }
 

@@ -19,7 +19,7 @@ use velstra_cloud_model::{
 };
 
 use super::{Agent, Pass, reading::CellView};
-use crate::host::HostState;
+use crate::{disk_transfer::DiskHere, host::HostState};
 
 /// What became of the disk of a guest that a cold move was about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,12 +63,19 @@ struct Moves<'a> {
 
 impl Moves<'_> {
     /// Whether the guest, which another node has, needs nothing of what is here.
-    fn is_done_with(&self, guest: &Instance) -> bool {
+    fn is_done_with(&self, guest: &Instance, here: &DiskHere) -> bool {
         // It may have come back since, and gone in another way than by a move.
         let has_left = self.left > self.came;
         let mut deleted = self.did_not_come.iter();
-        (has_left || !self.did_not_come.is_empty())
+        (has_left || self.is_a_copy(here))
             && deleted.all(|migration| runs_without_the_copy(migration, guest))
+    }
+
+    /// Whether one of those that were deleted has copied here what is here. If not, it may
+    /// be the very disk the guest runs from, in a directory both nodes have.
+    fn is_a_copy(&self, here: &DiskHere) -> bool {
+        let mut deleted = self.did_not_come.iter();
+        deleted.any(|migration| here.is_copy_of(&migration.meta.uid))
     }
 }
 
@@ -113,10 +120,11 @@ impl Agent {
         for migration in cell.unread_moves().filter(|_| !self.config.shared_state) {
             match migration.text("spec/instance") {
                 Told::Is(guest) => {
-                    let some = self.vmm.has_some_of_its_disk(guest).await;
-                    if some.unwrap_or(true) {
-                        left.of.entry(guest.into()).or_insert(Left::Something);
+                    let here = self.vmm.disk_here(guest).await;
+                    if here.is_ok_and(|here| here.is_none()) {
+                        continue;
                     }
+                    left.of.entry(guest.into()).or_insert(Left::Something);
                 }
                 Told::Nothing => {}
                 Told::Unknown => left.is_in_doubt = true,
@@ -160,14 +168,14 @@ impl Agent {
         let me = Some(self.config.node.as_str());
         let is_ours =
             |now: &Instance| now.status.node.as_deref() == me || now.spec.node.as_deref() == me;
-        match self.vmm.has_some_of_its_disk(guest).await {
-            Ok(true) => {}
-            Ok(false) => return Left::Nothing,
+        let here = match self.vmm.disk_here(guest).await {
+            Ok(Some(here)) => here,
+            Ok(None) => return Left::Nothing,
             Err(error) => {
                 tracing::warn!(instance = %guest, %error, "cannot tell whether a disk of a guest that was moved is still here");
                 return Left::Something;
             }
-        }
+        };
         if cell.untouchable(guest).is_some() {
             return Left::Something;
         }
@@ -178,7 +186,10 @@ impl Agent {
             // It is just arriving, or what a move that fails is started from again.
             Ok(Some(_)) if moves.is_one_open => return Left::InUse,
             // While nobody has the guest, it is not yet anybody else's.
-            Ok(Some(now)) if now.status.node.is_none() || !moves.is_done_with(&now) => {
+            Ok(Some(now)) if now.status.node.is_none() || !moves.is_done_with(&now, &here) => {
+                if moves.left <= moves.came && !moves.is_a_copy(&here) {
+                    tracing::warn!(instance = %guest, "a disk of a guest that did not move here is not deleted: no move has copied it. If this directory is storage that several nodes share, set VELSTRA_SHARED_STATE=1");
+                }
                 return Left::Something;
             }
             Ok(Some(_)) => {}

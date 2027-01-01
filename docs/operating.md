@@ -143,6 +143,11 @@ directory is not writable, or something holds the disk open. A copy waits until 
 was started again where it is. If the guest cannot be started there because its disk is
 gone, the copy is the disk to go on with: do not remove it before you have looked.
 
+On storage that several nodes share there is one disk, and nothing is left behind. Such
+nodes need `VELSTRA_SHARED_STATE=1`. One that was not told so may name the disk a guest
+runs from. It does not delete it, because no move has copied it there, and its log says
+so: set the variable and restart the agent, and remove nothing.
+
 The record of the migration stays as long as the disk does. Before a node leaves the cell
 for good, look here first: once it is deleted, nothing says any more what is on it.
 

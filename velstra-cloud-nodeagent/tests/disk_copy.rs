@@ -138,4 +138,20 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     }
     assert_eq!(holder().await, None, "it was not handed over");
     assert_eq!(std::fs::read_to_string(&copied).unwrap(), "second");
+    let migration = read_migration(&store, MOVE).await;
+    let mark = copied.with_file_name(format!("root.{}.copied", migration.meta.uid));
+    assert!(mark.exists(), "it does not say that it is a copy");
+
+    // Where both nodes have one directory, the disk there is the one here.
+    let again = copies_to(dir.path().join("there"));
+    let copy = again.copy(DESTINATION, GUEST, "another", &copied, 10);
+    let why = copy.await.unwrap_err().to_string();
+    assert!(why.contains("VELSTRA_SHARED_STATE=1"), "{why}");
+    let mut files: Vec<String> = std::fs::read_dir(copied.parent().unwrap())
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    let mark = mark.file_name().unwrap().to_str().unwrap();
+    assert_eq!(files, [mark, "root.raw"], "nothing else is left there");
 }

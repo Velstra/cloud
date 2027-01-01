@@ -9,19 +9,23 @@ use velstra_cloud_model::{
     meta::{ConditionStatus, Timestamp},
     migration::{MigrationMode, MigrationStatus},
     migration_record::COPY_GONE,
-    resources::{ImageFormat, InstanceState},
+    resources::InstanceState,
 };
-use velstra_cloud_nodeagent::{Agent, FakeDatapath, FakeNetwork, FakeVmm, Vmm, fake::Fault};
+use velstra_cloud_nodeagent::{
+    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Vmm, fake::Fault,
+};
 
 const A: &str = "node-a";
 const B: &str = "node-b";
 const GUEST: &str = "projects/p1/instances/i1";
 const PORT: &str = "projects/p1/ports/a";
 const MOVE: &str = "projects/p1/migrations/m1";
+const THERE: &str = "projects/p1/migrations/there";
 const BACK: &str = "projects/p1/migrations/back";
 const COLD: MigrationMode = MigrationMode::Reboot;
 
 struct Machine {
+    store: std::sync::Arc<dyn velstra_cloud_store::Store>,
     agent: Agent,
     vmm: FakeVmm,
 }
@@ -32,9 +36,9 @@ impl Machine {
     }
 
     /// As a copy that has come to its end.
-    async fn gets_a_disk(&self) {
-        let made = self.vmm.create_disk(GUEST, 10, IMAGE, ImageFormat::Raw);
-        made.await.unwrap();
+    async fn gets_a_disk(&self, by: &str) {
+        let migration = read_migration(&self.store, by).await;
+        self.vmm.has_a_copy(GUEST, &migration.meta.uid);
     }
 }
 
@@ -55,7 +59,8 @@ impl Cell {
             let vmm = network.host(id);
             vmm.loses_the_shared_storage();
             let agent = node_agent(store.clone(), id, &vmm, &FakeDatapath::new());
-            Machine { agent, vmm }
+            let store = store.clone();
+            Machine { store, agent, vmm }
         };
         let (a, b) = (machine(A), machine(B));
         create_node(&store, A).await;
@@ -153,7 +158,7 @@ async fn a_disk_that_comes_back_is_not_taken_for_the_one_that_was_left() {
     assert!(!cell.a.has_a_disk().await);
 
     cell.asks(BACK, B, A).await;
-    cell.a.gets_a_disk().await;
+    cell.a.gets_a_disk(BACK).await;
     for _ in 0..3 {
         cell.a.agent.resync().await;
         assert!(cell.a.has_a_disk().await);
@@ -203,7 +208,7 @@ async fn a_copy_goes_once_the_guest_was_started_again_where_it_is() {
     for _ in 0..2 {
         cell.b.agent.resync().await;
     }
-    cell.b.gets_a_disk().await;
+    cell.b.gets_a_disk(MOVE).await;
     request_delete_migration(&cell.store, MOVE).await;
 
     // It is said to run, as before it went down for the move. Or to be down.
@@ -264,7 +269,7 @@ async fn a_guest_that_is_assigned_although_the_move_was_deleted_leaves_nothing_b
         cell.a.agent.resync().await;
     }
     assert_eq!(guest().await.status.node, None, "it was let go");
-    cell.b.gets_a_disk().await;
+    cell.b.gets_a_disk(MOVE).await;
 
     request_delete_migration(&cell.store, MOVE).await;
     reassign_instance(&cell.store, GUEST, B).await;
@@ -321,4 +326,69 @@ async fn a_disk_nobody_can_tell_about_is_named() {
     cell.a.agent.resync().await;
     assert!(!cell.a.has_a_disk().await);
     assert_eq!(cell.named_by(A).await, Some(vec![]));
+}
+
+/// On storage both nodes have, what is beside the guest is the disk it runs from. Told of
+/// it, a node names nothing. Not told, it names it, and deletes it just as little.
+#[tokio::test]
+async fn the_disk_of_a_guest_on_shared_storage_is_nobodys_to_clear_away() {
+    for is_told in [true, false] {
+        let store = store();
+        create_port(&store, PORT, "10.0.0.5/24", A).await;
+        create_instance(&store, GUEST, Some(A), Some(A), &[PORT]).await;
+        let network = FakeNetwork::new();
+        let machine = |id| {
+            let vmm = network.host(id);
+            let mut config = AgentConfig::new(id, REGION, CELL);
+            config.shared_state = is_told;
+            let wires = std::sync::Arc::new(FakeDatapath::new());
+            let agent = Agent::new(
+                store.clone(),
+                config,
+                std::sync::Arc::new(vmm.clone()),
+                wires,
+            );
+            let (store, agent) = (store.clone(), agent.pretend_no_networks());
+            Machine { store, agent, vmm }
+        };
+        let (a, b) = (machine(A), machine(B));
+        create_node(&store, A).await;
+        create_node(&store, B).await;
+        let cell = Cell { store, a, b };
+        cell.a.agent.resync().await;
+        assert!(cell.a.vmm.is_running(GUEST));
+
+        // Deleted on the way, and the guest was started again since.
+        cell.asks(MOVE, A, B).await;
+        for _ in 0..3 {
+            cell.b.agent.resync().await;
+        }
+        request_delete_migration(&cell.store, MOVE).await;
+        let after = Some(Timestamp(Timestamp::now().0 + 1));
+        cell.guest_is_reported(InstanceState::Running, after).await;
+        // Nobody but the destination looks before it is gone.
+        for _ in 0..3 {
+            cell.b.agent.resync().await;
+            assert!(cell.b.has_a_disk().await, "told: {is_told}");
+        }
+        cell.a.agent.resync().await;
+        assert!(cell.a.vmm.is_running(GUEST));
+        let named = if is_told { Some(vec![]) } else { just(GUEST) };
+        assert_eq!(cell.named_by(B).await, named, "told: {is_told}");
+        if !is_told {
+            continue;
+        }
+        // And there and back.
+        for (name, from, to) in [(THERE, A, B), (BACK, B, A)] {
+            cell.asks(name, from, to).await;
+            cell.arrives(name, to).await;
+            for _ in 0..3 {
+                cell.both().await;
+            }
+            assert!(cell.a.has_a_disk().await && cell.b.has_a_disk().await);
+            assert_eq!(cell.named_by(A).await, Some(vec![]));
+            assert_eq!(cell.named_by(B).await, Some(vec![]));
+        }
+        assert!(cell.a.vmm.is_running(GUEST));
+    }
 }

@@ -28,6 +28,7 @@ use velstra_cloud_model::{
 };
 
 use crate::{
+    disk_transfer::DiskHere,
     host::{
         Datapath, HostError, HostState, OpenDisk, ProgrammedPort, ReceivedVolume, Receiver, Result,
         Transfer, VmObservation, VmRequest, Vmm,
@@ -222,6 +223,8 @@ struct Machine {
     state_dir_id: String,
     /// What this machine has written down beside a root disk: guest to move.
     expects: BTreeMap<String, String>,
+    /// Root disks that a move has copied here: guest to move.
+    copied: BTreeMap<String, String>,
 }
 
 /// The name of the directory all machines on one [`FakeNetwork`] share.
@@ -417,6 +420,13 @@ impl FakeVmm {
             let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
             m.disks.contains(instance).then(size)
         })
+    }
+
+    /// The root disk of this guest is here, and a move has copied it.
+    pub fn has_a_copy(&self, instance: &str, migration: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.disks.insert(instance.to_string());
+        m.copied.insert(instance.into(), migration.into());
     }
 
     /// Start nothing from here on, or start guests again with `None`.
@@ -1560,6 +1570,16 @@ impl Vmm for FakeVmm {
             )));
         }
         Ok(self.disk_in_reach(instance))
+    }
+
+    async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
+        let is_whole = self.root_disk_gib(instance).await?.is_some();
+        let m = self.machine.lock().unwrap();
+        let copied_by = m.copied.get(instance).cloned().into_iter().collect();
+        Ok(is_whole.then_some(DiskHere {
+            is_whole,
+            copied_by,
+        }))
     }
 
     fn pull_the_plug(&self, instance: &str) -> Result<()> {

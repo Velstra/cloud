@@ -25,7 +25,7 @@ use velstra_cloud_model::{
     throttle::Limits,
 };
 
-use crate::image_fetch::ImageSource;
+use crate::{disk_transfer::DiskHere, image_fetch::ImageSource};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -427,10 +427,14 @@ pub trait Vmm: Send + Sync + 'static {
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
 
-    /// Whether anything of a root disk of this guest is here: the disk itself, or a copy
-    /// that has not come to its end.
-    async fn has_some_of_its_disk(&self, instance: &str) -> Result<bool> {
-        Ok(self.root_disk_gib(instance).await?.is_some())
+    /// What is here of a root disk of this guest: the disk itself, or a copy that has not
+    /// come to its end. Nobody has copied it, as long as nothing says so.
+    async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
+        let is_whole = self.root_disk_gib(instance).await?.is_some();
+        Ok(is_whole.then(|| DiskHere {
+            is_whole,
+            ..Default::default()
+        }))
     }
 
     /// The name of the directory the guests are in. Every node that reaches the same
