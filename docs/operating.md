@@ -159,10 +159,17 @@ directory is not writable, or something holds the disk open. A copy waits until 
 was started again where it is. If the guest cannot be started there because its disk is
 gone, the copy is the disk to go on with: do not remove it before you have looked.
 
-On storage that several nodes share there is one disk, and nothing is left behind. Such
-nodes need `VELSTRA_SHARED_STATE=1`. One that was not told so may name the disk a guest
-runs from. It does not delete it, because no move has copied it there, and its log says
-so: set the variable and restart the agent, and remove nothing.
+A node deletes the disk of a guest that another node has only if it is written down beside
+it that the move has copied it: `root.<uid>.sent` where it was copied from and
+`root.<uid>.copied` where it was copied to, with the `meta.uid` of the migration. Without
+that it names the disk and leaves it, and its log says so. There are two reasons for it:
+
+- The directory is storage that several nodes share. Then there is one disk, and it is the
+  one the guest runs from. Set `VELSTRA_SHARED_STATE=1` on each of these nodes, restart
+  their agents, and remove nothing.
+- The guest was moved before the node agents wrote this down. Make sure that the nodes do
+  not share the directory and that the guest runs on the other node, then delete the
+  guest's directory under `/var/lib/velstra/instances` on the node that is named.
 
 The record of the migration stays as long as the disk does. Before a node leaves the cell
 for good, look here first: once it is deleted, nothing says any more what is on it.

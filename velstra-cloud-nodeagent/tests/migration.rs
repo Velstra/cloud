@@ -969,6 +969,7 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
     // Arrival alone is not enough to discard the source copy: the receipt is
     // what distinguishes a completed move from one that still needs rollback.
     let mut completed = read_migration(&cell.store, M1).await;
+    cell.source_vmm.has_sent(I1, &completed.meta.uid);
     completed.status.completed_at = None;
     migrations(&cell.store)
         .update(

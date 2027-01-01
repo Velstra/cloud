@@ -154,7 +154,12 @@ impl Config {
             .await
             .map_err(|_| {
                 HostError::failed("local disk transfer timed out; the source retains ownership")
-            })?
+            })??;
+        // Only now, and before the guest is handed over: without it this disk stays.
+        let sent = source.with_file_name(format!("{COPY_BEGINS}{uid}{IS_SENT}"));
+        tokio::task::spawn_blocking(move || write_down(&sent))
+            .await
+            .map_err(|e| HostError::failed(e.to_string()))?
     }
 }
 
@@ -162,6 +167,8 @@ const COPY_BEGINS: &str = "root.";
 const COPY_ENDS: &str = ".incoming";
 /// Says beside a root disk that a move has copied it there.
 const IS_COPIED: &str = ".copied";
+/// Says beside a root disk that a move has copied it from there, and the copy is whole.
+const IS_SENT: &str = ".sent";
 /// Says beside a root disk that a move is copying it from there.
 const LEAVES: &str = ".leaving";
 const ONE_DIRECTORY: &str = "both nodes keep their guests in one directory, so there is nothing \
@@ -174,6 +181,9 @@ pub struct DiskHere {
     pub is_whole: bool,
     /// The uids of the moves that have copied it here.
     pub copied_by: BTreeSet<String>,
+    /// The uids of the moves that have copied it from here, and since when it has not
+    /// been written to.
+    pub sent_by: BTreeSet<String>,
 }
 
 impl DiskHere {
@@ -185,6 +195,7 @@ impl DiskHere {
             let middle = |ends| file.strip_prefix(COPY_BEGINS)?.strip_suffix(ends);
             is_some |= file == disk || middle(COPY_ENDS).is_some();
             here.copied_by.extend(middle(IS_COPIED).map(str::to_string));
+            here.sent_by.extend(middle(IS_SENT).map(str::to_string));
         }
         is_some.then_some(here)
     }
@@ -193,6 +204,36 @@ impl DiskHere {
     pub fn is_copy_of(&self, uid: &str) -> bool {
         !self.is_whole || self.copied_by.contains(uid)
     }
+}
+
+/// Keep of the moves that have copied this disk from here those that have done so since
+/// it was last written to. What the guest wrote after that, no other node has.
+pub(crate) fn drop_outdated(here: &mut DiskHere, dir: &Path, disk: &str) -> std::io::Result<()> {
+    if here.sent_by.is_empty() || !here.is_whole {
+        return Ok(());
+    }
+    let written = std::fs::metadata(dir.join(disk))?.modified()?;
+    let mut current = BTreeSet::new();
+    for uid in &here.sent_by {
+        let sent = dir.join(format!("{COPY_BEGINS}{uid}{IS_SENT}"));
+        if std::fs::metadata(sent)?.modified()? >= written {
+            current.insert(uid.clone());
+        }
+    }
+    here.sent_by = current;
+    Ok(())
+}
+
+/// Make this file anew, so that it is there after a power failure as well.
+fn write_down(file: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut made = std::fs::File::create(file)?;
+    made.write_all(b"copied\n")?;
+    made.sync_all()?;
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// A file that is there for as long as a copy takes.

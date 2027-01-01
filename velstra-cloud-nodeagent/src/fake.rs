@@ -225,6 +225,8 @@ struct Machine {
     expects: BTreeMap<String, String>,
     /// Root disks that a move has copied here: guest to move.
     copied: BTreeMap<String, String>,
+    /// Root disks that a move has copied from here: guest to move.
+    sent: BTreeMap<String, String>,
 }
 
 /// The name of the directory all machines on one [`FakeNetwork`] share.
@@ -427,6 +429,12 @@ impl FakeVmm {
         let mut m = self.machine.lock().unwrap();
         m.disks.insert(instance.to_string());
         m.copied.insert(instance.into(), migration.into());
+    }
+
+    /// A move has copied the root disk of this guest from here.
+    pub fn has_sent(&self, instance: &str, migration: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.sent.insert(instance.into(), migration.into());
     }
 
     /// Start nothing from here on, or start guests again with `None`.
@@ -1488,6 +1496,8 @@ impl Vmm for FakeVmm {
             return Err(HostError::failed("the device is held by another guest"));
         }
         m.arrived.remove(&request.instance);
+        // It writes to its disk from here on.
+        m.sent.remove(&request.instance);
         *m.boots.entry(request.instance.clone()).or_default() += 1;
         m.next_pid += 1;
         let pid = m.next_pid;
@@ -1575,10 +1585,11 @@ impl Vmm for FakeVmm {
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         let is_whole = self.root_disk_gib(instance).await?.is_some();
         let m = self.machine.lock().unwrap();
-        let copied_by = m.copied.get(instance).cloned().into_iter().collect();
-        Ok(is_whole.then_some(DiskHere {
+        let by = |moves: &BTreeMap<String, String>| moves.get(instance).cloned().into_iter();
+        Ok(is_whole.then(|| DiskHere {
             is_whole,
-            copied_by,
+            copied_by: by(&m.copied).collect(),
+            sent_by: by(&m.sent).collect(),
         }))
     }
 
@@ -1624,6 +1635,8 @@ impl Vmm for FakeVmm {
         let (network, id) = (m.network.clone(), m.state_dir_id.clone());
         m.disks.remove(instance);
         m.disk_gib.remove(instance);
+        m.copied.remove(instance);
+        m.sent.remove(instance);
         drop(m);
         for host in network.sharing(&id) {
             host.lock().unwrap().disks.remove(instance);

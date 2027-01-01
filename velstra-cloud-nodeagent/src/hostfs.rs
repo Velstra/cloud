@@ -254,8 +254,15 @@ fn size_of_disk(path: &Path) -> Result<Option<u64>> {
 
 /// What a guest's directory has of its root disk. See [`crate::disk_transfer`].
 pub async fn disk_here(dir: &Path) -> Result<Option<DiskHere>> {
-    let names = dir_names(dir).await?;
-    Ok(DiskHere::among(ROOT_DISK, names.iter().map(String::as_str)))
+    on_file_within(dir, LOOK_TAKES, |dir| {
+        let names = read_dir_names(dir)?;
+        let mut here = DiskHere::among(ROOT_DISK, names.iter().map(String::as_str));
+        if let Some(here) = &mut here {
+            crate::disk_transfer::drop_outdated(here, dir, ROOT_DISK)?;
+        }
+        Ok(here)
+    })
+    .await
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -1476,6 +1483,29 @@ mod tests {
             let is_copy = |uid: &str| here.as_ref().is_some_and(|here| here.is_copy_of(uid));
             assert_eq!(is_copy("0190-ab"), !copies.is_empty(), "{files:?}");
             assert_eq!(is_copy("another"), whole == Some(false), "{files:?}");
+        }
+    }
+
+    /// What the guest wrote after the copy was made is nowhere else.
+    #[tokio::test]
+    async fn a_disk_that_was_written_to_since_is_not_one_that_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, seconds: u64| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            file.set_modified(when).unwrap();
+        };
+        at("root.0190-ab.sent", 20);
+        at("root.0190-cd.sent", 40);
+        for (written, by) in [
+            (10, &["0190-ab", "0190-cd"][..]),
+            (30, &["0190-cd"]),
+            (50, &[]),
+        ] {
+            at("root.raw", written);
+            let here = super::disk_here(dir.path()).await.unwrap().unwrap();
+            assert!(here.sent_by.iter().eq(by), "{written}: {here:?}");
+            assert!(here.copied_by.is_empty());
         }
     }
 

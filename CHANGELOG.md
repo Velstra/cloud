@@ -100,8 +100,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   old one of a guest that has left, or the copy of a move that was deleted on the way. The
   node deletes it when the guest needs it no more, lists it in `status.oldDisks` until
   then, and the alert `old-disk-left` names the node. A guest that moves back to a node
-  keeps the disk it brings. *Upgrading:* a receiver that filters alerts by the name of the
-  rule needs the new one.
+  keeps the disk it brings. A node deletes such a disk only if it is written down beside it
+  that the move has copied it. *Upgrading:* a receiver that filters alerts by the name of
+  the rule needs the new one. The old disks of guests that were moved before the upgrade
+  are named and stay; `docs/operating.md` says how to remove them.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.

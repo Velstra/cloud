@@ -6,6 +6,9 @@
 //! is deleted when the guest is known to need it no more, and named until it is gone.
 //!
 //! Nothing is deleted because something could not be read, and nothing is said to be gone.
+//! Nor because of the record of a move alone: a node deletes the disk of a guest that
+//! another one has only if it is written down beside it that the move has copied it, from
+//! here or to here. On storage both nodes have, no move copies anything.
 
 use std::collections::BTreeMap;
 
@@ -53,8 +56,8 @@ impl LeftDisks {
 struct Moves<'a> {
     /// One is not over.
     is_one_open: bool,
-    /// When the last one was asked for that took it away from here.
-    left: Option<Timestamp>,
+    /// When the last one was asked for that took it away from here, and its uid.
+    left: Option<(Timestamp, &'a str)>,
     /// And the last one that brought it.
     came: Option<Timestamp>,
     /// Those to here that were deleted before the guest came.
@@ -64,11 +67,21 @@ struct Moves<'a> {
 impl Moves<'_> {
     /// Whether the guest, which another node has, needs nothing of what is here.
     fn is_done_with(&self, guest: &Instance, here: &DiskHere) -> bool {
-        // It may have come back since, and gone in another way than by a move.
-        let has_left = self.left > self.came;
         let mut deleted = self.did_not_come.iter();
-        (has_left || self.is_a_copy(here))
-            && deleted.all(|migration| runs_without_the_copy(migration, guest))
+        self.is_one_of_two(here) && deleted.all(|migration| runs_without_the_copy(migration, guest))
+    }
+
+    /// Whether what is here was copied, so that the guest has another one.
+    fn is_one_of_two(&self, here: &DiskHere) -> bool {
+        self.was_sent(here) || self.is_a_copy(here)
+    }
+
+    /// Whether the move that took the guest away has copied its disk from here. It may
+    /// have come back since, and gone in another way than by a move.
+    fn was_sent(&self, here: &DiskHere) -> bool {
+        self.left.is_some_and(|(left, by)| {
+            self.came.is_none_or(|came| left > came) && here.sent_by.contains(by)
+        })
     }
 
     /// Whether one of those that were deleted has copied here what is here. If not, it may
@@ -145,11 +158,14 @@ impl Agent {
             }
             let moves = guests.entry(migration.guest()).or_default();
             let is_from_here = migration.source() == me;
-            let asked_for = Some(migration.meta.created_at);
+            let asked_for = migration.meta.created_at;
             match migration.status.completed_at {
                 _ if is_open(migration) => moves.is_one_open = true,
-                Some(_) if is_from_here => moves.left = moves.left.max(asked_for),
-                Some(_) => moves.came = moves.came.max(asked_for),
+                Some(_) if is_from_here => {
+                    let this = Some((asked_for, migration.meta.uid.as_str()));
+                    moves.left = moves.left.max(this);
+                }
+                Some(_) => moves.came = moves.came.max(Some(asked_for)),
                 None if is_from_here => {}
                 None => moves.did_not_come.push(migration),
             }
@@ -187,8 +203,8 @@ impl Agent {
             Ok(Some(_)) if moves.is_one_open => return Left::InUse,
             // While nobody has the guest, it is not yet anybody else's.
             Ok(Some(now)) if now.status.node.is_none() || !moves.is_done_with(&now, &here) => {
-                if moves.left <= moves.came && !moves.is_a_copy(&here) {
-                    tracing::warn!(instance = %guest, "a disk of a guest that did not move here is not deleted: no move has copied it. If this directory is storage that several nodes share, set VELSTRA_SHARED_STATE=1");
+                if !moves.is_one_of_two(&here) {
+                    tracing::warn!(instance = %guest, "the disk of a guest that another node has is not deleted: nothing beside it says that a move has copied it. If this directory is storage that several nodes share, set VELSTRA_SHARED_STATE=1");
                 }
                 return Left::Something;
             }

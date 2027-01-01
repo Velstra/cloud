@@ -143,6 +143,11 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     assert!(mark.exists(), "it does not say that it is a copy");
 
     // Where both nodes have one directory, the disk there is the one here.
+    let uid = &migration.meta.uid;
+    assert!(
+        disk.with_file_name(format!("root.{uid}.sent")).exists(),
+        "the source does not say that it has copied it"
+    );
     let again = copies_to(dir.path().join("there"));
     let copy = again.copy(DESTINATION, GUEST, "another", &copied, 10);
     let why = copy.await.unwrap_err().to_string();
@@ -154,4 +159,20 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     files.sort();
     let mark = mark.file_name().unwrap().to_str().unwrap();
     assert_eq!(files, [mark, "root.raw"], "nothing else is left there");
+
+    // A copy whose end the other side has not confirmed is not said to be one.
+    let elsewhere = dir.path().join("elsewhere");
+    script(
+        dir.path(),
+        "ssh",
+        "for last; do :; done\ncase \"$last\" in *.incoming*) exit 1;; esac\nexec sh -c \"$last\"",
+    );
+    let copy = copies_to(elsewhere)
+        .copy(DESTINATION, GUEST, "cut-off", &disk, 10)
+        .await;
+    assert!(copy.is_err());
+    for left in ["sent", "leaving"] {
+        let left = disk.with_file_name(format!("root.cut-off.{left}"));
+        assert!(!left.exists(), "{}", left.display());
+    }
 }
