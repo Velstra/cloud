@@ -25,6 +25,17 @@ const GUEST: &str = "projects/p1/instances/i1";
 const PORT: &str = "projects/p1/ports/a";
 const MOVE: &str = "projects/p1/migrations/m1";
 
+/// How far the move has come that there is a record of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Record {
+    Completed,
+    Open,
+    /// Deleted before it was over, and not gone yet.
+    Deleted,
+}
+
+const RECORDS: [Record; 3] = [Record::Completed, Record::Open, Record::Deleted];
+
 /// Two machines, each with disks of its own.
 struct Cell {
     store: Arc<dyn velstra_cloud_store::Store>,
@@ -67,23 +78,18 @@ impl Cell {
         reassign_instance(&self.store, GUEST, B).await;
     }
 
-    /// A move to the second one that is over.
-    async fn has_a_record_of_its_move(&self) {
+    /// A move to the second one.
+    async fn has_a_record_of_its_move(&self, how: Record) {
         let status = MigrationStatus {
             node: Some(B.into()),
-            completed_at: Some(Timestamp::now()),
+            completed_at: (how == Record::Completed).then(Timestamp::now),
             ..Default::default()
         };
-        create_migration(
-            &self.store,
-            MOVE,
-            GUEST,
-            A,
-            B,
-            MigrationMode::Reboot,
-            status,
-        )
-        .await;
+        let mode = MigrationMode::Reboot;
+        create_migration(&self.store, MOVE, GUEST, A, B, mode, status).await;
+        if how == Record::Deleted {
+            request_delete_migration(&self.store, MOVE).await;
+        }
     }
 
     async fn stays_down_on_b(&self) {
@@ -150,7 +156,7 @@ async fn a_guest_that_never_had_a_disk_gets_one_wherever_it_comes() {
         cell.a.1.resync().await;
         assert!(!cell.a.0.is_running(GUEST));
         if is_moved {
-            cell.has_a_record_of_its_move().await;
+            cell.has_a_record_of_its_move(Record::Completed).await;
         }
         cell.is_given_to_b().await;
         for _ in 0..3 {
@@ -164,42 +170,46 @@ async fn a_guest_that_never_had_a_disk_gets_one_wherever_it_comes() {
 /// without a word about it. The record of the move does not have to stay.
 #[tokio::test]
 async fn a_guest_that_an_older_agent_gave_away_gets_no_new_one_either() {
-    let mut cell = Cell::new().await;
-    cell.has_a_record_of_its_move().await;
-    cell.is_given_to_b().await;
-    cell.stays_down_on_b().await;
+    for how in RECORDS {
+        let mut cell = Cell::new().await;
+        cell.has_a_record_of_its_move(how).await;
+        cell.is_given_to_b().await;
+        cell.stays_down_on_b().await;
 
-    let record = read_migration(&cell.store, MOVE).await;
-    let who = Writer::controller("test");
-    let all = migrations(&cell.store);
-    all.delete(MOVE, record.meta.revision, &who).await.unwrap();
-    cell.b.1 = agent(&cell.store, B, &cell.b.0);
-    cell.stays_down_on_b().await;
+        let record = read_migration(&cell.store, MOVE).await;
+        let who = Writer::controller("test");
+        let all = migrations(&cell.store);
+        all.delete(MOVE, record.meta.revision, &who).await.unwrap();
+        cell.b.1 = agent(&cell.store, B, &cell.b.0);
+        cell.stays_down_on_b().await;
+    }
 }
 
 /// The record of the move is of the guest that had this name before. The new one has never
 /// had a disk, and its node makes it one.
 #[tokio::test]
 async fn a_new_guest_with_the_name_of_one_that_was_moved_gets_its_disk() {
-    let cell = Cell::new().await;
-    cell.has_a_record_of_its_move().await;
-    let earlier = read_instance(&cell.store, GUEST).await;
-    let who = Writer::controller("test");
-    let all = instances(&cell.store);
-    all.delete(GUEST, earlier.meta.revision, &who)
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let new = create_instance(&cell.store, GUEST, Some(B), Some(B), &[]).await;
-    assert_ne!(new.meta.uid, earlier.meta.uid);
+    for how in RECORDS {
+        let cell = Cell::new().await;
+        cell.has_a_record_of_its_move(how).await;
+        let earlier = read_instance(&cell.store, GUEST).await;
+        let who = Writer::controller("test");
+        let all = instances(&cell.store);
+        all.delete(GUEST, earlier.meta.revision, &who)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let new = create_instance(&cell.store, GUEST, Some(B), Some(B), &[]).await;
+        assert_ne!(new.meta.uid, earlier.meta.uid);
 
-    for _ in 0..3 {
-        cell.b.1.resync().await;
+        for _ in 0..3 {
+            cell.b.1.resync().await;
+        }
+        assert!(cell.b.0.is_running(GUEST), "{how:?}");
+        let guest = read_instance(&cell.store, GUEST).await;
+        let said = condition(&guest.status.conditions, ROOT_DISK);
+        assert_eq!(said.status, ConditionStatus::True, "{said:?}");
     }
-    assert!(cell.b.0.is_running(GUEST));
-    let guest = read_instance(&cell.store, GUEST).await;
-    let said = condition(&guest.status.conditions, ROOT_DISK);
-    assert_eq!(said.status, ConditionStatus::True, "{said:?}");
 }
 
 /// Making it broke off, and it broke off again. The next pass begins anew, and until one
