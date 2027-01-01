@@ -174,7 +174,10 @@ guests are moved between them.
   `/var/lib/velstra/instances` on the node that has the guest now. Make sure first that
   nothing runs from it any more.
 - If the disk is lost or nothing on it matters, delete the guest and create it again. The new
-  one gets a new disk.
+  one gets a new disk. A guest is not deleted while a migration names it, also one that is
+  over: the refusal names them, so delete those first and wait until they are gone. The
+  record of a `Reboot` between nodes with disks of their own goes only once the old disk is
+  gone, see the next section.
 
 If `HostActions` says that the disk was removed while the guest runs, do not stop or move the
 guest. It has the removed file still open, and that is the only copy: save what is on it from
