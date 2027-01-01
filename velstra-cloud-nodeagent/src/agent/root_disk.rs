@@ -10,7 +10,7 @@ use velstra_cloud_model::{
     meta::ConditionStatus,
     migration::{Migration, MigrationMode},
     resources::Instance,
-    root_disk as guests_disk,
+    root_disk::{self as guests_disk, Seen},
 };
 
 use super::Agent;
@@ -65,6 +65,26 @@ impl Agent {
         Err(giving_up::cannot_follow(migration, &self.config.node))
     }
 
+    /// The source: whether the root disk that is to follow is still here. One that runs has
+    /// the file open when that was removed, and would lose it if it were stopped for the
+    /// move.
+    pub(super) async fn still_has_its_root_disk(
+        &self,
+        guest: &Instance,
+        is_running: bool,
+    ) -> Result<(), String> {
+        if !guest.spec.boot_volume.is_empty() {
+            return Ok(());
+        }
+        match self.vmm.root_disk_gib(&guest.meta.name.to_string()).await {
+            Ok(None) if is_running || guests_disk::is_elsewhere(guest, false) => {
+                Err(guests_disk::what_is_wrong(guest, is_running))
+            }
+            Err(error) if is_running => Err(error.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     /// The source: say of a guest that is let go that it has a root disk, if it is seen. If
     /// not, nothing is said: the next node then makes none for a guest that has had one.
     pub(super) async fn note_the_root_disk(&self, guest: &mut Instance) {
@@ -72,7 +92,7 @@ impl Agent {
         if guest.spec.boot_volume.is_empty()
             && let Ok(Some(_)) = self.vmm.root_disk_gib(&name).await
         {
-            guests_disk::note(guest, true, false);
+            guests_disk::note(guest, Seen::Here);
         }
     }
 

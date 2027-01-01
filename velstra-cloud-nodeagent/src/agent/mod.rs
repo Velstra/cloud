@@ -52,7 +52,7 @@ use velstra_cloud_model::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
-    root_disk as guests_disk,
+    root_disk::{self as guests_disk, Seen},
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -2176,6 +2176,7 @@ impl Agent {
         let mut waits = None;
         // Whether its root disk is here. Not asked of one that boots from a volume.
         let mut has_its_disk = None;
+        let mut seen = None;
         let mut is_disk_elsewhere = false;
         let has_arrived = cell.has_moved_here(stored, &self.config.node);
         let mut previous: Option<Vec<Action>> = None;
@@ -2232,7 +2233,15 @@ impl Agent {
                 None
             };
             if let Some(is_here) = has_its_disk {
-                guests_disk::note(&mut observed, is_here, has_arrived);
+                seen = Some(match is_here {
+                    true => Seen::Here,
+                    _ if host.may_run(&name) => Seen::NotWhileItRuns,
+                    _ if has_arrived => Seen::NotAfterAMove,
+                    _ => Seen::Not,
+                });
+            }
+            if let (Some(is_here), Some(seen)) = (has_its_disk, seen) {
+                guests_disk::note(&mut observed, seen);
                 is_disk_elsewhere = guests_disk::is_elsewhere(&observed, is_here);
             }
             let actions = reconcile_instance(
@@ -2371,10 +2380,7 @@ impl Agent {
             outcome = Err(why);
         }
         if outcome.is_ok() && is_disk_elsewhere && !stored.meta.is_deleting() {
-            let is_running = |vm: &crate::host::VmObservation| {
-                vm.state == velstra_cloud_model::resources::InstanceState::Running
-            };
-            let is_running = host.vms.get(&name).is_some_and(is_running);
+            let is_running = host.may_run(&name);
             outcome = Err(guests_disk::what_is_wrong(stored, is_running));
         }
 
@@ -2390,8 +2396,8 @@ impl Agent {
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
         next.status.on_node_loss = Some(stored.spec.on_node_loss);
-        if let Some(is_here) = has_its_disk {
-            guests_disk::note(&mut next, is_here, has_arrived);
+        if let Some(seen) = seen {
+            guests_disk::note(&mut next, seen);
         }
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as

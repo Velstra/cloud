@@ -348,7 +348,11 @@ impl Agent {
             // one. That counts for one that is off as well, as long as this node has not let
             // it go. It is started here again then, if it is wanted running.
             if (running_here || is_ours) && !migration.meta.is_deleting() {
-                if let Err(why) = self.can_give_its_root_disk(migration, &current) {
+                let can_follow = match self.can_give_its_root_disk(migration, &current) {
+                    Ok(()) => self.still_has_its_root_disk(&current, running_here).await,
+                    no => no,
+                };
+                if let Err(why) = can_follow {
                     self.forget_the_copy(migration);
                     self.handover_asked.lock().unwrap().remove(&name);
                     moving.trouble.insert(name, why);

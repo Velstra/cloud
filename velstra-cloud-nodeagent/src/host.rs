@@ -249,6 +249,12 @@ impl HostState {
                 vm.state == velstra_cloud_model::resources::InstanceState::Running
             })
     }
+
+    /// Whether it runs here as far as anybody can tell: also one whose hypervisor is there
+    /// and does not answer.
+    pub fn may_run(&self, instance: &str) -> bool {
+        self.unanswered.contains(instance) || self.runs(instance)
+    }
 }
 
 impl HostState {

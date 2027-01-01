@@ -11,7 +11,7 @@ use velstra_cloud_model::{
     meta::Timestamp,
     migration::{MigrationMode, MigrationStatus},
     resources::{DesiredState, ImageFormat},
-    root_disk::ROOT_DISK,
+    root_disk::{ROOT_DISK, Seen, note},
 };
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, FakeDatapath, FakeVmm, Vmm,
@@ -267,19 +267,32 @@ async fn what_is_left_of_an_unfinished_disk_is_not_a_disk() {
     assert!(start[MIB..].iter().all(|byte| *byte == 0));
 }
 
-/// The file was removed under it. It is not stopped, and its node says not to do that.
+/// The file was removed under it. It is not stopped, and its node says not to do that. So
+/// does one that has not seen the disk before, or to which the hypervisor does not answer.
 #[tokio::test]
 async fn a_guest_that_runs_without_its_disk_runs_on() {
-    let cell = Cell::new().await;
-    cell.a.1.resync().await;
-    cell.a.0.start_detached_elsewhere(GUEST);
-    for _ in 0..2 {
+    for (is_noted, answers) in [(true, true), (false, true), (false, false)] {
+        let case = format!("noted: {is_noted}, answers: {answers}");
+        let cell = Cell::new().await;
         cell.a.1.resync().await;
-        assert!(cell.a.0.is_running(GUEST));
+        cell.a.0.start_detached_elsewhere(GUEST);
+        if !is_noted {
+            let mut guest = read_instance(&cell.store, GUEST).await;
+            guest.status.conditions.retain(|c| c.kind != ROOT_DISK);
+            note(&mut guest, Seen::Not);
+            let all = instances(&cell.store);
+            all.update(&guest, &Writer::agent(A)).await.unwrap();
+        }
+        if !answers {
+            cell.a.0.answers_unclearly(GUEST, true);
+        }
+        for _ in 0..2 {
+            cell.a.1.resync().await;
+        }
+        assert_eq!(cell.a.0.count(Fault::Disk, GUEST), 1, "{case}");
+        assert_eq!(cell.a.0.count(Fault::Stop, GUEST), 0, "{case}");
+        let guest = read_instance(&cell.store, GUEST).await;
+        let said = condition(&guest.status.conditions, "HostActions");
+        assert!(said.message.contains("do not stop"), "{case}: {said:?}");
     }
-    assert_eq!(cell.a.0.count(Fault::Disk, GUEST), 1);
-    assert_eq!(cell.a.0.count(Fault::Stop, GUEST), 0);
-    let guest = read_instance(&cell.store, GUEST).await;
-    let said = condition(&guest.status.conditions, "HostActions");
-    assert!(said.message.contains("do not stop"), "{said:?}");
 }
