@@ -11,9 +11,10 @@ use common::{
     *,
 };
 use velstra_cloud_model::{
-    Condition,
+    Condition, ConditionStatus, Writer,
     handover::is_accepted,
     migration::{MigrationMode, MigrationStatus, migration_condition},
+    root_disk::ROOT_DISK,
 };
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, fake::Fault,
@@ -256,4 +257,27 @@ async fn a_guest_moves_where_its_disk_can_follow() {
         }
         assert_eq!(cell.holder().await.is_none(), leaves, "{told:?}");
     }
+}
+
+/// Its node says that it has one at the latest when it lets it go, also when its agent
+/// was started only for the end of the move.
+#[tokio::test]
+async fn a_guest_is_not_handed_over_without_a_word_about_its_disk() {
+    let cell = Cell::new(Told::Shares, Told::Shares).await;
+    cell.asks(MigrationMode::Reboot).await;
+    for _ in 0..8 {
+        let mut guest = read_instance(&cell.store, GUEST).await;
+        let said = guest.status.conditions.iter().find(|c| c.kind == ROOT_DISK);
+        if guest.status.node.is_none() {
+            let said = said.expect("nothing is said of the disk");
+            assert_eq!(said.status, ConditionStatus::True);
+            return;
+        }
+        // As an agent from before this condition leaves it.
+        guest.status.conditions.retain(|c| c.kind != ROOT_DISK);
+        let all = instances(&cell.store);
+        all.update(&guest, &Writer::agent(A)).await.unwrap();
+        cell.both().await;
+    }
+    panic!("it was not let go");
 }

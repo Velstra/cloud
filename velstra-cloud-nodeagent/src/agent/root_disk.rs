@@ -10,6 +10,7 @@ use velstra_cloud_model::{
     meta::ConditionStatus,
     migration::{Migration, MigrationMode},
     resources::Instance,
+    root_disk as guests_disk,
 };
 
 use super::Agent;
@@ -62,6 +63,21 @@ impl Agent {
             return Ok(());
         }
         Err(giving_up::cannot_follow(migration, &self.config.node))
+    }
+
+    /// The source: say of a guest that is let go whether it has a root disk, if nobody has
+    /// yet. If this node cannot tell, it says nothing, and the next one takes it that there
+    /// is one.
+    pub(super) async fn note_the_root_disk(&self, guest: &mut Instance) {
+        if !guest.spec.boot_volume.is_empty() || guests_disk::is_noted(guest) {
+            return;
+        }
+        let name = guest.meta.name.to_string();
+        match self.vmm.root_disk_gib(&name).await {
+            Ok(disk) => guests_disk::note(guest, disk.is_some(), false),
+            Err(error) => tracing::warn!(instance = %name, %error,
+                "whether this guest has a root disk cannot be said as it is handed over"),
+        }
     }
 
     /// The destination: find the root disk, and write this move down beside it. Nothing

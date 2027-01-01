@@ -804,6 +804,8 @@ pub async fn create_disk(
     }
     file.sync_all().await?;
     std::fs::rename(&partial, &path)?;
+    // And its name as well: once it is said that the guest has a disk, none is made again.
+    std::fs::File::open(&dir)?.sync_all()?;
     Ok(())
 }
 

@@ -1047,6 +1047,7 @@ impl Agent {
         next.status.devices = Vec::new();
         next.status.addresses = Vec::new();
         next.status.observed_generation = stored.meta.generation;
+        self.note_the_root_disk(&mut next).await;
         set_condition(
             &mut next.status.conditions,
             host_condition(&Ok(()), stored.meta.generation),

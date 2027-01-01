@@ -3,16 +3,21 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::{io::Read, sync::Arc};
 
 use common::*;
 use velstra_cloud_model::{
     ConditionStatus, Writer,
     meta::Timestamp,
     migration::{MigrationMode, MigrationStatus},
-    resources::DesiredState,
+    resources::{DesiredState, ImageFormat},
+    root_disk::ROOT_DISK,
 };
-use velstra_cloud_nodeagent::{Agent, AgentConfig, FakeDatapath, FakeVmm, Vmm, fake::Fault};
+use velstra_cloud_nodeagent::{
+    Agent, AgentConfig, FakeDatapath, FakeVmm, Vmm,
+    fake::Fault,
+    hostfs::{Layout, create_disk, root_disk_gib},
+};
 
 const A: &str = "node-a";
 const B: &str = "node-b";
@@ -170,4 +175,101 @@ async fn a_guest_that_an_older_agent_gave_away_gets_no_new_one_either() {
     all.delete(MOVE, record.meta.revision, &who).await.unwrap();
     cell.b.1 = agent(&cell.store, B, &cell.b.0);
     cell.stays_down_on_b().await;
+}
+
+/// The record of the move is of the guest that had this name before. The new one has never
+/// had a disk, and its node makes it one.
+#[tokio::test]
+async fn a_new_guest_with_the_name_of_one_that_was_moved_gets_its_disk() {
+    let cell = Cell::new().await;
+    cell.has_a_record_of_its_move().await;
+    let earlier = read_instance(&cell.store, GUEST).await;
+    let who = Writer::controller("test");
+    let all = instances(&cell.store);
+    all.delete(GUEST, earlier.meta.revision, &who)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let new = create_instance(&cell.store, GUEST, Some(B), Some(B), &[]).await;
+    assert_ne!(new.meta.uid, earlier.meta.uid);
+
+    for _ in 0..3 {
+        cell.b.1.resync().await;
+    }
+    assert!(cell.b.0.is_running(GUEST));
+    let guest = read_instance(&cell.store, GUEST).await;
+    let said = condition(&guest.status.conditions, ROOT_DISK);
+    assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+}
+
+/// Making it broke off, and it broke off again. The next pass begins anew, and until one
+/// has come to its end the guest counts as one without a disk.
+#[tokio::test]
+async fn a_disk_that_was_not_finished_is_made_again() {
+    let cell = Cell::new().await;
+    cell.a.0.fail(Fault::Disk, GUEST, "no space left on device");
+    for _ in 0..2 {
+        cell.a.1.resync().await;
+        let guest = read_instance(&cell.store, GUEST).await;
+        let said = condition(&guest.status.conditions, ROOT_DISK);
+        assert_eq!(said.status, ConditionStatus::Unknown, "{said:?}");
+    }
+    cell.a.0.heal(Fault::Disk, GUEST);
+    cell.a.1.resync().await;
+    assert!(cell.a.0.is_running(GUEST));
+    let guest = read_instance(&cell.store, GUEST).await;
+    let said = condition(&guest.status.conditions, ROOT_DISK);
+    assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+}
+
+/// The same on a real directory: what is not whole does not have the name of the disk.
+#[tokio::test]
+async fn what_is_left_of_an_unfinished_disk_is_not_a_disk() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout {
+        run_dir: dir.path().join("run"),
+        ..Default::default()
+    };
+    let disk = layout.disk(GUEST);
+    let (image, gone) = (dir.path().join("image"), dir.path().join("gone"));
+    std::fs::write(&image, vec![7; MIB]).unwrap();
+    let make = |image, gib| create_disk(&layout, GUEST, gib, Some(image), ImageFormat::Raw);
+
+    // The image is not there, and the disk cannot become as large as it has to be.
+    let too_large = u64::MAX;
+    for (image, gib) in [(&gone, 1), (&image, too_large)] {
+        make(image, gib).await.unwrap_err();
+        assert_eq!(root_disk_gib(&disk).await.unwrap(), None, "{gib}");
+    }
+    // The agent was killed while it copied.
+    let copied = layout.dir(GUEST).join("root.raw.partial");
+    std::fs::write(&copied, vec![9; 2 * MIB]).unwrap();
+    assert_eq!(root_disk_gib(&disk).await.unwrap(), None);
+
+    make(&image, 1).await.unwrap();
+    assert_eq!(root_disk_gib(&disk).await.unwrap(), Some(1));
+    let mut start = vec![0; 2 * MIB];
+    std::fs::File::open(&disk)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .unwrap();
+    assert!(start[..MIB].iter().all(|byte| *byte == 7));
+    assert!(start[MIB..].iter().all(|byte| *byte == 0));
+}
+
+/// The file was removed under it. It is not stopped, and its node says not to do that.
+#[tokio::test]
+async fn a_guest_that_runs_without_its_disk_runs_on() {
+    let cell = Cell::new().await;
+    cell.a.1.resync().await;
+    cell.a.0.start_detached_elsewhere(GUEST);
+    for _ in 0..2 {
+        cell.a.1.resync().await;
+        assert!(cell.a.0.is_running(GUEST));
+    }
+    assert_eq!(cell.a.0.count(Fault::Disk, GUEST), 1);
+    assert_eq!(cell.a.0.count(Fault::Stop, GUEST), 0);
+    let guest = read_instance(&cell.store, GUEST).await;
+    let said = condition(&guest.status.conditions, "HostActions");
+    assert!(said.message.contains("do not stop"), "{said:?}");
 }

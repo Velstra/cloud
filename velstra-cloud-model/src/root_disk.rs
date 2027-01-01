@@ -46,8 +46,22 @@ pub fn is_elsewhere(guest: &Instance, is_here: bool) -> bool {
     !is_here && guest.spec.boot_volume.is_empty() && had_one(guest)
 }
 
-/// What the node says of such a guest.
-pub fn why_it_stays_down(guest: &Instance) -> String {
+/// Whether a node has said anything of the disk of this guest.
+pub fn is_noted(guest: &Instance) -> bool {
+    condition(&guest.status.conditions, ROOT_DISK).is_some()
+}
+
+/// What the node says of such a guest. One that runs has the file open that was removed,
+/// and nobody else has it.
+pub fn what_is_wrong(guest: &Instance, is_running: bool) -> String {
+    if is_running {
+        return format!(
+            "the root disk of {name} was removed from this node while the guest runs, which has \
+             the only copy open: do not stop or move it before what is on it is saved. Once it \
+             is down it gets no new one from its image",
+            name = guest.meta.name
+        );
+    }
     format!(
         "the root disk of {name} is not on this node, and a guest that had one gets no new one \
          from its image. See that the storage with its disk is mounted here, or bring its \
@@ -121,6 +135,15 @@ mod tests {
     fn it_starts_when_its_disk_is_there() {
         let starts = |a: &Action| matches!(a, Action::StartVm { .. });
         assert!(asked(&guest(true), true).iter().any(starts));
+    }
+
+    /// A tenant is told by these words what became of the disk.
+    #[test]
+    fn a_guest_that_runs_is_not_to_be_stopped() {
+        let said = what_is_wrong(&guest(true), true);
+        assert!(said.contains("do not stop or move it"), "{said}");
+        let said = what_is_wrong(&guest(true), false);
+        assert!(said.contains("the guest starts once it is there"), "{said}");
     }
 
     #[test]

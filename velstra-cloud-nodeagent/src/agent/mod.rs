@@ -2371,7 +2371,11 @@ impl Agent {
             outcome = Err(why);
         }
         if outcome.is_ok() && is_disk_elsewhere && !stored.meta.is_deleting() {
-            outcome = Err(guests_disk::why_it_stays_down(stored));
+            let is_running = |vm: &crate::host::VmObservation| {
+                vm.state == velstra_cloud_model::resources::InstanceState::Running
+            };
+            let is_running = host.vms.get(&name).is_some_and(is_running);
+            outcome = Err(guests_disk::what_is_wrong(stored, is_running));
         }
 
         // "Let go" is an observation, not a conclusion drawn from the action
