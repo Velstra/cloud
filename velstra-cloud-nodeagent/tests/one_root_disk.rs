@@ -8,6 +8,7 @@ use std::{io::Read, sync::Arc};
 use common::*;
 use velstra_cloud_model::{
     ConditionStatus, Writer,
+    disk_id::{self, Said},
     meta::Timestamp,
     migration::{MigrationMode, MigrationStatus},
     resources::{DesiredState, ImageFormat},
@@ -124,6 +125,23 @@ async fn a_guest_that_comes_without_its_disk_gets_no_new_one() {
     // Somebody brings it.
     let brought = cell.b.0.create_disk(GUEST, 20, "", Default::default());
     brought.await.unwrap();
+    for _ in 0..3 {
+        cell.b.1.resync().await;
+        assert!(
+            !cell.b.0.is_running(GUEST),
+            "nobody has said which one it is"
+        );
+    }
+    let guest = read_instance(&cell.store, GUEST).await;
+    let Said::Id(its) = disk_id::said(&guest.status) else {
+        panic!("{:?}", guest.status.conditions);
+    };
+    let said = condition(&guest.status.conditions, "HostActions");
+    assert!(
+        said.message.contains(its) && said.message.contains(B),
+        "{said:?}"
+    );
+    cell.b.0.has_the_id(GUEST, Some(its));
     cell.b.1.resync().await;
     assert!(cell.b.0.is_running(GUEST));
     assert_eq!(

@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use velstra_cloud_model::disk_id::FILE as ID_FILE;
 
 use crate::host::{HostError, Result};
 
@@ -139,11 +140,17 @@ impl Config {
                     .chain([
                         host,
                         format!(
-                            "sync -f {0} && : > {3} && mv -f -- {0} {1} && sync -f {2}",
+                            // While the copy gets its name, no id says which disk it is.
+                            "sync -f {0} && rm -f -- {4} && : > {3} && mv -f -- {0} {1} && \
+                             printf '%s\\n' {6} > {5} && sync -f {5} && mv -f -- {5} {4} && \
+                             sync -f {2}",
                             quote(&partial.display().to_string()),
                             quote(&target.display().to_string()),
                             quote(&dir.display().to_string()),
-                            quote(&copied.display().to_string())
+                            quote(&copied.display().to_string()),
+                            quote(&dir.join(ID_FILE).display().to_string()),
+                            quote(&dir.join(crate::root_id::DRAFT).display().to_string()),
+                            quote(uid)
                         ),
                     ])
                     .collect(),

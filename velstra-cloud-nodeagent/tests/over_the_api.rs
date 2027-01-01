@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{scene::*, *};
 use velstra_cloud_model::{
     access::Writer,
-    ha,
+    disk_id, ha,
     migration::{MigrationMode, MigrationStatus},
     resources::InstanceState,
 };
@@ -184,6 +184,8 @@ async fn a_node_is_told_what_it_needs_to_recover_a_guest() {
         // Its root disk is on storage that both nodes reach.
         let reached = vmm.create_disk(GUEST, 20, "", Default::default());
         reached.await.unwrap();
+        let guest = read_instance(&cell.store, GUEST).await;
+        vmm.has_the_id(GUEST, Some(&disk_id::given_by(&guest, NODE)));
         let client = api::client(&cell.store, ELSEWHERE, has_copies).await;
         let agent = api::agent(client, ELSEWHERE, &vmm, &datapath);
         for _ in 0..3 {

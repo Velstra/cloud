@@ -44,6 +44,7 @@ use std::{
 pub use deadline::Deadline;
 use velstra_cloud_model::{
     access::Writer,
+    disk_id,
     meta::{Condition, ConditionStatus, Placement, set_condition},
     migration::{MigrationSpec, MigrationStatus},
     reconcile::{Action, instance_condition, reconcile_attachment, reconcile_instance},
@@ -52,9 +53,10 @@ use velstra_cloud_model::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
-    root_disk::{self as guests_disk, Seen},
+    root_disk as guests_disk,
 };
 use velstra_cloud_store::{Store, TypedStore};
+use which_disk::InPlace;
 
 use crate::{
     cell::{CellReader, StoreCell},
@@ -88,6 +90,7 @@ mod root_disk;
 mod status;
 mod taking;
 mod volumes;
+mod which_disk;
 mod whose;
 mod wiring;
 mod writing;
@@ -611,6 +614,8 @@ pub struct Agent {
     /// What cold moves have left here, as the last pass has found it. `None` until one
     /// has looked.
     left_disks: std::sync::Mutex<Option<left_disks::LeftDisks>>,
+    /// Files called like a root disk that are not known to be one of the guest.
+    other_disks: which_disk::OtherDisks,
     disk_copies: std::sync::Mutex<BTreeMap<String, tokio::task::JoinHandle<Result<(), String>>>>,
     /// The last reason a moving guest was warned about, so that a pass every
     /// two seconds does not repeat it.
@@ -705,6 +710,7 @@ impl Agent {
             sink: None,
             handover_asked: std::sync::Mutex::new(BTreeMap::new()),
             left_disks: std::sync::Mutex::new(None),
+            other_disks: Default::default(),
             disk_copies: std::sync::Mutex::new(BTreeMap::new()),
             said_about: std::sync::Mutex::new(BTreeMap::new()),
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
@@ -1735,7 +1741,8 @@ impl Agent {
                 // it again would be this node writing about an object it no
                 // longer owns — which the store would rightly refuse.
                 if instance.status.node.as_deref() == Some(self.config.node.as_str()) {
-                    self.release_instance(instance, pass).await;
+                    self.release_instance(instance, &moving, &host, cell, pass)
+                        .await;
                 }
                 continue;
             }
@@ -1772,10 +1779,13 @@ impl Agent {
                 }
                 Ownership::Claim => {
                     let me = self.config.node.clone();
+                    let mut taken = (*instance).clone();
+                    disk_id::note_taken(&mut taken, &me, cell.has_moved_here(instance, &me));
                     self.claim(
                         &self.instances,
                         instance,
                         |status| {
+                            status.conditions = taken.status.conditions;
                             status.node = Some(me);
                             status.on_node_loss = Some(instance.spec.on_node_loss);
                             // What the last holder said about moving it.
@@ -1788,6 +1798,10 @@ impl Agent {
                 Ownership::Skip => {}
             }
         }
+
+        let held = mine.iter().chain(&left_alone);
+        let held = held.map(|guest| guest.meta.name.to_string()).collect();
+        self.other_disks.keep_only(&held);
 
         // Missing records can follow a store restore or a schema rollback.
         // Preserve the workloads and report them for operator reconciliation;
@@ -2038,7 +2052,7 @@ impl Agent {
         // After the guests, because a capture is of a stopped guest and the
         // pass above is what stops one: asked for and acted on in the same
         // sweep rather than a resync later.
-        self.capture_pass(&mine, pass).await;
+        self.capture_pass(&mine, &host, cell, pass).await;
 
         self.refresh_guests(&held, &taps, cell);
         // What this node keeps that nothing needs any more. After the guests,
@@ -2174,11 +2188,9 @@ impl Agent {
         let mut outcome = Ok(());
         // What it waits for that ends by itself. Not a failure, and as little ready.
         let mut waits = None;
-        // Whether its root disk is here. Not asked of one that boots from a volume.
-        let mut has_its_disk = None;
-        let mut seen = None;
+        // Its root disk. Not asked of one that boots from a volume.
+        let mut disk = None;
         let mut is_disk_elsewhere = false;
-        let has_arrived = cell.has_moved_here(stored, &self.config.node);
         let mut previous: Option<Vec<Action>> = None;
         let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
@@ -2219,9 +2231,12 @@ impl Agent {
             );
 
             let disk_gib = if stored.spec.boot_volume.is_empty() {
-                match self.vmm.root_disk_gib(&name).await {
-                    Ok(gib) => {
-                        has_its_disk = Some(gib.is_some());
+                match self.look_for_its_disk(stored, &host, cell).await {
+                    Ok(found) => {
+                        found.note_on(&mut observed);
+                        let gib = found.gib();
+                        is_disk_elsewhere = guests_disk::is_elsewhere(&observed, gib.is_some());
+                        disk = Some(found);
                         gib
                     }
                     Err(why) => {
@@ -2232,18 +2247,6 @@ impl Agent {
             } else {
                 None
             };
-            if let Some(is_here) = has_its_disk {
-                seen = Some(match is_here {
-                    true => Seen::Here,
-                    _ if host.may_run(&name) => Seen::NotWhileItRuns,
-                    _ if has_arrived => Seen::NotAfterAMove,
-                    _ => Seen::Not,
-                });
-            }
-            if let (Some(is_here), Some(seen)) = (has_its_disk, seen) {
-                guests_disk::note(&mut observed, seen);
-                is_disk_elsewhere = guests_disk::is_elsewhere(&observed, is_here);
-            }
             let actions = reconcile_instance(
                 &observed,
                 // By digest, because that is what the bytes are stored under:
@@ -2304,7 +2307,14 @@ impl Agent {
 
             let mut undone = None;
             for action in &work {
-                match self.perform_instance(action, stored, &taps, cell).await {
+                let done = match action {
+                    Action::DeleteVm { instance } => {
+                        let deleted = self.delete_guest(instance, disk.as_ref()).await;
+                        deleted.map_err(Undone::from)
+                    }
+                    _ => self.perform_instance(action, stored, &taps, cell).await,
+                };
+                match done {
                     Ok(()) => {
                         pass.actions += 1;
                         // The button was pressed; note when, so the next pass
@@ -2380,8 +2390,10 @@ impl Agent {
             outcome = Err(why);
         }
         if outcome.is_ok() && is_disk_elsewhere && !stored.meta.is_deleting() {
-            let is_running = host.may_run(&name);
-            outcome = Err(guests_disk::what_is_wrong(stored, is_running));
+            outcome = Err(match &disk {
+                Some(InPlace::Another(id)) => self.says_it_is_another(stored, &host, id),
+                _ => guests_disk::what_is_wrong(stored, host.may_run(&name)),
+            });
         }
 
         // "Let go" is an observation, not a conclusion drawn from the action
@@ -2396,8 +2408,8 @@ impl Agent {
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
         next.status.on_node_loss = Some(stored.spec.on_node_loss);
-        if let Some(seen) = seen {
-            guests_disk::note(&mut next, seen);
+        if let Some(disk) = &disk {
+            disk.note_on(&mut next);
         }
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as
@@ -2521,6 +2533,7 @@ impl Agent {
     ) -> Result<(), Undone> {
         let ports = &cell.ports;
         may_be_given(action, instance)?;
+        let guest = instance;
         let result = match action {
             // Resolved from the cell, exactly as ProgramPort resolves its port:
             // the decision names what must be present, the agent looks up what
@@ -2565,6 +2578,7 @@ impl Agent {
                     // finds them.
                     (spec.digest.as_str(), spec.format)
                 };
+                self.is_to_get_a_disk(guest).await?;
                 self.vmm.create_disk(instance, *gib, digest, format).await
             }
             Action::ProgramPort { port } => match ports.get(port) {
@@ -2666,7 +2680,6 @@ impl Agent {
             // The note is written by the caller of `perform`, which owns the
             // status it will report; see where the pass records it.
             Action::KillVm { instance } => self.vmm.kill(instance).await,
-            Action::DeleteVm { instance } => self.vmm.delete(instance).await,
             other => Err(crate::host::HostError::failed(format!(
                 "{other:?} is not an instance action"
             ))),
@@ -2791,7 +2804,13 @@ impl Agent {
     /// survive, hash the bytes, and report the hash. The hash is not decoration
     /// — an image's *name* carries its digest and the agent that later fetches
     /// one refuses a name without it, which is what makes a pull verifiable.
-    async fn capture_pass(&self, mine: &[&Instance], pass: &mut Pass) {
+    async fn capture_pass(
+        &self,
+        mine: &[&Instance],
+        host: &HostState,
+        cell: &CellView,
+        pass: &mut Pass,
+    ) {
         let captures = match self.cell.captures().await {
             Ok(captures) => captures,
             Err(e) => {
@@ -2825,7 +2844,15 @@ impl Agent {
             ) {
                 Ownership::Mine => {
                     progress::step(&format!("copying the disk of {}", capture.spec.instance));
-                    self.one_capture(capture, mine, &targets, pass).await
+                    let guest = mine
+                        .iter()
+                        .find(|i| i.meta.name.to_string() == capture.spec.instance);
+                    let has_its_disk = match guest {
+                        Some(guest) => self.may_be_captured(guest, host, cell).await,
+                        None => true,
+                    };
+                    self.one_capture(capture, guest.copied(), has_its_disk, &targets, pass)
+                        .await
                 }
                 Ownership::Claim => {
                     let me = self.config.node.clone();
@@ -2846,7 +2873,8 @@ impl Agent {
     async fn one_capture(
         &self,
         capture: &velstra_cloud_model::resources::Capture,
-        mine: &[&Instance],
+        guest: Option<&Instance>,
+        has_its_disk: bool,
         targets: &[velstra_cloud_model::resources::BackupTarget],
         pass: &mut Pass,
     ) {
@@ -2859,9 +2887,6 @@ impl Agent {
                 .await;
         }
         let name = capture.meta.name.to_string();
-        let guest = mine
-            .iter()
-            .find(|i| i.meta.name.to_string() == capture.spec.instance);
         let view = velstra_cloud_model::capture::GuestView {
             name: capture.spec.instance.clone(),
             running: guest
@@ -2898,6 +2923,17 @@ impl Agent {
             return;
         }
         let Some(target) = target else { return };
+
+        if !has_its_disk {
+            let why = format!(
+                "the root.raw of {} on this node is not known to be its root disk; its condition \
+                 HostActions says what to do",
+                capture.spec.instance
+            );
+            return self
+                .say_about_capture(capture, ConditionStatus::False, "NoDisk", &why, pass)
+                .await;
+        }
 
         let Some(from) = self.vmm.disk_path(&capture.spec.instance) else {
             self.say_about_capture(

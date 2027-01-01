@@ -2491,7 +2491,8 @@ once the guest was started again on its own node, which shows that the disk ther
 fine. While such a disk is there
 
 - the node lists its guest in `status.oldDisks`. Without the field it has not looked
-  yet, or cannot tell;
+  yet, or cannot tell. A guest of the node itself is in that list while the `root.raw` in
+  its directory is not known to be its root disk;
 - the alert `old-disk-left` fires for the node;
 - a finished migration has the condition `OldDiskGone` with `False` and the reason
   `StillThere`; a deleted one has `CopyGone` with the same, and says `Cancelling`;

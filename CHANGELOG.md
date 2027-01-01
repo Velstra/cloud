@@ -103,6 +103,17 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   brought from a node agent without this condition. *Upgrading:* update the agents of all nodes before
   guests are moved between them. See *When a guest is without its root disk* in
   `docs/operating.md`.
+- **A guest starts only from its own root disk.** Each disk has an id, in `root.id` beside
+  `root.raw`, and the condition `RootDisk` of the guest says which one is its own. A move
+  that copies the disk gives the copy a new one, and the guest gets it in the same write
+  that lets it go. A node that finds another file in the place of the disk leaves it as it
+  is and keeps the guest down until an operator decides; `HostActions` and
+  `status.oldDisks` name it. See *When a root disk is not known to be the guest's* in
+  `docs/operating.md`. *Upgrading:* disks that are there get their id from the first pass
+  of the new agent. Update the agents of all nodes and let each finish a pass before guests
+  are moved. An older agent neither writes nor checks ids: it starts a guest from the
+  `root.raw` it finds, and a guest that comes from it may stay down until an operator says
+  which disk is its own. To copy a `root.raw` by hand, copy `root.id` after it.
 - **A guest is recovered only if its root disk can be reached from elsewhere:** it boots from
   a volume, or the lost node has said that it shares the directory of its guests. Any other
   stays assigned to its node and is started there once that is back, and `:explainRecovery`

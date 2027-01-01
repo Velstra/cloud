@@ -175,8 +175,9 @@ guests are moved between them.
 
 - If the guests are on shared storage, see that it is mounted at the same path on that node.
 - If the disk is on another node, copy `root.raw` to the guest's directory under
-  `/var/lib/velstra/instances` on the node that has the guest now. Make sure first that
-  nothing runs from it any more.
+  `/var/lib/velstra/instances` on the node that has the guest now, and `root.id` after it. Make
+  sure first that nothing runs from it any more. Without a `root.id` that fits, the guest stays
+  down and its node says what to write there; see the next section.
 - If the disk is lost or nothing on it matters, delete the guest and create it again. The new
   one gets a new disk. A guest is not deleted while a migration names it, also one that is
   over: the refusal names them, so delete those first and wait until they are gone. The
@@ -189,11 +190,71 @@ inside the guest first.
 
 The guest starts with one of the next passes, without anything else to do.
 
+## When a root disk is not known to be the guest's
+
+Each root disk has an id, in the file `root.id` beside `root.raw`, and the condition
+`RootDisk` of a guest says which one is its own. A guest starts only from that. If its node
+finds another `root.raw` in the guest's directory, the guest stays down. `HostActions` on it
+names the node, the file and the id it looks for, and the node lists the guest in
+`status.oldDisks`. The file is not changed, replaced or deleted, also not when the guest is
+deleted. This happens
+
+- when a guest comes to a node that still has an old copy of its disk;
+- when a new guest has the name of an earlier one that left its disk there;
+- when `root.raw` was copied by hand, or the store was restored from a backup that is older
+  than the last move of the guest.
+
+An operator decides which file counts. **The node goes by what you write and checks nothing
+else.** If you choose an old copy, the guest starts with what was on it then. What it has
+written since is not there, and the guest goes on from the old state.
+
+1. Make sure that the guest runs on no other node. On every node that had it:
+
+   ```bash
+   systemctl list-units 'velstra-vm-*' 'velstra-in-*'
+   ```
+
+   A guest that still runs has the newest data. Do not start another copy of it.
+2. Find all files there are. On every node that may have one, in the directory that
+   `HostActions` names:
+
+   ```bash
+   stat -c '%y %n' root.*
+   cat root.id
+   ```
+
+3. Find the newest. `root.raw` has the time at which it was last written to, by the guest or
+   by the copy of a move. `root.<uid>.copied` says that it was copied here by the migration
+   with that `meta.uid`, and `root.<uid>.sent` that it was copied from here. If `root.raw` is
+   not newer than `root.<uid>.sent`, the copy on the other node is as new or newer. A copy has
+   the time at which it was made, also one by `cp` or `scp` without `-p`, so a late time alone
+   does not make a file the newest. If the
+   clocks of the nodes differ, or you are not sure, attach each file read-only to a rescue
+   guest and look at its logs.
+4. Keep the others until the guest runs and you have looked at its data. Move them out of
+   `/var/lib/velstra/instances`.
+5. If the right file is on another node, copy it to the named directory on the node that has
+   the guest now.
+6. Write the id from `HostActions` beside it:
+
+   ```bash
+   echo '<id>' > root.id
+   ```
+
+The guest starts with one of the next passes. If the file there is not the guest's at all,
+move it away. A guest that never had a disk then gets its own; another one goes on waiting
+for the one it had.
+
+If `HostActions` says this of a guest that runs, do not stop or move the guest before you have
+looked. It runs from the file it was started with.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its
 own, after a migration with `Reboot`: the old one of a guest that has left, or a copy of
-one that did not come because the migration was deleted. To see them all:
+one that did not come because the migration was deleted. It also names a node with a file that
+is [not known to be the disk of its guest](#when-a-root-disk-is-not-known-to-be-the-guests). To
+see them all:
 
 ```bash
 velstra get nodes --json | jq -r '.[] | select(.status.oldDisks // [] | length > 0)

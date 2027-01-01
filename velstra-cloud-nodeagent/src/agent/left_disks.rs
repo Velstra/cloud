@@ -112,10 +112,13 @@ pub(super) fn say_whether_the_copy_is_gone(next: &mut Migration, left: Option<&L
 }
 
 impl Agent {
-    /// For the status of this node.
+    /// For the status of this node. Also the files that are in the place of the root disk of
+    /// a guest it has, and are not known to be that.
     pub(super) fn old_disks_seen(&self) -> Option<Vec<String>> {
         let left = self.left_disks.lock().expect("never poisoned");
-        left.as_ref().and_then(LeftDisks::named)
+        let mut named = self.other_disks.named();
+        named.extend(left.as_ref().and_then(LeftDisks::named)?);
+        Some(named.into_iter().collect())
     }
 
     /// Delete what cold moves have left here, and remember what is still there.

@@ -11,7 +11,6 @@ use common::{
 };
 use velstra_cloud_model::{
     Writer,
-    giving_up::GIVEN_UP_LABEL,
     handover::is_accepted,
     meta::{ConditionStatus, Timestamp},
     migration::{MigrationMode, MigrationStatus},
@@ -221,6 +220,8 @@ impl Cell {
             destination.gets_a_disk(name).await;
         } else if self.own.is_some() {
             destination.gets_a_disk_nobody_marked().await;
+            let uid = read_migration(&self.store, name).await.meta.uid;
+            destination.vmm.has_the_id(GUEST, Some(&uid));
         }
         reassign_instance(&self.store, GUEST, to).await;
         for _ in 0..4 {
@@ -591,21 +592,6 @@ async fn a_disk_that_was_sent_once_is_not_old_after_every_move() {
     assert_eq!(cell.named_by(A).await, just(GUEST));
 }
 
-/// End the move as the control plane does when the destination has gone silent.
-async fn give_up(cell: &Cell) {
-    let who = Writer::controller("test");
-    let mut ended = read_migration(&cell.store, MOVE).await;
-    let mut guest = read_instance(&cell.store, GUEST).await;
-    let uid = ended.meta.uid.clone();
-    guest.meta.labels.insert(GIVEN_UP_LABEL.into(), uid);
-    instances(&cell.store).update(&guest, &who).await.unwrap();
-    let at = Timestamp::now();
-    let labels = &mut ended.meta.labels;
-    labels.insert(GIVEN_UP_LABEL.into(), at.0.to_string());
-    ended.meta.deleted_at = Some(at);
-    migrations(&cell.store).update(&ended, &who).await.unwrap();
-}
-
 /// The destination has said yes and gone silent, and the move was given up. When that
 /// machine is back it takes nothing: not the guest, by its old yes, nor what was copied
 /// to it. The guest runs where it was, and the copy is deleted once it does.
@@ -622,11 +608,12 @@ async fn a_destination_that_comes_back_does_not_take_a_guest_that_stayed() {
         if has_let_go {
             cell.is_let_go().await;
             assert!(!cell.a.vmm.is_running(GUEST), "{case}");
+            cell.a.has_sent_its_disk(MOVE).await;
         }
         if has_a_copy {
             cell.b.gets_a_disk(MOVE).await;
         }
-        give_up(&cell).await;
+        give_up(&cell.store, MOVE, GUEST).await;
 
         // Back before the source has seen any of it.
         for _ in 0..3 {

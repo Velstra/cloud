@@ -15,7 +15,11 @@ use crate::{
 pub const ROOT_DISK: &str = "RootDisk";
 
 /// The reason while none was made yet. Only then is one made.
-const NOT_MADE: &str = "NotMade";
+pub(crate) const NOT_MADE: &str = "NotMade";
+
+/// The reason while the guest never had a disk, and a file is in its place that is not known
+/// to be one of it. Once that is gone, the guest gets its own.
+pub(crate) const LEFT_THERE: &str = "LeftThere";
 
 /// What a node sees of the root disk of a guest that is its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +44,13 @@ pub fn note(guest: &mut Instance, seen: Seen) {
     let (status, reason) = match (seen, before) {
         (Seen::Here, Some(before)) if before.status == ConditionStatus::True => return,
         (Seen::Here, _) => (ConditionStatus::True, "Made"),
-        (Seen::NotWhileItRuns, before) if before.is_none_or(|c| c.reason == NOT_MADE) => {
+        (Seen::NotWhileItRuns, before)
+            if before.is_none_or(|c| [NOT_MADE, LEFT_THERE].contains(&c.reason.as_str())) =>
+        {
             (ConditionStatus::False, "NotFound")
         }
+        // What was in its place is gone.
+        (_, Some(before)) if before.reason == LEFT_THERE => (ConditionStatus::Unknown, NOT_MADE),
         (_, Some(_)) => return,
         (Seen::Not, None) => (ConditionStatus::Unknown, NOT_MADE),
         (_, None) => (ConditionStatus::False, "NotFound"),
@@ -51,6 +59,7 @@ pub fn note(guest: &mut Instance, seen: Seen) {
     set_condition(&mut guest.status.conditions, said);
 }
 
+/// Or may have had one: what is in the place of its disk has to be decided on first.
 fn had_one(guest: &Instance) -> bool {
     condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason != NOT_MADE)
 }
@@ -62,7 +71,8 @@ pub fn is_elsewhere(guest: &Instance, is_here: bool) -> bool {
 
 /// Whether none was made for this guest yet, so that it can get one anywhere.
 pub fn has_none_yet(guest: &Instance) -> bool {
-    condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason == NOT_MADE)
+    condition(&guest.status.conditions, ROOT_DISK)
+        .is_some_and(|c| [NOT_MADE, LEFT_THERE].contains(&c.reason.as_str()))
 }
 
 /// What the node says of such a guest. One that runs has the file open that was removed,
@@ -79,7 +89,8 @@ pub fn what_is_wrong(guest: &Instance, is_running: bool) -> String {
     format!(
         "the root disk of {name} is not on this node, and a guest that had one gets no new one \
          from its image. See that the storage with its disk is mounted here, or bring its \
-         root.raw to the directory of the guest; the guest starts once it is there",
+         root.raw, and root.id after it, to the directory of the guest; the guest starts once it \
+         is there",
         name = guest.meta.name
     )
 }
