@@ -83,6 +83,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   can be moved this way too, and one that is wanted stopped arrives stopped. `Live` needs
   a guest that runs. *Upgrading:* a source with this version waits for a destination that
   has it too. Upgrade the destination, or delete the migration.
+- **A move with `Reboot` is given up when its destination stops answering** before it has
+  taken the guest. The source starts the guest again from its own disk, and the migration
+  and `:explainMaintenance` say `GivenUp` with the reason for a day. *Upgrading:* nothing
+  to do.
 - **Finished migrations are deleted after seven days.** Open ones stay. The record of a
   `Reboot` between nodes with disks of their own stays until the node says that nothing is
   left of the disk the guest does not use any more. *Upgrading:* the first pass of the new

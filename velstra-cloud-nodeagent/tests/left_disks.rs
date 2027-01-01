@@ -6,6 +6,8 @@ mod common;
 use common::*;
 use velstra_cloud_model::{
     Writer,
+    giving_up::GIVEN_UP_LABEL,
+    handover::is_accepted,
     meta::{ConditionStatus, Timestamp},
     migration::{MigrationMode, MigrationStatus},
     migration_record::COPY_GONE,
@@ -390,5 +392,63 @@ async fn the_disk_of_a_guest_on_shared_storage_is_nobodys_to_clear_away() {
             assert_eq!(cell.named_by(B).await, Some(vec![]));
         }
         assert!(cell.a.vmm.is_running(GUEST));
+    }
+}
+
+/// End the move as the control plane does when the destination has gone silent.
+async fn give_up(cell: &Cell) {
+    let who = Writer::controller("test");
+    let mut ended = read_migration(&cell.store, MOVE).await;
+    let mut guest = read_instance(&cell.store, GUEST).await;
+    let uid = ended.meta.uid.clone();
+    guest.meta.labels.insert(GIVEN_UP_LABEL.into(), uid);
+    instances(&cell.store).update(&guest, &who).await.unwrap();
+    let at = Timestamp::now();
+    let labels = &mut ended.meta.labels;
+    labels.insert(GIVEN_UP_LABEL.into(), at.0.to_string());
+    ended.meta.deleted_at = Some(at);
+    migrations(&cell.store).update(&ended, &who).await.unwrap();
+}
+
+/// The destination has said yes and gone silent, and the move was given up. When that
+/// machine is back it takes nothing: not the guest, by its old yes, nor what was copied
+/// to it. The guest runs where it was, and the copy is deleted once it does.
+#[tokio::test]
+async fn a_destination_that_comes_back_does_not_take_a_guest_that_stayed() {
+    // Nothing is copied before the guest has stopped.
+    for (has_let_go, has_a_copy) in [(false, false), (true, false), (true, true)] {
+        let case = format!("let go: {has_let_go}, copied: {has_a_copy}");
+        let cell = Cell::new().await;
+        cell.asks(MOVE, A, B).await;
+        cell.b.agent.resync().await;
+        cell.b.agent.resync().await;
+        assert!(is_accepted(&read_migration(&cell.store, MOVE).await));
+        if has_let_go {
+            cell.a.agent.resync().await;
+            assert!(!cell.a.vmm.is_running(GUEST), "{case}");
+            let guest = read_instance(&cell.store, GUEST).await;
+            assert_eq!(guest.status.node, None, "{case}");
+        }
+        if has_a_copy {
+            cell.b.gets_a_disk(MOVE).await;
+        }
+        give_up(&cell).await;
+
+        // Back before the source has seen any of it.
+        for _ in 0..3 {
+            cell.b.agent.resync().await;
+            assert!(!cell.b.vmm.is_running(GUEST), "{case}");
+        }
+        assert_eq!(cell.b.has_a_disk().await, has_a_copy, "{case}: too early");
+        for _ in 0..3 {
+            cell.both().await;
+        }
+        assert!(cell.a.vmm.is_running(GUEST), "{case}");
+        assert!(!cell.b.vmm.is_running(GUEST), "{case}");
+        let guest = read_instance(&cell.store, GUEST).await;
+        assert_eq!(guest.status.node.as_deref(), Some(A), "{case}");
+        assert!(cell.a.has_a_disk().await, "{case}: the disk it runs from");
+        assert!(!cell.b.has_a_disk().await, "{case}");
+        assert_eq!(cell.named_by(B).await, Some(vec![]), "{case}");
     }
 }

@@ -30,7 +30,9 @@ use velstra_cloud_controller::{
     sweep,
 };
 use velstra_cloud_model::{
-    Writer, ha,
+    Writer,
+    giving_up::given_up_at,
+    ha,
     ha::{FENCED_HEARTBEAT_LABEL, OnNodeLoss},
     handover,
     meta::{ConditionStatus, Meta, Placement, ResourceName, Timestamp, condition},
@@ -166,6 +168,12 @@ struct Walk {
     said: Vec<String>,
 }
 
+/// The moves the control plane has given up.
+fn given_up(moves: &[Migration]) -> BTreeSet<String> {
+    let ended = moves.iter().filter(|m| given_up_at(m).is_some());
+    ended.map(|m| m.meta.uid.clone()).collect()
+}
+
 /// That the walks go where something can happen.
 #[derive(Default, Debug)]
 struct Counts {
@@ -179,6 +187,8 @@ struct Counts {
     changed_too_late: usize,
     /// Acted on by a former leader after they had been deleted.
     too_late: usize,
+    /// Cold moves whose destination went silent.
+    given_up: usize,
 }
 
 impl Walk {
@@ -423,7 +433,8 @@ impl Walk {
                         self.migrations.clone(),
                         self.nodes.clone(),
                         CELL,
-                    ),
+                    )
+                    .believes_silence_at_once(),
                     &self.migrations,
                 )
                 .await
@@ -440,6 +451,11 @@ impl Walk {
             _ => ("scheduler", self.schedule().await),
         };
         self.note(&format!("{what} ({done})")).await;
+        if which == 1 {
+            let before = given_up(&self.read_before);
+            let now = given_up(&self.migrations.list().await.unwrap());
+            self.counts.given_up += now.difference(&before).count();
+        }
     }
 
     /// It does not know yet that it leads no more, nor what has become of the moves since
@@ -451,7 +467,8 @@ impl Walk {
             self.migrations.clone(),
             self.nodes.clone(),
             CELL,
-        );
+        )
+        .believes_silence_at_once();
         for old in std::mem::take(&mut self.read_before) {
             let name = old.meta.name.to_string();
             let done = former.reconcile(&name, Some(&old)).await.is_ok();
@@ -1249,6 +1266,7 @@ async fn no_order_of_events_runs_a_guest_twice_or_loses_one() {
                 total.stopped_themselves += counts.stopped_themselves;
                 total.changed_too_late += counts.changed_too_late;
                 total.too_late += counts.too_late;
+                total.given_up += counts.given_up;
             }
             Err(e) => failed.push(names[&e.id()]),
         }
@@ -1264,7 +1282,8 @@ async fn no_order_of_events_runs_a_guest_twice_or_loses_one() {
                 && total.fenced_with_power_on > often
                 && total.stopped_themselves > often
                 && total.changed_too_late > often
-                && total.too_late > often,
+                && total.too_late > often
+                && total.given_up > 0,
             "these walks do not go where anything can happen: {total:?}"
         );
     }

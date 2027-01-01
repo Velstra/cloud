@@ -33,6 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    giving_up,
     handover::{self, ReceiverState, TransferState},
     meta::{Condition, ConditionStatus},
     resources::{Assigned, DesiredState, Instance, InstanceState, Node, Observed, Resource},
@@ -925,6 +926,10 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
         return ended;
     }
     let from = Some(migration.source());
+    if giving_up::given_up_at(migration).is_some() {
+        let why = giving_up::reason(migration);
+        return Condition::new("Moved", ConditionStatus::False, "GivenUp", &why, at);
+    }
     if !handover::is_transfer(migration)
         && migration.meta.is_deleting()
         && instance.spec.node.as_deref() == from
@@ -1214,6 +1219,7 @@ fn cancelling(
 pub fn should_reassign(migration: &Migration, instance: &Instance) -> bool {
     (!migration.meta.is_deleting() || handover::is_transfer(migration))
         && migration.status.completed_at.is_none()
+        && !giving_up::is_decided(migration, instance)
         // Not to a node the guest is not on.
         && !handover::destination_is_out(migration)
         && !handover::waits_for_the_destination(migration, instance)
@@ -2292,6 +2298,16 @@ mod tests {
         let stopping = migration_condition(&m, Some(&i), 0);
         assert_eq!(stopping.reason, "StoppingSource");
         assert!(stopping.message.contains("node-a"), "{}", stopping.message);
+
+        // Given up, whoever asks is told why.
+        let mut given_up = m.clone();
+        let label = giving_up::GIVEN_UP_LABEL.to_string();
+        given_up.meta.labels.insert(label, "1".into());
+        given_up.meta.deleted_at = Some(Timestamp(1));
+        let why = migration_condition(&given_up, Some(&i), u64::MAX);
+        assert_eq!(why.reason, "GivenUp");
+        assert_eq!(why.status, ConditionStatus::False);
+        assert!(why.message.contains("node-b stopped answering"));
 
         // Deleted, its record is there for the copy, however long that takes.
         i.spec.node = Some("node-a".into());

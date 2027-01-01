@@ -5748,6 +5748,60 @@ async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
     }
 }
 
+/// Why a move was given up is said on it and for the machine the guest stays on, and
+/// what the controllers decide that by is not a client's to write.
+#[tokio::test]
+async fn a_move_that_was_given_up_says_why() {
+    use velstra_cloud_model::{
+        giving_up::GIVEN_UP_LABEL,
+        meta::{Meta, Placement, ResourceName, Timestamp},
+        migration::{MigrationMode, MigrationSpec},
+        resources::Resource,
+    };
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let guest = running_guest(&h).await;
+    let spec = MigrationSpec {
+        instance: guest.clone(),
+        from_node: "node-a".into(),
+        to_node: "node-b".into(),
+        mode: MigrationMode::Reboot,
+        ..Default::default()
+    };
+    let name = ResourceName::parse("projects/p1/migrations/m1").unwrap();
+    let mut ended = Resource::new(
+        Meta::new(name, Placement::new("eu-central", "cell-1")),
+        spec,
+        Default::default(),
+    );
+    ended.meta.deleted_at = Some(Timestamp(1));
+    ended.meta.labels.insert(GIVEN_UP_LABEL.into(), "1".into());
+    migrations(&h).create(&ended, &writer()).await.unwrap();
+
+    let said = moved(&h.get("projects/p1/migrations/m1").await.body).unwrap();
+    assert_eq!(said["status"], "False", "{said}");
+    assert_eq!(said["reason"], "GivenUp", "{said}");
+    assert!(
+        said["message"].as_str().unwrap().contains("stays"),
+        "{said}"
+    );
+
+    h.patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))
+        .await;
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["moving"][0]["state"], "GivenUp", "{told}");
+    let why = told["moving"][0]["detail"].as_str().unwrap();
+    assert!(why.contains("node-b stopped answering"), "{told}");
+    assert_eq!(told["willMove"][0]["instance"], guest, "{told}");
+
+    for of in [guest.as_str(), "projects/p1/migrations/m1"] {
+        let labels = json!({ GIVEN_UP_LABEL: "2" });
+        let answer = h.patch(of, json!({ "meta": { "labels": labels } })).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+        assert_eq!(answer.field(), "meta.labels");
+    }
+}
+
 /// A pool with a node is on that machine alone. The other one may have a file of the same
 /// name, so nothing begins that would open it there, by any of the three ways to ask.
 #[tokio::test]

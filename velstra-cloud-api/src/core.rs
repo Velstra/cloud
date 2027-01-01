@@ -8284,7 +8284,11 @@ impl Api {
                     Some(node) => node == here,
                     None => migration.source() == here,
                 };
-                if is_here && velstra_cloud_model::handover::is_open(migration) {
+                // One that was given up says why, until the next one of its guest begins.
+                let is_told = velstra_cloud_model::handover::is_open(migration)
+                    || (velstra_cloud_model::giving_up::given_up_at(migration).is_some()
+                        && !moving.iter().any(|name| name == migration.guest()));
+                if is_here && is_told {
                     let moved = self.moved(migration, Some(guest)).await?;
                     under_way.push(json!({
                         "instance": migration.guest(),

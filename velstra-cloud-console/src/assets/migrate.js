@@ -105,7 +105,7 @@ function movedWords(r, f) {
     return {
       kind: "failing",
       word: reason === "NoSuchInstance" ? "No such instance"
-        : reason === "Timeout" || reason === "PortNotFiltered" ? "Gave up" : "Refused",
+        : ["Timeout", "PortNotFiltered", "GivenUp"].includes(reason) ? "Gave up" : "Refused",
       why: c.message || (reason === "Timeout"
         ? "It ran out of time, and says nothing about where the guest is."
         : "The Moved condition is false and says nothing more."),
@@ -222,6 +222,16 @@ function abandonAsk(r) {
       warning: "The guest has arrived on " + f.to +
         ". Removing this migration only removes the record — nothing about the guest changes.",
       done: "Removed. The guest stays where it arrived.",
+    };
+  }
+  const ended = condition(r, "Moved");
+  if (ended && ended.reason === "GivenUp") {
+    return {
+      verb: "Remove",
+      warning: (ended.message || "This migration was given up") +
+        ". Its record goes by itself after a day, once " + f.to +
+        " has nothing left of the guest's disk.",
+      done: "Nothing about the guest changes.",
     };
   }
   const said = mode

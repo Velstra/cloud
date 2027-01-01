@@ -477,6 +477,10 @@ impl Reader {
             ("ports", "AddressRangeReserved") => ranges::RESERVED,
             ("ports", "AddressRangeInUse") => ranges::IN_USE,
             ("ports", "NodeNetworksUnknown") => ranges::UNKNOWN,
+            ("migrations", "GivenUp") => {
+                "the machine it was to go to stopped answering, so it was given up and the guest \
+                 stays where it was"
+            }
             ("instances", "NoValidHost") => return not_placed(message),
             ("instances", "VolumesUnreadable") => WHERE_IS_UNKNOWN,
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",

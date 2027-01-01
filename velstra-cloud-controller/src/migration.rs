@@ -16,6 +16,7 @@
 //!   next heartbeat; the other side may be told after that;
 //! * that a guest may return to a node it was once taken from, by taking the mark
 //!   of that off the guest. See [`handover::is_free_of_the_old_copy`];
+//! * the end of a cold move whose destination has gone silent: see [`giving_up`];
 //! * the end of a record. One of a move that is over is deleted once it has been kept
 //!   long enough, and a deleted one goes when no node has a disk any more that it stands
 //!   for. When that is, is [`velstra_cloud_model::migration_record`]'s.
@@ -66,6 +67,9 @@ pub struct MigrationController {
     /// notice is the resync. A migration missing from here is found one resync
     /// later, which costs latency and never correctness.
     watching: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    /// Since when this process sees that the destination of a cold move is silent.
+    silent: Mutex<BTreeMap<String, Timestamp>>,
+    sees_silence_for_ms: u64,
 }
 
 impl MigrationController {
@@ -81,10 +85,19 @@ impl MigrationController {
             nodes,
             cell: cell.to_string(),
             watching: Arc::new(Mutex::new(BTreeMap::new())),
+            silent: Default::default(),
+            sees_silence_for_ms: giving_up::SEEN_SILENT_FOR_MS,
         }
     }
 
+    /// Believe at the first look that a node is silent. For tests in which no time passes.
+    pub fn believes_silence_at_once(mut self) -> Self {
+        self.sees_silence_for_ms = 0;
+        self
+    }
+
     fn forget(&self, name: &str) {
+        self.silent.lock().unwrap().remove(name);
         self.watching.lock().unwrap().values_mut().for_each(|set| {
             set.remove(name);
         });
@@ -125,7 +138,8 @@ impl MigrationController {
         instance: Option<&Instance>,
         now: Timestamp,
     ) -> Result<()> {
-        if !handover::may_forget(migration, instance) {
+        let is_told = instance.is_some() && giving_up::is_still_told(migration, now);
+        if is_told || !handover::may_forget(migration, instance) {
             return Ok(());
         }
         let source = self.node(migration.source()).await?;
@@ -270,18 +284,17 @@ impl Reconciler for MigrationController {
         // which is a write to the *instance*. Watching only migrations would
         // mean the one moment this controller exists for arrives at resync
         // speed — minutes of a guest belonging to nobody.
-        let watching = self.watching.clone();
-        vec![Related::named(
-            prefix_for(&self.cell, "instances"),
-            move |instance: &str| {
-                watching
-                    .lock()
-                    .unwrap()
-                    .get(instance)
-                    .map(|set| set.iter().cloned().collect())
-                    .unwrap_or_default()
-            },
-        )]
+        //
+        // The nodes of a cold move that waits for one of them are in it as well.
+        let woken_by = |kind: &str| {
+            let watching = self.watching.clone();
+            Related::named(prefix_for(&self.cell, kind), move |name: &str| {
+                let watching = watching.lock().unwrap();
+                let woken = watching.get(name).into_iter().flatten();
+                woken.cloned().collect()
+            })
+        };
+        vec![woken_by("instances"), woken_by("nodes")]
     }
 
     async fn reconcile(&self, name: &str, object: Option<&Migration>) -> Result<()> {
@@ -328,6 +341,12 @@ impl MigrationController {
                 "nothing old is left of this guest where it was once fenced from; it may be \
                  moved there"
             );
+            return Ok(());
+        }
+
+        if let Some(instance) = &instance
+            && self.give_up(name, migration, instance, now).await?
+        {
             return Ok(());
         }
 
@@ -383,6 +402,11 @@ impl MigrationController {
             .await
     }
 }
+
+mod giving_up;
+
+#[cfg(test)]
+mod giving_up_tests;
 
 #[cfg(test)]
 mod record_tests;

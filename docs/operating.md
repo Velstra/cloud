@@ -127,6 +127,22 @@ over the node, and its capacity is not counted as free where it takes nobody. Th
 explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
 is on the node already waits there: move it by hand, or repair the node.
 
+## When the destination of a move stops answering
+
+A guest that moves with `Reboot` is off while its disk is copied. When its destination has
+not reported for some minutes and the source does, the move is given up, and the source
+starts the guest again from its own disk. That is done only while the guest has not been
+handed over; after that it is a guest of a silent node like every other.
+
+```bash
+velstra --project p1 get migrations db-1-off-hv1 --json | jq '.status.conditions'
+velstra explain nodes hv1 maintenance
+```
+
+Both give the reason `GivenUp`, for a day at least. A new migration can be created at once.
+When the destination comes back it starts nothing of that move and deletes its copy of the
+disk.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its

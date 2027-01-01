@@ -21,6 +21,7 @@ pub mod cpu;
 pub mod disk_image;
 pub mod enrollment;
 pub mod filtering;
+pub mod giving_up;
 pub mod ha;
 pub mod handover;
 pub mod hierarchy;
