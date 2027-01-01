@@ -15,7 +15,7 @@ mod common;
 
 use common::*;
 use velstra_cloud_model::{
-    handover::may_forget,
+    handover::{TAKES_THE_GUEST, is_accepted, may_forget},
     meta::ConditionStatus,
     migration::{MigrationMode, MigrationStatus, migration_condition},
     resources::{Capacity, DesiredState, InstanceState},
@@ -916,7 +916,7 @@ async fn a_migration_between_two_other_nodes_is_nobody_elses_business() {
 /// source. Found by asking for one between two real machines.
 #[tokio::test]
 async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
-    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let mut cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
 
     // The destination opens nothing. There is no memory coming over a wire, and
     // a receiver would hold this node's memory for a transfer that never comes.
@@ -968,7 +968,15 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
 
     // Arrival alone is not enough to discard the source copy: the receipt is
     // what distinguishes a completed move from one that still needs rollback.
+    // There is such a copy where each node has disks of its own.
+    cell.source = Agent::new(
+        cell.store.clone(),
+        AgentConfig::new(SOURCE, REGION, CELL),
+        std::sync::Arc::new(cell.source_vmm.clone()),
+        std::sync::Arc::new(cell.source_datapath.clone()),
+    );
     let mut completed = read_migration(&cell.store, M1).await;
+    cell.source_vmm.has_sent(I1, &completed.meta.uid);
     completed.status.completed_at = None;
     migrations(&cell.store)
         .update(
@@ -1059,6 +1067,196 @@ async fn a_guest_that_went_down_for_a_cold_move_is_handed_over() {
     assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
 }
 
+/// The addresses are those of this machine's slots. Taken along, they would be other
+/// devices on the next one, or none.
+#[tokio::test]
+async fn a_guest_does_not_take_its_devices_addresses_along() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let mut guest = read_instance(&cell.store, I1).await;
+    guest.status.devices = vec!["0000:01:00.0".into()];
+    let here = velstra_cloud_model::access::Writer::agent(SOURCE);
+    instances(&cell.store).update(&guest, &here).await.unwrap();
+
+    cell.destination_listens().await;
+    cell.source.resync().await;
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node, None, "it was let go");
+    assert_eq!(guest.status.devices, Vec::<String>::new());
+}
+
+/// The source stops nothing before the destination has said that it takes the guest,
+/// and a destination that says nothing has not said so.
+#[tokio::test]
+async fn a_cold_move_does_not_stop_the_guest_before_the_destination_takes_it() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    for _ in 0..3 {
+        cell.source.resync().await;
+    }
+    assert!(cell.source_vmm.is_running(I1), "nobody had answered");
+
+    cell.destination_vmm.set_capacity(machine_of(GUEST_MIB - 1));
+    cell.destination_listens().await;
+    cell.source.resync().await;
+    assert!(cell.source_vmm.is_running(I1), "the answer was no");
+    let migration = read_migration(&cell.store, M1).await;
+    let said = condition(&migration.status.conditions, TAKES_THE_GUEST);
+    assert_eq!(said.status, ConditionStatus::False);
+    assert!(said.message.contains("MiB of memory left"), "{said:?}");
+
+    cell.destination_vmm.set_capacity(machine_of(GUEST_MIB));
+    cell.destination.resync().await;
+    assert!(
+        cell.destination_datapath.is_programmed(PORT_A),
+        "the guest would start without its wire"
+    );
+    cell.source.resync().await;
+    assert!(!cell.source_vmm.is_running(I1));
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+}
+
+/// The destination cannot set up the guest's wire, and says so before the source stops
+/// anything.
+#[tokio::test]
+async fn a_cold_move_waits_for_a_destination_that_can_set_up_its_ports() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_datapath
+        .fail(PORT_A, "no room for this port");
+    for _ in 0..3 {
+        cell.destination.resync().await;
+        cell.source.resync().await;
+    }
+    assert!(cell.source_vmm.is_running(I1));
+    let migration = read_migration(&cell.store, M1).await;
+    let said = condition(&migration.status.conditions, TAKES_THE_GUEST);
+    assert_eq!(said.status, ConditionStatus::False);
+    assert!(said.message.contains("no room for this port"), "{said:?}");
+
+    cell.destination_datapath.heal(PORT_A);
+    cell.destination.resync().await;
+    cell.source.resync().await;
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+}
+
+/// While the destination has not taken it, the guest is the source's as before, whatever
+/// it went down for: shut down by its owner, crashed, or gone with the machine.
+#[tokio::test]
+async fn a_guest_that_goes_down_before_the_answer_stays_with_its_source() {
+    for has_said_no in [false, true] {
+        for how in ["stopped", "crashed", "vanished"] {
+            let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+            if has_said_no {
+                cell.destination_vmm.set_capacity(machine_of(GUEST_MIB - 1));
+                cell.destination_listens().await;
+            }
+            match how {
+                "stopped" => stop_instance(&cell.store, I1).await,
+                "crashed" => cell.source_vmm.crash(I1),
+                _ => cell.source_vmm.vanish(I1),
+            }
+            let case = format!("{how}, has said no: {has_said_no}");
+            for _ in 0..3 {
+                cell.source.resync().await;
+                let guest = read_instance(&cell.store, I1).await;
+                assert_eq!(guest.status.node.as_deref(), Some(SOURCE), "{case}");
+            }
+            let comes_back = how != "stopped";
+            assert_eq!(cell.source_vmm.is_running(I1), comes_back, "{case}");
+            assert!(!cell.source_vmm.was_killed(I1), "{case}");
+            assert!(cell.source_datapath.is_programmed(PORT_A), "{case}");
+        }
+    }
+}
+
+/// A guest that is wanted stopped moves like any other, and has arrived when the
+/// destination has it.
+#[tokio::test]
+async fn a_stopped_guest_can_be_moved() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    stop_instance(&cell.store, I1).await;
+    cell.source.resync().await;
+    assert!(!cell.source_vmm.is_running(I1));
+
+    cell.destination_listens().await;
+    cell.source.resync().await;
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    reassign_instance(&cell.store, I1, DESTINATION).await;
+    for _ in 0..3 {
+        cell.destination.resync().await;
+    }
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node.as_deref(), Some(DESTINATION));
+    assert_eq!(guest.status.state, InstanceState::Stopped);
+    assert!(!cell.destination_vmm.is_running(I1));
+    let migration = read_migration(&cell.store, M1).await;
+    let is_there = has_disk(&cell.destination_vmm, I1).await;
+    assert_eq!(migration.status.completed_at.is_some(), is_there);
+}
+
+/// A guest its source cannot start leaves it, once somebody takes it.
+#[tokio::test]
+async fn a_guest_that_does_not_run_on_its_source_goes_where_it_is_taken() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.source_vmm.crash(I1);
+    cell.source_vmm.refuse_to_start(Some("this machine cannot"));
+    cell.source.resync().await;
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+
+    cell.destination_listens().await;
+    cell.source.resync().await;
+    assert_eq!(read_instance(&cell.store, I1).await.status.node, None);
+    reassign_instance(&cell.store, I1, DESTINATION).await;
+    for _ in 0..2 {
+        cell.destination.resync().await;
+    }
+    assert!(cell.destination_vmm.is_running(I1));
+}
+
+/// The source goes by the yes as soon as it has stopped the guest: its disk is on the way.
+/// A destination that runs out of room in between keeps its word.
+#[tokio::test]
+async fn a_yes_is_not_taken_back_once_the_guest_is_down() {
+    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
+    cell.destination_vmm.set_capacity(machine_of(GUEST_MIB - 1));
+    // It still runs there, and nothing has been promised to anybody who is down.
+    cell.destination.resync().await;
+    assert!(!is_accepted(&read_migration(&cell.store, M1).await));
+
+    cell.destination_vmm.set_capacity(machine_of(GUEST_MIB));
+    cell.destination.resync().await;
+    let mut guest = read_instance(&cell.store, I1).await;
+    guest.status.state = InstanceState::Stopped;
+    let who = velstra_cloud_model::access::Writer::agent(SOURCE);
+    instances(&cell.store).update(&guest, &who).await.unwrap();
+    cell.destination_vmm.set_capacity(machine_of(GUEST_MIB - 1));
+    cell.destination.resync().await;
+    assert!(is_accepted(&read_migration(&cell.store, M1).await));
+}
+
+/// A guest this node has said it takes is not here yet, and nothing on the machine
+/// shows it. Its memory is not offered to the next one, of either kind of move.
+#[tokio::test]
+async fn a_destination_counts_the_guests_it_has_said_it_takes() {
+    for second in [MigrationMode::Reboot, MigrationMode::Live] {
+        let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+        create_instance(&cell.store, I2, Some(SOURCE), Some(SOURCE), &[]).await;
+        cell.source.resync().await;
+        let status = MigrationStatus::default();
+        create_migration(&cell.store, M2, I2, SOURCE, DESTINATION, second, status).await;
+        cell.destination_vmm
+            .set_capacity(machine_of(2 * GUEST_MIB - 1));
+        for _ in 0..3 {
+            cell.destination_listens().await;
+            let first = read_migration(&cell.store, M1).await;
+            assert!(is_accepted(&first), "{:?}", first.status);
+            let second = read_migration(&cell.store, M2).await;
+            assert!(!is_accepted(&second), "{:?}", second.status);
+            assert!(!cell.destination_vmm.is_receiving(I2));
+        }
+    }
+}
+
 /// The destination does not start it while the source still has it.
 ///
 /// The whole two-copies invariant, in the one mode where the destination starts
@@ -1087,12 +1285,13 @@ async fn a_cold_move_does_not_start_a_second_copy_while_the_source_still_has_one
 
 /// Abandoning a cold move leaves the guest where it was, stopped, and says so.
 ///
-/// A cold move is the one mode where the source stops the guest before anything
-/// is confirmed anywhere, so "abandoned" has to mean the guest is the source's
+/// A cold move is the one mode where the source stops the guest before it runs
+/// anywhere else, so "abandoned" has to mean the guest is the source's
 /// again — not a guest nobody is running.
 #[tokio::test]
 async fn a_cold_move_that_is_abandoned_leaves_the_guest_to_the_source() {
     let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
     cell.source.resync().await;
     assert!(!cell.source_vmm.is_running(I1));
 
@@ -1121,6 +1320,7 @@ async fn a_cold_move_that_is_abandoned_leaves_the_guest_to_the_source() {
 #[tokio::test]
 async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down() {
     let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
     cell.source_vmm.deafen(I1);
 
     // Several passes, and the guest goes on running: it was asked and it is
@@ -1161,6 +1361,7 @@ async fn a_guest_that_ignores_the_power_button_is_asked_once_and_then_taken_down
 #[tokio::test]
 async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
     let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
     cell.source.resync().await;
     // It goes down at once, and this node does not look again before it has arrived.
     assert!(!cell.source_vmm.is_running(I1));
@@ -1176,6 +1377,8 @@ async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
     let cold = MigrationMode::Reboot;
     let new = MigrationStatus::default;
     create_migration(&cell.store, back, I1, DESTINATION, SOURCE, cold, new()).await;
+    cell.source.resync().await;
+    cell.source.resync().await;
     cell.destination.resync().await;
     cell.destination.resync().await;
     reassign_instance(&cell.store, I1, SOURCE).await;
@@ -1188,6 +1391,7 @@ async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
     cell.source_vmm.deafen(I1);
     let before = cell.source_vmm.count(Fault::Stop, I1);
     create_migration(&cell.store, again, I1, SOURCE, DESTINATION, cold, new()).await;
+    cell.destination_listens().await;
     cell.source.resync().await;
     cell.source.resync().await;
     assert_eq!(cell.source_vmm.count(Fault::Stop, I1), before + 1);
@@ -1198,6 +1402,7 @@ async fn a_guest_that_is_moved_a_second_time_is_asked_again() {
 #[tokio::test]
 async fn a_guest_that_could_not_be_asked_is_asked_again() {
     let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    cell.destination_listens().await;
     cell.source_vmm.fail(Fault::Stop, I1, "the monitor is busy");
     cell.source.resync().await;
     assert!(cell.source_vmm.is_running(I1));
@@ -1219,7 +1424,9 @@ async fn a_cold_move_takes_the_sources_tap_and_hands_the_port_over() {
     // The source carries the wire while it runs the guest.
     assert!(cell.source_datapath.is_programmed(PORT_A));
 
-    // The move: source stops and lets go, controller reassigns, destination runs.
+    // The move: destination takes it, source stops and lets go, controller reassigns,
+    // destination runs.
+    cell.destination_listens().await;
     cell.source.resync().await;
     let mut next = read_instance(&cell.store, I1).await;
     next.spec.node = Some(DESTINATION.to_string());
@@ -1313,6 +1520,7 @@ async fn a_missing_local_disk_never_releases_the_source() {
         Arc::new(cell.source_vmm.clone()),
         Arc::new(cell.source_datapath.clone()),
     );
+    cell.destination_listens().await;
     for _ in 0..3 {
         cell.source.resync().await;
     }
@@ -2062,6 +2270,7 @@ async fn a_cold_move_to_a_node_that_was_fenced_leaves_the_guest_where_it_is() {
     for was_stopped in [false, true] {
         let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
         if was_stopped {
+            cell.destination_listens().await;
             cell.source.resync().await;
             assert!(!cell.source_vmm.is_running(I1));
             assert_eq!(read_instance(&cell.store, I1).await.status.node, None);

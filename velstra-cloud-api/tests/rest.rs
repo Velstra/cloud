@@ -1946,6 +1946,64 @@ async fn a_collection_nobody_serves_is_a_404_rather_than_an_empty_list() {
 
 // ---- migration -----------------------------------------------------------
 
+/// Who reads a move sees that the source still has the guest's disk, and only while it
+/// says so.
+#[tokio::test]
+async fn a_move_says_that_its_source_still_has_the_old_disk() {
+    use velstra_cloud_model::{access::Writer, meta::Timestamp, migration, resources};
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let guest = running_guest(&h).await;
+    let spec = migration::MigrationSpec {
+        instance: guest.clone(),
+        from_node: "node-a".into(),
+        to_node: "node-b".into(),
+        mode: migration::MigrationMode::Reboot,
+        ..Default::default()
+    };
+    let status = migration::MigrationStatus {
+        completed_at: Some(Timestamp(1)),
+        ..Default::default()
+    };
+    let at = ResourceName::parse("projects/p1/migrations/m1").unwrap();
+    let meta = Meta::new(at, Placement::new("eu-central", "cell-1"));
+    let migrations: TypedStore<migration::MigrationSpec, migration::MigrationStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "migrations");
+    let done = Resource::new(meta, spec, status);
+    let who = Writer::controller("test");
+    migrations.create(&done, &who).await.unwrap();
+
+    let nodes: TypedStore<resources::NodeSpec, resources::NodeStatus> =
+        TypedStore::new(h.store.clone(), "cell-1", "nodes");
+    let other = "projects/p1/instances/other".to_string();
+    for (left, is_said) in [
+        (None, false),
+        (Some(vec![other]), false),
+        (Some(vec![guest]), true),
+    ] {
+        let mut source = nodes.get("nodes/node-a").await.unwrap().unwrap();
+        source.status.old_disks = left.clone();
+        let agent = Writer::agent("node-a");
+        nodes.update(&source, &agent).await.unwrap();
+        let answer = h.get("projects/p1/migrations/m1").await.body;
+        let conditions = answer["status"]["conditions"].as_array().unwrap();
+        let mut said = conditions.iter().filter(|c| c["kind"] == "OldDiskGone");
+        assert_eq!(
+            said.next().map(|c| c["reason"].clone()),
+            is_said.then(|| json!("StillThere")),
+            "{left:?}: {answer}"
+        );
+    }
+
+    // It is a hint. A node that cannot be read takes no migration away.
+    let spoiled = json!({ "meta": { "name": "nodes/node-a" }, "spec": 7 }).to_string();
+    let expect = velstra_cloud_store::Expect::Any;
+    let key = "/cell-1/nodes/nodes/node-a";
+    h.store.put(key, spoiled.into(), expect).await.unwrap();
+    let answer = h.get("projects/p1/migrations/m1").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
 /// A cell with two nodes an operator could move a guest between: one holding
 /// the image and one that does not, so the picker has something to say about
 /// each.
@@ -5688,6 +5746,73 @@ async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
         let told = h.get("nodes/node-a:explainMaintenance").await.body;
         assert_eq!(told["moving"][0]["instance"], name, "{state}: {told}");
     }
+}
+
+/// Why a move was given up is said on it and for the machine the guest stays on, and
+/// what the controllers decide that by is not a client's to write.
+#[tokio::test]
+async fn a_move_that_was_given_up_says_why() {
+    use velstra_cloud_model::{
+        giving_up::{DISK_CANNOT_FOLLOW, GIVEN_UP_LABEL, NOT_SHARING_LABEL},
+        meta::{Meta, Placement, ResourceName, Timestamp},
+        migration::{MigrationMode, MigrationSpec},
+        resources::Resource,
+    };
+    let h = Harness::new();
+    two_nodes(&h).await;
+    let guest = running_guest(&h).await;
+    let spec = MigrationSpec {
+        instance: guest.clone(),
+        from_node: "node-a".into(),
+        to_node: "node-b".into(),
+        mode: MigrationMode::Reboot,
+        ..Default::default()
+    };
+    let name = ResourceName::parse("projects/p1/migrations/m1").unwrap();
+    let mut ended = Resource::new(
+        Meta::new(name, Placement::new("eu-central", "cell-1")),
+        spec,
+        Default::default(),
+    );
+    ended.meta.deleted_at = Some(Timestamp(1));
+    ended.meta.labels.insert(GIVEN_UP_LABEL.into(), "1".into());
+    migrations(&h).create(&ended, &writer()).await.unwrap();
+
+    let said = moved(&h.get("projects/p1/migrations/m1").await.body).unwrap();
+    assert_eq!(said["status"], "False", "{said}");
+    assert_eq!(said["reason"], "GivenUp", "{said}");
+    assert!(
+        said["message"].as_str().unwrap().contains("stays"),
+        "{said}"
+    );
+
+    h.patch("nodes/node-a", json!({ "spec": { "evacuate": true } }))
+        .await;
+    let told = h.get("nodes/node-a:explainMaintenance").await.body;
+    assert_eq!(told["moving"][0]["state"], "GivenUp", "{told}");
+    let why = told["moving"][0]["detail"].as_str().unwrap();
+    assert!(why.contains("node-b stopped answering"), "{told}");
+    assert_eq!(told["willMove"][0]["instance"], guest, "{told}");
+
+    for of in [guest.as_str(), "projects/p1/migrations/m1"] {
+        for label in [GIVEN_UP_LABEL, NOT_SHARING_LABEL] {
+            let labels = json!({ label: "2" });
+            let answer = h.patch(of, json!({ "meta": { "labels": labels } })).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+            assert_eq!(answer.field(), "meta.labels");
+        }
+    }
+
+    // And for the disk, with what to set.
+    let ended = migrations(&h).get("projects/p1/migrations/m1").await;
+    let mut ended = ended.unwrap().unwrap();
+    let label = NOT_SHARING_LABEL.to_string();
+    ended.meta.labels.insert(label, "node-a".into());
+    migrations(&h).update(&ended, &writer()).await.unwrap();
+    let said = moved(&h.get("projects/p1/migrations/m1").await.body).unwrap();
+    assert_eq!(said["reason"], DISK_CANNOT_FOLLOW, "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("VELSTRA_SHARED_STATE=1"), "{said}");
 }
 
 /// A pool with a node is on that machine alone. The other one may have a file of the same

@@ -427,6 +427,26 @@ impl CellView {
             .map(|migration| format!("{migration} may be moving it and cannot be read"))
     }
 
+    /// Whether there is a record of a move that was to bring this guest to this node. For
+    /// one that is this node's by now, that move has brought it.
+    ///
+    /// The record names the guest and nothing else of it. A move is only asked for of a
+    /// guest that is there, so one that was created later is another with the same name.
+    pub fn has_moved_here(&self, guest: &Instance, node: &str) -> bool {
+        let name = guest.meta.name.to_string();
+        let mut moves = self.migrations.iter();
+        moves.any(|m| {
+            m.guest() == name
+                && m.destination() == node
+                && guest.meta.created_at <= m.meta.created_at
+        })
+    }
+
+    /// The moves nobody could read that may be from or to this node.
+    pub fn unread_moves(&self) -> impl Iterator<Item = &Unread> {
+        self.unread_migrations.values()
+    }
+
     /// Whether this migration is only what it once was. It still stands for a
     /// transfer that may be under way — nothing of it is taken down — and
     /// nothing is done for it.

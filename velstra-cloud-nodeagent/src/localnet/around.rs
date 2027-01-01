@@ -16,6 +16,7 @@
 use std::{collections::BTreeSet, net::IpAddr};
 
 use serde_json::Value;
+pub use velstra_cloud_model::network::{RANGE_IN_USE, RANGE_ON_NODE, RANGE_RESERVED};
 use velstra_cloud_model::{network::Cidr, resources::HostNetwork};
 
 use super::{LocalNet, Segment};
@@ -30,13 +31,7 @@ use crate::{
 /// or `2000::/3`, as a tunnel for everything writes them.
 const DEFAULT_IN_PIECES: u8 = 3;
 
-/// The reason a port carries when its range is already somebody else's here.
-pub const RANGE_IN_USE: &str = "AddressRangeInUse";
-/// The same when it is on a network of the node.
-pub const RANGE_ON_NODE: &str = "AddressRangeOnNode";
-/// The same when the cell gives it to no guest.
-pub const RANGE_RESERVED: &str = "AddressRangeReserved";
-/// The same while the node cannot tell which networks it is on.
+/// The reason a port carries while the node cannot tell which networks it is on.
 pub const NODE_NETWORKS_UNKNOWN: &str = "NodeNetworksUnknown";
 
 /// What a range is in the way of.
@@ -82,6 +77,8 @@ impl InUse {
     pub fn message(&self) -> String {
         let range = &self.range;
         let what_to_do = "Move this guest to another node, or give its subnet a range of its own.";
+        // Of a reserved range, which no node sets up.
+        let own_range = "Give its subnet a range of its own.";
         let no_network =
             "so this node gives this port no segment and the guest has no network here";
         match (&self.with, self.standing) {
@@ -115,12 +112,12 @@ impl InUse {
             ),
             (With::Reserved(reserved), true) => format!(
                 "{range} overlaps {}, which this cell gives to no guest. The segment was already \
-                 up and is left as it is. {what_to_do}",
+                 up and is left as it is. {own_range}",
                 reserved.range()
             ),
             (With::Reserved(reserved), false) => format!(
                 "{range} overlaps {}, which this cell gives to no guest, {no_network}. \
-                 {what_to_do}",
+                 {own_range}",
                 reserved.range()
             ),
             (With::Unknown, _) => {

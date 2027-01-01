@@ -33,6 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    giving_up,
     handover::{self, ReceiverState, TransferState},
     meta::{Condition, ConditionStatus},
     resources::{Assigned, DesiredState, Instance, InstanceState, Node, Observed, Resource},
@@ -410,11 +411,9 @@ pub fn may_migrate(
         }
         _ => {}
     }
-    // A stopped guest has nothing to transfer; moving it is a spec change, not
-    // a migration, and saying so is kinder than starting a receiver for it.
-    if instance.spec.desired_state == DesiredState::Running
-        && instance.status.state != InstanceState::Running
-    {
+    // A guest that is down has no memory to transfer. A cold move needs none: it is how
+    // a guest leaves a machine that cannot start it.
+    if mode != MigrationMode::Reboot && instance.status.state != InstanceState::Running {
         return Err(Refusal::NotRunning {
             state: instance.status.state,
         });
@@ -473,26 +472,16 @@ pub fn may_migrate(
     // agent. A pool naming a machine can only be opened on that machine, and
     // that is asked below, of every volume. Repeating it in terms of
     // `shared_state` would refuse exactly the arrangement this exists to allow.
-    let copies_local_root = mode == MigrationMode::Reboot
-        && from
-            .status
-            .local_migration_targets
-            .iter()
-            .any(|n| n == to_id);
-    if instance.spec.boot_volume.is_empty() && !copies_local_root {
-        for node in [from, to] {
-            if !node.status.shared_state {
-                return Err(Refusal::RootDiskIsNotShared {
-                    node: node.meta.name.id().to_string(),
-                });
-            }
-        }
-        if !shares_a_state_directory(from, to) {
-            return Err(Refusal::RootDiskOutOfReach {
-                from: from_id.to_string(),
-                to: to_id.to_string(),
-            });
-        }
+    if let Some(node) = giving_up::node_that_keeps_the_disk(instance, mode, from, to) {
+        let node = node.to_string();
+        return Err(Refusal::RootDiskIsNotShared { node });
+    }
+    let is_on_shared_storage = instance.spec.boot_volume.is_empty() && from.status.shared_state;
+    if is_on_shared_storage && !shares_a_state_directory(from, to) {
+        return Err(Refusal::RootDiskOutOfReach {
+            from: from_id.to_string(),
+            to: to_id.to_string(),
+        });
     }
 
     for tied in &footprint.tied {
@@ -672,7 +661,7 @@ pub fn evacuate(
     // [`crate::reconcile::Footprint`].
     footprint_of: &dyn Fn(&Instance) -> crate::reconcile::Footprint,
     // See [`out_of_service`].
-    out: &dyn Fn(&Node) -> Option<Refusal>,
+    out: &dyn Fn(&Instance, &Node) -> Option<Refusal>,
 ) -> (Vec<Handover>, Vec<Stranded>) {
     let mut going = Vec::new();
     let mut stuck = Vec::new();
@@ -695,7 +684,7 @@ pub fn evacuate(
         let mut refusals = Vec::new();
         let mut best: Option<(usize, u64)> = None;
         for (at, to) in others.iter().enumerate() {
-            let verdict = match out(to) {
+            let verdict = match out(guest, to) {
                 Some(why) => Err(why),
                 None => may_migrate(guest, from, to, MigrationMode::Live, &footprint),
             };
@@ -762,9 +751,18 @@ fn versions_compatible(from: &str, to: &str) -> bool {
 /// stored flag that could say otherwise, so a migration cannot report success
 /// for a guest that is not there, nor keep saying "in progress" about one that
 /// arrived.
+///
+/// A guest that is wanted stopped arrives stopped, which only a cold move can do.
 pub fn arrived(migration: &Migration, instance: &Instance) -> bool {
-    instance.status.node.as_deref() == Some(migration.destination())
-        && instance.status.state == InstanceState::Running
+    let is_as_wanted = match instance.status.state {
+        InstanceState::Running => true,
+        InstanceState::Stopped => {
+            !handover::is_transfer(migration)
+                && instance.spec.desired_state == DesiredState::Stopped
+        }
+        _ => false,
+    };
+    is_as_wanted && instance.status.node.as_deref() == Some(migration.destination())
 }
 
 /// On a live migration, from the destination: the guest arrived, ended there
@@ -886,11 +884,14 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
             "Moved",
             ConditionStatus::True,
             "Arrived",
-            &format!(
-                "running on {}{}",
-                migration.destination(),
-                restarted(migration)
-            ),
+            &match instance.status.state {
+                InstanceState::Running => format!(
+                    "running on {}{}",
+                    migration.destination(),
+                    restarted(migration)
+                ),
+                _ => format!("on {}, and stopped", migration.destination()),
+            },
             at,
         );
     }
@@ -913,6 +914,28 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
     }
     if let Some(ended) = ended_by_a_filter(migration, instance) {
         return ended;
+    }
+    let from = Some(migration.source());
+    if giving_up::given_up_at(migration).is_some() {
+        let (reason, why) = giving_up::reason(migration);
+        return Condition::new("Moved", ConditionStatus::False, reason, &why, at);
+    }
+    if !handover::is_transfer(migration)
+        && migration.meta.is_deleting()
+        && instance.spec.node.as_deref() == from
+    {
+        return Condition::new(
+            "Moved",
+            ConditionStatus::Unknown,
+            "Cancelling",
+            &format!(
+                "the guest stays on {}; waiting for {} to say that no copy of its disk is left \
+                 there",
+                migration.source(),
+                migration.destination()
+            ),
+            at,
+        );
     }
     // Checked after arrival, never before: a guest that landed on second 3601
     // landed. Only a migration that is still not there has run out of time.
@@ -985,6 +1008,13 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
                      once {to} has said that nothing of it is left there",
                     migration.source(),
                     to = migration.destination(),
+                ),
+            ),
+            Some(node) if node == migration.source() && !handover::is_accepted(migration) => (
+                "AskingDestination",
+                format!(
+                    "{} has not said yet whether it can start the guest; it stays on {node}",
+                    migration.destination()
                 ),
             ),
             Some(node) if node == migration.source() => (
@@ -1179,6 +1209,7 @@ fn cancelling(
 pub fn should_reassign(migration: &Migration, instance: &Instance) -> bool {
     (!migration.meta.is_deleting() || handover::is_transfer(migration))
         && migration.status.completed_at.is_none()
+        && !giving_up::is_decided(migration, instance)
         // Not to a node the guest is not on.
         && !handover::destination_is_out(migration)
         && !handover::waits_for_the_destination(migration, instance)
@@ -1709,7 +1740,7 @@ mod tests {
             &[&tight, &roomy],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert!(stuck.is_empty(), "{stuck:?}");
@@ -1740,7 +1771,7 @@ mod tests {
             &others.iter().collect::<Vec<_>>(),
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         let sent = |id: &str| going.iter().filter(|h| h.to_node == id).count();
         assert_eq!([sent("node-b"), sent("node-c"), sent("node-d")], [4, 3, 1]);
@@ -1774,7 +1805,7 @@ mod tests {
             &others.iter().collect::<Vec<_>>(),
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         let to: Vec<&str> = going.iter().map(|h| h.to_node.as_str()).collect();
@@ -1878,7 +1909,7 @@ mod tests {
                 &others.iter().collect::<Vec<_>>(),
                 &[],
                 &footprint,
-                &|_| None,
+                &|_, _| None,
             );
             let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
             (to, stuck.len())
@@ -1920,7 +1951,7 @@ mod tests {
                 &[&roomy, &tight],
                 &[],
                 &|_| on(node),
-                &|_| None,
+                &|_, _| None,
             );
             let to: Vec<String> = going.into_iter().map(|h| h.to_node).collect();
             (to, stuck.len())
@@ -1974,7 +2005,7 @@ mod tests {
             &[&roomy, &tight],
             &[],
             &|_| footprint(true),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going[0].to_node, "node-b");
@@ -1993,7 +2024,7 @@ mod tests {
             &[&roomy, &tight],
             &[],
             &|_| overlapping_on("node-c"),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         assert_eq!(going.len(), 1);
@@ -2014,7 +2045,7 @@ mod tests {
             &[&to],
             std::slice::from_ref(&name),
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
         assert!(
             going.is_empty(),
@@ -2022,9 +2053,14 @@ mod tests {
         );
 
         // Without that, it is offered.
-        let (going, _) = evacuate(&from, &[&i], &[&to], &[], &|_| Default::default(), &|_| {
-            None
-        });
+        let (going, _) = evacuate(
+            &from,
+            &[&i],
+            &[&to],
+            &[],
+            &|_| Default::default(),
+            &|_, _| None,
+        );
         assert_eq!(going.len(), 1);
     }
 
@@ -2050,7 +2086,7 @@ mod tests {
             &[&to],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert_eq!(going.len(), 1, "{going:?}");
@@ -2110,7 +2146,7 @@ mod tests {
                 &[&small, &large],
                 &[],
                 &|_| Default::default(),
-                &|to| out_of_service(to, closed, now),
+                &|_, to| out_of_service(to, closed, now),
             );
             let why = out_of_service(&large, closed, now).map(|r| r.to_string());
             assert!(why.clone().unwrap_or_default().contains(said), "{why:?}");
@@ -2138,7 +2174,7 @@ mod tests {
             &[&draining, &unmounted],
             &[],
             &|_| Default::default(),
-            &|_| None,
+            &|_, _| None,
         );
 
         assert!(going.is_empty());
@@ -2242,9 +2278,40 @@ mod tests {
         m.spec.mode = MigrationMode::Reboot;
         let mut i = instance(InstanceState::Running, Some("node-a"));
 
+        let asking = migration_condition(&m, Some(&i), 0);
+        assert_eq!(asking.reason, "AskingDestination");
+        assert!(asking.message.contains("node-b"), "{}", asking.message);
+
+        m.status.node = Some("node-b".into());
+        let said = |status| Condition::new(handover::TAKES_THE_GUEST, status, "Ready", "", 1);
+        m.status.conditions = vec![said(ConditionStatus::True)];
         let stopping = migration_condition(&m, Some(&i), 0);
         assert_eq!(stopping.reason, "StoppingSource");
         assert!(stopping.message.contains("node-a"), "{}", stopping.message);
+
+        // Given up, whoever asks is told why.
+        let mut given_up = m.clone();
+        let label = giving_up::GIVEN_UP_LABEL.to_string();
+        given_up.meta.labels.insert(label, "1".into());
+        given_up.meta.deleted_at = Some(Timestamp(1));
+        let why = migration_condition(&given_up, Some(&i), u64::MAX);
+        assert_eq!(why.reason, "GivenUp");
+        assert_eq!(why.status, ConditionStatus::False);
+        assert!(why.message.contains("node-b stopped answering"));
+        let label = giving_up::NOT_SHARING_LABEL.to_string();
+        given_up.meta.labels.insert(label, "node-a".into());
+        let why = migration_condition(&given_up, Some(&i), u64::MAX);
+        assert_eq!(why.reason, giving_up::DISK_CANNOT_FOLLOW);
+        assert_eq!(why.status, ConditionStatus::False);
+
+        // Deleted, its record is there for the copy, however long that takes.
+        i.spec.node = Some("node-a".into());
+        let mut deleted = m.clone();
+        deleted.meta.deleted_at = Some(Timestamp(1));
+        let waits = migration_condition(&deleted, Some(&i), u64::MAX);
+        assert_eq!(waits.reason, "Cancelling");
+        assert_eq!(waits.status, ConditionStatus::Unknown);
+        assert!(waits.message.contains("node-b"), "{}", waits.message);
 
         i.status.node = None;
         let handover = migration_condition(&m, Some(&i), 1);
@@ -2453,6 +2520,13 @@ mod tests {
             may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
+        // Told to share as well, it would copy nothing.
+        a.status.shared_state = true;
+        assert!(matches!(
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
+            Err(Refusal::RootDiskIsNotShared { node }) if node == "node-b"
+        ));
+        a.status.shared_state = false;
         a.status.local_migration_targets = vec!["node-c".into()];
         assert!(may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()).is_err());
     }
@@ -2520,6 +2594,7 @@ mod tests {
                 assert_eq!(may(&from_a_volume), Ok(()));
             }
             a.status.local_migration_targets = vec!["node-b".into()];
+            a.status.shared_state = false;
             let copied = may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default());
             assert_eq!(copied, Ok(()), "a disk that is copied needs no reach");
         }

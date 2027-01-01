@@ -6,7 +6,11 @@
 //! guest is not sent to a disk that is only called like its own.
 
 use velstra_cloud_model::{
-    handover, meta::ConditionStatus, migration::Migration, resources::Instance,
+    giving_up, handover,
+    meta::ConditionStatus,
+    migration::{Migration, MigrationMode},
+    resources::Instance,
+    root_disk as guests_disk,
 };
 
 use super::Agent;
@@ -40,6 +44,36 @@ impl Agent {
     fn moves_on_a_shared_disk(&self, migration: &Migration, instance: &Instance) -> bool {
         instance.spec.boot_volume.is_empty()
             && (handover::is_transfer(migration) || self.config.shared_state)
+    }
+
+    /// The source: whether the root disk can follow the guest by what this node is told. It
+    /// has to share its storage, or to have a transfer to that node for a cold move. If it
+    /// does neither, the destination may have no disk, or this node may take the one that
+    /// both have for its own.
+    pub(super) fn can_give_its_root_disk(
+        &self,
+        migration: &Migration,
+        instance: &Instance,
+    ) -> Result<(), String> {
+        let is_cold = migration.mode() == MigrationMode::Reboot;
+        let to = migration.destination();
+        let transfer = self.config.disk_transfer.as_ref().filter(|_| is_cold);
+        let is_copied = transfer.is_some_and(|transfer| transfer.peers.contains_key(to));
+        if self.config.shared_state || is_copied || !instance.spec.boot_volume.is_empty() {
+            return Ok(());
+        }
+        Err(giving_up::cannot_follow(migration, &self.config.node))
+    }
+
+    /// The source: say of a guest that is let go that it has a root disk, if it is seen. If
+    /// not, nothing is said: the next node then makes none for a guest that has had one.
+    pub(super) async fn note_the_root_disk(&self, guest: &mut Instance) {
+        let name = guest.meta.name.to_string();
+        if guest.spec.boot_volume.is_empty()
+            && let Ok(Some(_)) = self.vmm.root_disk_gib(&name).await
+        {
+            guests_disk::note(guest, true, false);
+        }
     }
 
     /// The destination: find the root disk, and write this move down beside it. Nothing

@@ -567,6 +567,8 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                         };
                         let listed = tokio::try_join!(
                             scanned_nodes.list(),
+                            instances.list(),
+                            scanned_ports.list(),
                             pools.list(),
                             scanned_projects.list_accounted(),
                             scanned_ceph.list(),
@@ -574,7 +576,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                             scanned_attachments.list(),
                         );
                         match listed {
-                            Ok((nodes, pools, projects, ceph, targets, attachments)) => {
+                            Ok((nodes, guests, ports, pools, projects, ceph, targets, attachments)) => {
                                 // A read that fails means no window is
                                 // honoured this pass, which is the safe
                                 // direction: a missed suppression is a page
@@ -602,6 +604,7 @@ pub fn every_controller(cell: &Cell, loops: &Loops) -> Vec<(&'static str, Loop)>
                                 alerts.extend(crate::alerts::for_volumes_attached_twice(
                                     &attachments,
                                 ));
+                                alerts.extend(crate::alerts::for_refused_networks(&guests, &ports));
                                 // A lost lease won back before this pass reads
                                 // `true` both times; only the change says that
                                 // this process stood down in between.

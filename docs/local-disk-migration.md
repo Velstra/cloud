@@ -1,6 +1,6 @@
 # Move a guest with a local root disk
 
-Use **Reboot** migration for a guest whose `root.raw` exists only on the source. The VM stops, the source copies its closed root disk, and the destination starts the guest after ownership moves. Guest memory and separately attached data volumes are outside this transfer.
+Use **Reboot** migration for a guest whose `root.raw` exists only on the source. The destination first says whether it has the memory for the guest and can set up its ports; until then the VM stays the source's and runs on. It does not look at its free disk space, so check that yourself. Then the VM stops, the source copies its closed root disk, and the destination starts the guest after ownership moves. Guest memory and separately attached data volumes are outside this transfer.
 
 ## Configure the transfer peer
 
@@ -20,6 +20,8 @@ Install rsync on both hosts and pin the destination's verified SSH host key. Giv
 }
 ```
 
+A node that is told that it shares its storage copies nothing, so leave `VELSTRA_SHARED_STATE` unset there. Without a transfer to the destination the guest is not handed over: it stays on the source, and the migration ends with `RootDiskIsNotShared`.
+
 Match `run_dir` to the destination agent's actual instance directory. Configure a separate reverse peer if migrations must work in both directions.
 
 ## Check before moving
@@ -37,6 +39,12 @@ Check the target is listed and allowed. In the instance's **Migrate** menu selec
 ## Interrupted transfers
 
 The source retains ownership until the copy succeeds. A failed copy leaves the guest stopped on the source with the reported error. Inspect peer access and free space before deciding to retry or cancel. A restarted agent can repeat an unfinished copy from the stopped disk.
+
+Deleting the migration starts the guest on the source again. What was copied by then is deleted on the destination once the guest runs. A copy of a guest that is stopped stays until the guest was started once, because the copy may be the better one.
+
+If both nodes turn out to keep their guests in one directory, nothing is copied and the migration says so. Delete it, set `VELSTRA_SHARED_STATE=1` on both nodes and ask again.
+
+Once the guest has arrived, the source deletes its old disk, if it has copied it for this move. If it cannot, `status.oldDisks` of the node names the guest and the migration stays. See [the disk of a guest that has moved](operating.md#when-a-node-keeps-the-disk-of-a-guest-that-has-moved).
 
 Live migration of shared-storage guests is a different path. TCP transfers require `VELSTRA_MIGRATION_ADDRESS` and trusted certificates under `VELSTRA_MIGRATION_TLS_DIR` on both nodes. See [migration modes and admission](rest-contract.md#migrations).
 

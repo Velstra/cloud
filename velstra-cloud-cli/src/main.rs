@@ -144,6 +144,9 @@ enum What {
         name: String,
         /// `placement`, `migration`, `recovery`, `quota`, `usage`, `capacity`.
         question: String,
+        /// Which kind of move a `migration` is asked about.
+        #[arg(long, value_parser = ["Live", "PostCopy", "Reboot"])]
+        mode: Option<String>,
     },
     /// Who this token is, and what it may do.
     Whoami,
@@ -307,11 +310,16 @@ async fn run(cli: Cli) -> Result<()> {
             collection,
             name,
             question,
+            mode,
         } => {
             let c = find(collection)?;
             let base = base_path(c, cli.project.as_deref())?;
             let verb = format!("explain{}", capitalise(question));
-            let answer = cell.get(&format!("{base}/{name}:{verb}")).await?;
+            let mode = mode
+                .as_ref()
+                .map(|m| format!("?mode={m}"))
+                .unwrap_or_default();
+            let answer = cell.get(&format!("{base}/{name}:{verb}{mode}")).await?;
             println!("{}", serde_json::to_string_pretty(&answer)?);
             Ok(())
         }

@@ -187,6 +187,16 @@ const VOLUMES_FOLLOW: &str = "the machine it moves to does not have its volumes 
 
 /// Why the machine of an object did not do what is asked of it.
 const NOT_DONE: Phrases = &[
+    (
+        ": do not stop or move it before ",
+        "its root disk was removed from its machine while it runs. Save what is on it before it \
+         is stopped or moved; it gets no new one",
+    ),
+    (
+        " and a guest that had one gets no new one ",
+        "its root disk is not on the machine it is on, so it stays down and gets no new one. An \
+         operator has to bring the disk there",
+    ),
     (" stays closed for now: ", NOT_FILTERED),
     ("there is no device class ", "there is no such device class"),
     (
@@ -477,6 +487,13 @@ impl Reader {
             ("ports", "AddressRangeReserved") => ranges::RESERVED,
             ("ports", "AddressRangeInUse") => ranges::IN_USE,
             ("ports", "NodeNetworksUnknown") => ranges::UNKNOWN,
+            ("migrations", "GivenUp") => {
+                "the machine it was to go to stopped answering, so it was given up and the guest \
+                 stays where it was"
+            }
+            ("migrations", "RootDiskIsNotShared") => {
+                "the guest stays where it is: its root disk cannot follow it to the other machine"
+            }
             ("instances", "NoValidHost") => return not_placed(message),
             ("instances", "VolumesUnreadable") => WHERE_IS_UNKNOWN,
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",
@@ -901,6 +918,26 @@ mod tests {
         let said = &document["status"]["conditions"][0];
         assert_eq!(said["reason"], json!(condition.reason));
         said["message"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_guest_without_its_root_disk_says_that_it_gets_no_new_one() {
+        use velstra_cloud_model::{
+            ConditionStatus,
+            meta::{Meta, Placement, ResourceName},
+            resources::Instance,
+            root_disk,
+        };
+
+        let name = ResourceName::parse("projects/p1/instances/web").unwrap();
+        let meta = Meta::new(name, Placement::new("", ""));
+        let guest = Instance::new(meta, Default::default(), Default::default());
+        for (is_running, expected) in [(false, "stays down"), (true, "Save what is on it")] {
+            let why = root_disk::what_is_wrong(&guest, is_running);
+            let (no, reason) = (ConditionStatus::False, "ActionFailed");
+            let said = velstra_cloud_model::Condition::new("HostActions", no, reason, &why, 1);
+            assert!(told(&said).contains(expected), "{}", told(&said));
+        }
     }
 
     /// Written with the types of the model: a field that gets another name there does

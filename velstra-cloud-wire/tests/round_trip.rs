@@ -277,6 +277,7 @@ fn every_resource_survives_its_own_wire() {
             shared_state_id: String::new(),
             local_migration_targets: vec!["node-b".into()],
             reached_at: vec!["10.9.0.2".into()],
+            old_disks: Some(vec!["projects/p1/instances/i1".into()]),
             host_networks: vec![velstra_cloud_model::resources::HostNetwork {
                 interface: "eth0".into(),
                 range: "10.0.0.0/24".into(),

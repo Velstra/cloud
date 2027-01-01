@@ -52,6 +52,7 @@ use velstra_cloud_model::{
         Attachment, AttachmentSpec, AttachmentStatus, Instance, InstanceSpec, InstanceStatus,
         NODE_RELEASE_FINALIZER, NodeSpec, NodeStatus, Port, PortSpec, PortStatus,
     },
+    root_disk as guests_disk,
 };
 use velstra_cloud_store::{Store, TypedStore};
 
@@ -74,6 +75,7 @@ mod firewall;
 mod guarding;
 mod hardware;
 mod known;
+mod left_disks;
 mod members;
 mod migrate;
 mod open_disks;
@@ -84,6 +86,7 @@ mod returned;
 mod room;
 mod root_disk;
 mod status;
+mod taking;
 mod volumes;
 mod whose;
 mod wiring;
@@ -605,6 +608,9 @@ pub struct Agent {
     /// right — level-triggered, and a power button pressed twice costs nothing
     /// where pressing it four times a second for ever does.
     handover_asked: std::sync::Mutex<BTreeMap<String, power_button::Asked>>,
+    /// What cold moves have left here, as the last pass has found it. `None` until one
+    /// has looked.
+    left_disks: std::sync::Mutex<Option<left_disks::LeftDisks>>,
     disk_copies: std::sync::Mutex<BTreeMap<String, tokio::task::JoinHandle<Result<(), String>>>>,
     /// The last reason a moving guest was warned about, so that a pass every
     /// two seconds does not repeat it.
@@ -698,6 +704,7 @@ impl Agent {
             warned_about_node: AtomicBool::new(false),
             sink: None,
             handover_asked: std::sync::Mutex::new(BTreeMap::new()),
+            left_disks: std::sync::Mutex::new(None),
             disk_copies: std::sync::Mutex::new(BTreeMap::new()),
             said_about: std::sync::Mutex::new(BTreeMap::new()),
             asked_at: std::sync::Mutex::new(BTreeMap::new()),
@@ -2167,6 +2174,10 @@ impl Agent {
         let mut outcome = Ok(());
         // What it waits for that ends by itself. Not a failure, and as little ready.
         let mut waits = None;
+        // Whether its root disk is here. Not asked of one that boots from a volume.
+        let mut has_its_disk = None;
+        let mut is_disk_elsewhere = false;
+        let has_arrived = cell.has_moved_here(stored, &self.config.node);
         let mut previous: Option<Vec<Action>> = None;
         let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
@@ -2208,7 +2219,10 @@ impl Agent {
 
             let disk_gib = if stored.spec.boot_volume.is_empty() {
                 match self.vmm.root_disk_gib(&name).await {
-                    Ok(gib) => gib,
+                    Ok(gib) => {
+                        has_its_disk = Some(gib.is_some());
+                        gib
+                    }
                     Err(why) => {
                         outcome = Err(why.to_string());
                         break;
@@ -2217,6 +2231,10 @@ impl Agent {
             } else {
                 None
             };
+            if let Some(is_here) = has_its_disk {
+                guests_disk::note(&mut observed, is_here, has_arrived);
+                is_disk_elsewhere = guests_disk::is_elsewhere(&observed, is_here);
+            }
             let actions = reconcile_instance(
                 &observed,
                 // By digest, because that is what the bytes are stored under:
@@ -2352,6 +2370,13 @@ impl Agent {
         if let (Ok(()), None, Some(why)) = (&outcome, &waits, closed::runs_without(&closed)) {
             outcome = Err(why);
         }
+        if outcome.is_ok() && is_disk_elsewhere && !stored.meta.is_deleting() {
+            let is_running = |vm: &crate::host::VmObservation| {
+                vm.state == velstra_cloud_model::resources::InstanceState::Running
+            };
+            let is_running = host.vms.get(&name).is_some_and(is_running);
+            outcome = Err(guests_disk::what_is_wrong(stored, is_running));
+        }
 
         // "Let go" is an observation, not a conclusion drawn from the action
         // list: this node holds nothing of the object when no guest of it is
@@ -2365,6 +2390,9 @@ impl Agent {
         next.status.node = Some(self.config.node.clone());
         next.status.observed_generation = acted_on;
         next.status.on_node_loss = Some(stored.spec.on_node_loss);
+        if let Some(is_here) = has_its_disk {
+            guests_disk::note(&mut next, is_here, has_arrived);
+        }
         // Set before the observation, which clears it again the moment the
         // guest is actually gone — so the note lives exactly as long as
         // somebody is waiting on a shutdown.

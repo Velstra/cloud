@@ -28,6 +28,7 @@ use velstra_cloud_model::{
 };
 
 use crate::{
+    disk_transfer::DiskHere,
     host::{
         Datapath, HostError, HostState, OpenDisk, ProgrammedPort, ReceivedVolume, Receiver, Result,
         Transfer, VmObservation, VmRequest, Vmm,
@@ -222,6 +223,10 @@ struct Machine {
     state_dir_id: String,
     /// What this machine has written down beside a root disk: guest to move.
     expects: BTreeMap<String, String>,
+    /// Root disks that a move has copied here: guest to move.
+    copied: BTreeMap<String, String>,
+    /// Root disks that a move has copied from here: guest to move.
+    sent: BTreeMap<String, String>,
 }
 
 /// The name of the directory all machines on one [`FakeNetwork`] share.
@@ -387,15 +392,20 @@ impl FakeVmm {
         }
     }
 
-    /// This machine with a copy of the shared storage in its place: every disk is there,
-    /// and it is another one.
-    pub fn gets_a_copy_of_the_shared_storage(&self) {
+    /// The machines that have the storage of this one, and this one.
+    fn sharing(&self) -> Vec<Arc<Mutex<Machine>>> {
         let (network, id) = {
             let m = self.machine.lock().unwrap();
             (m.network.clone(), m.state_dir_id.clone())
         };
-        let hosts = network.sharing(&id);
-        let disks: Vec<String> = hosts
+        network.sharing(&id)
+    }
+
+    /// This machine with a copy of the shared storage in its place: every disk is there,
+    /// and it is another one.
+    pub fn gets_a_copy_of_the_shared_storage(&self) {
+        let disks: Vec<String> = self
+            .sharing()
             .iter()
             .flat_map(|host| host.lock().unwrap().disks.clone())
             .collect();
@@ -417,6 +427,19 @@ impl FakeVmm {
             let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
             m.disks.contains(instance).then(size)
         })
+    }
+
+    /// The root disk of this guest is here, and a move has copied it.
+    pub fn has_a_copy(&self, instance: &str, migration: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.disks.insert(instance.to_string());
+        m.copied.insert(instance.into(), migration.into());
+    }
+
+    /// A move has copied the root disk of this guest from here.
+    pub fn has_sent(&self, instance: &str, migration: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.sent.insert(instance.into(), migration.into());
     }
 
     /// Start nothing from here on, or start guests again with `None`.
@@ -1234,17 +1257,17 @@ impl Vmm for FakeVmm {
                 "no root disk of {instance} here"
             )));
         }
+        // One place for all that share it: what was written there before is gone.
+        for host in self.sharing() {
+            host.lock().unwrap().expects.remove(instance);
+        }
         let mut m = self.machine.lock().unwrap();
         m.expects.insert(instance.into(), migration.into());
         Ok(())
     }
 
     async fn guest_expected(&self, instance: &str) -> Result<Option<String>> {
-        let (network, id) = {
-            let m = self.machine.lock().unwrap();
-            (m.network.clone(), m.state_dir_id.clone())
-        };
-        let hosts = network.sharing(&id);
+        let hosts = self.sharing();
         let mut said = hosts
             .iter()
             .filter_map(|host| host.lock().unwrap().expects.get(instance).cloned());
@@ -1478,6 +1501,8 @@ impl Vmm for FakeVmm {
             return Err(HostError::failed("the device is held by another guest"));
         }
         m.arrived.remove(&request.instance);
+        // It writes to its disk from here on.
+        m.sent.remove(&request.instance);
         *m.boots.entry(request.instance.clone()).or_default() += 1;
         m.next_pid += 1;
         let pid = m.next_pid;
@@ -1562,6 +1587,17 @@ impl Vmm for FakeVmm {
         Ok(self.disk_in_reach(instance))
     }
 
+    async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
+        let is_whole = self.root_disk_gib(instance).await?.is_some();
+        let m = self.machine.lock().unwrap();
+        let by = |moves: &BTreeMap<String, String>| moves.get(instance).cloned().into_iter();
+        Ok(is_whole.then(|| DiskHere {
+            is_whole,
+            copied_by: by(&m.copied).collect(),
+            sent_by: by(&m.sent).collect(),
+        }))
+    }
+
     fn pull_the_plug(&self, instance: &str) -> Result<()> {
         // The plug, not the button: a fake that asked politely would let a
         // test about escalation pass while the escalation did nothing.
@@ -1604,6 +1640,8 @@ impl Vmm for FakeVmm {
         let (network, id) = (m.network.clone(), m.state_dir_id.clone());
         m.disks.remove(instance);
         m.disk_gib.remove(instance);
+        m.copied.remove(instance);
+        m.sent.remove(instance);
         drop(m);
         for host in network.sharing(&id) {
             host.lock().unwrap().disks.remove(instance);

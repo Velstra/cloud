@@ -16,7 +16,7 @@ use velstra_cloud_model::{
     migration::{MigrationMode, MigrationStatus},
     resources::InstanceState,
 };
-use velstra_cloud_nodeagent::{FakeDatapath, FakeVmm, Fault, cell::CellReader};
+use velstra_cloud_nodeagent::{FakeDatapath, FakeVmm, Fault, Vmm, cell::CellReader};
 
 const ELSEWHERE: &str = "node-b";
 
@@ -181,6 +181,9 @@ async fn a_node_is_told_what_it_needs_to_recover_a_guest() {
 
         recovered_elsewhere(&cell).await;
         let (vmm, datapath) = (FakeVmm::new(), FakeDatapath::new());
+        // Its root disk is on storage that both nodes reach.
+        let reached = vmm.create_disk(GUEST, 20, "", Default::default());
+        reached.await.unwrap();
         let client = api::client(&cell.store, ELSEWHERE, has_copies).await;
         let agent = api::agent(client, ELSEWHERE, &vmm, &datapath);
         for _ in 0..3 {

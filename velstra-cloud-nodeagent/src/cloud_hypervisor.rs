@@ -77,6 +77,7 @@ use velstra_cloud_model::{
 pub use crate::hostfs::Layout;
 use crate::{
     disk_image,
+    disk_transfer::DiskHere,
     guest_cgroups::GuestCgroups,
     guest_failures::{Failures, with_reason},
     guest_sockets::{API, INCOMING_API, MIGRATE, RECEIVER_URL, SENT},
@@ -933,6 +934,9 @@ impl Vmm for CloudHypervisorVmm {
     }
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
         hostfs::root_disk_gib(&self.layout.disk(instance)).await
+    }
+    async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
+        hostfs::disk_here(&self.layout.dir(instance)).await
     }
 
     async fn state_dir_id(&self) -> Result<String> {

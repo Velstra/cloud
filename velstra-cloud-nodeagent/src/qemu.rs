@@ -49,6 +49,7 @@ use velstra_cloud_model::{
 use crate::{
     cephadm::CephAdmin,
     disk_image,
+    disk_transfer::DiskHere,
     guest_cgroups::GuestCgroups,
     guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
@@ -995,6 +996,9 @@ impl Vmm for QemuVmm {
     }
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
         hostfs::root_disk_gib(&self.layout.disk(instance)).await
+    }
+    async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
+        hostfs::disk_here(&self.layout.dir(instance)).await
     }
 
     async fn state_dir_id(&self) -> Result<String> {

@@ -804,6 +804,15 @@ async fn an_address_the_node_keeps_free_is_given_to_no_guest() {
         // A tenant reads this.
         assert!(!why.contains("2379") && !why.contains("/16"), "{why}");
         assert_eq!(tap(), None);
+        // Before the guest leaves the machine it runs on.
+        let spec = PortSpec {
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        let port = "projects/p1/ports/kept";
+        let arrival = datapath.prepare_incoming(port, &spec, &network, &[]).await;
+        assert_eq!(arrival.unwrap_err().to_string(), why);
+        assert_eq!(tap(), None);
     }
     let why = refusal("10.66.0.8").await;
     assert!(why.contains("reaching the fabric"), "{why}");

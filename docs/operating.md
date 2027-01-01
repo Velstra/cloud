@@ -61,7 +61,7 @@ velstra explain projects p1 quota
 
 The maintenance report lists affected guests. The migration report lists potential destinations with reasons. The quota report distinguishes project limits from physical capacity. A VM that owns a PCI device may need a maintenance outage.
 
-Create a **Maintenance window** for a particular node, start time and duration. A window with `drain=false` blocks new placements while existing guests continue. With `drain=true`, check the migration report and wait for guests to move before touching the host.
+Create a **Maintenance window** for a particular node, start time and duration. A window with `drain=false` blocks new placements while existing guests continue. With `drain=true`, check the migration report and wait for guests to move before touching the host. A guest whose destination goes on refusing it is offered to another node after ten minutes; the maintenance report says what each one waits for.
 
 ## When a host disappears
 
@@ -127,6 +127,97 @@ over the node, and its capacity is not counted as free where it takes nobody. Th
 explain verbs name it with `CannotFilter` and `DestinationCannotFilter`. A guest that
 is on the node already waits there: move it by hand, or repair the node.
 
+## When the destination of a move stops answering
+
+A guest that moves with `Reboot` is off while its disk is copied. When its destination has
+not reported for some minutes and the source does, the move is given up, and the source
+starts the guest again from its own disk. That is done only while the guest has not been
+handed over; after that it is a guest of a silent node like every other.
+
+```bash
+velstra --project p1 get migrations db-1-off-hv1 --json | jq '.status.conditions'
+velstra explain nodes hv1 maintenance
+```
+
+Both give the reason `GivenUp`, for a day at least. A new migration can be created at once.
+When the destination comes back it starts nothing of that move and deletes its copy of the
+disk.
+
+## When a move ends because the root disk cannot follow
+
+A guest is handed over only together with its root disk. If the reason of the move is
+`RootDiskIsNotShared`, the named node is not told that it shares its storage, and the source
+has no disk transfer to the destination. That is also so for nodes that do share it and do
+not say so, and for a node that lost the setting while the move was under way. The guest
+stays on the source and is started there again if it was down.
+
+- If both nodes mount the same directory for their guests, set `VELSTRA_SHARED_STATE=1` on
+  each of them.
+- If each has disks of its own, set `VELSTRA_DISK_TRANSFER_CONFIG` on the source, with the
+  destination among its peers, and use `Reboot`. See
+  [local disk migration](local-disk-migration.md).
+
+Restart the agent after that, and create the migration again. A guest that boots from a
+volume needs neither of the two.
+
+## When a guest is without its root disk
+
+A guest gets one root disk, made from its image when a node takes it for the first time.
+Its condition `RootDisk` is true from then on, on whatever node it is. If the disk is not
+there, the guest stays down, and `HostActions` on it says that its root disk is not on this
+node. No new disk is made, because it would hold nothing of what the guest has written. This
+holds on nodes whose agents know the condition, so update the agents of all nodes before
+guests are moved between them.
+
+- If the guests are on shared storage, see that it is mounted at the same path on that node.
+- If the disk is on another node, copy `root.raw` to the guest's directory under
+  `/var/lib/velstra/instances` on the node that has the guest now. Make sure first that
+  nothing runs from it any more.
+- If the disk is lost or nothing on it matters, delete the guest and create it again. The new
+  one gets a new disk. A guest is not deleted while a migration names it, also one that is
+  over: the refusal names them, so delete those first and wait until they are gone. The
+  record of a `Reboot` between nodes with disks of their own goes only once the old disk is
+  gone, see the next section.
+
+If `HostActions` says that the disk was removed while the guest runs, do not stop or move the
+guest. It has the removed file still open, and that is the only copy: save what is on it from
+inside the guest first.
+
+The guest starts with one of the next passes, without anything else to do. A guest with
+`onNodeLoss: restart` needs shared storage or a boot volume for the same reason: with a disk
+on the lost node alone it is assigned to another one and stays down there.
+
+## When a node keeps the disk of a guest that has moved
+
+The alert `old-disk-left` names a node that has a root disk of a guest that is not its
+own, after a migration with `Reboot`: the old one of a guest that has left, or a copy of
+one that did not come because the migration was deleted. To see them all:
+
+```bash
+velstra get nodes --json | jq -r '.[] | select(.status.oldDisks // [] | length > 0)
+  | "\(.meta.name): \(.status.oldDisks | join(", "))"'
+```
+
+The agent tries to delete an old disk with every pass and logs why it cannot; usually the
+directory is not writable, or something holds the disk open. A copy waits until its guest
+was started again where it is. If the guest cannot be started there because its disk is
+gone, the copy is the disk to go on with: do not remove it before you have looked.
+
+A node deletes the disk of a guest that another node has only if it is written down beside
+it that the move has copied it: `root.<uid>.sent` where it was copied from and
+`root.<uid>.copied` where it was copied to, with the `meta.uid` of the migration. Without
+that it names the disk and leaves it, and its log says so. There are two reasons for it:
+
+- The directory is storage that several nodes share. Then there is one disk, and it is the
+  one the guest runs from. Set `VELSTRA_SHARED_STATE=1` on each of these nodes, restart
+  their agents, and remove nothing.
+- The guest was moved before the node agents wrote this down. Make sure that the nodes do
+  not share the directory and that the guest runs on the other node, then delete the
+  guest's directory under `/var/lib/velstra/instances` on the node that is named.
+
+The record of the migration stays as long as the disk does. Before a node leaves the cell
+for good, look here first: once it is deleted, nothing says any more what is on it.
+
 ## When a subnet overlaps a network of the node
 
 On a node that is its guests' first hop, every subnet is a route in the node's own
@@ -140,8 +231,20 @@ store, a resolver or a Ceph monitor, however many routers away. What a node keep
 velstra get nodes hv1 --json | jq '.status.hostNetworks'
 ```
 
-Give the subnet a range that no node is on, or run its guests on the other nodes. A subnet
-that is there already does not get such a range: the API refuses the change. A segment that had guests before the node got the network keeps working and reports the
+The alert `guest-network-refused` names each guest it concerns, what its node says and the
+two commands to move it: one lists the nodes that take it, the other moves it with a
+restart.
+
+```bash
+velstra --project p1 explain instances web migration --mode Reboot
+velstra --project p1 create migrations web-away --set instance=projects/p1/instances/web \
+  --set toNode=hv2 --set mode=Reboot
+```
+
+Nothing moves it by itself. Give the subnet a range that no node is on, or run its guests on
+the other nodes. For a reserved range no node helps, and the alert names no command. A subnet
+that is there already does not get such a range: the API refuses the change. A segment that
+had guests before the node got the network keeps working and reports the
 same reason. Move its guests away before you restart that machine: after a restart it
 would not be set up again. The same goes for one whose bridge you delete. Which subnets
 overlap:

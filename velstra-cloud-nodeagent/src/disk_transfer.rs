@@ -1,6 +1,6 @@
 //! Explicitly configured SSH peers for cold migration of node-local root disks.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -87,10 +87,15 @@ impl Config {
             return Err(HostError::failed("invalid disk transfer identity"));
         }
         let dir = peer.run_dir.join(crate::hostfs::slug(instance));
-        let partial = dir.join(format!("root.{uid}.incoming"));
+        let partial = dir.join(format!("{COPY_BEGINS}{uid}{COPY_ENDS}"));
         let target = dir.join("root.raw");
         let host = format!("{}@{}", peer.user, peer.host);
         let ssh = self.ssh();
+        // Seen from there as well, it is one directory: the disk there is this one.
+        let leaving = format!("{COPY_BEGINS}{uid}{LEAVES}");
+        let _put = Put::beside(source, &leaving)?;
+        let is_here = quote(&dir.join(&leaving).display().to_string());
+        let copied = dir.join(format!("{COPY_BEGINS}{uid}{IS_COPIED}"));
         let work = async {
             run(
                 "ssh",
@@ -98,7 +103,11 @@ impl Config {
                     .cloned()
                     .chain([
                         host.clone(),
-                        format!("mkdir -p -- {}", quote(&dir.display().to_string())),
+                        format!(
+                            "mkdir -p -- {} && if [ -e {is_here} ]; then echo {} >&2; exit 1; fi",
+                            quote(&dir.display().to_string()),
+                            quote(ONE_DIRECTORY)
+                        ),
                     ])
                     .collect(),
             )
@@ -130,10 +139,11 @@ impl Config {
                     .chain([
                         host,
                         format!(
-                            "sync -f {0} && mv -f -- {0} {1} && sync -f {2}",
+                            "sync -f {0} && : > {3} && mv -f -- {0} {1} && sync -f {2}",
                             quote(&partial.display().to_string()),
                             quote(&target.display().to_string()),
-                            quote(&dir.display().to_string())
+                            quote(&dir.display().to_string()),
+                            quote(&copied.display().to_string())
                         ),
                     ])
                     .collect(),
@@ -144,9 +154,105 @@ impl Config {
             .await
             .map_err(|_| {
                 HostError::failed("local disk transfer timed out; the source retains ownership")
-            })?
+            })??;
+        // Only now, and before the guest is handed over: without it this disk stays.
+        let sent = source.with_file_name(format!("{COPY_BEGINS}{uid}{IS_SENT}"));
+        tokio::task::spawn_blocking(move || write_down(&sent))
+            .await
+            .map_err(|e| HostError::failed(e.to_string()))?
     }
 }
+
+const COPY_BEGINS: &str = "root.";
+const COPY_ENDS: &str = ".incoming";
+/// Says beside a root disk that a move has copied it there.
+const IS_COPIED: &str = ".copied";
+/// Says beside a root disk that a move has copied it from there, and the copy is whole.
+const IS_SENT: &str = ".sent";
+/// Says beside a root disk that a move is copying it from there.
+const LEAVES: &str = ".leaving";
+const ONE_DIRECTORY: &str = "both nodes keep their guests in one directory, so there is nothing \
+                             to copy; set VELSTRA_SHARED_STATE=1 on both and ask for the move again";
+
+/// What a directory of a guest has of its root disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskHere {
+    /// The disk itself, and not only a copy that has not come to its end.
+    pub is_whole: bool,
+    /// The uids of the moves that have copied it here.
+    pub copied_by: BTreeSet<String>,
+    /// The uids of the moves that have copied it from here, and since when it has not
+    /// been written to.
+    pub sent_by: BTreeSet<String>,
+}
+
+impl DiskHere {
+    /// `None` when these names are of nothing of a disk.
+    pub fn among<'a>(disk: &str, files: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let (mut here, mut is_some) = (Self::default(), false);
+        for file in files {
+            here.is_whole |= file == disk;
+            let middle = |ends| file.strip_prefix(COPY_BEGINS)?.strip_suffix(ends);
+            is_some |= file == disk || middle(COPY_ENDS).is_some();
+            here.copied_by.extend(middle(IS_COPIED).map(str::to_string));
+            here.sent_by.extend(middle(IS_SENT).map(str::to_string));
+        }
+        is_some.then_some(here)
+    }
+
+    /// Whether it was brought here by this move, as a whole or in part.
+    pub fn is_copy_of(&self, uid: &str) -> bool {
+        !self.is_whole || self.copied_by.contains(uid)
+    }
+}
+
+/// Keep of the moves that have copied this disk from here those that have done so since
+/// it was last written to. What the guest wrote after that, no other node has.
+pub(crate) fn drop_outdated(here: &mut DiskHere, dir: &Path, disk: &str) -> std::io::Result<()> {
+    if here.sent_by.is_empty() || !here.is_whole {
+        return Ok(());
+    }
+    let written = std::fs::metadata(dir.join(disk))?.modified()?;
+    let mut current = BTreeSet::new();
+    for uid in &here.sent_by {
+        let sent = dir.join(format!("{COPY_BEGINS}{uid}{IS_SENT}"));
+        if std::fs::metadata(sent)?.modified()? >= written {
+            current.insert(uid.clone());
+        }
+    }
+    here.sent_by = current;
+    Ok(())
+}
+
+/// Make this file anew, so that it is there after a power failure as well.
+fn write_down(file: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut made = std::fs::File::create(file)?;
+    made.write_all(b"copied\n")?;
+    made.sync_all()?;
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// A file that is there for as long as a copy takes.
+struct Put(PathBuf);
+
+impl Put {
+    fn beside(disk: &Path, name: &str) -> Result<Self> {
+        let file = disk.with_file_name(name);
+        std::fs::File::create(&file)?.sync_all()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Put {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }

@@ -76,6 +76,51 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   would say where, it waits with `VolumesUnreadable` and the name of that object. A guest
   with a volume that only its lost node reaches is not recovered to another one: it is
   started there once the node is back, and `:explainRecovery` says so.
+- **A move with `Reboot` asks the destination before it stops the guest.** The destination
+  says in the condition `TakesTheGuest` whether it has the memory and can set up the
+  guest's ports. Until it says yes the guest stays the source's: it runs on, or is started
+  again there, and `Moved` has the reason `AskingDestination`. A guest that does not run
+  can be moved this way too, and one that is wanted stopped arrives stopped. `Live` needs
+  a guest that runs. *Upgrading:* a source with this version waits for a destination that
+  has it too. Upgrade the destination, or delete the migration.
+- **A move with `Reboot` is given up when its destination stops answering** before it has
+  taken the guest. The source starts the guest again from its own disk, and the migration
+  and `:explainMaintenance` say `GivenUp` with the reason for a day. *Upgrading:* nothing
+  to do.
+- **A guest is handed over only together with its root disk.** Both nodes say that they
+  share their storage, or the source has a disk transfer to the destination and the mode is
+  `Reboot`. An agent that is told neither lets the guest run on, or starts it again, also
+  when the setting is lost in the middle of a move. The move with `Reboot` then ends with
+  `RootDiskIsNotShared`, which names the node and both settings; one with `Live` ends after
+  its `timeoutS`. A node that shares its storage copies nothing, whatever transfers it has.
+  A guest that boots from a volume needs neither. *Upgrading:* nodes that share the
+  directory of their guests without `VELSTRA_SHARED_STATE=1` are refused; set it on each of
+  them.
+- **A guest gets a root disk from its image once.** From then on its condition `RootDisk` is
+  true. A node that is given such a guest and does not find the disk makes no other: the
+  guest stays down, `HostActions` says so, and it starts as soon as the disk is there. That
+  is also so for a guest with `onNodeLoss: restart` whose disk was only on the lost node,
+  for one whose disk was removed from its node, and for one that a move has brought from a
+  node agent without this condition. *Upgrading:* update the agents of all nodes before
+  guests are moved between them. See *When a guest is without its root disk* in
+  `docs/operating.md`.
+- **Finished migrations are deleted after seven days.** Open ones stay. The record of a
+  `Reboot` between nodes with disks of their own stays until the node says that nothing is
+  left of the disk the guest does not use any more. *Upgrading:* the first pass of the new
+  controller deletes older records; export them before if you need them. Those of a
+  `Reboot`, also deleted ones, wait for node agents with this version, so upgrade the
+  agents first.
+- **Emptying a node goes on when a destination refuses a guest.** The migration is deleted
+  after ten minutes, if nothing has been sent, and the guest is offered to the other nodes.
+  One that you created yourself stays.
+- **A node accounts for the root disk that a move with `Reboot` leaves on it.** That is the
+  old one of a guest that has left, or the copy of a move that was deleted on the way. The
+  node deletes it when the guest needs it no more, lists it in `status.oldDisks` until
+  then, and the alert `old-disk-left` names the node. A guest that moves back to a node
+  keeps the disk it brings. A node deletes such a disk only if it is written down beside it
+  that the move has copied it. *Upgrading:* a receiver that filters alerts by the name of
+  the rule needs the new one. The old disks of guests that were moved before the upgrade
+  are named and stay; `docs/operating.md` says how to remove them.
 - **A move with `Reboot` asks the guest to stop until it does.** It is asked every 30
   seconds and taken down after `timeoutS`. A guest with a disk out of place stays where it
   is.
@@ -481,6 +526,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   is due, but no schedule deletes them any more, so the target needs room for them beside
   the new ones. The `Ready` condition of a schedule says how many there are. Delete them
   when you no longer need them.
+- **The alert `guest-network-refused` names each guest whose node does not set up its
+  network, with the reason and the command to move it.** `velstra explain` takes `--mode`
+  for the question `migration`. *Upgrading:* a receiver that filters by rule name needs the
+  new one.
 - **A subnet no longer takes the range of a network its node uses.** On a node that is
   its guests' first hop, a new segment is not set up when its range overlaps an address
   or a directly connected route of the node, or holds an address the node has to reach
@@ -756,9 +805,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   now, and for a node or a pool where to get its credential. A create with an
   `Idempotency-Key` that was cut off there is finished by the next attempt with
   the key, two minutes later, and makes no second object; it needs the rights
-  that the create needs. "Was not carried out" is said only when nothing was
-  written, and otherwise the answer names what was. The lookup of the caller's
-  token answers `503` like everything else. *Upgrading:* nothing to do.
+  that the create needs. That holds for a name the platform picked; one with an
+  `id` of its own answers `AlreadyExists`. "Was not carried out" is said only when
+  nothing was written, and otherwise the answer names what was, and what may have
+  been because the store did not answer. When the store fails while a key is being
+  claimed, the answer is the store's error. The lookup of the caller's token answers
+  `503` like everything else. *Upgrading:* nothing to do.
 - **Ending sessions reports what the store could not do.** A password change, a
   sign-out, a revoked token and the delete of a user, a node or a pool answer
   with an error when a session or a credential may be left, and say how to remove

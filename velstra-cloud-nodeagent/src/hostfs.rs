@@ -26,6 +26,7 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
+    disk_transfer::DiskHere,
     file_calls::on_file_within,
     host::{HostError, Result, VmRequest},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
@@ -249,6 +250,19 @@ fn size_of_disk(path: &Path) -> Result<Option<u64>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(HostError::failed(format!("{}: {e}", path.display()))),
     }
+}
+
+/// What a guest's directory has of its root disk. See [`crate::disk_transfer`].
+pub async fn disk_here(dir: &Path) -> Result<Option<DiskHere>> {
+    on_file_within(dir, LOOK_TAKES, |dir| {
+        let names = read_dir_names(dir)?;
+        let mut here = DiskHere::among(ROOT_DISK, names.iter().map(String::as_str));
+        if let Some(here) = &mut here {
+            crate::disk_transfer::drop_outdated(here, dir, ROOT_DISK)?;
+        }
+        Ok(here)
+    })
+    .await
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -790,6 +804,8 @@ pub async fn create_disk(
     }
     file.sync_all().await?;
     std::fs::rename(&partial, &path)?;
+    // And its name as well: once it is said that the guest has a disk, none is made again.
+    std::fs::File::open(&dir)?.sync_all()?;
     Ok(())
 }
 
@@ -1441,6 +1457,60 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 
 #[cfg(test)]
 mod tests {
+    /// A copy that never came to its end is somebody's data as much as a whole disk.
+    #[tokio::test]
+    async fn a_directory_says_what_it_has_of_a_disk() {
+        let root = tempfile::tempdir().unwrap();
+        for (at, (files, whole, copies)) in [
+            (&["root.raw"][..], Some(true), &[][..]),
+            (&["root.0190-ab.incoming"], Some(false), &["0190-ab"]),
+            (
+                &["root.raw", "root.0190-ab.copied"],
+                Some(true),
+                &["0190-ab"],
+            ),
+            (&["root.0190-ab.leaving", "console.log"], None, &[]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.path().join(at.to_string());
+            assert_eq!(super::disk_here(&dir).await.unwrap(), None);
+            std::fs::create_dir(&dir).unwrap();
+            for file in files {
+                std::fs::write(dir.join(file), "x").unwrap();
+            }
+            let here = super::disk_here(&dir).await.unwrap();
+            assert_eq!(here.as_ref().map(|here| here.is_whole), whole, "{files:?}");
+            let is_copy = |uid: &str| here.as_ref().is_some_and(|here| here.is_copy_of(uid));
+            assert_eq!(is_copy("0190-ab"), !copies.is_empty(), "{files:?}");
+            assert_eq!(is_copy("another"), whole == Some(false), "{files:?}");
+        }
+    }
+
+    /// What the guest wrote after the copy was made is nowhere else.
+    #[tokio::test]
+    async fn a_disk_that_was_written_to_since_is_not_one_that_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, seconds: u64| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            file.set_modified(when).unwrap();
+        };
+        at("root.0190-ab.sent", 20);
+        at("root.0190-cd.sent", 40);
+        for (written, by) in [
+            (10, &["0190-ab", "0190-cd"][..]),
+            (30, &["0190-cd"]),
+            (50, &[]),
+        ] {
+            at("root.raw", written);
+            let here = super::disk_here(dir.path()).await.unwrap().unwrap();
+            assert!(here.sent_by.iter().eq(by), "{written}: {here:?}");
+            assert!(here.copied_by.is_empty());
+        }
+    }
+
     /// The address peers are told is the one that is bound, in a spelling both
     /// VMMs split correctly — and the port comes back out of either.
     /// `localhost` stands in for the machine's own name, which `/etc/hosts`

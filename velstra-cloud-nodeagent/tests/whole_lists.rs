@@ -515,6 +515,14 @@ async fn only_the_api_saying_so_makes_an_object_absent() {
     assert!(broken.instance(name).await.is_err());
     let elsewhere = answering(StatusCode::NOT_FOUND, "<html>404</html>").await;
     assert!(elsewhere.instance(name).await.is_err());
+    // Nor a refusal, nor an answer that is something else, or nothing.
+    let refuses = r#"{"error":{"code":"PERMISSION_DENIED","message":"not needed by node-a"}}"#;
+    let refused = answering(StatusCode::FORBIDDEN, refuses).await;
+    assert!(refused.instance(name).await.is_err());
+    for body in ["", "null", "{}", says] {
+        let odd = answering(StatusCode::OK, body).await;
+        assert!(odd.instance(name).await.is_err(), "{body:?}");
+    }
 }
 
 /// Objects the API cannot read, one of a kind it answers from the store and one

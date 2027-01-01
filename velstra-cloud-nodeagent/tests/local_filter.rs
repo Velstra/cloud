@@ -4,10 +4,16 @@ mod common;
 mod wires;
 
 use common::*;
-use velstra_cloud_model::security::{Direction, SecurityRule};
+use velstra_cloud_model::{
+    handover::{TAKES_THE_GUEST, is_accepted},
+    meta::ConditionStatus,
+    migration::{MigrationMode, MigrationStatus},
+    security::{Direction, SecurityRule},
+};
+use velstra_cloud_nodeagent::fake::FakeNetwork;
 use wires::{
-    NODE, Refusing, bare_tap, first_hop, first_hop_reading, in_a_namespace, run, says, site::*,
-    tap_of,
+    Host, NODE, Refusing, bare_tap, first_hop, first_hop_reading, in_a_namespace, run, says,
+    site::*, tap_of,
 };
 
 /// The two ends of the scale, and the proof that this bench can tell an open
@@ -472,6 +478,40 @@ async fn a_guest_does_not_start_before_its_rules_are_in_force() {
     site.pass().await;
     assert!(site.vmm.is_running(WEB_GUEST));
     assert!(!site.lets_in(STRANGER, "10.0.0.5"));
+}
+
+/// Nor is one stopped elsewhere for a node that cannot put its rules in force.
+#[tokio::test]
+async fn a_cold_move_waits_until_its_rules_can_be_in_force() {
+    if !in_a_namespace("a_cold_move_waits_until_its_rules_can_be_in_force") {
+        return;
+    }
+    let mut site = Site::new().await;
+    site.vmm = FakeNetwork::new().host(NODE);
+    create_security_group(&site.store, RULES, vec![from_range("203.0.113.9/32")]).await;
+    let from = "node-b";
+    create_node(&site.store, from).await;
+    create_port_in_groups(&site.store, WEB, "10.0.0.5", from, &[RULES]).await;
+    create_instance(&site.store, WEB_GUEST, Some(from), Some(from), &[WEB]).await;
+    let _wire = Host::behind(&format!("w{}", tap_of(WEB)), &mac_of(WEB));
+    let migration = "projects/p1/migrations/m";
+    let (mode, status) = (MigrationMode::Reboot, MigrationStatus::default());
+    create_migration(&site.store, migration, WEB_GUEST, from, NODE, mode, status).await;
+    let agent = first_hop(&site.store, &site.vmm);
+    {
+        let _nft = Refusing::new("nft", "velstra-filter");
+        for _ in 0..3 {
+            agent.resync().await;
+        }
+        let status = read_migration(&site.store, migration).await.status;
+        let said = condition(&status.conditions, TAKES_THE_GUEST);
+        assert_eq!(said.status, ConditionStatus::False);
+        let why = format!("the rules of {WEB} are not in force");
+        assert!(said.message.contains(&why), "{}", said.message);
+    }
+    agent.resync().await;
+    let said = read_migration(&site.store, migration).await;
+    assert!(is_accepted(&said), "{:?}", said.status.conditions);
 }
 
 /// The rules do not wait for the rest of the first hop, and what fails there for the

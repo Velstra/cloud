@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::{
-    meta::{Placement, ResourceName},
-    migration::{MigrationSpec, MigrationStatus, migration_condition, should_reassign},
-    resources::{InstanceSpec, InstanceState, InstanceStatus, Resource},
+    meta::{Condition, Placement, ResourceName},
+    migration::{MigrationSpec, MigrationStatus, arrived, migration_condition, should_reassign},
+    resources::{DesiredState, InstanceSpec, InstanceStatus, Resource},
 };
 
 const NOW: Timestamp = Timestamp(1_800_000_000_000);
@@ -947,4 +947,69 @@ fn a_move_that_waits_for_a_filter_names_the_node_and_the_port() {
     // And one that is deleted goes like any other.
     let i = said(&m, TransferState::Stayed);
     assert_eq!(waiting_for(&deleted(m), &i), None);
+}
+
+/// A cold move whose destination has said this about its guest.
+fn cold(said: Option<ConditionStatus>) -> Migration {
+    let mut m = migration(ReceiverState::Unreported);
+    m.spec.mode = MigrationMode::Reboot;
+    m.status.node = Some(m.spec.to_node.clone());
+    let said = said.map(|status| Condition::new(TAKES_THE_GUEST, status, "Said", "", 1));
+    m.status.conditions = said.into_iter().collect();
+    m
+}
+
+#[test]
+fn only_a_yes_of_the_destination_itself_is_one() {
+    assert!(is_accepted(&cold(Some(ConditionStatus::True))));
+    for said in [
+        None,
+        Some(ConditionStatus::False),
+        Some(ConditionStatus::Unknown),
+    ] {
+        assert!(!is_accepted(&cold(said)), "{said:?}");
+    }
+    let mut m = cold(Some(ConditionStatus::True));
+    m.status.node = None;
+    assert!(!is_accepted(&m), "nobody has taken it up");
+}
+
+/// Asked while the source has the guest. Once it is down there, a yes is kept.
+#[test]
+fn a_destination_answers_until_the_guest_is_down_on_its_yes() {
+    let yes = cold(Some(ConditionStatus::True));
+    let no = cold(Some(ConditionStatus::False));
+    let mut guest = instance();
+    guest.status.state = InstanceState::Running;
+    assert!(has_to_answer(&yes, &guest) && has_to_answer(&no, &guest));
+    guest.status.state = InstanceState::Stopped;
+    assert!(!has_to_answer(&yes, &guest));
+    assert!(has_to_answer(&no, &guest));
+
+    guest.status.node = None;
+    assert!(!has_to_answer(&no, &guest), "the source has let go");
+    let guest = instance();
+    let mut live = no.clone();
+    live.spec.mode = MigrationMode::Live;
+    assert!(!has_to_answer(&live, &guest));
+    let mut gone = no;
+    gone.meta.deleted_at = Some(Timestamp(1));
+    assert!(!has_to_answer(&gone, &guest));
+}
+
+/// A guest that is wanted stopped arrives stopped, and only by a cold move.
+#[test]
+fn a_stopped_guest_arrives_stopped() {
+    let mut guest = instance();
+    let m = cold(Some(ConditionStatus::True));
+    guest.status.node = Some(m.spec.to_node.clone());
+    guest.status.state = InstanceState::Stopped;
+    guest.spec.desired_state = DesiredState::Running;
+    assert!(!arrived(&m, &guest), "it is still to be started");
+    guest.spec.desired_state = DesiredState::Stopped;
+    assert!(arrived(&m, &guest));
+    let said = migration_condition(&m, Some(&guest), 1);
+    assert_eq!(said.status, ConditionStatus::True);
+    assert!(said.message.contains("and stopped"), "{}", said.message);
+    assert!(!arrived(&migration(ReceiverState::Holding), &guest));
 }

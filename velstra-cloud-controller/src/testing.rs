@@ -107,6 +107,48 @@ impl Store for Held {
     }
 }
 
+/// Lets a test decide who of several goes next: before every read of an object and every
+/// write of one, whoever asked for it waits to be polled once more.
+pub(crate) struct Stepwise(pub(crate) Arc<dyn Store>);
+
+#[async_trait::async_trait]
+impl Store for Stepwise {
+    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+        tokio::task::yield_now().await;
+        self.0.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
+        self.0.list(prefix).await
+    }
+
+    async fn list_at(&self, prefix: &str) -> Result<(Vec<Entry>, Revision)> {
+        self.0.list_at(prefix).await
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
+        self.0.list_page(prefix, after, limit).await
+    }
+
+    async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Result<Revision> {
+        tokio::task::yield_now().await;
+        self.0.put(key, value, expect).await
+    }
+
+    async fn delete(&self, key: &str, expect: Expect) -> Result<Revision> {
+        tokio::task::yield_now().await;
+        self.0.delete(key, expect).await
+    }
+
+    fn watch(&self, prefix: &str, from: Option<Revision>) -> mpsc::Receiver<Event> {
+        self.0.watch(prefix, from)
+    }
+
+    async fn revision(&self) -> Result<Revision> {
+        self.0.revision().await
+    }
+}
+
 /// A new port with no address on `subnet`, given one by the address controller
 /// — the other allocator over the same range, for a test of one that is not.
 /// Returns the port as it is stored afterwards.

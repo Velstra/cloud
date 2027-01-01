@@ -60,6 +60,7 @@ mod fields;
 mod grants;
 mod half_done;
 mod image_servers;
+mod left_disks;
 mod maintenance;
 mod monitors;
 mod offboarding;
@@ -3183,18 +3184,8 @@ impl Api {
             None => Expect::Absent,
         };
         let claimed = serde_json::to_vec(&claim).expect("a replay record always serialises");
-        if self
-            .inner
-            .store
-            .put(&store_key, claimed, expect)
-            .await
-            .is_err()
-        {
-            return Err(ApiError::new(
-                Code::Aborted,
-                "a create with this idempotency key is still in flight; retry in a moment                  and you will be given its answer",
-            )
-            .at(IDEMPOTENCY_HEADER));
+        if let Err(error) = self.inner.store.put(&store_key, claimed, expect).await {
+            return Err(half_done::unclaimed(error));
         }
 
         if cut_off && let Some(created) = self.finish(&claim, who).await? {
@@ -6461,6 +6452,9 @@ impl Api {
         let instance = self.instance_of(migration.guest()).await?;
         let condition = self.moved(&migration, instance.as_ref()).await?;
         set_condition(&mut migration.status.conditions, condition);
+        if let Some(left) = self.old_disk_left_by(&migration).await? {
+            set_condition(&mut migration.status.conditions, left);
+        }
         *document = serde_json::to_value(&migration)?;
         Ok(())
     }
@@ -8290,7 +8284,11 @@ impl Api {
                     Some(node) => node == here,
                     None => migration.source() == here,
                 };
-                if is_here && velstra_cloud_model::handover::is_open(migration) {
+                // One that was given up says why, until the next one of its guest begins.
+                let is_told = velstra_cloud_model::handover::is_open(migration)
+                    || (velstra_cloud_model::giving_up::given_up_at(migration).is_some()
+                        && !moving.iter().any(|name| name == migration.guest()));
+                if is_here && is_told {
                     let moved = self.moved(migration, Some(guest)).await?;
                     under_way.push(json!({
                         "instance": migration.guest(),
@@ -8321,7 +8319,7 @@ impl Api {
                 &others,
                 &moving,
                 &footprint_of,
-                &|to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
+                &|_, to| velstra_cloud_model::migration::out_of_service(to, &closed, now),
             )
         } else {
             (Vec::new(), Vec::new())

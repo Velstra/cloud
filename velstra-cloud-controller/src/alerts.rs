@@ -17,8 +17,10 @@
 //! |---|---|
 //! | `node-wires-nowhere` | a machine carries guest traffic with a bare tap, so its guests have a wire with nothing at the other end |
 //! | `node-cannot-filter` | a machine says that it cannot put in force what its guests may do, for all of them or for the ports it names |
+//! | `old-disk-left` | a machine still has a root disk of a guest that is not its own, from a move with a restart |
 //! | `disk-out-of-place` | a machine says that a guest there has a disk open at a place that is not its volume's own, with the guest, the volume and the place |
 //! | `volume-attached-twice` | more than one attachment has been given the place of one volume; it names them |
+//! | `guest-network-refused` | a node does not set up a guest's network, because the range is one of its own or in use there |
 //! | `node-silent` | a machine has not reported for longer than its own fencing deadline plus a margin — the point from which its guests may be started elsewhere once somebody confirms that the machine is off ([`velstra_cloud_model::ha::is_fenced`]) |
 //! | `pool-nearly-full` | a pool has allocated more than a share of its capacity (80 % unless told otherwise) |
 //! | `pool-unwatched` | no agent has reported on a pool, ever or lately — so nothing is provisioned into it and nothing is released from it |
@@ -99,6 +101,8 @@
 //! And one thing that stops a rule firing at all: a node inside a maintenance
 //! window somebody declared is not reported silent. Being paged for work you
 //! announced is how a team learns to ignore the pager.
+
+mod refused_network;
 
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
@@ -230,12 +234,16 @@ pub const RULES: &[(&str, Severity)] = &[
     ("node-wires-nowhere", Severity::Warning),
     // Guests wait there, or get no new neighbours. What runs keeps its rules.
     ("node-cannot-filter", Severity::Warning),
+    // A tenant's data on a machine that has nothing to do with the guest.
+    ("old-disk-left", Severity::Warning),
     // A guest may be writing to what is not its own. It is left that way until
     // somebody decides, so somebody has to know.
     ("disk-out-of-place", Severity::Critical),
     // Two guests may be writing to one volume. Neither loses it until somebody
     // decides which one keeps it.
     ("volume-attached-twice", Severity::Critical),
+    // One guest is off the network, or on two that are in each other's way.
+    (refused_network::RULE, Severity::Warning),
     // Data is being carried on fewer disks than it should be, or the cluster
     // says it is in trouble. One more failure is the whole point.
     ("ceph-error", Severity::Critical),
@@ -264,6 +272,8 @@ pub const RULES: &[(&str, Severity)] = &[
     // somebody repairs it — and only its name says where to look.
     ("object-unreadable", Severity::Warning),
 ];
+
+pub use refused_network::for_refused_networks;
 
 /// How loud a rule is, or `Warning` for one nothing has decided about — the
 /// safe direction: an unclassified rule that woke somebody at three in the
@@ -528,6 +538,20 @@ pub fn evaluate(
             rule: "node-cannot-filter",
             subject: node.meta.name.to_string(),
             message: format!("{}: {} ({})", node.meta.name, said.message, said.reason),
+        }));
+    }
+
+    for node in nodes {
+        let left = node.status.old_disks.as_deref().unwrap_or_default();
+        out.extend((!left.is_empty()).then(|| Alert {
+            rule: "old-disk-left",
+            subject: node.meta.name.to_string(),
+            message: format!(
+                "{} still has a root disk of {}, which a move with a restart has left there. Its \
+                 agent deletes it when the guest runs elsewhere, and logs why it cannot",
+                node.meta.name,
+                left.join(", ")
+            ),
         }));
     }
 
@@ -2049,6 +2073,22 @@ mod tests {
         assert_eq!(alerts[0].rule, "node-cannot-filter");
         assert_eq!(alerts[0].subject, "nodes/broken");
         assert!(alerts[0].message.contains("nft is missing (NotWritten)"));
+    }
+
+    #[test]
+    fn a_disk_that_a_move_has_left_is_an_alert_while_it_is_there() {
+        let guest = "projects/p1/instances/i1".to_string();
+        for (left, fires) in [(None, 0), (Some(vec![]), 0), (Some(vec![guest]), 1)] {
+            let mut node = node("a", 30, NOW.0 - 1_000);
+            node.status.old_disks = left;
+            let nodes = [node];
+            let alerts = evaluate(&nodes, &[], &[], &[], &[], &[], &[], &Rules::default(), NOW);
+            assert_eq!(alerts.len(), fires, "{alerts:?}");
+            for alert in alerts {
+                assert_eq!(alert.rule, "old-disk-left");
+                assert!(alert.message.contains("projects/p1/instances/i1"));
+            }
+        }
     }
 
     #[test]

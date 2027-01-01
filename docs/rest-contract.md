@@ -1635,7 +1635,11 @@ same create, and:
   reuse it. When the state store went away during the create, the key is held
   for two minutes, and the next attempt after that is answered with what the
   first one made, if it made something. That attempt needs the same rights as
-  the create, at the time it is made.
+  the create, at the time it is made. This is so for a name the platform picked. A
+  create with an `id` of its own is answered with 409 `AlreadyExists` when the
+  first attempt made the object.
+- when the state store stopped answering while the key was being written, nothing
+  is made, and the key may be held for the same two minutes. The `503` says so.
 
 Keys are remembered for a day and are scoped to the caller's account **and to what was
 being made** — the project and the collection the create was aimed at. Two
@@ -2380,8 +2384,17 @@ and one that is being deleted is open until it is gone.
 
 **`Reboot` is not a transfer.** No receiver is opened and nothing crosses a
 wire: the source stops the guest, lets go by the same handover every mode uses,
-and the destination starts it from the same disk. `downtimeMs` and `connections`
-say nothing about one. `timeoutS` does: it is how long the guest is given to
+and the destination starts it from the same disk. The source stops nothing before
+the destination has said that it takes the guest. The destination looks at its
+memory, makes the guest's ports ready with their rules, and answers with the
+condition `TakesTheGuest` in the migration's status. While that is `False` or
+missing, the guest is the source's as before: it runs on, and one that goes down is
+started again there. The destination looks again with every pass. Its yes stands once
+the guest is down on the source. It says nothing about disk space or devices.
+
+A guest that does not run can be moved in this mode, and in no other. One with
+`desiredState: "Stopped"` arrives stopped. `downtimeMs` and `connections`
+say nothing about a `Reboot`. `timeoutS` does: it is how long the guest is given to
 shut down politely. Stopping it is an ACPI power button — a *request* — and a
 guest that ignores one would hold the migration open for ever, so when the time
 is up the source takes it down and says so.
@@ -2397,8 +2410,8 @@ The price is stated and not hidden: the guest is off for the length of a boot.
 the destination is draining, has less free memory than the guest, does not hold
 the image, or runs an agent too many versions away. Each is a
 `FAILED_PRECONDITION` naming the field an operator would change — `spec.toNode`
-for a destination that cannot receive, `spec.instance` for a guest that is not
-running — with a sentence saying which node lacks what. Nothing is created when
+for a destination that cannot receive, `spec.instance` for a guest that is to move
+live and is not running — with a sentence saying which node lacks what. Nothing is created when
 one of those answers comes back. This is the point: the far end refusing after a
 gigabyte of memory has been copied is the same refusal, an hour later.
 
@@ -2419,15 +2432,18 @@ asked:
 
 | `reason` | `status` | what it means |
 |---|---|---|
+| `AskingDestination` | `Unknown` | `Reboot` only: the destination has not said yet that it takes the guest, which stays where it is |
 | `PreparingReceiver` | `Unknown` | the destination is not listening yet |
 | `PortNotFiltered` | `Unknown` | the destination waits until Fabric's agent there confirms the filter of the named port; nothing has been sent |
 | `PortNotFiltered` | `False` | that took longer than 60 seconds, which ended the move; the guest stays on the source |
 | `Transferring` | `Unknown` | memory is moving; `status.transferredMib` says how much |
 | `HandingOver` | `Unknown` | the guest runs on the destination and the source is giving it up, or has and the destination has not claimed it yet |
 | `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |
-| `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer |
+| `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer, or that no copy of the disk is left there |
+| `GivenUp` | `False` | `Reboot` only: the destination stopped answering before it had taken the guest, which stays on the source |
+| `RootDiskIsNotShared` | `False` | `Reboot` only: the root disk cannot follow the guest, which stays on the source; it names the node that is not told that it shares its storage, and what to set |
 | `NotMoved` | `False` | the transfer ended without moving the guest; it is on the source |
-| `Arrived` | `True` | it is running on the destination |
+| `Arrived` | `True` | it is running on the destination, or is there and wanted stopped |
 | `Timeout` | `False` | it did not finish within `spec.timeoutS`, and it says where the guest is now |
 | `NoSuchInstance` | `False` | the instance it names does not exist |
 
@@ -2445,6 +2461,43 @@ object stays until both have reported, because only then is it certain where the
 guest is: usually on the source, and on the destination if it had arrived by
 then. See [Operations](operations.md#a-live-migration-that-does-not-end) for one
 that stays longer.
+
+**A `Reboot` is given up when its destination goes silent.** That is so when the
+destination has said yes and not reported for some minutes, the source does report, and
+the guest is still assigned to the source. The control plane deletes the migration, and the
+source starts the guest again from its own disk. A destination that comes back starts
+nothing and deletes its copy once the guest runs. The record stays for a day at least, with
+the reason `GivenUp`. Another migration of the guest can be created at once.
+
+**It is given up as well when the root disk cannot follow.** What is asked when a migration
+is created holds until the source hands the guest over: both nodes report `sharedState`, or
+the source reports the destination in `localMigrationTargets`. If a node has lost that
+since, its agent gives no guest away and starts it again if it was down. The control plane
+deletes the migration, and its reason is `RootDiskIsNotShared`. A live migration says so in
+`SourceError`, and ends after its `timeoutS`. The labels `velstra.io/move-given-up` and
+`velstra.io/move-given-up-not-sharing` are written by the cell alone.
+
+**The record of a move is kept for seven days once it is over**, and then it is
+deleted. A move that is not finished is never deleted by itself, however old it is:
+until somebody deletes it, its guest is moved by no other one, and the room at its
+destination stays taken. The one exception is a move whose guest does not exist any
+more. It counts as over at its deadline.
+
+After a `Reboot` between nodes with disks of their own, one root disk is left that
+nobody needs: the old one on the source once the guest has arrived, or a copy on the
+destination of a move that was deleted on the way. The node there deletes it. It does
+so with the old one once the destination has reported the guest, and with the copy
+once the guest was started again on its own node, which shows that the disk there is
+fine. While such a disk is there
+
+- the node lists its guest in `status.oldDisks`. Without the field it has not looked
+  yet, or cannot tell;
+- the alert `old-disk-left` fires for the node;
+- a finished migration has the condition `OldDiskGone` with `False` and the reason
+  `StillThere`; a deleted one has `CopyGone` with the same, and says `Cancelling`;
+- the migration stays, also when it is deleted or older than seven days, because the
+  node knows by it whose disk that is. It goes a minute after the end of the move at
+  the earliest.
 
 ## Watching
 
@@ -2739,8 +2792,15 @@ and one that is being emptied itself. A migration you create yourself may still
 name a node in a window.
 
 The migrations are named `<guest>-off-<node>`, and with a number from the second time
-on: `<guest>-off-<node>-2`. A finished migration is kept as a record until somebody
-deletes it, and it keeps no guest from being moved again.
+on: `<guest>-off-<node>-2`. A finished migration is kept as a record for seven days,
+and it keeps no guest from being moved again. One that is still open does:
+`:explainMaintenance` names it under `moving`, with what it waits for.
+
+If the destination of such a migration has refused the guest for ten minutes and
+nothing has been sent, the control plane deletes the migration, and offers the guest to
+the other nodes once both ends have said that nothing has moved. It passes over the node
+that refused for that guest for an hour, or until another controller leads. A migration
+you created yourself is never deleted that way.
 
 A guest that cannot move is left where it is, and the node still empties around
 it. Some never can — one holding a passed-through device is bound to that
@@ -2770,8 +2830,8 @@ See `operations.md` for the fencing and reconciliation procedure.
 A node whose `fenceAfterS` is zero — the default — is **never recovered from**.
 
 A guest opts in with `spec.onNodeLoss: "restart"` (default `"leave"`). Only for
-one whose storage every node can reach: a guest on local storage started
-elsewhere is an empty machine wearing a familiar name.
+one whose storage every node can reach: a guest whose root disk is only on the lost
+node gets no new one elsewhere. It stays down there, and `HostActions` says so.
 
 Why a guest has or has not come back is answered, never written onto it — the
 agent on its node owns that status, and two writers on one object is the thing
@@ -3320,7 +3380,8 @@ that names the node closes it to new guests, but no guest is moved for it, and i
 `drain` is `null`.
 
 `moving` are the guests whose migration has begun, with its `Moved` condition. A drain
-waits for each of them, and `detail` says what one waits for that does not go on.
+waits for each of them, and `detail` says what one waits for that does not go on. One with
+the `state` `GivenUp` or `RootDiskIsNotShared` has ended: the guest is still here, and may be in `willMove` again.
 
 `cannotMove` is the half that decides whether tonight goes well: a guest that
 cannot move is stopped when the machine is, and every node's verdict is on the

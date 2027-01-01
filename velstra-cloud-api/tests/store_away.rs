@@ -345,6 +345,83 @@ async fn a_create_that_is_made_after_its_answer_was_lost_is_made_once() {
     );
 }
 
+/// Only another attempt is a reason to say that there is one.
+#[tokio::test]
+async fn a_key_that_cannot_be_claimed_says_whose_fault_it_is() {
+    let (store, api) = cell().await;
+    let body = json!({"spec": {"rules": []}});
+    let who = ops();
+    let create = || api.create_with_key("projects/p1", "security-groups", &body, &who, Some("k"));
+    let part = Some("/idempotency/");
+    *store.unwritten.lock().unwrap() = part;
+    let error = noting(create()).await.err().unwrap();
+    assert_eq!(error.code, Code::Unavailable, "{error}");
+    assert!(error.message.contains("not carried out"), "{error}");
+    *store.unwritten.lock().unwrap() = None;
+
+    *store.broken.lock().unwrap() = part;
+    let error = noting(create()).await.err().unwrap();
+    assert_eq!(error.code, Code::Internal, "{error}");
+    *store.broken.lock().unwrap() = None;
+
+    *store.unanswered.lock().unwrap() = part;
+    let error = noting(create()).await.err().unwrap();
+    assert_eq!(error.code, Code::Unavailable, "{error}");
+    for said in ["made nothing", "after 2 minutes"] {
+        assert!(error.message.contains(said), "{error}");
+    }
+    *store.unanswered.lock().unwrap() = None;
+    assert!(names(&store, "security-groups").await.is_empty());
+
+    store.make_the_late_writes().await;
+    let held = create().await.err().expect("the claim is there");
+    assert_eq!(held.code, Code::Aborted, "{held}");
+    let_the_claim_age(&store).await;
+    create().await.unwrap();
+    assert_eq!(names(&store, "security-groups").await.len(), 1);
+}
+
+/// A write whose answer was lost is named, also when it is not the one that ends the
+/// request.
+#[tokio::test]
+async fn a_write_that_may_be_made_is_named() {
+    let (store, api) = cell().await;
+    let guest = json!({"id": "g1", "spec": {"vcpus": 1, "memory_mib": 512,
+        "image": "projects/p1/images/debian", "root_disk_gib": 1}});
+    let create = async || {
+        noting(api.create("projects/p1", "instances", &guest, &ops()))
+            .await
+            .err()
+            .unwrap()
+    };
+    *store.unanswered.lock().unwrap() = Some("/instances/");
+    let error = create().await;
+    let named = "This may have been written: projects/p1/instances/g1.";
+    assert!(error.message.contains(named), "{error}");
+    assert!(error.message.contains("This was written before"), "{error}");
+
+    // And one that is swallowed on the way.
+    let is_away = || {
+        ApiError::from(StoreError::Unavailable {
+            may_be_done: false,
+            why: String::new(),
+        })
+    };
+    *store.unanswered.lock().unwrap() = Some("/security-groups/");
+    let (before, after) = noting(async {
+        let before = is_away();
+        let body = json!({"id": "web", "spec": {"rules": []}});
+        let who = ops();
+        let made = api.create("projects/p1", "security-groups", &body, &who);
+        assert!(made.await.is_err());
+        (before, is_away())
+    })
+    .await;
+    assert!(before.message.contains("not carried out"), "{before}");
+    assert!(!after.message.contains("not carried out"), "{after}");
+    assert!(after.message.contains("security-groups/web"), "{after}");
+}
+
 /// The two attempts can be hours apart, and a right that was taken away in
 /// between is not to be had with an old key.
 #[tokio::test]

@@ -57,6 +57,9 @@ const MIGRATION_MODES = {
   },
 };
 
+/// The reasons of a cold move that the platform has ended by itself.
+const GIVEN_UP = ["GivenUp", "RootDiskIsNotShared"];
+
 /// Everything the screens below read off a migration, in one place, so the
 /// dialog and the sheet cannot describe the same object differently.
 function migrationFacts(r) {
@@ -105,7 +108,7 @@ function movedWords(r, f) {
     return {
       kind: "failing",
       word: reason === "NoSuchInstance" ? "No such instance"
-        : reason === "Timeout" || reason === "PortNotFiltered" ? "Gave up" : "Refused",
+        : ["Timeout", "PortNotFiltered", ...GIVEN_UP].includes(reason) ? "Gave up" : "Refused",
       why: c.message || (reason === "Timeout"
         ? "It ran out of time, and says nothing about where the guest is."
         : "The Moved condition is false and says nothing more."),
@@ -116,6 +119,12 @@ function movedWords(r, f) {
       kind: "drifting",
       word: reason === "Cancelling" ? "Cancelling" : "Waiting for " + f.to,
       why: c.message || "One of the two nodes has not said yet where the guest is.",
+    };
+  }
+  if (reason === "AskingDestination") {
+    return {
+      kind: "unreported", word: "Asking " + f.to,
+      why: c.message || f.to + " has not said yet whether it can start the guest.",
     };
   }
   // Not while a guest is arriving: a receiver that has one takes no other, and
@@ -216,6 +225,16 @@ function abandonAsk(r) {
       warning: "The guest has arrived on " + f.to +
         ". Removing this migration only removes the record — nothing about the guest changes.",
       done: "Removed. The guest stays where it arrived.",
+    };
+  }
+  const ended = condition(r, "Moved");
+  if (ended && GIVEN_UP.includes(ended.reason)) {
+    return {
+      verb: "Remove",
+      warning: (ended.message || "This migration was given up") +
+        ". Its record goes by itself after a day, once " + f.to +
+        " has nothing left of the guest's disk.",
+      done: "Nothing about the guest changes.",
     };
   }
   const said = mode

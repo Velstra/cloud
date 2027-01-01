@@ -3,6 +3,7 @@
 
 python3 -B ci/store-outage/audit_test.py
 """
+import pathlib
 import unittest
 
 import audit
@@ -62,6 +63,13 @@ class Audit(unittest.TestCase):
                 else:
                     meta = self.there[w["who"]]["meta"]
                     meta["generation"] = str(int(meta["generation"]) - 1)
+
+    def test_the_api_still_says_what_the_audit_looks_for(self):
+        api = pathlib.Path(__file__).parents[2] / "velstra-cloud-api/src"
+        source = "".join((api / f).read_text() for f in ("error.rs", "core/half_done.rs"))
+        code = "\n".join(l for l in source.splitlines() if not l.strip().startswith("//"))
+        for phrase in (audit.NOT_MADE, *audit.MADE):
+            self.assertIn(phrase, code)
 
     def test_a_good_round_passes(self):
         self.assertEqual(self.wrong(), [])

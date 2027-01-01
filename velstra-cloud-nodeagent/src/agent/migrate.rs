@@ -33,21 +33,22 @@ use velstra_cloud_model::{
     },
     meta::{Condition, ConditionStatus, Timestamp, set_condition},
     migration::{Migration, MigrationMode, RESTARTED_CONDITION},
-    references::stranger_in,
     resources::{DesiredState, Instance, InstanceState},
 };
 
 use super::{
     Agent, Ownership, Pass,
     closed::{NotReady, say_on_the_migration},
+    left_disks::say_whether_the_copy_is_gone,
     power_button::{self, AskedOf},
     root_disk,
     status::host_condition,
+    taking::{Arrival, Wires, accepted_here, say_whether_it_is_taken},
     volumes::{self, Receives},
 };
 use crate::{
     clock::Moment,
-    host::{HostError, HostState, Transfer},
+    host::{HostState, Transfer},
     hostfs::unit_slug,
     progress,
 };
@@ -169,6 +170,7 @@ impl Agent {
     ) -> Moving {
         let mut moving = Moving::default();
         let migrations = &cell.migrations;
+        self.clear_left_disks(cell, host, pass).await;
         self.disk_copies.lock().unwrap().retain(|uid, task| {
             let keep = migrations
                 .iter()
@@ -183,35 +185,6 @@ impl Agent {
                 continue;
             }
             progress::step(&format!("moving {}", migration.guest()));
-            // A cold move leaves a private root-disk copy behind on its source.
-            // Keep that copy until the destination has recorded completion, so
-            // an interrupted handover can still recover here. After the receipt,
-            // reclaim it only if this node no longer owns or runs the guest.
-            if migration.source() == self.config.node
-                && migration.mode() == MigrationMode::Reboot
-                && !self.config.shared_state
-                && migration.status.completed_at.is_some()
-                && !host
-                    .vms
-                    .get(migration.guest())
-                    .is_some_and(|vm| vm.state == InstanceState::Running)
-                && let Ok(Some(_)) = self.vmm.root_disk_gib(migration.guest()).await
-                && let Ok(Some(current)) = self.cell.instance(migration.guest()).await
-                && current
-                    .status
-                    .node
-                    .as_deref()
-                    .is_some_and(|node| node != self.config.node)
-                && current.spec.node.as_deref() != Some(self.config.node.as_str())
-            {
-                match self.vmm.delete(migration.guest()).await {
-                    Ok(()) => pass.actions += 1,
-                    Err(error) => {
-                        tracing::warn!(instance = %migration.guest(), %error, "could not reclaim migrated source disk");
-                        pass.failures += 1;
-                    }
-                }
-            }
             if migration.source() != self.config.node
                 || migration.destination() == self.config.node
                 || migration.status.completed_at.is_some()
@@ -281,6 +254,13 @@ impl Agent {
                     .await;
                 continue;
             }
+            if migration.meta.is_deleting() {
+                // Its record stays for the disk it may have left. The guest is one like any
+                // other again.
+                self.forget_the_copy(migration);
+                self.handover_asked.lock().unwrap().remove(&name);
+                continue;
+            }
             if begun.is_some() {
                 // A cold move stops the guest here, and it may be on its way.
                 continue;
@@ -296,27 +276,29 @@ impl Agent {
                 // Until then, or for good, it is a guest like any other.
                 continue;
             }
+            // Until the destination has said that it takes the guest, nothing about it is
+            // different here, and whether it runs is the instance pass's to see to: one
+            // that was shut down, or went down with this machine, comes back here. A copy
+            // of its disk is of a guest that has run since.
+            let is_ours = current.status.node.as_deref() == Some(self.config.node.as_str());
+            if is_ours && !migration.meta.is_deleting() && !handover::is_accepted(migration) {
+                self.forget_the_copy(migration);
+                self.handover_asked.lock().unwrap().remove(&name);
+                continue;
+            }
             let running_here = host
                 .vms
                 .get(&name)
                 .map(|vm| vm.state == InstanceState::Running)
                 .unwrap_or(false);
-            let failed_here = host
-                .vms
-                .get(&name)
-                .is_some_and(|vm| vm.state == InstanceState::Failed);
+            if running_here {
+                // A copy is of a guest that has not run since.
+                self.forget_the_copy(migration);
+            }
 
-            // A failed VMM is still positive evidence that the guest is on
-            // this source. In particular, QEMU may be alive after its QMP
-            // socket pathname was lost: it cannot be managed or migrated, but
-            // it has not arrived on the destination either. Let the ordinary
-            // instance reconciliation restart that known-local guest first.
-            // Treating it like an absent guest freezes the very repair that
-            // would let the migration continue; treating it like a handover
-            // would release ownership without ever transferring the guest.
-            //
-            // The same for one whose hypervisor does not say whether it has a
-            // guest: that is no word of its end.
+            // One whose hypervisor does not say whether it has a guest: that is no word
+            // of its end. One that has failed is moved as it is. Whatever is left of its
+            // hypervisor is ended before this node lets go.
             //
             // One that was asked to stop for this move has not failed. Its
             // hypervisor goes silent a moment before its process ends, and may
@@ -325,6 +307,7 @@ impl Agent {
             let asked = self.handover_asked.lock().unwrap().get(&name).cloned();
             let asked = asked
                 .filter(|asked| asked.is_for(&migration.meta.uid) && !migration.meta.is_deleting());
+            let was_asked = asked.is_some();
             match asked {
                 Some(asked) if is_unsaid => {
                     let now = Timestamp::now().0;
@@ -333,17 +316,9 @@ impl Agent {
                         continue;
                     }
                 }
-                None if failed_here || is_unsaid => {
-                    let why = match failed_here {
-                        true => {
-                            "the source guest failed while migration was pending; it is being \
-                             restarted automatically"
-                        }
-                        false => {
-                            "the hypervisor of the source guest does not say whether it still has \
-                             it; the guest is moved once that is known"
-                        }
-                    };
+                None if is_unsaid => {
+                    let why = "the hypervisor of the source guest does not say whether it still \
+                               has it; the guest is moved once that is known";
                     moving.trouble.insert(name, why.into());
                     continue;
                 }
@@ -356,19 +331,29 @@ impl Agent {
                 moving.trouble.insert(name, why);
                 continue;
             }
-            // Nor would it find a volume there that only this node reaches.
-            if running_here
+            // Nor would it find a volume there that only this node reaches. One that went
+            // down for this move was looked at before.
+            let is_to_be_looked_at = running_here || (is_ours && !was_asked);
+            if is_to_be_looked_at
                 && !migration.meta.is_deleting()
                 && let Err(why) = self.its_volumes_reach(migration, &current).await
             {
+                // Then it is started here again, if it is wanted running.
+                self.forget_the_copy(migration);
                 moving.trouble.insert(name, why);
                 continue;
             }
 
-            // Nor its own disk, if the storage there is another one. That counts for one
-            // that is off as well, as long as this node has not let it go.
-            let is_ours = current.status.node.as_deref() == Some(self.config.node.as_str());
+            // Nor its own disk, if nothing takes it there, or if the storage there is another
+            // one. That counts for one that is off as well, as long as this node has not let
+            // it go. It is started here again then, if it is wanted running.
             if (running_here || is_ours) && !migration.meta.is_deleting() {
+                if let Err(why) = self.can_give_its_root_disk(migration, &current) {
+                    self.forget_the_copy(migration);
+                    self.handover_asked.lock().unwrap().remove(&name);
+                    moving.trouble.insert(name, why);
+                    continue;
+                }
                 match self.has_its_root_disk_there(migration, &current).await {
                     Ok(true) => {}
                     // Until the destination has looked, it is a guest like any other.
@@ -389,10 +374,8 @@ impl Agent {
                 }
             }
 
-            // While a cold move is open, a guest that is not running here is one
-            // this node has stopped for it, and not one to start again. An open
-            // migration is proof that the guest ran here: `may_migrate` refuses
-            // one of a guest that does not.
+            // Once the destination takes the guest, one that is not running here is on
+            // its way, and not one to start again.
             if !migration.meta.is_deleting() && !running_here {
                 moving.stalled.insert(name.clone());
             }
@@ -469,11 +452,9 @@ impl Agent {
                 // it, and the next pass then read its own honest report as "it was
                 // never running here" and let go of nothing, for ever.
                 //
-                // `may_migrate` is what makes ownership enough — a migration only
-                // exists for an instance that was running — so an open migration
-                // plus "ours" plus "not running here" is a guest that has left or
-                // died, and both want the same thing from this node: let go, and
-                // do not start it again.
+                // The yes of the destination is what makes ownership enough: it
+                // starts the guest from its disk, whatever the guest went down for
+                // here. So let go, and do not start it again.
                 Some(node) if node == self.config.node => {}
                 // It was not running here in the first place, so nothing can
                 // have been handed over. An ordinary missing guest, and the
@@ -490,7 +471,6 @@ impl Agent {
 
             if migration.mode() == MigrationMode::Reboot
                 && !self.config.shared_state
-                && self.config.disk_transfer.is_some()
                 && stored
                     .as_ref()
                     .is_some_and(|i| i.spec.boot_volume.is_empty())
@@ -580,6 +560,9 @@ impl Agent {
             let has_begun = step == SourceStep::Send;
             let ready = self.has_its_volumes_there(migration, current, host, has_begun);
             tied = ready.await.err();
+        }
+        if step == SourceStep::Announce && tied.is_none() {
+            tied = self.can_give_its_root_disk(migration, current).err();
         }
         if step == SourceStep::Announce && tied.is_none() {
             tied = match self.has_its_root_disk_there(migration, current).await {
@@ -917,6 +900,17 @@ impl Agent {
         }
     }
 
+    /// Forget a copy of a guest's disk that the guest is not handed over with. The next
+    /// one is made anew.
+    fn forget_the_copy(&self, migration: &Migration) {
+        let copy = self.disk_copies.lock().unwrap().remove(&migration.meta.uid);
+        if let Some(copy) = copy {
+            tracing::info!(migration = %migration.meta.name,
+                "the guest stays here for now; its disk is copied again");
+            copy.abort();
+        }
+    }
+
     async fn copy_local_root(&self, migration: &Migration) -> Result<bool, String> {
         let uid = &migration.meta.uid;
         let finished = {
@@ -1049,8 +1043,11 @@ impl Agent {
         next.status.started_at = None;
         next.status.transfer = None;
         next.status.on_node_loss = None;
+        // The addresses of this machine's slots. The next one gives its own.
+        next.status.devices = Vec::new();
         next.status.addresses = Vec::new();
         next.status.observed_generation = stored.meta.generation;
+        self.note_the_root_disk(&mut next).await;
         set_condition(
             &mut next.status.conditions,
             host_condition(&Ok(()), stored.meta.generation),
@@ -1139,6 +1136,7 @@ impl Agent {
             }
         };
 
+        let mut accepted = accepted_here(&mine);
         for migration in mine.into_iter().filter(|m| !cell.is_stale(m)) {
             let name = migration.guest().to_string();
             let instance = match self.cell.instance(&name).await {
@@ -1202,8 +1200,28 @@ impl Agent {
             let has_its_disk = self
                 .has_the_root_disk(migration, instance.as_ref(), is_to_listen)
                 .await;
+            let arrival = Arrival {
+                migration,
+                instance: instance.as_ref(),
+                host: &host,
+                taps,
+                cell,
+                accepted: &accepted,
+            };
+            let has_to_answer = instance
+                .as_ref()
+                .is_some_and(|i| handover::has_to_answer(migration, i));
             let mut next = migration.clone();
             let outcome = match step {
+                DestinationStep::Nothing if has_to_answer => {
+                    let answer = match has_its_disk {
+                        Ok(()) => self.prepare_to_start(&arrival).await,
+                        no => no,
+                    };
+                    say_whether_it_is_taken(&mut next, &answer);
+                    // Asked again with every pass, so it is nothing that was done.
+                    answer.map(|()| false)
+                }
                 DestinationStep::Nothing => has_its_disk.map(|()| false),
                 DestinationStep::Listen if has_its_disk.is_err() => {
                     // No port was looked at, so the wait for one is not going on.
@@ -1212,16 +1230,7 @@ impl Agent {
                     has_its_disk.map(|()| false)
                 }
                 DestinationStep::Listen => {
-                    let prepared = self
-                        .prepare_to_receive(
-                            migration,
-                            instance.as_ref(),
-                            migration.mode(),
-                            &host,
-                            taps,
-                            cell,
-                        )
-                        .await;
+                    let prepared = self.prepare_to_receive(&arrival, migration.mode()).await;
                     say_on_the_migration(&mut next, &prepared, Timestamp::now());
                     prepared.map_err(|why| match why {
                         NotReady::Unfiltered { why, .. } | NotReady::Failed(why) => why,
@@ -1291,13 +1300,18 @@ impl Agent {
                 _ => {}
             }
 
+            if !transfer && migration.meta.is_deleting() {
+                let left = self.left_disks.lock().expect("never poisoned");
+                say_whether_the_copy_is_gone(&mut next, left.as_ref());
+            }
             next.status.node = Some(self.config.node.clone());
             next.status.observed_generation = migration.meta.generation;
-            if next.status.completed_at.is_none()
-                && instance
-                    .as_ref()
-                    .is_some_and(|i| velstra_cloud_model::migration::arrived(migration, i))
-                && fresh.runs(&name)
+            let arrived = instance
+                .as_ref()
+                .filter(|i| velstra_cloud_model::migration::arrived(migration, i));
+            if let Some(arrived) = arrived
+                && next.status.completed_at.is_none()
+                && self.has_it(arrived, &fresh).await
             {
                 next.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
                 if transfer && !fresh.arrived.contains(&name) {
@@ -1352,6 +1366,12 @@ impl Agent {
             if outcome.is_err() {
                 pass.failures += 1;
             }
+            // The next one cannot have the memory this one was promised.
+            match has_to_answer && handover::is_accepted(&next) {
+                true => accepted.insert(name),
+                false if has_to_answer => accepted.remove(&name),
+                false => false,
+            };
             self.report(&self.migrations, migration, next, pass).await;
             // With this one's receiver in it, whose memory the next one cannot have.
             host = fresh;
@@ -1456,79 +1476,26 @@ impl Agent {
     /// prepared destination does nothing.
     async fn prepare_to_receive(
         &self,
-        migration: &Migration,
-        instance: Option<&Instance>,
+        arrival: &Arrival<'_>,
         mode: MigrationMode,
-        host: &HostState,
-        taps: &BTreeMap<String, String>,
-        cell: &super::CellView,
     ) -> Result<bool, NotReady> {
+        let Arrival {
+            migration,
+            host,
+            cell,
+            ..
+        } = *arrival;
         let name = migration.guest();
         let from_node = migration.source();
-        let ports = &cell.ports;
-        let Some(instance) = instance else {
-            // Not an error on the machine — a thing to wait for, said out loud
-            // so nobody has to guess which half is late.
-            return Err(format!("{name} is not in this cell's store yet").into());
-        };
+        let instance = arrival.guest()?;
         if host.vms.contains_key(name) {
             // Not running, or this node would not have been asked to listen:
             // what a receiver that died has left, or a guest from earlier. The
             // new one needs its name.
             self.clear_the_name(name).await?;
         }
-        if let Some(stranger) = stranger_in(instance) {
-            return Err(stranger.to_string().into());
-        }
-        self.has_memory_for(instance, host, cell).await?;
-
-        // Node-scoped lists still assign these ports to the source; the pass
-        // has asked for them by name.
-        let mut ports = ports.clone();
-        ports.extend(cell.arriving_ports.clone());
-        let mut taps = taps.clone();
-        for port in &instance.spec.ports {
-            if taps.contains_key(port) {
-                continue;
-            }
-            let Some(stored) = ports.get(port) else {
-                self.may_wire(cell, &taps, port)?;
-                let why = match cell.unread_ports.contains_key(port) {
-                    true => format!("{port} cannot be read"),
-                    false => format!("{port} is not in the store yet"),
-                };
-                return Err(why.into());
-            };
-            // The destination resolves the groups itself rather than being told
-            // what the source had: membership is a property of the cell, not of
-            // the node the guest is leaving.
-            let network = cell.network_for(stored)?;
-            // A port the guest arrives on as it left: rules nobody can read
-            // are a reason to wait, not to begin without them.
-            self.may_wire(cell, &taps, port)?;
-            let rules = self.rules_to_program(cell, port, &stored.spec)?;
-            let tap = self
-                .datapath
-                .prepare_incoming(port, &stored.spec, network, &rules)
-                .await
-                .map_err(|e| match e {
-                    HostError::Unfiltered { why, .. } => NotReady::Unfiltered {
-                        port: port.clone(),
-                        why,
-                    },
-                    e => NotReady::Failed(e.to_string()),
-                })?;
-            taps.insert(port.clone(), tap);
-        }
-        // With the wires of whoever else was prepared for in this pass: a segment
-        // whose tap is not named here is one nobody needs.
-        let now = self.datapath.observe().await.map_err(|e| e.to_string())?;
-        taps.extend(super::taps_of(&now));
-        self.ensure_first_hop(cell, &taps).await;
-        // Whoever asked for the move has looked, and knew nothing of another guest
-        // that was asked for in the same moment. This node sees both.
-        self.has_segments(&instance.spec.ports)?;
-        self.all_filtered(cell, &instance.spec.ports, &taps)?;
+        self.has_memory_for(instance, arrival).await?;
+        let Wires { ports, taps } = self.wire_for_arrival(instance, arrival).await?;
 
         // The receiver must describe the same machine as the sender, and the
         // CPU is part of that machine. Read here rather than assumed, so a

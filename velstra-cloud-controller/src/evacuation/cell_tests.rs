@@ -3,10 +3,16 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use velstra_cloud_model::{migration::Migration, resources::Instance};
+use velstra_cloud_model::{
+    handover::{GuestTransfer, TransferState},
+    meta::{Condition, ConditionStatus, set_condition},
+    migration::Migration,
+    resources::Instance,
+};
 use velstra_cloud_store::{MemoryStore, Store};
 
 use super::{
+    refused::GIVEN_UP_AFTER_MS,
     tests::{a_guest, a_node},
     *,
 };
@@ -204,5 +210,114 @@ async fn a_guest_is_moved_off_every_node_that_is_emptied() {
         assert!(open.next().is_none(), "one guest is moved twice at once");
         cell.arrives(migration).await;
         cell.set_emptying(from, false).await;
+    }
+}
+
+/// What a destination says that does not take the guest, of a move this old.
+async fn refuses(cell: &Cell, migration: &Migration, age_ms: u64) {
+    let at = migration.meta.name.to_string();
+    let to = migration.spec.to_node.clone();
+    let mut migration = cell.migrations.get(&at).await.unwrap().unwrap();
+    migration.meta.created_at = Timestamp(Timestamp::now().0 - age_ms);
+    cell.migrations.update(&migration, &test()).await.unwrap();
+    let mut migration = cell.migrations.get(&at).await.unwrap().unwrap();
+    migration.status.node = Some(to.clone());
+    let no = ConditionStatus::False;
+    let said = Condition::new("HostActions", no, "Failed", "no room for its port", 1);
+    set_condition(&mut migration.status.conditions, said);
+    let who = Writer::agent(&to);
+    cell.migrations.update(&migration, &who).await.unwrap();
+}
+
+/// A destination that goes on refusing keeps the guest from every other one, and the
+/// node from being emptied. After a while the guest is offered elsewhere, and not to the
+/// same machine again.
+#[tokio::test]
+async fn a_move_that_is_refused_is_given_up_and_the_guest_goes_elsewhere() {
+    let nodes = [
+        a_node("a", true, 65536),
+        a_node("large", false, 4 * GUEST_MIB),
+        a_node("small", false, 2 * GUEST_MIB),
+    ];
+    let cell = Cell::new(&nodes).await;
+    cell.guests("a", 1).await;
+    cell.empty("a").await;
+    // Those that are not being deleted, and the others.
+    let to = async |is_deleted: bool| -> Vec<String> {
+        let moves = cell.migrations().await.into_iter();
+        let moves = moves.filter(|m| m.meta.is_deleting() == is_deleted);
+        moves.map(|m| m.spec.to_node).collect()
+    };
+    let gone = async || {
+        let moves = cell.migrations().await;
+        for m in moves.iter().filter(|m| m.meta.is_deleting()) {
+            let (at, revision) = (m.meta.name.to_string(), m.meta.revision);
+            cell.migrations
+                .delete(&at, revision, &test())
+                .await
+                .unwrap();
+        }
+    };
+    assert_eq!(to(false).await, ["large"]);
+
+    refuses(&cell, &cell.migrations().await[0], GIVEN_UP_AFTER_MS / 2).await;
+    cell.empty("a").await;
+    assert_eq!(to(false).await, ["large"], "what it lacks may still come");
+
+    for (refusing, next) in [("large", Some("small")), ("small", None)] {
+        refuses(&cell, &cell.migrations().await[0], GIVEN_UP_AFTER_MS).await;
+        for _ in 0..2 {
+            cell.empty("a").await;
+            assert_eq!(to(true).await, [refusing]);
+            assert!(to(false).await.is_empty(), "the first one is not over yet");
+        }
+        gone().await;
+        for _ in 0..2 {
+            cell.empty("a").await;
+            assert_eq!(to(false).await, next.into_iter().collect::<Vec<_>>());
+        }
+    }
+}
+
+/// One that has begun is seen through, and one that somebody else asked for is theirs.
+#[tokio::test]
+async fn only_a_move_of_its_own_that_has_not_begun_is_given_up() {
+    for case in ["it is listening", "it is sent", "another name"] {
+        let nodes = [a_node("a", true, 65536), a_node("b", false, 65536)];
+        let cell = Cell::new(&nodes).await;
+        cell.guests("a", 1).await;
+        cell.empty("a").await;
+        let mut asked = cell.migrations().await.remove(0);
+        let at = asked.meta.name.to_string();
+        if case == "another name" {
+            let revision = asked.meta.revision;
+            cell.migrations
+                .delete(&at, revision, &test())
+                .await
+                .unwrap();
+            asked.meta.name = ResourceName::parse("projects/p1/migrations/mine").unwrap();
+            cell.migrations.create(&asked, &test()).await.unwrap();
+        }
+        refuses(&cell, &asked, 2 * GIVEN_UP_AFTER_MS).await;
+        if case == "it is listening" {
+            let mut asked = cell.migrations().await.remove(0);
+            asked.status.receiver_url = Some("tcp:b:4000".into());
+            let who = Writer::agent("b");
+            cell.migrations.update(&asked, &who).await.unwrap();
+        }
+        if case == "it is sent" {
+            let name = asked.guest();
+            let mut guest = cell.instances.get(name).await.unwrap().unwrap();
+            guest.status.transfer = Some(GuestTransfer {
+                migration: asked.meta.uid.clone(),
+                state: TransferState::Sending,
+                since: Timestamp::now(),
+            });
+            let who = Writer::agent("a");
+            cell.instances.update(&guest, &who).await.unwrap();
+        }
+        let before = cell.migrations().await;
+        cell.empty("a").await;
+        assert_eq!(cell.migrations().await, before, "{case}");
     }
 }
