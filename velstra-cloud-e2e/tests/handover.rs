@@ -1273,6 +1273,8 @@ async fn a_migration_edited_at_any_moment_leaves_one_guest() {
                 format!("{edit:?} edited{also} after step {at}"),
                 async move {
                     let mut cell = Cell::moving().await;
+                    // A guest is given only to a node that is heard from.
+                    cell.register_nodes().await;
                     for _ in 0..at {
                         cell.take_step().await;
                     }
