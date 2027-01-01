@@ -2441,6 +2441,7 @@ asked:
 | `WaitingForDestination` | `Unknown` | the guest does not run on the source any more and the destination has not said whether it arrived; it is started nowhere until it does |
 | `Cancelling` | `Unknown` | deleted, and waiting for the named node to say what became of the transfer, or that no copy of the disk is left there |
 | `GivenUp` | `False` | `Reboot` only: the destination stopped answering before it had taken the guest, which stays on the source |
+| `RootDiskIsNotShared` | `False` | `Reboot` only: the root disk cannot follow the guest, which stays on the source; it names the node that is not told that it shares its storage, and what to set |
 | `NotMoved` | `False` | the transfer ended without moving the guest; it is on the source |
 | `Arrived` | `True` | it is running on the destination, or is there and wanted stopped |
 | `Timeout` | `False` | it did not finish within `spec.timeoutS`, and it says where the guest is now |
@@ -2466,8 +2467,15 @@ destination has said yes and not reported for some minutes, the source does repo
 the guest is still assigned to the source. The control plane deletes the migration, and the
 source starts the guest again from its own disk. A destination that comes back starts
 nothing and deletes its copy once the guest runs. The record stays for a day at least, with
-the reason `GivenUp`. Another migration of the guest can be created at once. The label
-`velstra.io/move-given-up` is written by the cell alone.
+the reason `GivenUp`. Another migration of the guest can be created at once.
+
+**It is given up as well when the root disk cannot follow.** What is asked when a migration
+is created holds until the source hands the guest over: both nodes report `sharedState`, or
+the source reports the destination in `localMigrationTargets`. If a node has lost that
+since, its agent gives no guest away and starts it again if it was down. The control plane
+deletes the migration, and its reason is `RootDiskIsNotShared`. A live migration says so in
+`SourceError`, and ends after its `timeoutS`. The labels `velstra.io/move-given-up` and
+`velstra.io/move-given-up-not-sharing` are written by the cell alone.
 
 **The record of a move is kept for seven days once it is over**, and then it is
 deleted. A move that is not finished is never deleted by itself, however old it is:
@@ -3373,7 +3381,7 @@ that names the node closes it to new guests, but no guest is moved for it, and i
 
 `moving` are the guests whose migration has begun, with its `Moved` condition. A drain
 waits for each of them, and `detail` says what one waits for that does not go on. One with
-the `state` `GivenUp` has ended: the guest is still here, and may be in `willMove` again.
+the `state` `GivenUp` or `RootDiskIsNotShared` has ended: the guest is still here, and may be in `willMove` again.
 
 `cannotMove` is the half that decides whether tonight goes well: a guest that
 cannot move is stopped when the machine is, and every node's verdict is on the

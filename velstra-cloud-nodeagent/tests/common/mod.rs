@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod scene;
+pub mod transfer;
 
 use std::sync::{
     Arc,
@@ -168,6 +169,8 @@ pub fn node_agent(
     datapath: &FakeDatapath,
 ) -> Agent {
     let mut config = AgentConfig::new(node, REGION, CELL);
+    // The machines of one `FakeNetwork` have one storage.
+    config.shared_state = true;
     // Passes follow one another here without any time going by.
     config.resend_after = std::time::Duration::ZERO;
     Agent::new(

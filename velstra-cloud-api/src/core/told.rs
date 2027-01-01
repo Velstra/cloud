@@ -481,6 +481,9 @@ impl Reader {
                 "the machine it was to go to stopped answering, so it was given up and the guest \
                  stays where it was"
             }
+            ("migrations", "RootDiskIsNotShared") => {
+                "the guest stays where it is: its root disk cannot follow it to the other machine"
+            }
             ("instances", "NoValidHost") => return not_placed(message),
             ("instances", "VolumesUnreadable") => WHERE_IS_UNKNOWN,
             ("instances", "Scheduled") => "placed, and its machine has not reported yet",

@@ -392,15 +392,20 @@ impl FakeVmm {
         }
     }
 
-    /// This machine with a copy of the shared storage in its place: every disk is there,
-    /// and it is another one.
-    pub fn gets_a_copy_of_the_shared_storage(&self) {
+    /// The machines that have the storage of this one, and this one.
+    fn sharing(&self) -> Vec<Arc<Mutex<Machine>>> {
         let (network, id) = {
             let m = self.machine.lock().unwrap();
             (m.network.clone(), m.state_dir_id.clone())
         };
-        let hosts = network.sharing(&id);
-        let disks: Vec<String> = hosts
+        network.sharing(&id)
+    }
+
+    /// This machine with a copy of the shared storage in its place: every disk is there,
+    /// and it is another one.
+    pub fn gets_a_copy_of_the_shared_storage(&self) {
+        let disks: Vec<String> = self
+            .sharing()
             .iter()
             .flat_map(|host| host.lock().unwrap().disks.clone())
             .collect();
@@ -1252,17 +1257,17 @@ impl Vmm for FakeVmm {
                 "no root disk of {instance} here"
             )));
         }
+        // One place for all that share it: what was written there before is gone.
+        for host in self.sharing() {
+            host.lock().unwrap().expects.remove(instance);
+        }
         let mut m = self.machine.lock().unwrap();
         m.expects.insert(instance.into(), migration.into());
         Ok(())
     }
 
     async fn guest_expected(&self, instance: &str) -> Result<Option<String>> {
-        let (network, id) = {
-            let m = self.machine.lock().unwrap();
-            (m.network.clone(), m.state_dir_id.clone())
-        };
-        let hosts = network.sharing(&id);
+        let hosts = self.sharing();
         let mut said = hosts
             .iter()
             .filter_map(|host| host.lock().unwrap().expects.get(instance).cloned());

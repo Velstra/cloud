@@ -916,7 +916,7 @@ async fn a_migration_between_two_other_nodes_is_nobody_elses_business() {
 /// source. Found by asking for one between two real machines.
 #[tokio::test]
 async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
-    let cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
+    let mut cell = two_nodes_in(MigrationMode::Reboot, MigrationStatus::default()).await;
 
     // The destination opens nothing. There is no memory coming over a wire, and
     // a receiver would hold this node's memory for a transfer that never comes.
@@ -968,6 +968,13 @@ async fn a_cold_move_stops_the_guest_here_and_starts_it_there() {
 
     // Arrival alone is not enough to discard the source copy: the receipt is
     // what distinguishes a completed move from one that still needs rollback.
+    // There is such a copy where each node has disks of its own.
+    cell.source = Agent::new(
+        cell.store.clone(),
+        AgentConfig::new(SOURCE, REGION, CELL),
+        std::sync::Arc::new(cell.source_vmm.clone()),
+        std::sync::Arc::new(cell.source_datapath.clone()),
+    );
     let mut completed = read_migration(&cell.store, M1).await;
     cell.source_vmm.has_sent(I1, &completed.meta.uid);
     completed.status.completed_at = None;

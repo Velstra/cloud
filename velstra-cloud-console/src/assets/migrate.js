@@ -57,6 +57,9 @@ const MIGRATION_MODES = {
   },
 };
 
+/// The reasons of a cold move that the platform has ended by itself.
+const GIVEN_UP = ["GivenUp", "RootDiskIsNotShared"];
+
 /// Everything the screens below read off a migration, in one place, so the
 /// dialog and the sheet cannot describe the same object differently.
 function migrationFacts(r) {
@@ -105,7 +108,7 @@ function movedWords(r, f) {
     return {
       kind: "failing",
       word: reason === "NoSuchInstance" ? "No such instance"
-        : ["Timeout", "PortNotFiltered", "GivenUp"].includes(reason) ? "Gave up" : "Refused",
+        : ["Timeout", "PortNotFiltered", ...GIVEN_UP].includes(reason) ? "Gave up" : "Refused",
       why: c.message || (reason === "Timeout"
         ? "It ran out of time, and says nothing about where the guest is."
         : "The Moved condition is false and says nothing more."),
@@ -225,7 +228,7 @@ function abandonAsk(r) {
     };
   }
   const ended = condition(r, "Moved");
-  if (ended && ended.reason === "GivenUp") {
+  if (ended && GIVEN_UP.includes(ended.reason)) {
     return {
       verb: "Remove",
       warning: (ended.message || "This migration was given up") +

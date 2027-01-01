@@ -143,6 +143,23 @@ Both give the reason `GivenUp`, for a day at least. A new migration can be creat
 When the destination comes back it starts nothing of that move and deletes its copy of the
 disk.
 
+## When a move ends because the root disk cannot follow
+
+A guest is handed over only together with its root disk. If the reason of the move is
+`RootDiskIsNotShared`, the named node is not told that it shares its storage, and the source
+has no disk transfer to the destination. That is also so for nodes that do share it and do
+not say so, and for a node that lost the setting while the move was under way. The guest
+stays on the source and is started there again if it was down.
+
+- If both nodes mount the same directory for their guests, set `VELSTRA_SHARED_STATE=1` on
+  each of them.
+- If each has disks of its own, set `VELSTRA_DISK_TRANSFER_CONFIG` on the source, with the
+  destination among its peers, and use `Reboot`. See
+  [local disk migration](local-disk-migration.md).
+
+Restart the agent after that, and create the migration again. A guest that boots from a
+volume needs neither of the two.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its

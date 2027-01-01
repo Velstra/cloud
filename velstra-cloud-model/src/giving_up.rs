@@ -1,9 +1,14 @@
-//! When a cold move is given up because its destination does not answer any more.
+//! When a cold move is given up: because its destination does not answer any more, or
+//! because the guest's root disk cannot follow it.
 //!
 //! A cold move stops the guest before anything starts it elsewhere. If the machine that is
 //! to start it goes silent in between, the guest would stay off until somebody deletes the
 //! move. So the control plane does that, and the guest is started where it was: its disk
 //! there is whole for as long as the destination has not taken the guest.
+//!
+//! A move is asked for while both nodes share their storage or the source can copy the
+//! disk. An agent that has lost that setting since gives no guest away, and nothing but a
+//! change of its configuration would let the move go on.
 //!
 //! # Two steps that exclude each other
 //!
@@ -17,7 +22,7 @@
 use crate::{
     handover::{is_accepted, is_open, is_transfer},
     meta::Timestamp,
-    migration::Migration,
+    migration::{Migration, MigrationMode},
     reconcile::NODE_SILENT_AFTER_MS,
     resources::{Instance, Node},
 };
@@ -25,6 +30,10 @@ use crate::{
 /// On an instance the uid of the last move of it that was given up, and on that move when
 /// that was, in milliseconds.
 pub const GIVEN_UP_LABEL: &str = "velstra.io/move-given-up";
+
+/// Beside [`GIVEN_UP_LABEL`] on both, if the root disk could not follow: the node that is
+/// not told that it shares its storage. Without it the destination was silent.
+pub const NOT_SHARING_LABEL: &str = "velstra.io/move-given-up-not-sharing";
 
 /// How long the record of such a move stays at least, for whoever asks what became of it.
 pub const TOLD_FOR_MS: u64 = 24 * 60 * 60 * 1000;
@@ -62,8 +71,65 @@ pub fn is_silent(node: Option<&Node>, now: Timestamp) -> bool {
     })
 }
 
-/// The sentence for whoever asks.
-pub fn reason(migration: &Migration) -> String {
+/// The node of the two because of which the root disk of this guest cannot follow it, if
+/// there is one. What is on a volume follows with it. Two nodes that share their storage
+/// have one disk, and a cold move can take it along if the source has a transfer to the
+/// destination.
+///
+/// Like the agent of the source, which copies nothing once it is told to share.
+pub fn node_that_keeps_the_disk<'a>(
+    instance: &Instance,
+    mode: MigrationMode,
+    from: &'a Node,
+    to: &'a Node,
+) -> Option<&'a str> {
+    let targets = &from.status.local_migration_targets;
+    let is_copied = mode == MigrationMode::Reboot
+        && !from.status.shared_state
+        && targets.iter().any(|node| node == to.meta.name.id());
+    if !instance.spec.boot_volume.is_empty() || is_copied {
+        return None;
+    }
+    let mut both = [from, to].into_iter();
+    let node = both.find(|node| !node.status.shared_state)?;
+    Some(node.meta.name.id())
+}
+
+/// Whether a cold move whose disk cannot follow can be ended: the source has the guest, so
+/// it has let go of nothing. Once it has, the disk was copied, or both had it.
+pub fn is_refusable(migration: &Migration, instance: &Instance) -> bool {
+    let from = Some(migration.source());
+    !is_transfer(migration)
+        && is_open(migration)
+        && instance.spec.node.as_deref() == from
+        && instance.status.node.as_deref() == from
+}
+
+/// What there is to do about a root disk that cannot follow, because `node` is not told
+/// that it shares its storage.
+pub fn cannot_follow(migration: &Migration, node: &str) -> String {
+    let (from, to) = (migration.source(), migration.destination());
+    format!(
+        "the guest stays on {from}: its root disk cannot follow it to {to}. {node} is not told \
+         that it shares its storage, and {from} has no disk transfer to {to} that this move \
+         could use. If both nodes have the same storage, set `VELSTRA_SHARED_STATE=1` on both; \
+         if each has its own, set `VELSTRA_DISK_TRANSFER_CONFIG` on {from} and move the guest \
+         in `Reboot` mode"
+    )
+}
+
+/// The reason of `Moved` for it.
+pub const DISK_CANNOT_FOLLOW: &str = "RootDiskIsNotShared";
+
+/// The word and the sentence for whoever asks.
+pub fn reason(migration: &Migration) -> (&'static str, String) {
+    match migration.meta.labels.get(NOT_SHARING_LABEL) {
+        Some(node) => (DISK_CANNOT_FOLLOW, cannot_follow(migration, node)),
+        None => ("GivenUp", went_silent(migration)),
+    }
+}
+
+fn went_silent(migration: &Migration) -> String {
     format!(
         "{} stopped answering before it had taken the guest, so the move was given up and the \
          guest stays on {}",

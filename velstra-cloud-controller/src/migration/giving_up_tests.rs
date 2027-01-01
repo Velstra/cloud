@@ -1,5 +1,5 @@
-//! Cold moves whose destination does not answer: when they end, and that nobody else
-//! gives the guest away meanwhile.
+//! Cold moves whose destination does not answer, or whose disk cannot follow: when they
+//! end, and that nobody else gives the guest away meanwhile.
 
 use std::{
     future::Future,
@@ -9,7 +9,9 @@ use std::{
 };
 
 use velstra_cloud_model::{
-    giving_up::{GIVEN_UP_LABEL, TOLD_FOR_MS, given_up_at},
+    giving_up::{
+        DISK_CANNOT_FOLLOW, GIVEN_UP_LABEL, NOT_SHARING_LABEL, TOLD_FOR_MS, given_up_at, reason,
+    },
     handover::TAKES_THE_GUEST,
     meta::{Condition, ConditionStatus, Meta, Placement, ResourceName},
     migration::MigrationMode,
@@ -65,6 +67,8 @@ impl Cell {
                 Default::default(),
             );
             node.status.last_heartbeat = Timestamp(heard);
+            // So that the disk is there, and the record is kept for no copy of it.
+            node.status.shared_state = true;
             cell.controller.nodes.create(&node, &test()).await.unwrap();
         }
         let spec = MigrationSpec {
@@ -114,14 +118,14 @@ impl Cell {
         nodes.update(&object, &Writer::agent(node)).await.unwrap();
     }
 
-    /// So that the record is kept for no disk.
-    async fn the_nodes_share_their_storage(&self) {
+    /// What this node reports of its storage.
+    async fn says(&self, node: &str, is_shared: bool, copies_to: &[&str]) {
         let nodes = &self.controller.nodes;
-        for id in ["a", "b"] {
-            let mut node = nodes.get(&format!("nodes/{id}")).await.unwrap().unwrap();
-            node.status.shared_state = true;
-            nodes.update(&node, &Writer::agent(id)).await.unwrap();
-        }
+        let read = nodes.get(&format!("nodes/{node}")).await;
+        let mut object = read.unwrap().unwrap();
+        object.status.shared_state = is_shared;
+        object.status.local_migration_targets = copies_to.iter().map(|s| s.to_string()).collect();
+        nodes.update(&object, &Writer::agent(node)).await.unwrap();
     }
 
     async fn pass(&self, now: Timestamp) {
@@ -183,7 +187,6 @@ async fn it_is_told_for_a_day_what_became_of_it() {
     let cell = Cell::new(MigrationMode::Reboot).await;
     cell.pass(SILENT).await;
     cell.pass(OVER).await;
-    cell.the_nodes_share_their_storage().await;
     cell.pass(Timestamp(OVER.0 + TOLD_FOR_MS - 1)).await;
     cell.the_move().await;
     cell.pass(Timestamp(OVER.0 + TOLD_FOR_MS)).await;
@@ -197,7 +200,6 @@ async fn it_is_not_told_of_a_guest_that_is_gone() {
     let cell = Cell::new(MigrationMode::Reboot).await;
     cell.pass(SILENT).await;
     cell.pass(OVER).await;
-    cell.the_nodes_share_their_storage().await;
     let guest = cell.guest().await;
     let instances = &cell.controller.instances;
     let revision = guest.meta.revision;
@@ -338,4 +340,197 @@ async fn a_guest_is_given_away_or_kept_and_never_both() {
 fn goes_on(pass: std::pin::Pin<&mut impl Future<Output = Result<()>>>) -> bool {
     let mut context = Context::from_waker(Waker::noop());
     matches!(pass.poll(&mut context), Poll::Ready(_))
+}
+
+/// A moment at which both ends are heard.
+const NOW: Timestamp = Timestamp(HEARD);
+
+/// Nothing but another configuration would let it go on, so it ends at once, and says what
+/// to set and on which node.
+#[tokio::test]
+async fn a_move_ends_if_the_root_disk_cannot_follow() {
+    for (a_shares, b_shares, copies_to, not_told) in [
+        (false, false, &[][..], "a"),
+        (false, true, &["c"][..], "a"),
+        (true, false, &[][..], "b"),
+        // One that shares copies nothing.
+        (true, false, &["b"][..], "b"),
+    ] {
+        let case = format!("{a_shares} {b_shares} {copies_to:?}");
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        cell.pass(NOW).await;
+        assert!(!cell.is_given_up().await, "{case}: both share so far");
+        cell.says("a", a_shares, copies_to).await;
+        cell.says("b", b_shares, &[]).await;
+        cell.pass(NOW).await;
+
+        let ended = cell.the_move().await;
+        assert_eq!(given_up_at(&ended), Some(NOW), "{case}");
+        assert_eq!(ended.meta.deleted_at, Some(NOW), "{case}");
+        let (word, why) = reason(&ended);
+        assert_eq!(word, DISK_CANNOT_FOLLOW, "{case}");
+        for part in [
+            &format!("{not_told} is not told"),
+            "VELSTRA_SHARED_STATE=1",
+            "VELSTRA_DISK_TRANSFER_CONFIG",
+        ] {
+            assert!(why.contains(part), "{case}: {why}");
+        }
+        // For whoever has to finish it.
+        let on_the_guest = cell.guest().await.meta.labels;
+        let named = on_the_guest.get(NOT_SHARING_LABEL).map(String::as_str);
+        assert_eq!(named, Some(not_told), "{case}");
+        // The setting comes back. This move is over all the same.
+        cell.says("a", true, &[]).await;
+        cell.says("b", true, &[]).await;
+        cell.the_source_lets_go().await;
+        cell.pass(NOW).await;
+        assert_eq!(cell.assigned().await, "a", "{case}");
+    }
+}
+
+/// Nor does it wait for a yes of the destination, which may never come.
+#[tokio::test]
+async fn it_ends_before_the_destination_has_answered_as_well() {
+    let cell = Cell::new(MigrationMode::Reboot).await;
+    let mut asked = cell.the_move().await;
+    asked.status = Default::default();
+    let migrations = &cell.controller.migrations;
+    migrations
+        .update(&asked, &Writer::agent("b"))
+        .await
+        .unwrap();
+    cell.says("a", false, &[]).await;
+    cell.pass(NOW).await;
+    assert!(cell.is_given_up().await);
+}
+
+#[tokio::test]
+async fn a_move_whose_disk_can_follow_goes_on() {
+    // The source copies it, or it is on a volume.
+    for is_copied in [true, false] {
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        cell.says("b", false, &[]).await;
+        if is_copied {
+            cell.says("a", false, &["b"]).await;
+        } else {
+            cell.says("a", false, &[]).await;
+            let mut guest = cell.guest().await;
+            guest.spec.boot_volume = "projects/p1/volumes/root".into();
+            guest.meta.generation += 1;
+            let instances = &cell.controller.instances;
+            instances.update(&guest, &test()).await.unwrap();
+        }
+        cell.pass(NOW).await;
+        assert!(!cell.is_given_up().await, "copied: {is_copied}");
+        cell.the_source_lets_go().await;
+        cell.pass(NOW).await;
+        assert_eq!(cell.assigned().await, "b", "copied: {is_copied}");
+    }
+
+    // The source has let go, so the disk was there, or is by now.
+    let cell = Cell::new(MigrationMode::Reboot).await;
+    cell.the_source_lets_go().await;
+    cell.says("a", false, &[]).await;
+    cell.pass(NOW).await;
+    assert!(!cell.is_given_up().await);
+    assert_eq!(cell.assigned().await, "b");
+
+    // A transfer has a limit of its own, and both of its ends bring it to its end.
+    let cell = Cell::new(MigrationMode::Live).await;
+    cell.says("a", false, &[]).await;
+    cell.pass(NOW).await;
+    assert!(!cell.is_given_up().await);
+
+    // One that was made anew and has not reported yet says nothing about its storage.
+    for new in ["a", "b"] {
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        cell.says("a", false, &[]).await;
+        cell.hears(new, Timestamp(0)).await;
+        cell.pass(NOW).await;
+        assert!(!cell.is_given_up().await, "{new}");
+    }
+
+    // Nor does what cannot be read.
+    for unread in ["a", "b"] {
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        cell.says("a", false, &[]).await;
+        let garbled = br#"{ "meta": { "name": "nodes/x" }, "spec": 7 }"#.to_vec();
+        let expect = velstra_cloud_store::Expect::Any;
+        let key = format!("/cell-1/nodes/nodes/{unread}");
+        cell.store.put(&key, garbled, expect).await.unwrap();
+        let object = cell.the_move().await;
+        let _ = cell.controller.reconcile_at(MOVE, Some(&object), NOW).await;
+        assert!(!cell.is_given_up().await, "{unread}");
+    }
+}
+
+/// Why it was given up is written down with the decision. One that was decided for the disk
+/// is not said to have been silent by whoever finishes it, nor is it the other way round.
+#[tokio::test]
+async fn the_reason_is_the_one_it_was_decided_for() {
+    for for_the_disk in [true, false] {
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        let mut guest = cell.guest().await;
+        let uid = cell.the_move().await.meta.uid;
+        guest.meta.labels.insert(GIVEN_UP_LABEL.into(), uid);
+        if for_the_disk {
+            guest
+                .meta
+                .labels
+                .insert(NOT_SHARING_LABEL.into(), "a".into());
+        } else {
+            cell.says("a", false, &[]).await;
+        }
+        let instances = &cell.controller.instances;
+        instances.update(&guest, &test()).await.unwrap();
+        cell.pass(NOW).await;
+        let (word, _) = reason(&cell.the_move().await);
+        assert_eq!(word == DISK_CANNOT_FOLLOW, for_the_disk, "{word}");
+    }
+
+    // What is left on the guest of an earlier move is not said of the next one.
+    let cell = Cell::new(MigrationMode::Reboot).await;
+    let mut guest = cell.guest().await;
+    guest
+        .meta
+        .labels
+        .insert(NOT_SHARING_LABEL.into(), "a".into());
+    let instances = &cell.controller.instances;
+    instances.update(&guest, &test()).await.unwrap();
+    cell.pass(SILENT).await;
+    cell.pass(OVER).await;
+    assert_eq!(reason(&cell.the_move().await).0, "GivenUp");
+    let labels = cell.guest().await.meta.labels;
+    assert!(!labels.contains_key(NOT_SHARING_LABEL), "{labels:?}");
+}
+
+/// The source had its setting for as long as it took to let the guest go, and it lets go
+/// at any moment of the pass that ends the move.
+#[tokio::test]
+async fn a_guest_that_is_let_go_meanwhile_is_not_kept_and_given_away() {
+    let (mut given, mut kept) = (0, 0);
+    for after in 0..12 {
+        let cell = Cell::new(MigrationMode::Reboot).await;
+        cell.says("a", false, &[]).await;
+        let stepwise: Arc<dyn Store> = Arc::new(Stepwise(cell.store.clone()));
+        let ends = controller_on(stepwise);
+        let object = cell.the_move().await;
+        let mut pass = pin!(ends.reconcile_at(MOVE, Some(&object), NOW));
+        let mut is_done = false;
+        for step in 0..24 {
+            if step == after {
+                cell.the_source_lets_go().await;
+            }
+            is_done = is_done || goes_on(pass.as_mut());
+        }
+        cell.pass(NOW).await;
+        cell.pass(NOW).await;
+        match (cell.assigned().await.as_str(), cell.is_given_up().await) {
+            ("b", false) => given += 1,
+            ("a", true) => kept += 1,
+            both => panic!("{after}: {both:?}"),
+        }
+    }
+    assert!(given > 0 && kept > 0, "{given} given away, {kept} kept");
 }

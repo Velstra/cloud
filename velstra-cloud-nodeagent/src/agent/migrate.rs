@@ -344,9 +344,16 @@ impl Agent {
                 continue;
             }
 
-            // Nor its own disk, if the storage there is another one. That counts for one
-            // that is off as well, as long as this node has not let it go.
+            // Nor its own disk, if nothing takes it there, or if the storage there is another
+            // one. That counts for one that is off as well, as long as this node has not let
+            // it go. It is started here again then, if it is wanted running.
             if (running_here || is_ours) && !migration.meta.is_deleting() {
+                if let Err(why) = self.can_give_its_root_disk(migration, &current) {
+                    self.forget_the_copy(migration);
+                    self.handover_asked.lock().unwrap().remove(&name);
+                    moving.trouble.insert(name, why);
+                    continue;
+                }
                 match self.has_its_root_disk_there(migration, &current).await {
                     Ok(true) => {}
                     // Until the destination has looked, it is a guest like any other.
@@ -464,7 +471,6 @@ impl Agent {
 
             if migration.mode() == MigrationMode::Reboot
                 && !self.config.shared_state
-                && self.config.disk_transfer.is_some()
                 && stored
                     .as_ref()
                     .is_some_and(|i| i.spec.boot_volume.is_empty())
@@ -554,6 +560,9 @@ impl Agent {
             let has_begun = step == SourceStep::Send;
             let ready = self.has_its_volumes_there(migration, current, host, has_begun);
             tied = ready.await.err();
+        }
+        if step == SourceStep::Announce && tied.is_none() {
+            tied = self.can_give_its_root_disk(migration, current).err();
         }
         if step == SourceStep::Announce && tied.is_none() {
             tied = match self.has_its_root_disk_there(migration, current).await {

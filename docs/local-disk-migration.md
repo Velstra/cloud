@@ -20,6 +20,8 @@ Install rsync on both hosts and pin the destination's verified SSH host key. Giv
 }
 ```
 
+A node that is told that it shares its storage copies nothing, so leave `VELSTRA_SHARED_STATE` unset there. Without a transfer to the destination the guest is not handed over: it stays on the source, and the migration ends with `RootDiskIsNotShared`.
+
 Match `run_dir` to the destination agent's actual instance directory. Configure a separate reverse peer if migrations must work in both directions.
 
 ## Check before moving

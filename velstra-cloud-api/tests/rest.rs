@@ -5753,7 +5753,7 @@ async fn a_drain_names_what_a_guest_on_its_way_waits_for() {
 #[tokio::test]
 async fn a_move_that_was_given_up_says_why() {
     use velstra_cloud_model::{
-        giving_up::GIVEN_UP_LABEL,
+        giving_up::{DISK_CANNOT_FOLLOW, GIVEN_UP_LABEL, NOT_SHARING_LABEL},
         meta::{Meta, Placement, ResourceName, Timestamp},
         migration::{MigrationMode, MigrationSpec},
         resources::Resource,
@@ -5795,11 +5795,24 @@ async fn a_move_that_was_given_up_says_why() {
     assert_eq!(told["willMove"][0]["instance"], guest, "{told}");
 
     for of in [guest.as_str(), "projects/p1/migrations/m1"] {
-        let labels = json!({ GIVEN_UP_LABEL: "2" });
-        let answer = h.patch(of, json!({ "meta": { "labels": labels } })).await;
-        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
-        assert_eq!(answer.field(), "meta.labels");
+        for label in [GIVEN_UP_LABEL, NOT_SHARING_LABEL] {
+            let labels = json!({ label: "2" });
+            let answer = h.patch(of, json!({ "meta": { "labels": labels } })).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+            assert_eq!(answer.field(), "meta.labels");
+        }
     }
+
+    // And for the disk, with what to set.
+    let ended = migrations(&h).get("projects/p1/migrations/m1").await;
+    let mut ended = ended.unwrap().unwrap();
+    let label = NOT_SHARING_LABEL.to_string();
+    ended.meta.labels.insert(label, "node-a".into());
+    migrations(&h).update(&ended, &writer()).await.unwrap();
+    let said = moved(&h.get("projects/p1/migrations/m1").await.body).unwrap();
+    assert_eq!(said["reason"], DISK_CANNOT_FOLLOW, "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("VELSTRA_SHARED_STATE=1"), "{said}");
 }
 
 /// A pool with a node is on that machine alone. The other one may have a file of the same

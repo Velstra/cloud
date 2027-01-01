@@ -118,6 +118,7 @@ pub fn is_kept_by_the_cell(label: &str) -> bool {
         HANDED_OVER_LABEL,
         crate::ha::FENCED_FROM_LABEL,
         crate::giving_up::GIVEN_UP_LABEL,
+        crate::giving_up::NOT_SHARING_LABEL,
     ]
     .contains(&label)
 }

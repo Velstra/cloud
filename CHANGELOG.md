@@ -87,6 +87,15 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   taken the guest. The source starts the guest again from its own disk, and the migration
   and `:explainMaintenance` say `GivenUp` with the reason for a day. *Upgrading:* nothing
   to do.
+- **A guest is handed over only together with its root disk.** Both nodes say that they
+  share their storage, or the source has a disk transfer to the destination and the mode is
+  `Reboot`. An agent that is told neither lets the guest run on, or starts it again, also
+  when the setting is lost in the middle of a move. The move with `Reboot` then ends with
+  `RootDiskIsNotShared`, which names the node and both settings; one with `Live` ends after
+  its `timeoutS`. A node that shares its storage copies nothing, whatever transfers it has.
+  A guest that boots from a volume needs neither. *Upgrading:* nodes that share the
+  directory of their guests without `VELSTRA_SHARED_STATE=1` are refused; set it on each of
+  them.
 - **Finished migrations are deleted after seven days.** Open ones stay. The record of a
   `Reboot` between nodes with disks of their own stays until the node says that nothing is
   left of the disk the guest does not use any more. *Upgrading:* the first pass of the new

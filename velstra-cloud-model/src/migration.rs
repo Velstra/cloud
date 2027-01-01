@@ -472,26 +472,16 @@ pub fn may_migrate(
     // agent. A pool naming a machine can only be opened on that machine, and
     // that is asked below, of every volume. Repeating it in terms of
     // `shared_state` would refuse exactly the arrangement this exists to allow.
-    let copies_local_root = mode == MigrationMode::Reboot
-        && from
-            .status
-            .local_migration_targets
-            .iter()
-            .any(|n| n == to_id);
-    if instance.spec.boot_volume.is_empty() && !copies_local_root {
-        for node in [from, to] {
-            if !node.status.shared_state {
-                return Err(Refusal::RootDiskIsNotShared {
-                    node: node.meta.name.id().to_string(),
-                });
-            }
-        }
-        if !shares_a_state_directory(from, to) {
-            return Err(Refusal::RootDiskOutOfReach {
-                from: from_id.to_string(),
-                to: to_id.to_string(),
-            });
-        }
+    if let Some(node) = giving_up::node_that_keeps_the_disk(instance, mode, from, to) {
+        let node = node.to_string();
+        return Err(Refusal::RootDiskIsNotShared { node });
+    }
+    let is_on_shared_storage = instance.spec.boot_volume.is_empty() && from.status.shared_state;
+    if is_on_shared_storage && !shares_a_state_directory(from, to) {
+        return Err(Refusal::RootDiskOutOfReach {
+            from: from_id.to_string(),
+            to: to_id.to_string(),
+        });
     }
 
     for tied in &footprint.tied {
@@ -927,8 +917,8 @@ fn progress(migration: &Migration, instance: Option<&Instance>, age_s: u64) -> C
     }
     let from = Some(migration.source());
     if giving_up::given_up_at(migration).is_some() {
-        let why = giving_up::reason(migration);
-        return Condition::new("Moved", ConditionStatus::False, "GivenUp", &why, at);
+        let (reason, why) = giving_up::reason(migration);
+        return Condition::new("Moved", ConditionStatus::False, reason, &why, at);
     }
     if !handover::is_transfer(migration)
         && migration.meta.is_deleting()
@@ -2308,6 +2298,11 @@ mod tests {
         assert_eq!(why.reason, "GivenUp");
         assert_eq!(why.status, ConditionStatus::False);
         assert!(why.message.contains("node-b stopped answering"));
+        let label = giving_up::NOT_SHARING_LABEL.to_string();
+        given_up.meta.labels.insert(label, "node-a".into());
+        let why = migration_condition(&given_up, Some(&i), u64::MAX);
+        assert_eq!(why.reason, giving_up::DISK_CANNOT_FOLLOW);
+        assert_eq!(why.status, ConditionStatus::False);
 
         // Deleted, its record is there for the copy, however long that takes.
         i.spec.node = Some("node-a".into());
@@ -2525,6 +2520,13 @@ mod tests {
             may_migrate(&guest, &a, &b, MigrationMode::Live, &Default::default()),
             Err(Refusal::RootDiskIsNotShared { .. })
         ));
+        // Told to share as well, it would copy nothing.
+        a.status.shared_state = true;
+        assert!(matches!(
+            may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()),
+            Err(Refusal::RootDiskIsNotShared { node }) if node == "node-b"
+        ));
+        a.status.shared_state = false;
         a.status.local_migration_targets = vec!["node-c".into()];
         assert!(may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default()).is_err());
     }
@@ -2592,6 +2594,7 @@ mod tests {
                 assert_eq!(may(&from_a_volume), Ok(()));
             }
             a.status.local_migration_targets = vec!["node-b".into()];
+            a.status.shared_state = false;
             let copied = may_migrate(&guest, &a, &b, MigrationMode::Reboot, &Default::default());
             assert_eq!(copied, Ok(()), "a disk that is copied needs no reach");
         }

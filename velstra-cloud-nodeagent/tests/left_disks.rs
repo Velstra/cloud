@@ -3,7 +3,12 @@
 
 mod common;
 
-use common::*;
+use std::{path::Path, sync::Arc, time::Duration};
+
+use common::{
+    transfer::{copies_to, stand_ins_once},
+    *,
+};
 use velstra_cloud_model::{
     Writer,
     giving_up::GIVEN_UP_LABEL,
@@ -14,7 +19,7 @@ use velstra_cloud_model::{
     resources::InstanceState,
 };
 use velstra_cloud_nodeagent::{
-    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Vmm, fake::Fault,
+    Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, Vmm, fake::Fault, hostfs::slug,
 };
 
 const A: &str = "node-a";
@@ -27,7 +32,7 @@ const BACK: &str = "projects/p1/migrations/back";
 const COLD: MigrationMode = MigrationMode::Reboot;
 
 struct Machine {
-    store: std::sync::Arc<dyn velstra_cloud_store::Store>,
+    store: Arc<dyn velstra_cloud_store::Store>,
     agent: Agent,
     vmm: FakeVmm,
 }
@@ -52,60 +57,80 @@ impl Machine {
 
 /// An agent that was told whether its storage is that of others as well.
 fn told(
-    store: &std::sync::Arc<dyn velstra_cloud_store::Store>,
+    store: &Arc<dyn velstra_cloud_store::Store>,
     id: &str,
     vmm: &FakeVmm,
     is_shared: bool,
 ) -> Agent {
     let mut config = AgentConfig::new(id, REGION, CELL);
     config.shared_state = is_shared;
-    let hypervisor = std::sync::Arc::new(vmm.clone());
-    let wires = std::sync::Arc::new(FakeDatapath::new());
+    let hypervisor = Arc::new(vmm.clone());
+    let wires = Arc::new(FakeDatapath::new());
     Agent::new(store.clone(), config, hypervisor, wires).pretend_no_networks()
+}
+
+/// An agent whose guests are in a directory of its own below `dir`, and that copies the
+/// root disk of one that leaves to the other node.
+fn copying(
+    store: &Arc<dyn velstra_cloud_store::Store>,
+    id: &str,
+    vmm: &FakeVmm,
+    dir: &Path,
+) -> Agent {
+    let mut config = AgentConfig::new(id, REGION, CELL);
+    let other = if id == A { B } else { A };
+    config.disk_transfer = Some(copies_to(other, dir.join(other)));
+    let wires = Arc::new(FakeDatapath::new());
+    Agent::new(store.clone(), config, Arc::new(vmm.clone()), wires).pretend_no_networks()
 }
 
 /// Two machines and a guest that runs on the first.
 struct Cell {
-    store: std::sync::Arc<dyn velstra_cloud_store::Store>,
+    store: Arc<dyn velstra_cloud_store::Store>,
     a: Machine,
     b: Machine,
-    /// Each has disks of its own, so that a move has to copy one.
-    copies: bool,
+    /// Where each has disks of its own, so that a move has to copy one.
+    own: Option<tempfile::TempDir>,
+    /// Whether it is said beside a disk that a move has copied it from there.
+    marks: bool,
 }
 
 impl Cell {
     async fn new() -> Self {
-        let store = store();
-        create_port(&store, PORT, "10.0.0.5/24", A).await;
-        create_instance(&store, GUEST, Some(A), Some(A), &[PORT]).await;
+        Self::on(store()).await
+    }
+
+    async fn on(store: Arc<dyn velstra_cloud_store::Store>) -> Self {
+        stand_ins_once();
+        let dir = tempfile::tempdir().unwrap();
         let network = FakeNetwork::new();
         let machine = |id| {
             let vmm = network.host(id);
             vmm.loses_the_shared_storage();
-            let agent = node_agent(store.clone(), id, &vmm, &FakeDatapath::new());
+            let of_the_guest = dir.path().join(id).join(slug(GUEST));
+            std::fs::create_dir_all(&of_the_guest).unwrap();
+            let disk = of_the_guest.join("root.raw");
+            std::fs::write(&disk, "a disk").unwrap();
+            vmm.with_disk_file(GUEST, disk);
+            let agent = copying(&store, id, &vmm, dir.path());
             let store = store.clone();
             Machine { store, agent, vmm }
         };
         let (a, b) = (machine(A), machine(B));
-        create_node(&store, A).await;
-        create_node(&store, B).await;
-        let copies = true;
         let cell = Self {
             store,
             a,
             b,
-            copies,
+            own: Some(dir),
+            marks: true,
         };
-        cell.a.agent.resync().await;
-        assert!(cell.a.vmm.is_running(GUEST));
-        cell
+        cell.with_a_guest().await
     }
 
     /// Two that have one directory, and were told so or not.
     async fn with_one_directory(is_told: bool) -> Self {
+        stand_ins_once();
         let store = store();
-        create_port(&store, PORT, "10.0.0.5/24", A).await;
-        create_instance(&store, GUEST, Some(A), Some(A), &[PORT]).await;
         let network = FakeNetwork::new();
         let machine = |id| {
             let vmm = network.host(id);
@@ -114,18 +139,30 @@ impl Cell {
             Machine { store, agent, vmm }
         };
         let (a, b) = (machine(A), machine(B));
-        create_node(&store, A).await;
-        create_node(&store, B).await;
-        let copies = false;
         let cell = Self {
             store,
             a,
             b,
-            copies,
+            own: None,
+            marks: false,
         };
-        cell.a.agent.resync().await;
-        assert!(cell.a.vmm.is_running(GUEST));
-        cell
+        cell.with_a_guest().await
+    }
+
+    async fn with_a_guest(self) -> Self {
+        create_port(&self.store, PORT, "10.0.0.5/24", A).await;
+        create_instance(&self.store, GUEST, Some(A), Some(A), &[PORT]).await;
+        create_node(&self.store, A).await;
+        create_node(&self.store, B).await;
+        self.a.agent.resync().await;
+        assert!(self.a.vmm.is_running(GUEST));
+        self
+    }
+
+    /// The agent of the first one, started again.
+    fn a_again(&self) -> Agent {
+        let dir = self.own.as_ref().unwrap();
+        copying(&self.store, A, &self.a.vmm, dir.path())
     }
 
     /// The first one starts again and has lost what it was told about its storage.
@@ -149,18 +186,34 @@ impl Cell {
         create_migration(&self.store, name, GUEST, from, to, COLD, status).await;
     }
 
+    /// Until the source, one of the two, has let the guest go. A copy takes its time.
+    async fn is_let_go(&self) {
+        for _ in 0..400 {
+            self.both().await;
+            if read_instance(&self.store, GUEST)
+                .await
+                .status
+                .node
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let guest = read_instance(&self.store, GUEST).await;
+        panic!("it was not let go: {:?}", guest.status.conditions);
+    }
+
     /// Both nodes and the controller, until the guest runs on `to`.
     async fn arrives(&self, name: &str, to: &str) {
-        for _ in 0..8 {
+        self.is_let_go().await;
+        if self.marks {
+            let source = if to == A { &self.b } else { &self.a };
+            source.has_sent_its_disk(name).await;
+        }
+        reassign_instance(&self.store, GUEST, to).await;
+        for _ in 0..4 {
             self.both().await;
-            let guest = read_instance(&self.store, GUEST).await;
-            if guest.status.node.is_none() && guest.spec.node.as_deref() != Some(to) {
-                if self.copies {
-                    let source = if to == A { &self.b } else { &self.a };
-                    source.has_sent_its_disk(name).await;
-                }
-                reassign_instance(&self.store, GUEST, to).await;
-            }
         }
         let done = read_migration(&self.store, name).await;
         assert!(done.status.completed_at.is_some(), "{:?}", done.status);
@@ -337,15 +390,7 @@ async fn a_move_that_is_deleted_before_anything_was_copied_leaves_nothing() {
 async fn a_guest_that_is_assigned_although_the_move_was_deleted_leaves_nothing_behind() {
     let cell = Cell::new().await;
     cell.asks(MOVE, A, B).await;
-    let guest = || read_instance(&cell.store, GUEST);
-    for _ in 0..8 {
-        if guest().await.status.node.is_none() {
-            break;
-        }
-        cell.b.agent.resync().await;
-        cell.a.agent.resync().await;
-    }
-    assert_eq!(guest().await.status.node, None, "it was let go");
+    cell.is_let_go().await;
     cell.a.has_sent_its_disk(MOVE).await;
     cell.b.gets_a_disk(MOVE).await;
 
@@ -374,7 +419,7 @@ async fn a_disk_nobody_can_tell_about_is_named() {
     cell.a.vmm.heal(Fault::Delete, GUEST);
 
     // The first look of this agent already meets a disk that does not answer.
-    let again = node_agent(cell.store.clone(), A, &cell.a.vmm, &FakeDatapath::new());
+    let again = cell.a_again();
     cell.a.vmm.disk_answers(GUEST, false);
     again.resync().await;
     assert_eq!(cell.named_by(A).await, just(GUEST));
@@ -395,7 +440,7 @@ async fn a_disk_nobody_can_tell_about_is_named() {
             .put(&key, spoiled(instance), expect)
             .await
             .unwrap();
-        let again = node_agent(cell.store.clone(), A, &cell.a.vmm, &FakeDatapath::new());
+        let again = cell.a_again();
         again.resync().await;
         assert!(cell.a.has_a_disk().await);
         assert_eq!(cell.named_by(A).await, named);
@@ -459,15 +504,12 @@ async fn a_source_that_forgets_that_it_shares_its_storage_deletes_nothing() {
     cell.stays_on_b().await;
 }
 
-/// And here in the middle of the move, so that it hands the guest over as one whose disk
-/// is its own.
+/// And here in the middle of the move, when it has let the guest go already.
 #[tokio::test]
 async fn a_source_that_forgets_it_during_the_move_deletes_nothing() {
     let mut cell = Cell::with_one_directory(true).await;
     cell.asks(MOVE, A, B).await;
-    cell.b.agent.resync().await;
-    cell.b.agent.resync().await;
-    assert!(is_accepted(&read_migration(&cell.store, MOVE).await));
+    cell.is_let_go().await;
     cell.a_forgets();
     cell.arrives(MOVE, B).await;
     cell.stays_on_b().await;
@@ -487,7 +529,7 @@ async fn a_disk_that_was_sent_once_is_not_old_after_every_move() {
         if to == A {
             cell.a.gets_a_disk(name).await;
         } else {
-            cell.copies = false;
+            cell.marks = false;
             // As if its first start had left the mark there.
             cell.a.has_sent_its_disk(MOVE).await;
         }
@@ -531,10 +573,8 @@ async fn a_destination_that_comes_back_does_not_take_a_guest_that_stayed() {
         cell.b.agent.resync().await;
         assert!(is_accepted(&read_migration(&cell.store, MOVE).await));
         if has_let_go {
-            cell.a.agent.resync().await;
+            cell.is_let_go().await;
             assert!(!cell.a.vmm.is_running(GUEST), "{case}");
-            let guest = read_instance(&cell.store, GUEST).await;
-            assert_eq!(guest.status.node, None, "{case}");
         }
         if has_a_copy {
             cell.b.gets_a_disk(MOVE).await;
