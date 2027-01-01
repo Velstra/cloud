@@ -244,6 +244,16 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   it, or remove its IP-VRF by hand.
 - **A deleted floating IP or load balancer stays until Fabric's leader has let go of it.**
   A routed address is taken off its port first.
+- **A routed address is bound to the port its record names, and to no other.** When
+  `spec.port`, `spec.address` or `spec.delivery` changes, the controller takes the address
+  off in Fabric before it binds it again. It relies on its own record only if that is of
+  this very request, and it binds the address again after a port was made anew. The
+  condition `Allocated` names the port. *Upgrading:* the first pass of the new controller
+  binds each routed address once more, one after the other, which interrupts the traffic of
+  that address for a moment.
+- **A floating IP keeps its subnet once it has an address.** The API refuses to change
+  `spec.subnet` then, and the consoles show it read-only. Create a new floating IP for an
+  address of another subnet.
 - A backup records its format in `status.format`.
 - A resource name may no longer contain a segment that is `.` or `..`.
 - Contributions now use the Developer Certificate of Origin (DCO) instead of
