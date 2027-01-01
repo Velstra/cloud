@@ -10421,6 +10421,7 @@ impl Api {
                     N::NodeDoesNotFence { .. } => "NodeDoesNotFence",
                     N::HoldsDevices { .. } => "HoldsDevices",
                     N::DiskOutOfPlace { .. } => "DiskOutOfPlace",
+                    N::RootDiskOutOfReach { .. } => "RootDiskOutOfReach",
                     N::NotRunning => "NotRunning",
                     N::MayRunAtTheDestination { .. } => "MayRunAtTheDestination",
                     N::MigrationNotSettled { .. } => "MigrationNotSettled",

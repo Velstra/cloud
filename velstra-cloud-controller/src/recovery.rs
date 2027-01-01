@@ -194,6 +194,7 @@ impl Reconciler for RecoveryController {
                 why @ (NotRecoverable::MayRunAtTheDestination { .. }
                 | NotRecoverable::MigrationUnreadable { .. }
                 | NotRecoverable::VolumeOutOfReach { .. }
+                | NotRecoverable::RootDiskOutOfReach { .. }
                 | NotRecoverable::VolumesUnreadable { .. }),
             ) => {
                 warn!(instance = %name, node = %node_name, %why, "not recovered");
@@ -305,7 +306,7 @@ mod tests {
                 wanted: None,
             },
             NodeStatus {
-                shared_state: false,
+                shared_state: true,
                 shared_state_id: String::new(),
                 vmm: "qemu".into(),
                 hypervisor: None,
@@ -569,6 +570,23 @@ mod tests {
         pools.update(&shared, &test).await.unwrap();
         f.pass().await;
         assert_eq!(f.placed_on().await, None);
+    }
+
+    /// It starts again there once the node is back, and nowhere else without its disk.
+    #[tokio::test]
+    async fn a_guest_whose_root_disk_only_the_lost_node_has_stays() {
+        let f = fixture(60, OnNodeLoss::Restart).await;
+        let nodes = &f.controller.nodes;
+        let mut node = nodes.get(NODE).await.unwrap().unwrap();
+        node.status.shared_state = false;
+        nodes.update(&node, &Writer::agent("node-b")).await.unwrap();
+        f.quiet_for(130);
+        f.pass().await;
+        assert_eq!(f.placed_on().await.as_deref(), Some("node-b"));
+        assert!(matches!(
+            f.verdict().await,
+            Err(NotRecoverable::RootDiskOutOfReach { .. })
+        ));
     }
 
     fn moved(mode: MigrationMode, from: &str, to: &str, says: ReceiverState) -> Migration {

@@ -71,6 +71,10 @@ A missed heartbeat is insufficient evidence that a guest stopped. Check the reco
 velstra --project p1 explain instances web-1 recovery
 ```
 
+A guest with `onNodeLoss: restart` is recovered only if it boots from a volume or if the lost
+node said that it shares the directory of its guests, with `VELSTRA_SHARED_STATE=1`.
+`RootDiskOutOfReach` says that it did not: the guest is started there once the node is back.
+
 [Recovery after host loss and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
 
 ## When a node cannot read the cell
@@ -183,9 +187,7 @@ If `HostActions` says that the disk was removed while the guest runs, do not sto
 guest. It has the removed file still open, and that is the only copy: save what is on it from
 inside the guest first.
 
-The guest starts with one of the next passes, without anything else to do. A guest with
-`onNodeLoss: restart` needs shared storage or a boot volume for the same reason: with a disk
-on the lost node alone it is assigned to another one and stays down there.
+The guest starts with one of the next passes, without anything else to do.
 
 ## When a node keeps the disk of a guest that has moved
 

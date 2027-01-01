@@ -589,6 +589,9 @@ pub(super) fn not_recoverable(why: &NotRecoverable) -> String {
              what is there first. It is recovered once its desired state is Stopped, and can be \
              started then"
         }
+        NotRecoverable::RootDiskOutOfReach { .. } => {
+            "its root disk is only on the machine it is on. It is started there once that is back"
+        }
         NotRecoverable::NotRunning => "it is not running",
         NotRecoverable::FenceNotConfirmed { .. } => {
             "the operators of this cell have not confirmed yet that its machine is off"
@@ -1063,6 +1066,7 @@ mod tests {
             NotRecoverable::DiskOutOfPlace { node: node() },
             NotRecoverable::NotRunning,
             NotRecoverable::FenceNotConfirmed { node: node() },
+            NotRecoverable::RootDiskOutOfReach { node: node() },
             NotRecoverable::MayRunAtTheDestination {
                 migration: migration(),
                 destination: node(),

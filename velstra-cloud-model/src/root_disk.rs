@@ -60,6 +60,11 @@ pub fn is_elsewhere(guest: &Instance, is_here: bool) -> bool {
     !is_here && guest.spec.boot_volume.is_empty() && had_one(guest)
 }
 
+/// Whether none was made for this guest yet, so that it can get one anywhere.
+pub fn has_none_yet(guest: &Instance) -> bool {
+    condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason == NOT_MADE)
+}
+
 /// What the node says of such a guest. One that runs has the file open that was removed,
 /// and nobody else has it.
 pub fn what_is_wrong(guest: &Instance, is_running: bool) -> String {

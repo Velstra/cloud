@@ -99,11 +99,17 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
 - **A guest gets a root disk from its image once.** From then on its condition `RootDisk` is
   true. A node that is given such a guest and does not find the disk makes no other: the
   guest stays down, `HostActions` says so, and it starts as soon as the disk is there. That
-  is also so for a guest with `onNodeLoss: restart` whose disk was only on the lost node,
-  for one whose disk was removed from its node, and for one that a move has brought from a
-  node agent without this condition. *Upgrading:* update the agents of all nodes before
+  is also so for one whose disk was removed from its node, and for one that a move has
+  brought from a node agent without this condition. *Upgrading:* update the agents of all nodes before
   guests are moved between them. See *When a guest is without its root disk* in
   `docs/operating.md`.
+- **A guest is recovered only if its root disk can be reached from elsewhere:** it boots from
+  a volume, or the lost node has said that it shares the directory of its guests. Any other
+  stays assigned to its node and is started there once that is back, and `:explainRecovery`
+  says `RootDiskOutOfReach`. *Upgrading:* on shared storage, recovery needs
+  `VELSTRA_SHARED_STATE=1` on every node that has it mounted
+  (`velstra.cloud.node.sharedState` on NixOS). Set it before a node is lost. *Identifiers
+  and shared storage* in `docs/setup-guide.md` says how to check it.
 - **Finished migrations are deleted after seven days.** Open ones stay. The record of a
   `Reboot` between nodes with disks of their own stays until the node says that nothing is
   left of the disk the guest does not use any more. *Upgrading:* the first pass of the new
