@@ -856,3 +856,95 @@ fn a_destination_that_is_too_old_is_named_with_what_to_do_about_it() {
     let moved = migration_condition(&m, Some(&instance()), 0);
     assert_eq!(moved.reason, "PreparingReceiver");
 }
+
+const PORT: &str = "projects/p1/ports/a";
+
+/// `m` after its destination has waited for the filter of `PORT` from `since` to `now`.
+fn waiting_for_a_filter(mut m: Migration, since: Timestamp, now: Timestamp) -> Migration {
+    for at in [since, now] {
+        let said = filter_condition(&m, PORT, at);
+        crate::meta::set_condition(&mut m.status.conditions, said);
+    }
+    m
+}
+
+#[test]
+fn a_filter_nobody_confirms_ends_the_move_before_anything_is_sent() {
+    let later = |ms| Timestamp(NOW.0 + ms);
+    let step = |m: &Migration, now| destination_step(m, Some(&instance()), NOTHING_HERE, now);
+    let state = |m: &Migration, now| receiver_state(m, Some(&instance()), NOTHING_HERE, now);
+    let preparing = || migration(ReceiverState::Preparing);
+
+    let almost = later(FILTER_CONFIRMED_WITHIN_MS - 1);
+    let m = waiting_for_a_filter(preparing(), NOW, almost);
+    assert_eq!(step(&m, almost), DestinationStep::Listen);
+    assert_eq!(state(&m, almost), ReceiverState::Preparing);
+    // Nothing listens there, so the source does not even say that it will send.
+    assert_eq!(
+        source_step(&m, &instance(), RUNNING, almost),
+        SourceStep::Nothing
+    );
+
+    let end = later(FILTER_CONFIRMED_WITHIN_MS);
+    let mut m = waiting_for_a_filter(preparing(), NOW, end);
+    assert_eq!(step(&m, end), DestinationStep::Nothing);
+    assert_eq!(state(&m, end), ReceiverState::Closed);
+    m.status.receiver_state = ReceiverState::Closed;
+    assert_eq!(
+        source_step(&m, &instance(), RUNNING, end),
+        SourceStep::Nothing
+    );
+    // For good, also when the agent answers a moment later.
+    assert_eq!(step(&m, later(3_000_000)), DestinationStep::Nothing);
+}
+
+/// Another port that is not confirmed either does not begin the wait anew.
+#[test]
+fn the_wait_for_the_filters_is_one_wait_for_all_ports() {
+    let end = Timestamp(NOW.0 + FILTER_CONFIRMED_WITHIN_MS);
+    let mut m = waiting_for_a_filter(migration(ReceiverState::Preparing), NOW, NOW);
+    let other = filter_condition(&m, "projects/p1/ports/b", Timestamp(end.0 - 1));
+    assert_eq!(other.status, crate::ConditionStatus::Unknown);
+    crate::meta::set_condition(&mut m.status.conditions, other);
+    let said = filter_condition(&m, "projects/p1/ports/b", end);
+    assert_eq!(said.status, crate::ConditionStatus::False);
+}
+
+#[test]
+fn a_move_that_waits_for_a_filter_names_the_node_and_the_port() {
+    const CAUSE: &str =
+        "Fabric's agent on node-b has not confirmed the filter of port projects/p1/ports/a";
+    let end = Timestamp(NOW.0 + FILTER_CONFIRMED_WITHIN_MS);
+    let mut m = waiting_for_a_filter(migration(ReceiverState::Preparing), NOW, NOW);
+    let failed = crate::Condition::new(
+        "HostActions",
+        crate::ConditionStatus::False,
+        "ActionFailed",
+        "vt1 stays down",
+        1,
+    );
+    crate::meta::set_condition(&mut m.status.conditions, failed);
+    let c = crate::migration::migration_condition(&m, Some(&instance()), 1);
+    assert_eq!(
+        (c.status, c.reason.as_str()),
+        (crate::ConditionStatus::Unknown, PORT_NOT_FILTERED)
+    );
+    assert!(c.message.contains(CAUSE), "{c:?}");
+
+    let mut m = waiting_for_a_filter(m, NOW, end);
+    m.status.receiver_state = ReceiverState::Closed;
+    // Long after, it is still this that ended it and not the deadline.
+    for age_s in [61, 1_000_000] {
+        let c = crate::migration::migration_condition(&m, Some(&instance()), age_s);
+        assert_eq!(
+            (c.status, c.reason.as_str()),
+            (crate::ConditionStatus::False, PORT_NOT_FILTERED)
+        );
+        assert!(c.message.contains(CAUSE), "{c:?}");
+        assert!(c.message.contains("the guest stays on node-a"), "{c:?}");
+        assert_eq!(c.last_transition, end);
+    }
+    // And one that is deleted goes like any other.
+    let i = said(&m, TransferState::Stayed);
+    assert_eq!(waiting_for(&deleted(m), &i), None);
+}

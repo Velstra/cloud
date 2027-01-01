@@ -153,7 +153,7 @@ function verdict(r, kind) {
   // generation. Keep its source/receiver error visible instead of calling the
   // migration Creating just because observedGeneration is still zero.
   if (named === "Moved" && ready && ready.status === "Unknown" &&
-      ["SourceError", "DestinationError", "DestinationUnreachable"].includes(ready.reason)) {
+      ["SourceError", "DestinationError", "DestinationUnreachable", "PortNotFiltered"].includes(ready.reason)) {
     return {
       kind: "drifting", word: "Retrying", busy: true,
       why: ready.message || ready.reason,

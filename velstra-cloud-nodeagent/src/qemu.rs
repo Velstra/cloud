@@ -677,6 +677,10 @@ impl Vmm for QemuVmm {
         true
     }
 
+    fn leaves_ports_down(&self) -> bool {
+        true
+    }
+
     fn vmm_name(&self) -> &'static str {
         "qemu"
     }
