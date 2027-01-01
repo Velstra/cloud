@@ -14,7 +14,7 @@ use velstra_cloud_model::{
     Condition, ConditionStatus, Writer,
     handover::is_accepted,
     migration::{MigrationMode, MigrationStatus, migration_condition},
-    root_disk::ROOT_DISK,
+    root_disk::{ROOT_DISK, note},
 };
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, fake::Fault,
@@ -158,6 +158,25 @@ impl Cell {
         }
     }
 
+    /// Before every pass the word about the disk is gone, or is what it was before there
+    /// was one.
+    async fn is_let_go_by_an_agent_that_has_just_started(&self, said_before: bool) {
+        for _ in 0..8 {
+            let mut guest = read_instance(&self.store, GUEST).await;
+            if guest.status.node.is_none() {
+                return;
+            }
+            guest.status.conditions.retain(|c| c.kind != ROOT_DISK);
+            if said_before {
+                note(&mut guest, false, false);
+            }
+            let all = instances(&self.store);
+            all.update(&guest, &Writer::agent(A)).await.unwrap();
+            self.both().await;
+        }
+        panic!("it was not let go");
+    }
+
     async fn arrives(&self) {
         for _ in 0..8 {
             self.both().await;
@@ -263,21 +282,27 @@ async fn a_guest_moves_where_its_disk_can_follow() {
 /// was started only for the end of the move.
 #[tokio::test]
 async fn a_guest_is_not_handed_over_without_a_word_about_its_disk() {
+    for said_before in [false, true] {
+        let cell = Cell::new(Told::Shares, Told::Shares).await;
+        cell.asks(MigrationMode::Reboot).await;
+        cell.is_let_go_by_an_agent_that_has_just_started(said_before)
+            .await;
+        let guest = read_instance(&cell.store, GUEST).await;
+        let said = condition(&guest.status.conditions, ROOT_DISK);
+        assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+    }
+}
+
+/// Nor does it say that there never was one because it does not see it.
+#[tokio::test]
+async fn a_disk_that_is_not_seen_at_the_end_was_there_all_the_same() {
     let cell = Cell::new(Told::Shares, Told::Shares).await;
     cell.asks(MigrationMode::Reboot).await;
-    for _ in 0..8 {
-        let mut guest = read_instance(&cell.store, GUEST).await;
-        let said = guest.status.conditions.iter().find(|c| c.kind == ROOT_DISK);
-        if guest.status.node.is_none() {
-            let said = said.expect("nothing is said of the disk");
-            assert_eq!(said.status, ConditionStatus::True);
-            return;
-        }
-        // As an agent from before this condition leaves it.
-        guest.status.conditions.retain(|c| c.kind != ROOT_DISK);
-        let all = instances(&cell.store);
-        all.update(&guest, &Writer::agent(A)).await.unwrap();
-        cell.both().await;
-    }
-    panic!("it was not let go");
+    cell.is_accepted().await;
+    cell.a.vmm.start_detached_elsewhere(GUEST);
+    cell.is_let_go_by_an_agent_that_has_just_started(false)
+        .await;
+    let guest = read_instance(&cell.store, GUEST).await;
+    let mut said = guest.status.conditions.iter();
+    assert_eq!(said.find(|c| c.kind == ROOT_DISK), None);
 }
