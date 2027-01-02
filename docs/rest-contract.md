@@ -2803,7 +2803,8 @@ name a node in a window.
 
 The migrations are named `<guest>-off-<node>`, and with a number from the second time
 on: `<guest>-off-<node>-2`. A finished migration is kept as a record for seven days,
-and it keeps no guest from being moved again. One that is still open does:
+and it keeps no guest from being moved again or deleted. The record stays when its guest is
+deleted. One that is still open does keep the guest:
 `:explainMaintenance` names it under `moving`, with what it waits for.
 
 If the destination of such a migration has refused the guest for ten minutes and

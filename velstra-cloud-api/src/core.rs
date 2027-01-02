@@ -26,6 +26,7 @@ use velstra_cloud_model::{
         set_condition,
     },
     migration::{Migration, MigrationSpec, MigrationStatus, may_migrate, migration_condition},
+    migration_record,
     place::CellName,
     reconcile::{TargetView, kind_of, operation_condition, operation_progress, place},
     recovery::{self, Migrations},
@@ -215,6 +216,13 @@ const CONSOLE_RECORD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 /// enough to look at when somebody says "it did not open", and short enough that
 /// a page that asks again and again does not leave a day of them behind.
 const UNUSED_CONSOLE_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
+/// Whether this migration is over, as far as its guest goes. One that cannot be made out
+/// is not.
+fn is_a_finished_move(document: &Value) -> bool {
+    serde_json::from_value::<Migration>(document.clone())
+        .is_ok_and(|migration| !migration_record::holds_its_guest(&migration))
+}
 
 /// What keeps an object from being deleted.
 struct Holders {
@@ -5662,8 +5670,11 @@ impl Api {
         for kind in crate::refs::REFERRING_KINDS {
             let found = self.collection(kind)?.list_accounted().await?;
             let minted_for = velstra_cloud_model::resources::MINTED_FOR;
+            // Of a move that is over there is only the record, and it stays.
+            let is_of_a_guest = *kind == "migrations" && target.collection() == "instances";
             let unreadable = found.unreadable.into_iter().filter(|u| {
                 u.name != wanted
+                    && !(is_of_a_guest && !migration_record::may_hold_its_guest(u))
                     && u.label(minted_for) != Some(wanted.as_str())
                     && crate::refs::may_reference(kind, u, target, unread)
             });
@@ -5694,6 +5705,9 @@ impl Api {
                 if document["meta"]["labels"][velstra_cloud_model::resources::MINTED_FOR].as_str()
                     == Some(wanted.as_str())
                 {
+                    continue;
+                }
+                if is_of_a_guest && is_a_finished_move(&document) {
                     continue;
                 }
                 let spec = document.get("spec").cloned().unwrap_or(Value::Null);

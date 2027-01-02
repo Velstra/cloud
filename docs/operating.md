@@ -198,11 +198,14 @@ Each root disk has an id, in the file `root.id` beside `root.raw`, and the condi
 finds another `root.raw` in the guest's directory, the guest stays down. `HostActions` on it
 names the node, the file and the id it looks for, and the node lists the guest in
 `status.oldDisks`. The node does not change or delete the file, also not when the guest is
-deleted. After that `status.oldDisks` does not name it any more, until a guest of that name
-comes to the node again. This happens
+deleted. After that `status.oldDisks` names it only while there is the record of a migration
+with `Reboot` of that guest from or to this node, or once a guest of that name comes to the
+node again. This happens
 
 - when a guest comes to a node that still has an old copy of its disk;
-- when a new guest has the name of an earlier one that left its disk there;
+- when a new guest has the name of an earlier one that left its disk there, unless a record
+  and the file beside the disk both say that a migration took it away: then the node deletes
+  the old disk and makes the new guest its own;
 - when `root.raw` was copied by hand, or the store was restored from a backup that is older
   than the last move of the guest.
 
@@ -292,7 +295,9 @@ gone, the copy is the disk to go on with: do not remove it before you have looke
 A node deletes the disk of a guest that another node has only if it is written down beside
 it that the move has copied it: `root.<uid>.sent` where it was copied from and
 `root.<uid>.copied` where it was copied to, with the `meta.uid` of the migration. Without
-that it names the disk and leaves it, and its log says so. There are two reasons for it:
+that it names the disk and leaves it, and its log says so. The same holds once the guest is
+deleted: what a migration has copied goes, and any other `root.raw` stays until you have
+looked at it. There are two reasons for a disk without such a file:
 
 - The directory is storage that several nodes share. Then there is one disk, and it is the
   one the guest runs from. Set `VELSTRA_SHARED_STATE=1` on each of these nodes, restart
