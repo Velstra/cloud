@@ -8,11 +8,13 @@
 //! Nothing is deleted because something could not be read, and nothing is said to be gone.
 //! Nor because of the record of a move alone: a node deletes the disk of a guest that
 //! another one has only if it is written down beside it that the move has copied it, from
-//! here or to here. On storage both nodes have, no move copies anything.
+//! here or to here. On storage both nodes have, no move copies anything. That a guest is
+//! gone is no reason either: its delete leaves a file that is not known to be its disk.
 
 use std::collections::BTreeMap;
 
 use velstra_cloud_model::{
+    disk_id::Whose,
     handover::{self, is_open},
     meta::{Condition, ConditionStatus, Timestamp, set_condition},
     migration::Migration,
@@ -66,6 +68,8 @@ struct Moves<'a> {
     came: Option<Timestamp>,
     /// Those to here that were deleted before the guest came.
     did_not_come: Vec<&'a Migration>,
+    /// The uids of all that have not come to their end, open or deleted.
+    unfinished: Vec<&'a str>,
 }
 
 impl Moves<'_> {
@@ -78,6 +82,20 @@ impl Moves<'_> {
     /// Whether what is here was copied, so that the guest has another one.
     fn is_one_of_two(&self, here: &DiskHere) -> bool {
         self.was_sent(here) || self.is_a_copy(here)
+    }
+
+    /// The same once the guest is gone from the cell, also out of a move: then that one has
+    /// left a copy at either end.
+    fn is_left_by_one(&self, here: &DiskHere) -> bool {
+        let is_by = |uid: &&str| here.sent_by.contains(*uid) || here.is_copy_of(uid);
+        self.was_sent(here) || self.unfinished.iter().any(is_by)
+    }
+
+    /// Whether what was sent from here was the disk of an earlier guest, and not of this
+    /// one, which has its name.
+    fn was_sent_before(&self, guest: &Instance, here: &DiskHere) -> bool {
+        let is_newer = |(left, _)| guest.meta.created_at > left;
+        !self.is_one_open && self.was_sent(here) && self.left.is_some_and(is_newer)
     }
 
     /// Whether the move that took the guest away has copied its disk from here. It may
@@ -176,6 +194,9 @@ impl Agent {
             let moves = guests.entry(migration.guest()).or_default();
             let is_from_here = migration.source() == me;
             let asked_for = migration.meta.created_at;
+            if migration.status.completed_at.is_none() {
+                moves.unfinished.push(&migration.meta.uid);
+            }
             match migration.status.completed_at {
                 _ if is_open(migration) => moves.is_one_open = true,
                 Some(_) if is_from_here => {
@@ -213,9 +234,20 @@ impl Agent {
             return Left::Something;
         }
         match self.cell.instance(guest).await {
-            Ok(Some(now)) if is_ours(&now) => return Left::InUse,
+            Ok(Some(now)) if is_ours(&now) => {
+                if !self
+                    .is_of_an_earlier_one(&now, moves, &here, cell, host)
+                    .await
+                {
+                    return Left::InUse;
+                }
+            }
             // It was deleted where it went, or on its way.
-            Ok(None) => {}
+            Ok(None) if moves.is_left_by_one(&here) => {}
+            Ok(None) => {
+                tracing::warn!(instance = %guest, path = ?self.vmm.disk_path(guest), "the root.raw of a guest that is gone is left: nothing beside it says that a move has copied it");
+                return Left::Something;
+            }
             // It is just arriving, or what a move that fails is started from again.
             Ok(Some(_)) if moves.is_one_open => return Left::InUse,
             // While nobody has the guest, it is not yet anybody else's.
@@ -251,5 +283,25 @@ impl Agent {
                 Left::Something
             }
         }
+    }
+
+    /// Whether this guest of this node has only the name of the one whose disk is here, and
+    /// that one's move has copied it. Of a guest that boots from a volume the directory is in
+    /// use all the same.
+    async fn is_of_an_earlier_one(
+        &self,
+        guest: &Instance,
+        moves: &Moves<'_>,
+        here: &DiskHere,
+        cell: &CellView,
+        host: &HostState,
+    ) -> bool {
+        if !guest.spec.boot_volume.is_empty() || !moves.was_sent_before(guest, here) {
+            return false;
+        }
+        matches!(
+            self.whose_disk(guest, host, cell).await,
+            Ok(Whose::NotIts(_))
+        )
     }
 }

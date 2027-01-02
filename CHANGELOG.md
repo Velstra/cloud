@@ -160,7 +160,10 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   agents first.
 - **A finished migration does not keep its guest from being deleted.** The record stays for
   its seven days, also without the guest. A migration that is not finished keeps the guest
-  as before, also one that is being deleted. *Upgrading:* nothing to do.
+  as before, also one that is being deleted. Once the guest is deleted, its nodes delete what
+  the migration has copied and leave any other `root.raw`, which `status.oldDisks` names. A
+  new guest of the same name on the old source gets a disk of its own. *Upgrading:* nothing
+  to do.
 - **Emptying a node goes on when a destination refuses a guest.** The migration is deleted
   after ten minutes, if nothing has been sent, and the guest is offered to the other nodes.
   One that you created yourself stays.

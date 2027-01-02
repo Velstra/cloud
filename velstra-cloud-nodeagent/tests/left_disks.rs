@@ -11,10 +11,11 @@ use common::{
 };
 use velstra_cloud_model::{
     Writer,
+    disk_id::given_by,
     handover::is_accepted,
     meta::{ConditionStatus, Timestamp},
     migration::{MigrationMode, MigrationStatus},
-    migration_record::COPY_GONE,
+    migration_record::{COPY_GONE, SETTLES_MS, waits_for_a_disk},
     resources::InstanceState,
 };
 use velstra_cloud_nodeagent::{
@@ -256,6 +257,48 @@ impl Cell {
         let migration = read_migration(&self.store, MOVE).await;
         let mut said = migration.status.conditions.iter();
         said.find(|c| c.kind == COPY_GONE).map(|c| c.status)
+    }
+
+    /// Deleted by its node, and then taken out of the cell.
+    async fn guest_is_deleted_on(&self, machine: &Machine) {
+        request_delete_instance(&self.store, GUEST).await;
+        for _ in 0..3 {
+            machine.agent.resync().await;
+        }
+        let guest = read_instance(&self.store, GUEST).await;
+        let said = condition(&guest.status.conditions, "Released");
+        assert_eq!(said.status, ConditionStatus::True, "{said:?}");
+        self.guest_is_gone().await;
+    }
+
+    /// The guest has come to the second one, and the first has not looked since it let go.
+    async fn arrives_unseen_by_a(&self) {
+        self.asks(MOVE, A, B).await;
+        self.is_let_go().await;
+        self.a.has_sent_its_disk(MOVE).await;
+        self.b.gets_a_disk(MOVE).await;
+        reassign_instance(&self.store, GUEST, B).await;
+        for _ in 0..4 {
+            self.b.agent.resync().await;
+        }
+        let done = read_migration(&self.store, MOVE).await;
+        assert!(done.status.completed_at.is_some(), "{:?}", done.status);
+        assert!(self.a.has_a_disk().await, "nobody has looked");
+    }
+
+    /// For whom the record of the move stays, once what was on its way then has settled and
+    /// the source has said again that it is there.
+    async fn record_waits_for(&self) -> Option<String> {
+        let mut done = read_migration(&self.store, MOVE).await;
+        let over = done.status.completed_at.unwrap();
+        done.status.completed_at = Some(Timestamp(over.0 - 2 * SETTLES_MS));
+        let (a, b) = (
+            read_node(&self.store, A).await,
+            read_node(&self.store, B).await,
+        );
+        let guest = instances(&self.store).get(GUEST).await.unwrap();
+        let now = Timestamp::now();
+        waits_for_a_disk(&done, guest.as_ref(), Some(&a), Some(&b), now).map(Into::into)
     }
 
     async fn guest_is_gone(&self) {
@@ -643,5 +686,161 @@ async fn a_destination_that_comes_back_does_not_take_a_guest_that_stayed() {
         assert!(cell.a.has_a_disk().await, "{case}: the disk it runs from");
         assert!(!cell.b.has_a_disk().await, "{case}");
         assert_eq!(cell.named_by(B).await, Some(vec![]), "{case}");
+    }
+}
+
+/// That the guest is gone says nothing about a file that is not known to have been its
+/// disk. Its delete has left it, and so does the record of its move.
+#[tokio::test]
+async fn a_file_that_the_delete_of_a_moved_guest_has_left_stays() {
+    for boots_from_a_volume in [false, true] {
+        let case = format!("from a volume: {boots_from_a_volume}");
+        let cell = Cell::new().await;
+        cell.asks(MOVE, A, B).await;
+        cell.arrives(MOVE, B).await;
+        assert!(!cell.a.has_a_disk().await, "{case}");
+
+        // Somebody has put another one in its place, on both.
+        for machine in [&cell.a, &cell.b] {
+            machine.vmm.delete(GUEST).await.unwrap();
+            machine.gets_a_disk_nobody_marked().await;
+            machine.vmm.has_the_id(GUEST, Some("another-guest.node-c"));
+        }
+        if boots_from_a_volume {
+            let volume = "projects/p1/volumes/root";
+            edit_instance(&cell.store, GUEST, |s| s.boot_volume = volume.into()).await;
+        }
+        let deleted = |m: &Machine| m.vmm.count(Fault::Delete, GUEST);
+        let before = (deleted(&cell.a), deleted(&cell.b));
+        cell.guest_is_deleted_on(&cell.b).await;
+        for _ in 0..4 {
+            cell.both().await;
+            assert!(cell.a.has_a_disk().await, "{case}: on the source");
+            assert!(cell.b.has_a_disk().await, "{case}: on the destination");
+        }
+        assert_eq!((deleted(&cell.a), deleted(&cell.b)), before, "{case}");
+        assert_eq!(cell.named_by(A).await, just(GUEST), "{case}");
+        assert_eq!(cell.named_by(B).await, just(GUEST), "{case}");
+    }
+}
+
+/// The source has copied its disk, so what it still has is old, also when the guest was
+/// deleted before it has looked, or while it was away.
+#[tokio::test]
+async fn the_source_deletes_its_old_disk_when_the_guest_is_gone_already() {
+    for was_away in [false, true] {
+        let case = format!("away: {was_away}");
+        let cell = Cell::new().await;
+        cell.arrives_unseen_by_a().await;
+        cell.guest_is_deleted_on(&cell.b).await;
+        assert!(!cell.b.has_a_disk().await, "{case}");
+        assert!(cell.a.has_a_disk().await, "{case}");
+        // Its last word is from before the move was over.
+        let again = cell.a_again();
+        let agent = if was_away { &again } else { &cell.a.agent };
+        cell.a.vmm.fail(Fault::Delete, GUEST, "device is busy");
+        agent.resync().await;
+        assert_eq!(cell.named_by(A).await, just(GUEST), "{case}");
+        assert_eq!(cell.record_waits_for().await.as_deref(), Some(A), "{case}");
+
+        cell.a.vmm.heal(Fault::Delete, GUEST);
+        agent.resync().await;
+        assert!(!cell.a.has_a_disk().await, "{case}");
+        assert_eq!(cell.named_by(A).await, Some(vec![]), "{case}");
+        assert_eq!(cell.record_waits_for().await, None, "{case}");
+    }
+}
+
+/// The guest was deleted although its move was still open. What the move has copied is then
+/// old on both, and anything else stays.
+#[tokio::test]
+async fn what_a_move_has_copied_of_a_guest_that_went_on_its_way_is_deleted() {
+    for (is_marked, is_deleted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("marked: {is_marked}, move deleted: {is_deleted}");
+        let cell = Cell::new().await;
+        cell.asks(MOVE, A, B).await;
+        cell.is_let_go().await;
+        if is_marked {
+            cell.a.has_sent_its_disk(MOVE).await;
+            cell.b.gets_a_disk(MOVE).await;
+        } else {
+            cell.b.gets_a_disk_nobody_marked().await;
+        }
+        cell.guest_is_gone().await;
+        if is_deleted {
+            request_delete_migration(&cell.store, MOVE).await;
+        }
+        for _ in 0..3 {
+            cell.both().await;
+        }
+        assert_eq!(cell.a.has_a_disk().await, !is_marked, "{case}");
+        assert_eq!(cell.b.has_a_disk().await, !is_marked, "{case}");
+    }
+}
+
+/// A new guest of the same name is put where the old one has left its disk. That one is
+/// old, whoever has the name now. A file nobody has sent is not touched.
+#[tokio::test]
+async fn a_new_guest_does_not_keep_what_an_earlier_one_has_left() {
+    for is_sent in [true, false] {
+        let case = format!("sent: {is_sent}");
+        let cell = Cell::new().await;
+        cell.arrives_unseen_by_a().await;
+        cell.guest_is_deleted_on(&cell.b).await;
+        if !is_sent {
+            cell.a.vmm.delete(GUEST).await.unwrap();
+            cell.a.gets_a_disk_nobody_marked().await;
+            cell.a.vmm.has_the_id(GUEST, Some("another-guest.node-a"));
+        }
+        let made = cell.a.vmm.count(Fault::Disk, GUEST);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        create_instance(&cell.store, GUEST, Some(A), None, &[]).await;
+        for _ in 0..4 {
+            cell.a.agent.resync().await;
+        }
+        assert_eq!(cell.a.vmm.is_running(GUEST), is_sent, "{case}");
+        let made = cell.a.vmm.count(Fault::Disk, GUEST) - made;
+        assert_eq!(made, usize::from(is_sent), "{case}");
+        let named = if is_sent { Some(vec![]) } else { just(GUEST) };
+        assert_eq!(cell.named_by(A).await, named, "{case}");
+        // Its own disk stays with it.
+        for _ in 0..3 {
+            cell.a.agent.resync().await;
+        }
+        assert!(cell.a.has_a_disk().await, "{case}");
+        assert_eq!(cell.a.vmm.is_running(GUEST), is_sent, "{case}");
+    }
+}
+
+/// What was sent stays when the guest that is given to the old source is the same one, or has
+/// been given that disk by an operator, or has other things in that directory.
+#[tokio::test]
+async fn a_disk_that_was_sent_is_kept_for_the_guest_that_may_need_it() {
+    for case in ["the same guest", "an operator chose it", "from a volume"] {
+        let cell = Cell::new().await;
+        cell.arrives_unseen_by_a().await;
+        if case == "the same guest" {
+            // Its node is lost, and nobody has moved it back.
+            let mut guest = read_instance(&cell.store, GUEST).await;
+            guest.status.node = None;
+            let all = instances(&cell.store);
+            all.update(&guest, &Writer::agent(B)).await.unwrap();
+            reassign_instance(&cell.store, GUEST, A).await;
+        } else {
+            cell.guest_is_deleted_on(&cell.b).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let new = create_instance(&cell.store, GUEST, Some(A), None, &[]).await;
+            if case == "from a volume" {
+                let volume = "projects/p1/volumes/root";
+                edit_instance(&cell.store, GUEST, |s| s.boot_volume = volume.into()).await;
+            } else {
+                cell.a.vmm.has_the_id(GUEST, Some(&given_by(&new, A)));
+            }
+        }
+        for _ in 0..4 {
+            cell.a.agent.resync().await;
+        }
+        assert!(cell.a.has_a_disk().await, "{case}");
+        assert_eq!(cell.a.vmm.count(Fault::Delete, GUEST), 0, "{case}");
     }
 }
