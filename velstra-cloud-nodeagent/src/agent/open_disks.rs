@@ -66,9 +66,9 @@ pub fn is_held_down(guest: &Instance, host: &HostState) -> bool {
 
 const HELD_DOWN: &str = "a disk of this guest was open at a place that is not its volume's own, \
      and the guest is down. It is not started by itself, because its volume may not have what \
-     it wrote there. The operator of this cell knows the place: keep that file and decide which \
-     of the two counts. Then set desiredState to Stopped, and back to Running once \
-     DisksInPlace is True";
+     it wrote there. Ask the operator of this cell first, who knows the place, keeps that file \
+     and can tell which of the two counts: the place is not named any more afterwards. \
+     Then set desiredState to Stopped, and back to Running once DisksInPlace is True";
 
 /// Whether the hypervisor of this guest said what the guest has open, or the guest is
 /// not here. Without that a volume may be open whatever the list of them says.
@@ -191,7 +191,7 @@ impl Misplaced {
             .conditions
             .iter()
             .any(|c| c.kind == DISKS_IN_PLACE);
-        let held = self.held.iter().map(|guest| was_open(node, guest));
+        let held = self.held.iter().flat_map(|guest| was_open(node, guest));
         let all: Vec<String> = self
             .wrong
             .iter()
@@ -224,14 +224,17 @@ impl Misplaced {
 
 /// What was said on the node of a guest that is down since. Its hypervisor is gone, so the
 /// place is nowhere else but in the log.
-fn was_open(node: &Node, guest: &str) -> String {
+fn was_open(node: &Node, guest: &str) -> Vec<String> {
     let said = condition(&node.status.conditions, DISKS_IN_PLACE);
-    let mut said = said.iter().flat_map(|c| c.message.split("; "));
-    let of_it = said.find(|one| one.starts_with(&format!("{guest} ha")));
-    of_it.map_or_else(
-        || format!("{guest} had a disk open at a place that is in the log of this node"),
-        str::to_string,
-    )
+    let said = said.iter().flat_map(|c| c.message.split("; "));
+    let of_it = said.filter(|one| one.starts_with(&format!("{guest} ha")));
+    let of_it: Vec<String> = of_it.map(str::to_string).collect();
+    match of_it.is_empty() {
+        true => vec![format!(
+            "{guest} had a disk open at a place that is in the log of this node"
+        )],
+        false => of_it,
+    }
 }
 
 fn in_place(wrong: Option<String>, at_generation: u64) -> Condition {

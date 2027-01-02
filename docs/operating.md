@@ -467,7 +467,8 @@ machine was restarted, is not started again by itself: its volume may not have w
 at the other place. It stays down, both conditions stay `False`, and the one of the node still
 names the place. To go on:
 
-1. Keep the file at the other place, for example as a copy outside the pool.
+1. Write down the place and keep the file there, for example as a copy outside the pool.
+   After step 3 only the log of the node names it.
 2. Decide which of the two counts. If it is the other one and it is this guest's data, bring
    it to the volume's own place while the guest is down.
 3. Release the guest: set `spec.desiredState` to `Stopped`, wait until its `DisksInPlace` is

@@ -318,7 +318,13 @@ async fn a_guest_that_had_such_a_disk_stays_down_with_its_machine(way: Way) {
     const LATER: &str = "projects/p1/instances/i2";
     let cell = Cell::with_a_guest(way).await;
     edit_instance(&cell.store, GUEST, |s| s.start_order = 1).await;
-    cell.vmm.has_open(GUEST, open(Some(VOLUME), place(THEIRS)));
+    let wrong = [
+        (VOLUME, place(THEIRS)),
+        ("projects/p1/volumes/b", place(LONGER)),
+    ];
+    for (volume, at) in &wrong {
+        cell.vmm.has_open(GUEST, open(Some(volume), at.clone()));
+    }
     cell.settle().await;
     create_instance(&cell.store, LATER, Some(NODE), Some(NODE), &[]).await;
     edit_instance(&cell.store, LATER, |s| s.start_order = 2).await;
@@ -330,6 +336,14 @@ async fn a_guest_that_had_such_a_disk_stays_down_with_its_machine(way: Way) {
     }
     assert!(!cell.vmm.is_running(GUEST));
     assert!(cell.vmm.is_running(LATER));
+    let node = read_node(&cell.store, NODE).await;
+    let said = condition(&node.status.conditions, "DisksInPlace");
+    for (volume, at) in &wrong {
+        assert!(said.message.contains(volume), "{said:?}");
+        assert!(said.message.contains(at), "{said:?}");
+    }
+    let (_, message) = cell.said_of_disks().await.unwrap();
+    assert!(message.contains("Ask the operator"), "{message}");
 
     request_delete_instance(&cell.store, GUEST).await;
     for _ in 0..3 {
