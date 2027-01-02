@@ -307,7 +307,9 @@ pub struct GuestView {
 /// it. Recovery does not ask for it, because the machine is off by then. It is
 /// what somebody can see before they rely on a node that ends its guests by
 /// itself. So a node says that it leaves a guest running before it does, and that
-/// it stops one only once it has kept that for itself.
+/// it stops one only once it has kept that for itself. One whose root disk only this
+/// node has runs on with either policy, because recovery refuses it: see
+/// [`crate::recovery::is_kept_by_its_root_disk`].
 pub fn policy_on_the_node(instance: &Instance) -> Option<OnNodeLoss> {
     if instance.status.node != instance.spec.node {
         // It has not taken it yet, and stops what it knows nothing about.

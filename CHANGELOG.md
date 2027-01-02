@@ -142,6 +142,16 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   `VELSTRA_SHARED_STATE=1` on every node that has it mounted
   (`velstra.cloud.node.sharedState` on NixOS). Set it before a node is lost. *Identifiers
   and shared storage* in `docs/setup-guide.md` says how to check it.
+- **A node that nobody hears leaves a guest running whose root disk only it has,** also with
+  `onNodeLoss: restart`. Recovery starts such a guest nowhere else, so stopping it would be
+  an outage for nothing. The node does so only if the cell has taken its report that it does
+  not share the directory of its guests, and if it has read, while it was heard, that the
+  disk was made, that the guest is its own and that it is not being moved. In any other case
+  it stops the guest after `fenceAfterS` as before. *Upgrading:* upgrade the node agents
+  before the API and the controllers, as for live migrations, and confirm no node as
+  switched off until the controllers are upgraded as well. Before you restore the store from a
+  snapshot, switch off every machine you cannot reach. See *Upgrade the agents first* and
+  *Restore after loss* in `docs/operations.md`.
 - **Finished migrations are deleted after seven days.** Open ones stay. The record of a
   `Reboot` between nodes with disks of their own stays until the node says that nothing is
   left of the disk the guest does not use any more. *Upgrading:* the first pass of the new

@@ -60,6 +60,16 @@ pub(super) struct Record {
     /// For those that can, the revision at which that was read. Only something
     /// newer can say that it is over.
     pub elsewhere_at: BTreeMap<String, Revision>,
+    /// Those of the guests that have a root disk of their own here, as the cell knows.
+    /// Recovery refuses them for as long as the cell also knows that this node does not
+    /// share it. In `guests` they still count as ones that can be started elsewhere,
+    /// which is all an older agent reads.
+    pub by_their_disk: BTreeSet<String>,
+    /// For the others, the revision at which that was read, as above.
+    pub not_by_their_disk_at: BTreeMap<String, Revision>,
+    /// Whether the cell has taken from this node that it does not share the directory of
+    /// its guests, and was told nothing else since.
+    pub does_not_share: bool,
     pub doubt: Option<Doubt>,
     /// The guests that were stopped because of the doubt.
     pub stopped: BTreeSet<String>,
@@ -128,6 +138,11 @@ impl Remembered {
     /// comes to [`Self::keep`] next does that.
     pub fn note(&self, with: impl FnOnce(&mut Record)) {
         with(&mut self.record.lock().expect("the record is never poisoned"));
+    }
+
+    /// Whether this is so in the file as well, or there is none to read it from later.
+    pub fn is_kept(&self, what: impl FnOnce(&Record) -> bool) -> bool {
+        self.file.is_none() || what(&self.kept.lock().expect("the record is never poisoned"))
     }
 
     /// Write down what is not written yet, also what could not be the last time.

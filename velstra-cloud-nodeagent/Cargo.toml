@@ -59,3 +59,5 @@ tempfile = "3"
 # itself does not depend on the API, and this keeps that true for everything but
 # the one integration test that proves `--api` mode reports through it.
 velstra-cloud-api = { path = "../velstra-cloud-api" }
+# What a node does at its deadline is held against what recovery does then.
+velstra-cloud-controller = { path = "../velstra-cloud-controller" }

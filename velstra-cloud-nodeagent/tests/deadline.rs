@@ -32,6 +32,7 @@ async fn watched() -> (Cell, Agent) {
         .unwrap();
     let deadline = deadline(&cell);
     let mut config = AgentConfig::new(NODE, REGION, CELL);
+    config.shared_state = true;
     config.stuck_after = Duration::from_secs(u64::from(FENCE_AFTER_S) / 2);
     let (vmm, datapath) = (cell.vmm.clone(), cell.datapath.clone());
     let agent = Agent::new(

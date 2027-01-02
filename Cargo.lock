@@ -2757,6 +2757,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velstra-cloud-api",
+ "velstra-cloud-controller",
  "velstra-cloud-fabric",
  "velstra-cloud-fetch",
  "velstra-cloud-model",
