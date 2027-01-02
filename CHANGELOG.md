@@ -110,12 +110,14 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   is and keeps the guest down until an operator decides; `HostActions` and
   `status.oldDisks` name it. It stays there when the guest is deleted. A move that copies
   the disk of the guest to that node replaces an older copy of the same disk, and renames any
-  other file to `set-aside.*`, which `status.oldDisks` names until it is gone. See *When a root disk is not known to be the guest's* in
+  other file to `set-aside.*`, which `status.oldDisks` names until it is gone. See *When a
+  root disk is not known to be the guest's* in
   `docs/operating.md`. *Upgrading:* disks that are there get their id from the first pass
   of the new agent. Update the agents of all nodes and let each finish a pass before guests
   are moved. An older agent neither writes nor checks ids: it starts a guest from the
   `root.raw` it finds, and a guest that comes from it may stay down until an operator says
-  which disk is its own. Its moves set nothing aside. To copy a `root.raw` by hand, copy `root.id` after it.
+  which disk is its own. Its moves set nothing aside. To copy a `root.raw` by hand, copy
+  `root.id` after it.
 - **A deleted guest goes once its node has deleted its disk.** Until then it stays, its node
   tries again, and the condition `Released` says what is left and why, with the reason
   `DiskNotDeleted` or `NotTakenDown`. The alert `stuck` names it after 15 minutes. If the node
@@ -124,6 +126,12 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   that the machine is off. The same holds for a port of such a node. See *When a deleted
   guest does not go* in `docs/operating.md`. *Upgrading:* upgrade the node agents. Guests that
   are being deleted need nothing.
+- **A root disk that is not there counts as deleted only if its node has deleted it.**
+  Otherwise the deleted guest stays with `DiskNotDeleted`, which says that the storage is not
+  mounted or that somebody has removed the disk by hand. Once the storage is mounted, the node
+  deletes the disk and the guest goes. In the other case an operator of the cell deletes it
+  with `--force`, whose answer names in `mayBeLeftOn` the nodes to look on. *Upgrading:*
+  upgrade the node agents.
 - **A guest is recovered only if its root disk can be reached from elsewhere:** it boots from
   a volume, or the lost node has said that it shares the directory of its guests. Any other
   stays assigned to its node and is started there once that is back, and `:explainRecovery`

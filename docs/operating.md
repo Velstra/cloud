@@ -322,9 +322,14 @@ velstra --project p1 get instances db --json | jq '.status.conditions[] | select
 | `DiskNotDeleted` | Only its files. The guest has ended and its ports are gone. |
 
 Repair what the message names, usually a directory that is not writable or storage that does
-not answer. The guest goes by itself with one of the next passes. Do not put an empty
-directory in the place of storage that only does not answer: the node then finds nothing to
-delete and lets go, and the disk is still on that storage.
+not answer. The guest goes by itself with one of the next passes.
+
+**A disk that is not there is not taken for a deleted one.** If the guest had a root disk and
+the node does not find it, `DiskNotDeleted` says so. Either the storage with it is not
+mounted: mount it, and the node deletes the disk. Or somebody has removed the disk by hand:
+then end the wait by force as below. A node knows which disks it has deleted itself by a file
+`.deleted.<guest uid>.<node>` in `/var/lib/velstra/instances`, which it removes once the guest
+is gone from the cell.
 
 A `root.raw` that is [not known to be the disk of the
 guest](#when-a-root-disk-is-not-known-to-be-the-guests) is left where it is and does not hold
@@ -337,7 +342,8 @@ the guest back. The log of the node names it.
    loss](operations.md#recover-after-host-loss). That a node is silent is not enough: the
    guest may still run there.
 2. Write down the node and the directory. Afterwards nothing in the cell says any more that
-   a disk of this guest is there.
+   a disk of this guest is there. If `spec.node` and `status.node` of the guest differ, look
+   on both; the answer to the forced delete names them in `mayBeLeftOn`.
 3. Delete the guest once more, by force:
 
    ```bash

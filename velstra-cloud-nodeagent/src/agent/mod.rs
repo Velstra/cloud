@@ -1803,6 +1803,7 @@ impl Agent {
         let held = mine.iter().chain(&left_alone);
         let held = held.map(|guest| guest.meta.name.to_string()).collect();
         self.other_disks.keep_only(&held);
+        self.forget_deleted_disks(cell).await;
 
         // Missing records can follow a store restore or a schema rollback.
         // Preserve the workloads and report them for operator reconciliation;

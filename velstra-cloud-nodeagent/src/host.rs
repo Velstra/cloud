@@ -450,6 +450,16 @@ pub trait Vmm: Send + Sync + 'static {
         }))
     }
 
+    /// Write down that this node deletes the disk with this id. The note is where the disks
+    /// are, and outlives the directory of the guest.
+    async fn note_deleted(&self, id: &str) -> Result<()>;
+
+    /// Whether that was written down. An error when the storage does not say.
+    async fn has_deleted(&self, id: &str) -> Result<bool>;
+
+    /// Forget what this node has noted of guests other than these, which are uids.
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()>;
+
     /// The disks that a copy found in its place and did not replace, each with the guest
     /// whose directory it is in.
     async fn set_aside(&self) -> Result<Vec<String>> {

@@ -64,6 +64,11 @@ fn had_one(guest: &Instance) -> bool {
     condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason != NOT_MADE)
 }
 
+/// Whether this guest has had a root disk, as far as anybody knows.
+pub fn was_made(guest: &Instance) -> bool {
+    guest.spec.boot_volume.is_empty() && had_one(guest) && !has_none_yet(guest)
+}
+
 /// Whether this guest has a root disk, and it is not where the guest is.
 pub fn is_elsewhere(guest: &Instance, is_here: bool) -> bool {
     !is_here && guest.spec.boot_volume.is_empty() && had_one(guest)

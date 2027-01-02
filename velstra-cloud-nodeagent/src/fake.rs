@@ -229,6 +229,10 @@ struct Machine {
     disk_ids: BTreeMap<String, String>,
     /// Guests beside whose root disk nothing can be read or written.
     stuck_ids: BTreeSet<String>,
+    /// The ids of the disks it has noted as deleted.
+    deleted: BTreeSet<String>,
+    /// Neither the disks nor what is noted beside them is there.
+    is_unmounted: bool,
     /// The disk has no room for another file.
     writes_no_ids: bool,
     /// Root disks that a move has copied from here: guest to move.
@@ -425,6 +429,9 @@ impl FakeVmm {
 
     /// How large the disk of this guest is, in whichever machine's hands it was made.
     fn disk_in_reach(&self, instance: &str) -> Option<u64> {
+        if self.machine.lock().unwrap().is_unmounted {
+            return None;
+        }
         let (network, id) = {
             let m = self.machine.lock().unwrap();
             if m.disks.contains(instance) {
@@ -437,6 +444,16 @@ impl FakeVmm {
             let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
             m.disks.contains(instance).then(size)
         })
+    }
+
+    /// Whether the storage with the root disks is mounted here.
+    pub fn is_mounted(&self, is: bool) {
+        self.machine.lock().unwrap().is_unmounted = !is;
+    }
+
+    /// The disks this machine has noted as deleted.
+    pub fn noted_as_deleted(&self) -> BTreeSet<String> {
+        self.machine.lock().unwrap().deleted.clone()
     }
 
     /// The root disk of this guest is here, and a move has copied it.
@@ -1646,6 +1663,29 @@ impl Vmm for FakeVmm {
             return Err(HostError::failed("no space left on device"));
         }
         self.has_the_id(instance, Some(id));
+        Ok(())
+    }
+
+    async fn note_deleted(&self, id: &str) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        if m.writes_no_ids {
+            return Err(HostError::failed("no space left on device"));
+        }
+        m.deleted.insert(id.to_string());
+        Ok(())
+    }
+
+    async fn has_deleted(&self, id: &str) -> Result<bool> {
+        let m = self.machine.lock().unwrap();
+        Ok(!m.is_unmounted && m.deleted.contains(id))
+    }
+
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        m.deleted.retain(|id| {
+            id.split_once('.')
+                .is_none_or(|(guest, by)| by != node || except.contains(guest))
+        });
         Ok(())
     }
 

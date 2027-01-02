@@ -278,7 +278,7 @@ impl Agent {
         found: std::result::Result<Option<&InPlace>, String>,
     ) -> Result<Files> {
         let why = match found {
-            Ok(disk) => match self.delete_guest(stored, disk).await {
+            Ok(disk) => match self.delete_known(stored, disk).await {
                 Ok(()) => return Ok(Files::Deleted),
                 Err(e) => e.to_string(),
             },
@@ -286,6 +286,44 @@ impl Agent {
         };
         self.vmm.kill(&stored.meta.name.to_string()).await?;
         Ok(Files::Left(why))
+    }
+
+    /// A disk that is not there is deleted only if this node has written down that it deletes
+    /// it. Without that, its storage is not mounted or somebody has removed it.
+    async fn delete_known(&self, stored: &Instance, disk: Option<&InPlace>) -> Result<()> {
+        let id = disk_id::given_by(stored, &self.config.node);
+        let is_missing = matches!(disk, Some(InPlace::Nothing(_))) && guests_disk::was_made(stored);
+        if is_missing && !self.vmm.has_deleted(&id).await? {
+            return Err(HostError::failed(
+                "its root disk is not there, and this node has not deleted it: either the \
+                 storage with it is not mounted, or somebody has removed it by hand",
+            ));
+        }
+        if !matches!(disk, Some(InPlace::Its(..))) {
+            return self.delete_guest(stored, disk).await;
+        }
+        // On a full disk there is room for the note only afterwards.
+        let noted = self.vmm.note_deleted(&id).await;
+        self.delete_guest(stored, disk).await?;
+        if noted.is_err()
+            && let Err(error) = self.vmm.note_deleted(&id).await
+        {
+            tracing::warn!(instance = %stored.meta.name, %error, "its root disk is deleted, and that could not be written down");
+        }
+        Ok(())
+    }
+
+    /// The notes of guests that are gone from the cell have done their part.
+    pub(super) async fn forget_deleted_disks(&self, cell: &CellView) {
+        // Whose uid cannot be read may be one of them.
+        if cell.has_unread_guests() {
+            return;
+        }
+        let here = cell.instances.iter().map(|guest| guest.meta.uid.clone());
+        let forgot = self.vmm.forget_deleted(&self.config.node, here.collect());
+        if let Err(error) = forgot.await {
+            tracing::debug!(%error, "the notes about deleted disks could not be looked through");
+        }
     }
 
     /// End this guest and remove what it has here, except a file that may be another's.

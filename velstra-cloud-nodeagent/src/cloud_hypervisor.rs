@@ -944,6 +944,15 @@ impl Vmm for CloudHypervisorVmm {
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         hostfs::disk_here(&self.layout.dir(instance)).await
     }
+    async fn note_deleted(&self, id: &str) -> Result<()> {
+        crate::deleted_note::write(&self.layout.run_dir, id).await
+    }
+    async fn has_deleted(&self, id: &str) -> Result<bool> {
+        crate::deleted_note::is_there(&self.layout.run_dir, id).await
+    }
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()> {
+        crate::deleted_note::keep_only(&self.layout.run_dir, node, except).await
+    }
     async fn set_aside(&self) -> Result<Vec<String>> {
         hostfs::set_aside(&self.layout.run_dir).await
     }
