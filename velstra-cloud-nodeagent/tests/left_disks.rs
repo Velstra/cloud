@@ -128,7 +128,19 @@ impl Cell {
             own: Some(dir),
             marks: true,
         };
-        cell.with_a_guest().await
+        let cell = cell.with_a_guest().await;
+        cell.the_files_are_the_guests().await;
+        cell
+    }
+
+    /// What lies there is an older copy of its disk, which the next one replaces.
+    async fn the_files_are_the_guests(&self) {
+        let uid = read_instance(&self.store, GUEST).await.meta.uid;
+        let run_dir = self.own.as_ref().expect("each has its own").path();
+        for id in [A, B] {
+            let beside = run_dir.join(id).join(slug(GUEST)).join("root.id");
+            std::fs::write(beside, format!("{uid}.{id}")).unwrap();
+        }
     }
 
     /// Two that have one directory, and were told so or not.

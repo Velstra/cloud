@@ -450,6 +450,12 @@ pub trait Vmm: Send + Sync + 'static {
         }))
     }
 
+    /// The disks that a copy found in its place and did not replace, each with the guest
+    /// whose directory it is in.
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The name of the directory the guests are in. Every node that reaches the same
     /// one is told the same. An error when its storage does not say.
     async fn state_dir_id(&self) -> Result<String>;

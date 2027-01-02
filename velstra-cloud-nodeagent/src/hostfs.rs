@@ -26,7 +26,7 @@ use velstra_cloud_model::{meta::Timestamp, resources::ImageFormat};
 
 use crate::{
     disk_image::{Disk, check_image, convert_image},
-    disk_transfer::DiskHere,
+    disk_transfer::{DiskHere, is_set_aside},
     file_calls::on_file_within,
     host::{HostError, Result, VmRequest},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
@@ -1456,7 +1456,7 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 }
 
 /// Delete the directory of a guest. Done if there is none, and an error if that cannot be
-/// told.
+/// told. A disk that was set aside is not the guest's, and stays there.
 ///
 /// The root disk goes first: what says whose it is stays beside it until it is gone, so
 /// that a delete that ends halfway finds its disk again.
@@ -1466,7 +1466,40 @@ pub(crate) fn delete_guest_dir(dir: &Path) -> std::io::Result<()> {
         done => done,
     };
     unless_gone(std::fs::remove_file(dir.join(ROOT_DISK)))?;
-    unless_gone(std::fs::remove_dir_all(dir))
+    let files = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        files => files?.collect::<std::io::Result<Vec<_>>>()?,
+    };
+    let is_kept = |file: &std::fs::DirEntry| is_set_aside(&file.file_name().to_string_lossy());
+    if !files.iter().any(is_kept) {
+        return unless_gone(std::fs::remove_dir_all(dir));
+    }
+    for file in files.iter().filter(|file| !is_kept(file)) {
+        unless_gone(match file.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(file.path()),
+            false => std::fs::remove_file(file.path()),
+        })?;
+    }
+    Ok(())
+}
+
+/// The disks in the directories of all guests that a copy did not replace, each with the
+/// guest whose directory it is in. Also of guests that are not here any more.
+pub(crate) async fn set_aside(run_dir: &Path) -> Result<Vec<String>> {
+    on_file_within(run_dir, LOOK_TAKES, |run_dir| {
+        let mut found = Vec::new();
+        for guest in read_dir_names(run_dir)? {
+            let dir = run_dir.join(&guest);
+            if !dir.is_dir() {
+                continue;
+            }
+            let files = read_dir_names(&dir)?.into_iter();
+            let disks = files.filter(|file| is_set_aside(file) && file.ends_with(".raw"));
+            found.extend(disks.map(|file| format!("{} ({file})", unslug(&guest))));
+        }
+        Ok(found)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1486,6 +1519,22 @@ mod tests {
         std::fs::write(dir.join("root.raw"), "a disk").unwrap();
         super::delete_guest_dir(&dir).unwrap();
         assert!(!dir.exists());
+        // What was set aside stays, and nothing else.
+        std::fs::create_dir_all(dir.join("more")).unwrap();
+        for file in [
+            "root.raw",
+            "root.id",
+            "set-aside.m.0.raw",
+            "set-aside.m.0.id",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        super::delete_guest_dir(&dir).unwrap();
+        let left = super::read_dir_names(&dir).unwrap();
+        assert_eq!(
+            Vec::from_iter(left),
+            ["set-aside.m.0.id", "set-aside.m.0.raw"]
+        );
         // What cannot be looked at is not gone.
         let file = root.path().join("file");
         std::fs::write(&file, "").unwrap();

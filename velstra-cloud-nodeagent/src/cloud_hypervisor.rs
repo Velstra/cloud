@@ -944,6 +944,9 @@ impl Vmm for CloudHypervisorVmm {
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         hostfs::disk_here(&self.layout.dir(instance)).await
     }
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        hostfs::set_aside(&self.layout.run_dir).await
+    }
 
     async fn state_dir_id(&self) -> Result<String> {
         crate::shared_state::id_of(&self.layout.run_dir).await

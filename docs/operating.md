@@ -205,8 +205,10 @@ comes to the node again. This happens
 - when `root.raw` was copied by hand, or the store was restored from a backup that is older
   than the last move of the guest.
 
-Move a file that you want to keep out of `/var/lib/velstra/instances`. One thing does replace
-it: a move that copies the disk of the guest to this node puts the copy in its place.
+A move that copies the disk of the guest to this node puts the copy in the place of
+`root.raw`. It replaces only an older copy of the disk of this very guest. Any other file is
+[set aside](#when-a-disk-was-set-aside) in the same directory. Move an older copy that you
+want to keep out of `/var/lib/velstra/instances`.
 
 An operator decides which file counts. **The node goes by what you write and checks nothing
 else.** If you choose an old copy, the guest starts with what was on it then. What it has
@@ -223,7 +225,7 @@ written since is not there, and the guest goes on from the old state.
    `HostActions` names:
 
    ```bash
-   stat -c '%y %n' root.*
+   stat -c '%y %n' root.* set-aside.*
    cat root.id
    ```
 
@@ -252,13 +254,29 @@ for the one it had.
 If `HostActions` says this of a guest that runs, do not stop or move the guest before you have
 looked. It runs from the file it was started with.
 
+## When a disk was set aside
+
+A move with `Reboot` brings a copy of the root disk to its destination. If there is a
+`root.raw` in the guest's directory that is not known to be an older copy of the same disk, it
+is renamed first: to `set-aside.<uid>.<n>.raw`, with the `meta.uid` of the migration, and its
+id, if it had one, to `set-aside.<uid>.<n>.id`. The move goes on, and the guest starts from its
+copy.
+
+The node names the file in `status.oldDisks` as `<guest> (<file>)` for as long as it is there,
+and with it the alert `old-disk-left`. That is also so after the guest was moved away or
+deleted: no agent deletes the file. The record of the move does not wait for it.
+
+Look at what is on it, for example attached read-only to a rescue guest, then move it out of
+`/var/lib/velstra/instances` or delete it. It takes as much space as before, so a destination
+has to have room for both.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its
 own, after a migration with `Reboot`: the old one of a guest that has left, or a copy of
 one that did not come because the migration was deleted. It also names a node with a file that
-is [not known to be the disk of its guest](#when-a-root-disk-is-not-known-to-be-the-guests). To
-see them all:
+is [not known to be the disk of its guest](#when-a-root-disk-is-not-known-to-be-the-guests) or
+that was [set aside](#when-a-disk-was-set-aside). To see them all:
 
 ```bash
 velstra get nodes --json | jq -r '.[] | select(.status.oldDisks // [] | length > 0)
@@ -279,8 +297,9 @@ that it names the disk and leaves it, and its log says so. There are two reasons
   one the guest runs from. Set `VELSTRA_SHARED_STATE=1` on each of these nodes, restart
   their agents, and remove nothing.
 - The guest was moved before the node agents wrote this down. Make sure that the nodes do
-  not share the directory and that the guest runs on the other node, then delete the
-  guest's directory under `/var/lib/velstra/instances` on the node that is named.
+  not share the directory and that the guest runs on the other node, then delete what is
+  called `root.*` in the guest's directory under `/var/lib/velstra/instances` on the node
+  that is named.
 
 The record of the migration stays as long as the disk does. Before a node leaves the cell
 for good, look here first: once it is deleted, nothing says any more what is on it.

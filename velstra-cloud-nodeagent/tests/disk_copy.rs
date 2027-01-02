@@ -112,7 +112,7 @@ async fn a_guest_that_has_run_since_is_copied_again() {
         "the source does not say that it has copied it"
     );
     let again = copies_to(DESTINATION, dir.path().join("there"));
-    let copy = again.copy(DESTINATION, GUEST, "another", &copied, 10);
+    let copy = again.copy(DESTINATION, GUEST, "guest", "another", &copied, 10);
     let why = copy.await.unwrap_err().to_string();
     assert!(why.contains("VELSTRA_SHARED_STATE=1"), "{why}");
     let mut files: Vec<String> = std::fs::read_dir(copied.parent().unwrap())
@@ -144,7 +144,7 @@ async fn a_guest_that_has_run_since_is_copied_again() {
         "for last; do :; done\ncase \"$last\" in *.incoming*) exit 1;; esac\nexec sh -c \"$last\"",
     );
     let copy = copies_to(DESTINATION, elsewhere)
-        .copy(DESTINATION, GUEST, "cut-off", &disk, 10)
+        .copy(DESTINATION, GUEST, "guest", "cut-off", &disk, 10)
         .await;
     assert!(copy.is_err());
     for left in ["sent", "leaving"] {

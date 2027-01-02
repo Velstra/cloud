@@ -83,7 +83,9 @@ impl Cell {
             let of_the_guest = dir.path().join(id).join(slug(GUEST));
             std::fs::create_dir_all(&of_the_guest).unwrap();
             let disk = of_the_guest.join("root.raw");
-            std::fs::write(&disk, "a disk").unwrap();
+            if id == A {
+                std::fs::write(&disk, "a disk").unwrap();
+            }
             vmm.with_disk_file(GUEST, disk);
             let agent = copying(&store, id, &vmm, dir.path());
             Machine { agent, vmm }
@@ -614,10 +616,34 @@ async fn a_guest_is_not_moved_with_a_file_that_may_be_anothers() {
     }
     assert_eq!(cell.guest().await.status.node.as_deref(), Some(A));
     let copy = cell.dir.path().join(B).join(slug(GUEST)).join("root.raw");
-    assert_eq!(
-        std::fs::read(copy).unwrap(),
-        b"a disk",
-        "nothing was copied"
-    );
+    assert!(!copy.exists(), "it was copied");
     cell.is_kept_down(A, "after").await;
+}
+
+/// The destination has a file of that name, which nobody knows. The move goes on, the guest
+/// runs from its copy, and the file is kept and named for as long as it is there.
+#[tokio::test]
+async fn a_move_sets_aside_what_it_finds() {
+    let cell = Cell::with_a_guest_that_runs().await;
+    let dir = cell.dir.path().join(B).join(slug(GUEST));
+    std::fs::write(dir.join("root.raw"), "somebody's").unwrap();
+    cell.asks().await;
+    let uid = cell.is_let_go().await;
+    let kept = format!("set-aside.{uid}.0.raw");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&kept)).unwrap(),
+        "somebody's"
+    );
+
+    cell.b.vmm.has_a_copy(GUEST, &uid);
+    cell.b.passes().await;
+    let named = async |node| read_node(&cell.store, node).await.status.old_disks;
+    // Not under the name of the guest alone: no record of a move waits for it.
+    assert_eq!(named(B).await, Some(vec![format!("{GUEST} ({kept})")]));
+    request_delete_instance(&cell.store, GUEST).await;
+    cell.b.passes().await;
+    assert_eq!(named(B).await, Some(vec![format!("{GUEST} ({kept})")]));
+    std::fs::remove_file(dir.join(&kept)).unwrap();
+    cell.b.passes().await;
+    assert_eq!(named(B).await, Some(vec![]));
 }

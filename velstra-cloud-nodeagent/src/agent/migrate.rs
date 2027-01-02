@@ -477,11 +477,9 @@ impl Agent {
 
             if migration.mode() == MigrationMode::Reboot
                 && !self.config.shared_state
-                && stored
-                    .as_ref()
-                    .is_some_and(|i| i.spec.boot_volume.is_empty())
+                && let Some(guest) = stored.as_ref().filter(|i| i.spec.boot_volume.is_empty())
             {
-                match self.copy_local_root(migration).await {
+                match self.copy_local_root(migration, guest).await {
                     Ok(true) => {
                         let uid = migration.meta.uid.clone();
                         moving.copied.insert(name.clone(), uid);
@@ -920,7 +918,11 @@ impl Agent {
         }
     }
 
-    async fn copy_local_root(&self, migration: &Migration) -> Result<bool, String> {
+    async fn copy_local_root(
+        &self,
+        migration: &Migration,
+        guest: &Instance,
+    ) -> Result<bool, String> {
         let uid = &migration.meta.uid;
         let finished = {
             let mut tasks = self.disk_copies.lock().unwrap();
@@ -954,12 +956,13 @@ impl Agent {
             .vmm
             .disk_path(migration.guest())
             .ok_or("local root disk is missing")?;
-        let m = migration.clone();
+        let (m, guest) = (migration.clone(), guest.meta.uid.clone());
         let task = tokio::spawn(async move {
             config
                 .copy(
                     m.destination(),
                     m.guest(),
+                    &guest,
                     &m.meta.uid,
                     &source,
                     m.spec.timeout_s,

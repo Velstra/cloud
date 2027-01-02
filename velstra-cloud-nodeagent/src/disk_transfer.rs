@@ -6,7 +6,6 @@ use std::{
 };
 
 use serde::Deserialize;
-use velstra_cloud_model::disk_id::FILE as ID_FILE;
 
 use crate::host::{HostError, Result};
 
@@ -68,10 +67,12 @@ impl Config {
             "-oConnectTimeout=10".into(),
         ]
     }
+    /// Copy the root disk of this guest, whose uid is `guest`, for the move `uid`.
     pub async fn copy(
         &self,
         node: &str,
         instance: &str,
+        guest: &str,
         uid: &str,
         source: &Path,
         timeout: u32,
@@ -82,21 +83,21 @@ impl Config {
             .ok_or_else(|| HostError::failed("destination has no configured disk-transfer peer"))?;
         let name = velstra_cloud_model::meta::ResourceName::parse(instance)
             .map_err(|e| HostError::failed(e.to_string()))?;
-        if name.collection() != "instances"
-            || !uid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        let is_uid = |uid: &str| {
+            !uid.is_empty() && uid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        if name.collection() != "instances" || !is_uid(uid) || !is_uid(guest) {
             return Err(HostError::failed("invalid disk transfer identity"));
         }
         let dir = peer.run_dir.join(crate::hostfs::slug(instance));
         let partial = dir.join(format!("{COPY_BEGINS}{uid}{COPY_ENDS}"));
-        let target = dir.join("root.raw");
+        let remote_dir = dir.display().to_string();
         let host = format!("{}@{}", peer.user, peer.host);
         let ssh = self.ssh();
         // Seen from there as well, it is one directory: the disk there is this one.
         let leaving = format!("{COPY_BEGINS}{uid}{LEAVES}");
         let _put = Put::beside(source, &leaving)?;
         let is_here = quote(&dir.join(&leaving).display().to_string());
-        let copied = dir.join(format!("{COPY_BEGINS}{uid}{IS_COPIED}"));
         let work = async {
             run(
                 "ssh",
@@ -106,7 +107,7 @@ impl Config {
                         host.clone(),
                         format!(
                             "mkdir -p -- {} && if [ -e {is_here} ]; then echo {} >&2; exit 1; fi",
-                            quote(&dir.display().to_string()),
+                            quote(&remote_dir),
                             quote(ONE_DIRECTORY)
                         ),
                     ])
@@ -139,19 +140,10 @@ impl Config {
                     .cloned()
                     .chain([
                         host,
-                        format!(
-                            // While the copy gets its name, no id says which disk it is.
-                            "sync -f {0} && rm -f -- {4} && : > {3} && mv -f -- {0} {1} && \
-                             printf '%s\\n' {6} > {5} && sync -f {5} && mv -f -- {5} {4} && \
-                             sync -f {2}",
-                            quote(&partial.display().to_string()),
-                            quote(&target.display().to_string()),
-                            quote(&dir.display().to_string()),
-                            quote(&copied.display().to_string()),
-                            quote(&dir.join(ID_FILE).display().to_string()),
-                            quote(&dir.join(crate::root_id::DRAFT).display().to_string()),
-                            quote(uid)
-                        ),
+                        // The login shell there need not be one that reads this.
+                        ["sh", "-c", GIVE_THE_NAME, "sh", &remote_dir, uid, guest]
+                            .map(quote)
+                            .join(" "),
                     ])
                     .collect(),
             )
@@ -170,9 +162,52 @@ impl Config {
     }
 }
 
+/// What is done there once the copy is whole, with the directory, the uid of the move and
+/// that of the guest: it becomes `root.raw`.
+///
+/// Another `root.raw` may be there. An old copy of this guest's disk is replaced. That is one
+/// whose id was given to this guest (`<guest>.<node>`), or is that of a move of which
+/// `root.<move>.copied` says that it was this guest's. Anything else gets another name and is
+/// kept, with its id, also when its id cannot be read.
+///
+/// While the copy gets its name, no id says which disk it is.
+const GIVE_THE_NAME: &str = r#"set -eu
+cd -- "$1"
+sync -f "root.$2.incoming"
+if [ -e root.raw ] || [ -L root.raw ]; then
+  id=$(head -c 300 root.id 2>/dev/null) || id=
+  by=${id%%.*}
+  is_old=
+  if [ -n "$by" ]; then
+    if [ "$by" = "$2" ] || [ "$by" = "$3" ]; then is_old=1; fi
+    of=$(cat "root.$by.copied" 2>/dev/null) || of=
+    if [ "$of" = "$3" ]; then is_old=1; fi
+  fi
+  if [ -z "$is_old" ]; then
+    n=0
+    while [ -e "set-aside.$2.$n.raw" ] || [ -L "set-aside.$2.$n.raw" ]; do n=$((n+1)); done
+    if [ -e root.id ]; then cp -- root.id "set-aside.$2.$n.id"; fi
+    mv -- root.raw "set-aside.$2.$n.raw"
+    sync -f .
+  fi
+fi
+rm -f -- root.id
+printf '%s\n' "$3" > "root.$2.copied"
+mv -f -- "root.$2.incoming" root.raw
+printf '%s\n' "$2" > root.id.new
+sync -f root.id.new
+mv -f -- root.id.new root.id
+sync -f .
+"#;
+
+/// Whether this is the name of a disk, or of its id, that a copy did not replace.
+pub(crate) fn is_set_aside(file: &str) -> bool {
+    file.starts_with("set-aside.")
+}
+
 const COPY_BEGINS: &str = "root.";
 const COPY_ENDS: &str = ".incoming";
-/// Says beside a root disk that a move has copied it there.
+/// Says beside a root disk that a move has copied it there, and of which guest it was.
 const IS_COPIED: &str = ".copied";
 /// Says beside a root disk that a move has copied it from there, and the copy is whole.
 const IS_SENT: &str = ".sent";

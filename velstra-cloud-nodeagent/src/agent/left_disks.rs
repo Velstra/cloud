@@ -39,7 +39,10 @@ enum Left {
 #[derive(Clone, Debug, Default)]
 pub(super) struct LeftDisks {
     of: BTreeMap<String, Left>,
-    /// Somebody's move could not be read, and it does not say whose.
+    /// The disks that a copy to here did not replace. Their names are not those of guests,
+    /// so no record of a move waits for them.
+    set_aside: Vec<String>,
+    /// The directories could not be looked through, or somebody's move could not be read, and it does not say whose.
     is_in_doubt: bool,
 }
 
@@ -47,7 +50,8 @@ impl LeftDisks {
     /// The guests to name in the status of this node, or `None` when it cannot tell.
     fn named(&self) -> Option<Vec<String>> {
         let left = self.of.iter().filter(|(_, left)| **left == Left::Something);
-        (!self.is_in_doubt).then(|| left.map(|(guest, _)| guest.clone()).collect())
+        let left = left.map(|(guest, _)| guest.clone());
+        (!self.is_in_doubt).then(|| left.chain(self.set_aside.iter().cloned()).collect())
     }
 }
 
@@ -144,6 +148,16 @@ impl Agent {
                 }
                 Told::Nothing => {}
                 Told::Unknown => left.is_in_doubt = true,
+            }
+        }
+        // No move copies anything to storage that all have.
+        if !self.config.shared_state {
+            match self.vmm.set_aside().await {
+                Ok(found) => left.set_aside = found,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot tell whether a disk that was set aside is here");
+                    left.is_in_doubt = true;
+                }
             }
         }
         *self.left_disks.lock().expect("never poisoned") = Some(left);

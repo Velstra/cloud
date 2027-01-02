@@ -1649,6 +1649,17 @@ impl Vmm for FakeVmm {
         Ok(())
     }
 
+    /// In the directories of the files it was given.
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        let files = self.disks_on_disk.lock().unwrap().clone();
+        let dirs = files.values().filter_map(|file| file.parent()?.parent());
+        let mut found = Vec::new();
+        for dir in dirs.collect::<BTreeSet<_>>() {
+            found.extend(crate::hostfs::set_aside(dir).await?);
+        }
+        Ok(found)
+    }
+
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         let is_whole = self.root_disk_gib(instance).await?.is_some();
         let m = self.machine.lock().unwrap();
