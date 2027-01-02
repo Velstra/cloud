@@ -20,6 +20,7 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Mutex};
 use velstra_cloud_model::{
     ha::{self, OnNodeLoss},
     meta::{Condition, ConditionStatus, Timestamp, condition, set_condition},
+    recovery,
     resources::{Instance, InstanceState, Node},
 };
 
@@ -383,6 +384,21 @@ impl Returned {
         });
     }
 
+    /// Before this node says that it shares the directory of its guests: from then on
+    /// recovery may start them elsewhere. `false` if that could not be kept. An agent that
+    /// is started next would not know it, so it is not said yet.
+    pub fn may_say_that_it_shares(&self) -> bool {
+        self.remembered
+            .change(|record| record.does_not_share = false);
+        self.remembered.is_kept(|record| !record.does_not_share)
+    }
+
+    /// The cell has taken from this node whether it shares that directory.
+    pub fn has_said_whether_it_shares(&self, is_shared: bool) {
+        self.remembered
+            .change(|record| record.does_not_share = !is_shared);
+    }
+
     pub fn remember_deadline(&self, fence_after_s: u32) {
         self.remembered
             .change(|record| record.fence_after_s = fence_after_s);
@@ -391,7 +407,7 @@ impl Returned {
     /// Keep which of this node's guests can be started on another one while it
     /// is away: those recovery may start, and those that are being moved, which
     /// may have arrived whatever recovery may do. What cannot be read now stays
-    /// as it was.
+    /// as it was. Beside it, which of them recovery refuses for their root disk.
     ///
     /// Whoever looks at the guest sees what this node has said that it does, and
     /// may rely on it. So a guest is only left alone once the cell has taken that from this node, and what it says
@@ -413,13 +429,14 @@ impl Returned {
                 let mine = [&instance.spec.node, &instance.status.node]
                     .into_iter()
                     .any(|node| node.as_deref() == Some(me));
+                if !mine || cell.may_be_moved(&name) {
+                    forget_its_disk(record, instance);
+                }
                 if !mine || cell.untouchable(&name).is_some() {
                     continue;
                 }
-                let moving = cell
-                    .migrations
-                    .iter()
-                    .any(|m| m.guest() == name && velstra_cloud_model::handover::is_open(m));
+                remember_its_disk(record, instance, me, heard);
+                let moving = cell.is_being_moved(&name);
                 let left = instance.spec.on_node_loss == OnNodeLoss::Leave
                     && ha::policy_on_the_node(instance) == Some(OnNodeLoss::Leave);
                 let at = instance.meta.revision;
@@ -434,6 +451,12 @@ impl Returned {
             record
                 .elsewhere_at
                 .retain(|name, _| guests.contains_key(name));
+            record
+                .not_by_their_disk_at
+                .retain(|name, _| guests.contains_key(name));
+            record
+                .by_their_disk
+                .retain(|name| guests.contains_key(name));
             record.guests = guests;
         });
     }
@@ -464,7 +487,9 @@ impl Returned {
     /// The rest are alone however long nobody hears this node or can read them,
     /// and stopping them would be an outage for nothing.
     pub fn can_run_elsewhere(&self, guest: &str) -> bool {
-        self.remembered().guests.get(guest).copied().unwrap_or(true)
+        let record = self.remembered();
+        let is_kept_by_its_disk = record.does_not_share && record.by_their_disk.contains(guest);
+        !is_kept_by_its_disk && record.guests.get(guest).copied().unwrap_or(true)
     }
 
     fn started(&self) -> Moment {
@@ -644,6 +669,35 @@ fn sent_at(record: &Record, stored: Timestamp) -> Moment {
     }
 }
 
+/// Keep whether recovery is certain to leave this guest here because of its root disk.
+/// Taken as the guest is in the cell, and by the same order of reading as what its policy
+/// says: see [`Returned::remember_guests`].
+///
+/// Whether the node shares the disk is kept apart, as that changes for all at once.
+fn remember_its_disk(record: &mut Record, guest: &Instance, me: &str, heard: bool) {
+    let is_only_here = [&guest.spec.node, &guest.status.node]
+        .into_iter()
+        .all(|node| node.as_deref() == Some(me));
+    if !is_only_here || !recovery::is_kept_by_its_root_disk(guest, false) {
+        return forget_its_disk(record, guest);
+    }
+    let name = guest.meta.name.to_string();
+    let then = record.not_by_their_disk_at.get(&name);
+    if heard && then.is_none_or(|then| guest.meta.revision > *then) {
+        record.not_by_their_disk_at.remove(&name);
+        record.by_their_disk.insert(name);
+    }
+}
+
+/// Something else than recovery may decide where it runs, or there is no such disk.
+fn forget_its_disk(record: &mut Record, guest: &Instance) {
+    let name = guest.meta.name.to_string();
+    record.by_their_disk.remove(&name);
+    let at = guest.meta.revision;
+    let then = record.not_by_their_disk_at.entry(name).or_insert(at);
+    *then = at.max(*then);
+}
+
 /// The guests whose hypervisor runs on this machine.
 pub(super) fn running_here(host: &HostState) -> BTreeSet<String> {
     host.vms
@@ -778,6 +832,12 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
+    use velstra_cloud_model::{
+        meta::{Meta, Placement, ResourceName, Revision},
+        resources::{InstanceSpec, InstanceStatus},
+        root_disk,
+    };
+
     use super::*;
 
     /// Not to know how long it was away is not to know that it was not.
@@ -789,5 +849,65 @@ mod tests {
         assert!(returned.may_not_start("g").is_some());
         returned.judge(None, now, now);
         assert!(returned.may_not_start("g").is_none());
+    }
+
+    const ME: &str = "node-a";
+    const GUEST: &str = "projects/p1/instances/i1";
+
+    /// A guest that is here with a disk of its own, as it was at this revision.
+    fn here(revision: u64) -> Instance {
+        let name = ResourceName::parse(GUEST).unwrap();
+        let mut guest = Instance::new(
+            Meta::new(name, Placement::new("eu", "cell-1")),
+            InstanceSpec::default(),
+            InstanceStatus::default(),
+        );
+        guest.spec.node = Some(ME.into());
+        guest.status.node = Some(ME.into());
+        guest.meta.revision = Revision(revision);
+        root_disk::note(&mut guest, root_disk::Seen::Here);
+        guest
+    }
+
+    fn is_kept(record: &Record) -> bool {
+        record.by_their_disk.contains(GUEST)
+    }
+
+    #[test]
+    fn a_guest_is_kept_by_its_disk_only_where_both_say_that_it_is_here() {
+        let mut record = Record::default();
+        remember_its_disk(&mut record, &here(1), ME, true);
+        assert!(is_kept(&record));
+        for elsewhere in [None, Some("node-b".to_string())] {
+            for is_spec in [false, true] {
+                let mut guest = here(2);
+                match is_spec {
+                    true => guest.spec.node = elsewhere.clone(),
+                    false => guest.status.node = elsewhere.clone(),
+                }
+                let mut record = record.clone();
+                remember_its_disk(&mut record, &guest, ME, true);
+                assert!(!is_kept(&record), "{elsewhere:?}, {is_spec}");
+            }
+        }
+    }
+
+    /// A list can be answered from an old copy, and a node nobody hears may have lost the
+    /// guest after it has read it.
+    #[test]
+    fn only_something_newer_says_that_a_disk_keeps_a_guest() {
+        let mut record = Record::default();
+        forget_its_disk(&mut record, &here(5));
+        // An older one is forgotten after it, and changes nothing.
+        forget_its_disk(&mut record, &here(3));
+        for (revision, heard, kept) in [
+            (4, true, false),
+            (5, true, false),
+            (6, false, false),
+            (6, true, true),
+        ] {
+            remember_its_disk(&mut record, &here(revision), ME, heard);
+            assert_eq!(is_kept(&record), kept, "{revision}, {heard}");
+        }
     }
 }

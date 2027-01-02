@@ -1602,6 +1602,9 @@ impl Agent {
             &self.vmm.guests_out_of_reach(),
         );
         self.returned.begin(&host);
+        if self.config.shared_state {
+            self.returned.may_say_that_it_shares();
+        }
         self.look_back(own.as_ref().map(Option::as_ref).map_err(|_| ()));
         let reported = match &own {
             Ok(Some(node)) => node.status.images.iter().cloned().collect(),

@@ -2832,7 +2832,8 @@ records its current `status.lastHeartbeat` in the node label
 switched off or its power is cut, and not only that it is unreachable; if it
 still runs, a guest can run twice and damage its disk. A later heartbeat
 invalidates that confirmation. The agent attempts to kill the guests that can be started
-elsewhere after `spec.fenceAfterS`,
+elsewhere after `spec.fenceAfterS`, and leaves those running that recovery refuses because
+their root disk is only there,
 but an agent crash can leave guests running, so silence alone is never proof.
 The control plane also waits for the configured deadline plus its safety margin.
 See `operations.md` for the fencing and reconciliation procedure.
@@ -2842,7 +2843,8 @@ A node whose `fenceAfterS` is zero — the default — is **never recovered from
 A guest opts in with `spec.onNodeLoss: "restart"` (default `"leave"`). It is recovered
 if its disk can be reached from elsewhere: it boots from a volume, or the lost node has
 `status.sharedState` true. One whose root disk is only on the lost node stays assigned to
-it (`RootDiskOutOfReach`) and is started there once the node is back. One that never got a
+it (`RootDiskOutOfReach`) and is started there once the node is back. That a root disk was
+made there counts whatever `spec.bootVolume` says later. One that never got a
 root disk is recovered from any node.
 
 Why a guest has or has not come back is answered, never written onto it — the

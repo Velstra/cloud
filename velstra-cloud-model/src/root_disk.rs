@@ -66,7 +66,13 @@ fn had_one(guest: &Instance) -> bool {
 
 /// Whether this guest has had a root disk, as far as anybody knows.
 pub fn was_made(guest: &Instance) -> bool {
-    guest.spec.boot_volume.is_empty() && had_one(guest) && !has_none_yet(guest)
+    guest.spec.boot_volume.is_empty() && is_known_to_be_made(guest)
+}
+
+/// Whether a node has said that there is such a disk, whatever the guest boots from by
+/// now. Once that is said it is never taken back.
+pub fn is_known_to_be_made(guest: &Instance) -> bool {
+    had_one(guest) && !has_none_yet(guest)
 }
 
 /// Whether this guest has a root disk, and it is not where the guest is.
@@ -184,6 +190,33 @@ mod tests {
         let mut from_a_volume = guest(true);
         from_a_volume.spec.boot_volume = "projects/p1/volumes/root".into();
         assert!(!is_elsewhere(&from_a_volume, false));
+    }
+
+    /// Who relies on it may have read it long ago.
+    #[test]
+    fn that_a_disk_was_made_is_never_taken_back() {
+        for first in [Seen::Here, Seen::NotWhileItRuns, Seen::NotAfterAMove] {
+            let mut guest = guest(false);
+            assert!(!is_known_to_be_made(&guest));
+            note(&mut guest, Seen::Not);
+            assert!(!is_known_to_be_made(&guest));
+            let mut guest = self::guest(false);
+            note(&mut guest, first);
+            for next in [
+                Seen::Not,
+                Seen::NotAfterAMove,
+                Seen::NotWhileItRuns,
+                Seen::Here,
+            ] {
+                note(&mut guest, next);
+                assert!(is_known_to_be_made(&guest), "{first:?}, {next:?}");
+                crate::disk_id::note_another(&mut guest);
+                crate::disk_id::note_taken(&mut guest, "node-b", false);
+                assert!(is_known_to_be_made(&guest), "{first:?}, {next:?}");
+            }
+            guest.spec.boot_volume = "projects/p1/volumes/root".into();
+            assert!(is_known_to_be_made(&guest) && !was_made(&guest));
+        }
     }
 
     /// Every write of a status wakes who watches it.

@@ -27,10 +27,10 @@ use crate::{
 impl Agent {
     // ---- the node's own object ------------------------------------------
 
-    /// Which directory the guests are in, for a node that shares it. Asked every
-    /// time, because the storage may come off.
-    async fn shared_state_id(&self) -> String {
-        if !self.config.shared_state {
+    /// Which directory the guests are in, for a node that says that it shares it. Asked
+    /// every time, because the storage may come off.
+    async fn shared_state_id(&self, is_shared: bool) -> String {
+        if !is_shared {
             return String::new();
         }
         self.vmm.state_dir_id().await.unwrap_or_else(|e| {
@@ -149,8 +149,9 @@ impl Agent {
         // Reported like everything else about this machine, so a controller
         // deciding whether a guest can move reads a fact rather than a
         // configuration file it has no access to.
-        next.status.shared_state = self.config.shared_state;
-        next.status.shared_state_id = self.shared_state_id().await;
+        next.status.shared_state =
+            self.config.shared_state && self.returned.may_say_that_it_shares();
+        next.status.shared_state_id = self.shared_state_id(next.status.shared_state).await;
         next.status.local_migration_targets = self
             .config
             .disk_transfer
@@ -324,6 +325,8 @@ impl Agent {
             self.lease.heard_at(sent);
         }
         self.returned.was_heard(node.status.last_heartbeat, sent);
+        let is_shared = node.status.shared_state || self.config.shared_state;
+        self.returned.has_said_whether_it_shares(is_shared);
     }
 
     /// Warn, once per process, that this node cannot write its own status — a

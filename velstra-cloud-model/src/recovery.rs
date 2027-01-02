@@ -90,10 +90,7 @@ pub fn may_recover(
             destination: migration.destination().to_string(),
         });
     }
-    if !node.status.shared_state
-        && instance.spec.boot_volume.is_empty()
-        && !root_disk::has_none_yet(instance)
-    {
+    if has_its_root_disk_only_there(instance, node.status.shared_state) {
         return Err(NotRecoverable::RootDiskOutOfReach {
             node: on.to_string(),
         });
@@ -109,6 +106,22 @@ pub fn may_recover(
         }),
         None => Ok(()),
     }
+}
+
+/// Whether recovery is certain to refuse this guest because of its root disk, also if it is
+/// changed after this was asked: no change of the spec takes back that the disk was made.
+///
+/// Its node leaves it running on the strength of this when nobody hears it. So
+/// [`may_recover`] has to go on asking the same, and `is_shared` has to be what the cell
+/// has been told of that node.
+pub fn is_kept_by_its_root_disk(instance: &Instance, is_shared: bool) -> bool {
+    !is_shared && root_disk::is_known_to_be_made(instance)
+}
+
+/// The same, or nobody has said anything of its disk and it does not boot from a volume.
+fn has_its_root_disk_only_there(instance: &Instance, is_shared: bool) -> bool {
+    let may_have_one = instance.spec.boot_volume.is_empty() && !root_disk::has_none_yet(instance);
+    is_kept_by_its_root_disk(instance, is_shared) || (!is_shared && may_have_one)
 }
 
 /// Whether it had a disk open at a place that is not its volume's, and would be started

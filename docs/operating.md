@@ -74,6 +74,7 @@ velstra --project p1 explain instances web-1 recovery
 A guest with `onNodeLoss: restart` is recovered only if it boots from a volume or if the lost
 node said that it shares the directory of its guests, with `VELSTRA_SHARED_STATE=1`.
 `RootDiskOutOfReach` says that it did not: the guest is started there once the node is back.
+If the machine is not off but only cut off, such a guest goes on running on it.
 
 [Recovery after host loss and store restore](operations.md) · [Cold migration of local disks](local-disk-migration.md)
 

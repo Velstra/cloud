@@ -78,7 +78,13 @@ impl Cell {
 
     /// The same, with a disk: it knows what an earlier agent knew.
     pub fn agent_with_disk(&self) -> Agent {
+        self.agent_that_shares(true)
+    }
+
+    /// And other nodes have the directory of its guests as well, or not.
+    pub fn agent_that_shares(&self, is_shared: bool) -> Agent {
         let mut config = velstra_cloud_nodeagent::AgentConfig::new(NODE, REGION, CELL);
+        config.shared_state = is_shared;
         config.guests_file = Some(self.disk.path().join("guests.json"));
         Agent::new(
             self.flaky.clone(),
@@ -89,7 +95,8 @@ impl Cell {
         .pretend_no_networks()
     }
 
-    /// Recovery starts this guest on another node if this one is lost.
+    /// Recovery starts this guest on another node if this one is lost and the other one
+    /// has its disk.
     pub async fn may_be_recovered(&self, guest: &str) {
         edit_instance(&self.store, guest, |spec| {
             spec.on_node_loss = velstra_cloud_model::ha::OnNodeLoss::Restart

@@ -414,17 +414,29 @@ impl CellView {
             .find(|m| m.guest() == guest)
             .map(|m| m.meta.name.to_string());
         moving
-            .or_else(|| {
-                self.unread_migrations
-                    .values()
-                    .find(|m| match m.text("spec/instance") {
-                        Told::Is(instance) => instance == guest,
-                        Told::Nothing => false,
-                        Told::Unknown => m.is_beside(guest),
-                    })
-                    .map(|m| m.name.clone())
-            })
+            .or_else(|| self.unread_move_of(guest).map(|m| m.name.clone()))
             .map(|migration| format!("{migration} may be moving it and cannot be read"))
+    }
+
+    /// A move nobody could read that is of this guest, or may be.
+    fn unread_move_of(&self, guest: &str) -> Option<&Unread> {
+        let mut unread = self.unread_migrations.values();
+        unread.find(|m| match m.text("spec/instance") {
+            Told::Is(instance) => instance == guest,
+            Told::Nothing => false,
+            Told::Unknown => m.is_beside(guest),
+        })
+    }
+
+    /// Whether this guest is being moved, as far as was last read.
+    pub fn is_being_moved(&self, guest: &str) -> bool {
+        let mut moves = self.migrations.iter();
+        moves.any(|m| m.guest() == guest && velstra_cloud_model::handover::is_open(m))
+    }
+
+    /// The same, or nobody can read whether it is.
+    pub fn may_be_moved(&self, guest: &str) -> bool {
+        self.is_being_moved(guest) || self.unread_move_of(guest).is_some()
     }
 
     /// Whether there is a record of a move that was to bring this guest to this node. For
