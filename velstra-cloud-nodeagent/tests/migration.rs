@@ -2085,10 +2085,21 @@ async fn a_guest_with_a_disk_at_another_place_is_not_stopped_for_a_move() {
         assert!(why.message.contains(volume), "{why:?}");
     }
 
-    // Somebody has decided: it is stopped and started again, with its own disk.
+    // Nor does it go once it is down: the destination would start it from its volume.
     cell.source_vmm.does_not_say_its_disks(I1, false);
     cell.source_vmm.vanish(I1);
+    for _ in 0..3 {
+        cell.source.resync().await;
+        cell.destination.resync().await;
+    }
+    let guest = read_instance(&cell.store, I1).await;
+    assert_eq!(guest.status.node.as_deref(), Some(SOURCE));
+    assert!(!cell.source_vmm.is_running(I1) && !cell.destination_vmm.is_running(I1));
+
+    // Somebody has decided: it is to be stopped.
+    edit_instance(&cell.store, I1, |s| s.desired_state = DesiredState::Stopped).await;
     for agent in [
+        &cell.source,
         &cell.source,
         &cell.source,
         &cell.destination,

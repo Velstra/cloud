@@ -1374,6 +1374,8 @@ impl Agent {
                 theirs.is_some() && theirs == here
             })
             .filter(|other| !other.meta.is_deleting())
+            // Nobody knows when that one starts.
+            .filter(|other| !open_disks::is_held_down(other, host))
             .map(|other| {
                 let name = other.meta.name.to_string();
                 // What this machine sees, falling back to what was last
@@ -2300,6 +2302,16 @@ impl Agent {
             // the fact observable, and it does that in the status below.
             let work: Vec<Action> = actions.into_iter().filter(|a| !is_release(a)).collect();
             if work.is_empty() {
+                break;
+            }
+            // Before anything of a start is done: what is left of its hypervisor says
+            // where the other disk is.
+            let starts =
+                |a: &Action| matches!(a, Action::StartVm { .. } | Action::RestartCrashedVm { .. });
+            if work.iter().any(starts)
+                && let Some(why) = cell.misplaced.keeps_down(stored)
+            {
+                outcome = Err(why);
                 break;
             }
             // Doing it again asks for exactly the same thing: this is as far as

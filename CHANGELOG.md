@@ -198,6 +198,11 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   the same rule. Its new reasons are `MayRunAtTheDestination`, `MigrationNotSettled`,
   `MigrationUnreadable` and `DiskOutOfPlace`. A guest with a disk out of place is recovered
   once its `spec.desiredState` is `Stopped`.
+- **A guest that goes down with a disk open at the wrong place stays down.** Its node starts
+  it again once its `spec.desiredState` has been `Stopped`; until then `DisksInPlace` stays
+  `False` and the alert `disk-out-of-place` names the place. See *When a disk is open at the
+  wrong place* in `docs/operating.md`. *Upgrading:* before a node is restarted, look for the
+  alert.
 - **A node that is not heard from ends the guests that can run on another node:** those
   with `onNodeLoss: restart` and those that are being moved. A guest with `leave` runs on.
   The guests are killed at `spec.fenceAfterS` after the last heartbeat, whatever the node is

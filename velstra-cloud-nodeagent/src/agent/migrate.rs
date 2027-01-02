@@ -329,7 +329,9 @@ impl Agent {
 
             // The destination would start it from the volume, without what is
             // written at the other place.
-            if running_here && let Some(why) = cell.misplaced.keeps_here(&current) {
+            if (running_here || cell.misplaced.is_held(&name))
+                && let Some(why) = cell.misplaced.keeps_here(&current)
+            {
                 moving.trouble.insert(name, why);
                 continue;
             }
