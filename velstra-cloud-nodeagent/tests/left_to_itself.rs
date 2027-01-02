@@ -22,6 +22,9 @@ use velstra_cloud_nodeagent::Agent;
 const ELSEWHERE: &str = "node-b";
 const FENCE_AFTER_S: u32 = 60;
 const MOVE: &str = "projects/p1/migrations/m1";
+/// A guest that is being moved, and so ends at every deadline.
+const MOVING: &str = "projects/p1/instances/moving";
+const MOVING_PORT: &str = "projects/p1/ports/moving";
 const VOLUME: &str = "projects/p1/volumes/root";
 
 /// What the node has said of the directory of its guests, and how much of it has arrived.
@@ -38,12 +41,14 @@ enum Shares {
     SinceThenUnanswered,
     /// It was started with it, and without it again, and was not heard in between.
     ForAMomentUnheard,
+    /// The same, and the cell has taken it.
+    ForAMomentUnanswered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Disk {
     Made,
-    /// The node has made it, and has not read yet that the cell knows.
+    /// The cell knows that it was made, and the node has last read that nobody said so.
     MadeUnread,
     NotMade,
     LeftThere,
@@ -56,6 +61,8 @@ enum Move {
     Ended,
     Open,
     Unreadable,
+    /// It is asked for when the node is not heard any more.
+    AfterTheCut,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +87,7 @@ impl Case {
             SinceThenUnheard,
             SinceThenUnanswered,
             ForAMomentUnheard,
+            ForAMomentUnanswered,
         ];
         let disks = [
             Disk::Made,
@@ -88,7 +96,13 @@ impl Case {
             Disk::LeftThere,
             Disk::NotSaid,
         ];
-        let moves = [Move::Never, Move::Ended, Move::Open, Move::Unreadable];
+        let moves = [
+            Move::Never,
+            Move::Ended,
+            Move::Open,
+            Move::Unreadable,
+            Move::AfterTheCut,
+        ];
         let mut all = Vec::new();
         for shares in shares {
             for disk in disks {
@@ -109,9 +123,15 @@ impl Case {
     }
 
     fn is_left(&self) -> bool {
+        // A node that can still read sees the move, and ends the guest for it.
+        let knows_of_no_move = match self.moves {
+            Move::Never | Move::Ended => true,
+            Move::AfterTheCut => self.is_restarted,
+            Move::Open | Move::Unreadable => false,
+        };
         [Shares::Never, Shares::NotAnyMore].contains(&self.shares)
             && self.disk == Disk::Made
-            && [Move::Never, Move::Ended].contains(&self.moves)
+            && knows_of_no_move
     }
 
     async fn play(self) -> Outcome {
@@ -122,10 +142,13 @@ impl Case {
             Shares::SinceThenUnheard,
             Shares::SinceThenUnanswered,
             Shares::ForAMomentUnheard,
+            Shares::ForAMomentUnanswered,
         ]
         .contains(&self.shares);
         let mut agent = heard(&cell, shared_before).await;
-        self.move_it(&cell).await;
+        if self.moves != Move::AfterTheCut {
+            self.move_it(&cell).await;
+        }
         self.say_of_the_disk(&cell).await;
         match self.shares {
             Shares::NotAnyMore => agent = restarted(agent, &cell, false),
@@ -138,14 +161,27 @@ impl Case {
         // The agent has looked at the disk itself by now.
         self.say_of_the_disk(&cell).await;
         cell.flaky.cut();
+        assert!(all_run(&cell), "before the restart: {self:?}");
         agent = self.start_again_unheard(agent, &cell).await;
+        if self.moves == Move::AfterTheCut {
+            self.move_it(&cell).await;
+        }
         if self.boots_from_a_volume_since {
             edit_instance(&cell.store, GUEST, |spec| spec.boot_volume = VOLUME.into()).await;
         }
+        assert!(all_run(&cell), "before the deadline: {self:?}");
         self.let_the_deadline_pass(agent, &cell).await;
+        assert!(!cell.vmm.is_running(MOVING), "no deadline: {self:?}");
+        let is_left = cell.vmm.is_running(GUEST);
+        let is_recovered = is_recovered(&cell, GUEST).await;
+        if is_left {
+            // Nothing but the disk that only this node has keeps it from that.
+            the_cell_takes(&cell, true).await;
+            assert!(self::is_recovered(&cell, GUEST).await, "{self:?}");
+        }
         Outcome {
-            is_left: cell.vmm.is_running(GUEST),
-            is_recovered: is_recovered(&cell, GUEST).await,
+            is_left,
+            is_recovered,
         }
     }
 
@@ -160,7 +196,9 @@ impl Case {
                 };
                 (ELSEWHERE, NODE, ended)
             }
-            Move::Open | Move::Unreadable => (NODE, ELSEWHERE, MigrationStatus::default()),
+            Move::Open | Move::Unreadable | Move::AfterTheCut => {
+                (NODE, ELSEWHERE, MigrationStatus::default())
+            }
         };
         let mode = MigrationMode::Live;
         create_migration(&cell.store, MOVE, GUEST, from, to, mode, status).await;
@@ -195,26 +233,24 @@ impl Case {
     }
 
     async fn start_again_unheard(&self, agent: Agent, cell: &Cell) -> Agent {
-        let shares: &[bool] = match self.shares {
-            Shares::NotAnyMoreUnheard | Shares::NotAnyMoreUnanswered => &[false],
-            Shares::SinceThenUnheard | Shares::SinceThenUnanswered => &[true],
-            Shares::ForAMomentUnheard => &[true, false],
-            _ => return agent,
+        // How it is started, and what of it the cell takes although the node hears nothing.
+        let (shares, taken): (&[bool], Option<bool>) = match self.shares {
+            Shares::NotAnyMoreUnheard => (&[false], None),
+            Shares::NotAnyMoreUnanswered => (&[false], Some(false)),
+            Shares::SinceThenUnheard => (&[true], None),
+            Shares::SinceThenUnanswered => (&[true], Some(true)),
+            Shares::ForAMomentUnheard => (&[true, false], None),
+            Shares::ForAMomentUnanswered => (&[true, false], Some(true)),
+            Shares::Never | Shares::NotAnyMore | Shares::SinceThen => return agent,
         };
         let mut agent = agent;
         for is_shared in shares {
             agent = restarted(agent, cell, *is_shared);
             agent.resync().await;
+            if taken == Some(*is_shared) {
+                the_cell_takes(cell, *is_shared).await;
+            }
         }
-        let taken = match self.shares {
-            Shares::NotAnyMoreUnanswered => false,
-            Shares::SinceThenUnanswered => true,
-            _ => return agent,
-        };
-        let mut node = read_node(&cell.store, NODE).await;
-        node.status.shared_state = taken;
-        let writer = Writer::agent(NODE);
-        nodes(&cell.store).update(&node, &writer).await.unwrap();
         agent
     }
 
@@ -232,13 +268,15 @@ impl Case {
             | Shares::NotAnyMore
             | Shares::NotAnyMoreUnheard
             | Shares::NotAnyMoreUnanswered
-            | Shares::ForAMomentUnheard => false,
+            | Shares::ForAMomentUnheard
+            | Shares::ForAMomentUnanswered => false,
         };
         for kind in ["nodes", "instances", "migrations"] {
             cell.flaky.stop_answering(kind);
         }
         let agent = restarted(agent, cell, is_shared);
         agent.resync().await;
+        assert!(all_run(cell), "before the deadline: {self:?}");
         agent.pretend_time_passed(long);
         agent.resync().await;
         agent.resync().await;
@@ -250,10 +288,38 @@ struct Outcome {
     is_recovered: bool,
 }
 
-/// Both guests are restarted elsewhere if this node is lost, as far as they can be.
+fn all_run(cell: &Cell) -> bool {
+    let mut guests = [GUEST, OTHER, MOVING].into_iter();
+    guests.all(|guest| cell.vmm.is_running(guest))
+}
+
+/// A report of this node arrives, and the node is not told so.
+async fn the_cell_takes(cell: &Cell, is_shared: bool) {
+    let mut node = read_node(&cell.store, NODE).await;
+    node.status.shared_state = is_shared;
+    let writer = Writer::agent(NODE);
+    nodes(&cell.store).update(&node, &writer).await.unwrap();
+}
+
+/// The guests are restarted elsewhere if this node is lost, as far as they can be, and one
+/// of them is being moved.
 async fn a_node_with_guests() -> Cell {
     let cell = Cell::new().await;
     cell.add_second_guest().await;
+    create_port_in_groups(&cell.store, MOVING_PORT, "10.0.0.7/24", NODE, &[GROUP]).await;
+    let on = Some(NODE);
+    create_instance(&cell.store, MOVING, on, on, &[MOVING_PORT]).await;
+    cell.may_be_recovered(MOVING).await;
+    create_migration(
+        &cell.store,
+        "projects/p1/migrations/moving",
+        MOVING,
+        NODE,
+        ELSEWHERE,
+        MigrationMode::Live,
+        MigrationStatus::default(),
+    )
+    .await;
     cell.may_be_recovered(GUEST).await;
     cell.may_be_recovered(OTHER).await;
     let mut node = read_node(&cell.store, NODE).await;
@@ -269,7 +335,7 @@ async fn heard(cell: &Cell, is_shared: bool) -> Agent {
     for _ in 0..4 {
         agent.resync().await;
     }
-    assert!(cell.vmm.is_running(GUEST) && cell.vmm.is_running(OTHER));
+    assert!(all_run(cell));
     let node = read_node(&cell.store, NODE).await;
     assert_eq!(node.status.shared_state, is_shared);
     agent
@@ -405,27 +471,19 @@ async fn a_node_behind_the_api_leaves_it_running_as_well() {
     for _ in 0..4 {
         agent.resync().await;
     }
-    assert!(cell.vmm.is_running(GUEST) && cell.vmm.is_running(OTHER));
+    assert!(all_run(&cell));
     let was_made = |c: &Condition| c.kind == ROOT_DISK && c.status == ConditionStatus::True;
     let guest = read_instance(&cell.store, GUEST).await;
     assert!(guest.status.conditions.iter().any(was_made));
 
-    create_migration(
-        &cell.store,
-        MOVE,
-        OTHER,
-        NODE,
-        ELSEWHERE,
-        MigrationMode::Live,
-        MigrationStatus::default(),
-    )
-    .await;
-    agent.resync().await;
     cell.flaky.cut();
     agent.pretend_last_report_was(Duration::from_secs(600));
     agent.resync().await;
     agent.resync().await;
     assert!(cell.vmm.is_running(GUEST), "ended for nothing");
-    assert!(!cell.vmm.is_running(OTHER), "may have arrived, and runs on");
+    assert!(
+        !cell.vmm.is_running(MOVING),
+        "may have arrived, and runs on"
+    );
     assert!(!is_recovered(&cell, GUEST).await);
 }
