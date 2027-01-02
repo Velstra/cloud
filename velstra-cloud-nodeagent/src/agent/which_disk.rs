@@ -263,7 +263,8 @@ impl Agent {
         Ok(self.vmm.disk_path(guest).filter(|_| is_there))
     }
 
-    /// The same for a capture, which reads it.
+    /// The same for a capture, which reads it. The project reads what this says, so why the
+    /// storage does not say is only in the log.
     pub(super) async fn disk_to_read(&self, guest: &str) -> std::result::Result<PathBuf, String> {
         match self.disk_file(guest).await {
             Ok(Some(path)) => Ok(path),
@@ -271,7 +272,12 @@ impl Agent {
                 "{guest} has no disk this node can read. A guest whose root disk is a pool volume \
                  is captured from the pool, not from here."
             )),
-            Err(error) => Err(format!("the root disk of {guest} cannot be read: {error}")),
+            Err(error) => {
+                tracing::warn!(instance = %guest, %error, "its root disk cannot be read for a capture");
+                Err(format!(
+                    "the root disk of {guest} cannot be read at the moment"
+                ))
+            }
         }
     }
 
@@ -402,5 +408,24 @@ mod tests {
         agent.is_to_get_a_disk(&guest).await.unwrap();
         let id = vmm.root_disk_id(name).await.unwrap();
         assert_eq!(id, Some(disk_id::given_by(&guest, "node-a")));
+    }
+
+    /// A project reads it at its capture: no directory, and nothing about the storage.
+    #[tokio::test]
+    async fn why_a_disk_is_not_captured_names_nothing_of_the_node() {
+        let vmm = FakeNetwork::new().host("node-a");
+        let config = AgentConfig::new("node-a", "eu", "cell-1");
+        let (store, wires) = (Arc::new(MemoryStore::new()), Arc::new(FakeDatapath::new()));
+        let agent = Agent::new(store, config, Arc::new(vmm.clone()), wires);
+        let name = "projects/p1/instances/i1";
+        let file = std::path::Path::new("/srv/guests/i1/root.raw");
+        vmm.with_disk_file(name, file.into());
+        vmm.has_a_copy(name, "a-move");
+        assert_eq!(agent.disk_to_read(name).await.unwrap(), file);
+
+        vmm.disk_answers(name, false);
+        let why = agent.disk_to_read(name).await.unwrap_err();
+        let said = "the root disk of projects/p1/instances/i1 cannot be read at the moment";
+        assert_eq!(why, said);
     }
 }

@@ -13,15 +13,19 @@ pub(crate) const DRAFT: &str = "root.id.new";
 /// The id in this directory. One that is empty or makes no sense is none. An error when the
 /// storage does not say: that is no word about the disk.
 pub(crate) async fn read(dir: &Path) -> Result<Option<String>> {
-    on_file_within(dir, LOOK_TAKES, |dir| match std::fs::read(dir.join(FILE)) {
+    on_file_within(dir, LOOK_TAKES, |dir| Ok(read_here(dir)?)).await
+}
+
+/// The same for a call that is off the worker threads already.
+pub(crate) fn read_here(dir: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(dir.join(FILE)) {
         Ok(found) => {
             let text = String::from_utf8_lossy(&found);
             Ok(disk_id::read(&text).map(str::to_string))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    })
-    .await
+        Err(e) => Err(e),
+    }
 }
 
 /// Write it, as a whole or not at all.

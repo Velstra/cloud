@@ -356,6 +356,11 @@ the guest back. The log of the node names it.
 4. Destroy the storage or the disks of the machine, or remove the directory before either
    is used again. Once no guest is left on a lost node, the node can be deleted.
 
+   If the storage did not answer and several nodes share it, reboot the node that `Released`
+   named before the storage answers again, or give no new guest the name of the deleted one.
+   A delete that this node has begun can otherwise still be carried out then, in the directory
+   that the new guest has under this name.
+
 A guest that is not being deleted cannot be forced: delete it first, so that its node can
 take it away.
 

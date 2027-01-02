@@ -30,7 +30,7 @@ use crate::{
     file_calls::on_file_within,
     host::{HostError, Result, VmRequest},
     image_fetch::{Arrived, arriving_as, forget_unfinished},
-    progress,
+    progress, root_id,
 };
 
 /// Whose systemd runs the guests.
@@ -1478,9 +1478,23 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 /// that a delete that ends halfway finds its disk again.
 ///
 /// A large file can take a while on some filesystems. What takes longer goes on by itself,
-/// and until it has ended nothing else is done in this directory: see [`on_file_within`].
+/// and until it has ended this agent does nothing else in this directory: see
+/// [`on_file_within`]. Another node with the same directory may, so what comes late removes
+/// nothing if another disk is there by then.
 pub async fn delete_guest_dir(dir: &Path) -> Result<()> {
-    on_file_within(dir, CHANGE_TAKES, |dir| Ok(remove_guest_dir(dir)?)).await
+    let id = root_id::read(dir).await?;
+    on_file_within(dir, CHANGE_TAKES, move |dir| remove_if_still(dir, id)).await
+}
+
+/// Remove it if the disk in it is still the one with this id.
+fn remove_if_still(dir: &Path, id: Option<String>) -> Result<()> {
+    if root_id::read_here(dir)? != id {
+        return Err(HostError::failed(format!(
+            "another root disk has come to {} in the meantime, so nothing is deleted there",
+            dir.display()
+        )));
+    }
+    Ok(remove_guest_dir(dir)?)
 }
 
 fn remove_guest_dir(dir: &Path) -> std::io::Result<()> {
@@ -1562,6 +1576,28 @@ mod tests {
         let file = root.path().join("file");
         std::fs::write(&file, "").unwrap();
         assert!(super::remove_guest_dir(&file.join("guest")).is_err());
+    }
+
+    /// A delete can come late, when another guest has the directory.
+    #[test]
+    fn a_late_delete_leaves_the_disk_of_another() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("guest");
+        let id = |id: &str| Some(id.to_string());
+        for (then, now, goes) in [
+            (id("one.node-a"), "two.node-b", false),
+            (None, "two.node-b", false),
+            (id("one.node-a"), "one.node-a", true),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("root.raw"), "a disk").unwrap();
+            std::fs::write(dir.join("root.id"), now).unwrap();
+            let done = super::remove_if_still(&dir, then.clone());
+            assert_eq!(done.is_ok(), goes, "{then:?}, {now}: {done:?}");
+            assert_eq!(dir.join("root.raw").exists(), !goes, "{then:?}, {now}");
+            assert_eq!(dir.join("root.id").exists(), !goes, "{then:?}, {now}");
+        }
+        super::remove_if_still(&dir, None).expect("nothing is there");
     }
 
     /// A copy that never came to its end is somebody's data as much as a whole disk.
