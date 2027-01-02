@@ -56,7 +56,7 @@ use velstra_cloud_model::{
     root_disk as guests_disk,
 };
 use velstra_cloud_store::{Store, TypedStore};
-use which_disk::InPlace;
+use which_disk::{Files, InPlace};
 
 use crate::{
     cell::{CellReader, StoreCell},
@@ -99,7 +99,8 @@ use closed::Closed;
 use migrate::Moving;
 use reading::{CellView, Known, NoWire};
 use status::{
-    attachment_condition, fetching_condition, host_condition, observe_instance, release_condition,
+    attachment_condition, fetching_condition, has_let_go, host_condition, not_let_go,
+    observe_instance, release_condition,
 };
 
 /// How often a single object may be pushed forward within one pass.
@@ -2191,6 +2192,9 @@ impl Agent {
         // Its root disk. Not asked of one that boots from a volume.
         let mut disk = None;
         let mut is_disk_elsewhere = false;
+        // Of one that is being deleted: whether its files are, and why not.
+        let mut files = Files::Untouched;
+        let mut unread = None;
         let mut previous: Option<Vec<Action>> = None;
         let mut closed: BTreeMap<String, Closed> = BTreeMap::new();
         // Outside the round loop: the note has to survive to the report below,
@@ -2238,6 +2242,11 @@ impl Agent {
                         is_disk_elsewhere = guests_disk::is_elsewhere(&observed, gib.is_some());
                         disk = Some(found);
                         gib
+                    }
+                    // It can be ended without its disk, and its ports can go.
+                    Err(why) if stored.meta.is_deleting() => {
+                        unread = Some(why.to_string());
+                        None
                     }
                     Err(why) => {
                         outcome = Err(why.to_string());
@@ -2309,8 +2318,12 @@ impl Agent {
             for action in &work {
                 let done = match action {
                     Action::DeleteVm { .. } => {
-                        let deleted = self.delete_guest(stored, disk.as_ref()).await;
-                        deleted.map_err(Undone::from)
+                        let found = match unread.take() {
+                            Some(why) => Err(why),
+                            None => Ok(disk.as_ref()),
+                        };
+                        let deleted = self.end_and_delete(stored, found).await;
+                        deleted.map(|left| files = left).map_err(Undone::from)
                     }
                     _ => self.perform_instance(action, stored, &taps, cell).await,
                 };
@@ -2386,6 +2399,9 @@ impl Agent {
                 taps.entry(port.clone()).or_insert_with(|| shut.tap.clone());
             }
         }
+        if let (Ok(()), Files::Left(why)) = (&outcome, &files) {
+            outcome = Err(why.clone());
+        }
         if let (Ok(()), None, Some(why)) = (&outcome, &waits, closed::runs_without(&closed)) {
             outcome = Err(why);
         }
@@ -2396,13 +2412,32 @@ impl Agent {
             });
         }
 
-        // "Let go" is an observation, not a conclusion drawn from the action
-        // list: this node holds nothing of the object when no guest of it is
-        // here and none of its ports are in the datapath.
-        let released = stored.meta.is_deleting()
+        // This node holds nothing of the object when no guest of it is here, none of its
+        // ports are in the datapath, and the delete of its files has succeeded, now or
+        // before. That no process is left says nothing of its disk.
+        let deleting = stored.meta.is_deleting();
+        let is_down = deleting
             && !transferring
-            && !host.vms.contains_key(&name)
+            && !host.may_run(&name)
             && stored.spec.ports.iter().all(|p| !taps.contains_key(p));
+        let is_deleted = outcome.is_ok() && matches!(files, Files::Deleted);
+        let has_let_go = is_down
+            && !host.vms.contains_key(&name)
+            && (is_deleted || has_let_go(&stored.status.conditions));
+        let released = match &outcome {
+            Err(why) if deleting && !has_let_go => {
+                let only_files = is_down && matches!(files, Files::Left(_));
+                let disk = self.vmm.disk_path(&name);
+                not_let_go(
+                    &self.config.node,
+                    disk.as_deref(),
+                    why,
+                    only_files,
+                    acted_on,
+                )
+            }
+            _ => release_condition(has_let_go, deleting, acted_on),
+        };
 
         let mut next = stored.clone();
         next.status.node = Some(self.config.node.clone());
@@ -2486,10 +2521,7 @@ impl Agent {
         }
         cell.misplaced.say_on_guest(&mut next);
         open_disks::say_what_is_missing(&mut next, &host);
-        set_condition(
-            &mut next.status.conditions,
-            release_condition(released, stored.meta.is_deleting(), acted_on),
-        );
+        set_condition(&mut next.status.conditions, released);
         if outcome.is_err() {
             pass.failures += 1;
         }

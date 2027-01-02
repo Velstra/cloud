@@ -2522,7 +2522,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -2859,7 +2859,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -3258,7 +3258,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -3657,7 +3657,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -4056,7 +4056,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -4798,7 +4798,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -5197,7 +5197,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -5596,7 +5596,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -5995,7 +5995,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -6542,7 +6542,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -7468,7 +7468,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -7920,7 +7920,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -8441,7 +8441,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -8947,7 +8947,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -9391,7 +9391,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -9764,7 +9764,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -10350,7 +10350,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -10846,7 +10846,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -11290,7 +11290,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -12093,7 +12093,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -12537,7 +12537,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -12910,7 +12910,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -13567,7 +13567,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -14073,7 +14073,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -14517,7 +14517,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -14961,7 +14961,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -15405,7 +15405,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -15849,7 +15849,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -16506,7 +16506,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -17029,7 +17029,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -17428,7 +17428,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -17827,7 +17827,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,
@@ -18614,7 +18614,7 @@
             }
           },
           {
-            "description": "For a cell operator, and only for an object that cannot be read: delete it although other objects that cannot be read may name it.",
+            "description": "For a cell operator: delete an object that cannot be read although other objects that cannot be read may name it, or a guest or port that is being deleted and whose node or storage is gone for good.",
             "in": "query",
             "name": "force",
             "required": false,

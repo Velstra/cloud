@@ -212,6 +212,14 @@ pub trait Collection: Send + Sync {
     async fn patch(&self, name: &str, patch: &Patch, expect: Option<Revision>) -> ApiResult<Value>;
     async fn delete(&self, name: &str, expect: Option<Revision>) -> ApiResult<Deleted>;
 
+    /// Go on with a delete without whoever holds the object by this finalizer.
+    async fn delete_without(
+        &self,
+        name: &str,
+        finalizer: &str,
+        expect: Revision,
+    ) -> ApiResult<Deleted>;
+
     /// Write only the `status` of an object, as `writer` — the one write a node
     /// agent makes, and the seam that makes `--api` mode a real trust boundary.
     ///
@@ -699,6 +707,31 @@ where
             }
         }
         Err(last.expect("a loop that fell through has an error"))
+    }
+
+    async fn delete_without(
+        &self,
+        name: &str,
+        finalizer: &str,
+        expect: Revision,
+    ) -> ApiResult<Deleted> {
+        let mut resource = self.read(name).await?;
+        if resource.meta.revision != expect {
+            return Err(ApiError::conflict(resource.meta.revision));
+        }
+        resource.meta.remove_finalizer(finalizer);
+        let by = Writer::controller(API_WRITER);
+        let revision = self.store.update(&resource, &by).await?;
+        resource.meta.revision = revision;
+        match self.delete_once(name, Some(revision)).await {
+            // Its controller has seen that nothing holds it any more, and was faster.
+            Err(e) if e.code == Code::NotFound => Ok(Deleted {
+                operation: None,
+                resource: Self::document(&resource)?,
+                gone: true,
+            }),
+            deleted => deleted,
+        }
     }
 
     async fn report_status(

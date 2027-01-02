@@ -61,6 +61,7 @@ mod grants;
 mod half_done;
 mod image_servers;
 mod left_disks;
+mod letting_go;
 mod maintenance;
 mod monitors;
 mod offboarding;
@@ -5387,7 +5388,8 @@ impl Api {
     }
 
     /// Take away an object nobody can read although others that cannot be read
-    /// either may name it.
+    /// either may name it, or one that is being deleted and whose node never lets
+    /// go of it.
     ///
     /// For a cell operator, who can look into the store and at the machines. What
     /// can be read and names it still keeps it: that is known, and can be changed.
@@ -5417,16 +5419,10 @@ impl Api {
         // port, or a guest with no image, at a moment nobody connects to this
         // request.
         let unread = self.is_unreadable(name).await?;
-        if forced && !unread {
-            let kind = self.collection(name.collection())?;
-            if kind.get(&name.to_string()).await?.is_none() {
-                return Err(ApiError::not_found(name));
-            }
-            return Err(ApiError::new(
-                Code::FailedPrecondition,
-                format!("{name} can be read, so its delete is not one to force"),
-            ));
-        }
+        let without_its_node = match forced && !unread {
+            true => Some(self.may_go_without_its_node(name).await?),
+            false => None,
+        };
         let Holders { known, possible } = self.holders(name, unread).await?;
         // Force helps where nothing that can be read stands in the way.
         let force_would_do = unread && known.is_empty();
@@ -5451,6 +5447,9 @@ impl Api {
                      point at.{way_out}"
                 ),
             ));
+        }
+        if let Some(judged) = without_its_node {
+            return self.delete_without_its_node(name, judged, who).await;
         }
         let collection = self.collection(name.collection())?;
         let kept = self.keep_the_name(name).await?;

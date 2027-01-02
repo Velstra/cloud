@@ -1782,8 +1782,8 @@ async fn delete(
         (true, None) => api.force_delete(&name, &who).await?,
         (true, Some(_)) => {
             return Err(ApiError::invalid(
-                "a forced delete is for an object that cannot be read, and such an object has no \
-                 revision to match",
+                "a forced delete takes no revision to match: an object that cannot be read has \
+                 none, and for any other the API checks it itself",
             )
             .at("If-Match"));
         }

@@ -1455,8 +1455,43 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
     }
 }
 
+/// Delete the directory of a guest. Done if there is none, and an error if that cannot be
+/// told.
+///
+/// The root disk goes first: what says whose it is stays beside it until it is gone, so
+/// that a delete that ends halfway finds its disk again.
+pub(crate) fn delete_guest_dir(dir: &Path) -> std::io::Result<()> {
+    let unless_gone = |done: std::io::Result<()>| match done {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    unless_gone(std::fs::remove_file(dir.join(ROOT_DISK)))?;
+    unless_gone(std::fs::remove_dir_all(dir))
+}
+
 #[cfg(test)]
 mod tests {
+    /// What says whose disk it is must not be gone while the disk is still there.
+    #[test]
+    fn the_directory_of_a_guest_goes_with_its_disk_first() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("guest");
+        super::delete_guest_dir(&dir).expect("nothing is there");
+        // A directory in its place is a root disk that cannot be unlinked.
+        std::fs::create_dir_all(dir.join("root.raw")).unwrap();
+        std::fs::write(dir.join("root.id"), "an id").unwrap();
+        assert!(super::delete_guest_dir(&dir).is_err());
+        assert!(dir.join("root.id").exists());
+        std::fs::remove_dir(dir.join("root.raw")).unwrap();
+        std::fs::write(dir.join("root.raw"), "a disk").unwrap();
+        super::delete_guest_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        // What cannot be looked at is not gone.
+        let file = root.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(super::delete_guest_dir(&file.join("guest")).is_err());
+    }
+
     /// A copy that never came to its end is somebody's data as much as a whole disk.
     #[tokio::test]
     async fn a_directory_says_what_it_has_of_a_disk() {

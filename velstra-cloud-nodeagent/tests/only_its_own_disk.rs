@@ -275,6 +275,12 @@ async fn the_delete_of_a_guest_that_boots_from_a_volume_leaves_a_disk_that_is_th
         assert_eq!(cell.a.has_a_disk().await, has_a_file, "{case}");
         let guest = cell.guest().await;
         let said = condition(&guest.status.conditions, "Released");
+        // What could not be looked at may be its own.
+        let has_let_go = said.status == ConditionStatus::True;
+        assert_eq!(has_let_go, can_be_read, "{case}: {said:?}");
+        cell.a.passes().await;
+        let guest = cell.guest().await;
+        let said = condition(&guest.status.conditions, "Released");
         assert_eq!(said.status, ConditionStatus::True, "{case}: {said:?}");
     }
 }

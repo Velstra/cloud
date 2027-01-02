@@ -418,8 +418,9 @@ fn collection_paths(
         parameters.push(query_param(
             "force",
             "boolean",
-            "For a cell operator, and only for an object that cannot be read: delete it although \
-             other objects that cannot be read may name it.",
+            "For a cell operator: delete an object that cannot be read although other objects that \
+             cannot be read may name it, or a guest or port that is being deleted and whose node \
+             or storage is gone for good.",
         ));
         object.insert("delete".into(), json!({
             "tags": [title],

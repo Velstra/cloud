@@ -7,6 +7,7 @@
 
 use velstra_cloud_model::{
     cpu::GuestCpu,
+    letting_go::{DISK_NOT_DELETED, NOT_TAKEN_DOWN},
     meta::{Condition, ConditionStatus, Timestamp},
     resources::{Attachment, GuestUsage, InstanceState, InstanceStatus},
 };
@@ -329,6 +330,41 @@ pub(super) fn release_condition(released: bool, deleting: bool, at_generation: u
             at_generation,
         )
     }
+}
+
+/// Whether this node has said before that it holds nothing of an object.
+pub(super) fn has_let_go(conditions: &[Condition]) -> bool {
+    let said = velstra_cloud_model::meta::condition(conditions, "Released");
+    said.is_some_and(|c| c.status == ConditionStatus::True)
+}
+
+/// `Released` of a guest that is being deleted and that this node cannot take away. `disk`
+/// is its root disk, and `only_files` says that no process and no port of it is left.
+pub(super) fn not_let_go(
+    node: &str,
+    disk: Option<&std::path::Path>,
+    why: &str,
+    only_files: bool,
+    at_generation: u64,
+) -> Condition {
+    let dir = disk.and_then(std::path::Path::parent);
+    let place = dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
+    let (reason, what) = match only_files {
+        true => (DISK_NOT_DELETED, "what is left of this guest"),
+        false => (NOT_TAKEN_DOWN, "this guest"),
+    };
+    let message = format!(
+        "{node} could not delete {what}{place}, and tries again by itself: {why}. If the node or \
+         its storage is gone for good, see \"When a deleted guest does not go\" in \
+         docs/operating.md"
+    );
+    Condition::new(
+        "Released",
+        ConditionStatus::Unknown,
+        reason,
+        &message,
+        at_generation,
+    )
 }
 
 /// What `Ready` means for an attachment.

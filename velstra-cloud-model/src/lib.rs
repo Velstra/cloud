@@ -34,6 +34,7 @@ pub mod images;
 pub mod installed;
 pub mod internet;
 pub mod ipam;
+pub mod letting_go;
 pub mod limit;
 pub mod loadbalancer;
 pub mod maintenance;

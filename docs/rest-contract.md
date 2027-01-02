@@ -528,6 +528,12 @@ with `PERMISSION_DENIED` for anybody else, and with `FAILED_PRECONDITION` for an
 object that can be read, or that a readable object still names. The answer names in
 `passedOver` the unreadable objects that may still name what is gone.
 
+A guest or a port that can be read is deleted with `?force=true` only if it is being deleted
+already and its node will not let go of it: the node has said `DiskNotDeleted` in `Released`
+of the guest, or is confirmed to be switched off with `velstra.io/fenced-heartbeat`. What is
+left on the machine is not deleted by this. See *When a deleted guest does not go* in
+`operating.md`.
+
 ### Narrowing a list by time
 
 Every object carries `meta.createdAt`, so every collection takes the same
@@ -1596,7 +1602,8 @@ to keep meaning what it meant.
   that equality plus a `Ready` condition.
 - **Deletion is two-phase and visible.** DELETE sets `meta.deletedAt` and
   returns 202 with the object; the object stays listable, with its finalizers,
-  until they are released. A client that wants "gone" waits for 404.
+  until they are released. A client that wants "gone" waits for 404. A guest is released
+  once its node has deleted its files, and `Released` says why if that fails.
 - **A rule the datapath cannot key on is refused where it is written.** The
   datapath keys a rule on one protocol and one port, so `protocol: "any"`, a
   TCP or UDP rule with no port, and a range wider than 64 ports are refused

@@ -20,6 +20,14 @@ use crate::{
     host::{HostError, HostState, Result},
 };
 
+/// What has become of the files of a guest that is being deleted.
+pub(super) enum Files {
+    Untouched,
+    Deleted,
+    /// They are still there, and why.
+    Left(String),
+}
+
 /// What is in the place of the root disk of a guest.
 #[derive(Clone, Debug)]
 pub(super) enum InPlace {
@@ -262,13 +270,27 @@ impl Agent {
         self.vmm.write_root_disk_id(&name, &id).await
     }
 
-    /// End this guest and remove what it has here, except a file that may be another's.
-    /// One that boots from a volume has never had a root disk of its own there.
-    pub(super) async fn delete_guest(
+    /// End this guest and remove what it has here. If that cannot be removed, or its disk
+    /// could not be looked at (`found`), it is ended all the same, so that its ports can go.
+    pub(super) async fn end_and_delete(
         &self,
         stored: &Instance,
-        disk: Option<&InPlace>,
-    ) -> Result<()> {
+        found: std::result::Result<Option<&InPlace>, String>,
+    ) -> Result<Files> {
+        let why = match found {
+            Ok(disk) => match self.delete_guest(stored, disk).await {
+                Ok(()) => return Ok(Files::Deleted),
+                Err(e) => e.to_string(),
+            },
+            Err(why) => why,
+        };
+        self.vmm.kill(&stored.meta.name.to_string()).await?;
+        Ok(Files::Left(why))
+    }
+
+    /// End this guest and remove what it has here, except a file that may be another's.
+    /// One that boots from a volume has never had a root disk of its own there.
+    async fn delete_guest(&self, stored: &Instance, disk: Option<&InPlace>) -> Result<()> {
         let guest = stored.meta.name.to_string();
         let guest = guest.as_str();
         let is_anothers = match stored.spec.boot_volume.is_empty() {
