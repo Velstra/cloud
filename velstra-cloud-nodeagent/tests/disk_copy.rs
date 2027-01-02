@@ -27,6 +27,8 @@ const PORT_A: &str = "projects/p1/ports/a";
 const MOVE: &str = "projects/p1/migrations/m1";
 const DATA: &str = "projects/p1/volumes/data";
 const ATTACHMENT: &str = "projects/p1/attachments/data";
+/// The limit of the move.
+const MOVE_TAKES_S: u32 = 300;
 
 /// Whether the guest's volume is in a pool only the source reaches.
 async fn volume_is_only_here(store: &Arc<dyn velstra_cloud_store::Store>, is: bool) {
@@ -38,6 +40,19 @@ async fn volume_is_only_here(store: &Arc<dyn velstra_cloud_store::Store>, is: bo
     stored.meta.generation += 1;
     let test = velstra_cloud_model::Writer::controller("test");
     attachments(store).update(&stored, &test).await.unwrap();
+}
+
+/// How long that takes is up to the disk of this machine, as the copy waits until it is
+/// written. It ends with the limit of the move, which ends the copy as well.
+async fn until(what: &str, is_so: impl AsyncFn() -> bool) {
+    let limit = std::time::Duration::from_secs(MOVE_TAKES_S.into());
+    let waits = async {
+        while !is_so().await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = tokio::time::timeout(limit, waits).await;
+    assert!(in_time.is_ok(), "not within the limit of the move: {what}");
 }
 
 #[tokio::test]
@@ -65,7 +80,12 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     assert!(vmm.is_running(GUEST));
 
     let (mode, status) = (MigrationMode::Reboot, MigrationStatus::default());
-    create_migration(&store, MOVE, GUEST, SOURCE, DESTINATION, mode, status).await;
+    let mut asked = create_migration(&store, MOVE, GUEST, SOURCE, DESTINATION, mode, status).await;
+    asked.meta.revision = read_migration(&store, MOVE).await.meta.revision;
+    asked.spec.timeout_s = MOVE_TAKES_S;
+    asked.meta.generation += 1;
+    let test = velstra_cloud_model::Writer::controller("test");
+    migrations(&store).update(&asked, &test).await.unwrap();
     destination.resync().await;
     destination.resync().await;
     assert!(is_accepted(&read_migration(&store, MOVE).await));
@@ -73,12 +93,10 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     // It goes down by itself, and is copied as it is.
     vmm.vanish(GUEST);
     source.resync().await;
-    for _ in 0..200 {
-        if copied.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let uid = read_migration(&store, MOVE).await.meta.uid;
+    // What a copy writes down when it has come to its end.
+    let sent = disk.with_file_name(format!("root.{uid}.sent"));
+    until("the copy has come to its end", async || sent.exists()).await;
     assert_eq!(std::fs::read_to_string(&copied).unwrap(), "first");
     assert!(!vmm.is_running(GUEST));
 
@@ -90,16 +108,12 @@ async fn a_guest_that_has_run_since_is_copied_again() {
     std::fs::write(&disk, "second").unwrap();
 
     volume_is_only_here(&store, false).await;
-    let holder = || async { read_instance(&store, GUEST).await.status.node };
-    for _ in 0..200 {
+    until("it is handed over", async || {
         destination.resync().await;
         source.resync().await;
-        if holder().await.is_none() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(holder().await, None, "it was not handed over");
+        read_instance(&store, GUEST).await.status.node.is_none()
+    })
+    .await;
     assert_eq!(std::fs::read_to_string(&copied).unwrap(), "second");
     let migration = read_migration(&store, MOVE).await;
     let mark = copied.with_file_name(format!("root.{}.copied", migration.meta.uid));
