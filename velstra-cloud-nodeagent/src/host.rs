@@ -450,6 +450,22 @@ pub trait Vmm: Send + Sync + 'static {
         }))
     }
 
+    /// Write down that this node deletes the disk with this id. The note is where the disks
+    /// are, and outlives the directory of the guest.
+    async fn note_deleted(&self, id: &str) -> Result<()>;
+
+    /// Whether that was written down. An error when the storage does not say.
+    async fn has_deleted(&self, id: &str) -> Result<bool>;
+
+    /// Forget what this node has noted of guests other than these, which are uids.
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()>;
+
+    /// The disks that a copy found in its place and did not replace, each with the guest
+    /// whose directory it is in.
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The name of the directory the guests are in. Every node that reaches the same
     /// one is told the same. An error when its storage does not say.
     async fn state_dir_id(&self) -> Result<String>;
@@ -535,15 +551,12 @@ pub trait Vmm: Send + Sync + 'static {
     /// an image something references is never removed however old it is.
     async fn image_age_seconds(&self, stored_as: &str) -> Option<u64>;
 
-    /// Where this guest's root disk is on this machine, for something that has
-    /// to read the bytes rather than boot them.
+    /// The place of this guest's root disk on this machine, whether one is there
+    /// or not. Asks the storage nothing, which may be away or not answer: whether
+    /// there is one is what [`Self::root_disk_gib`] says.
     ///
-    /// Exactly one caller: making an image out of a guest somebody built by
-    /// hand. It is on this trait rather than derived by the agent because the
-    /// agent has no business knowing a backend's filesystem layout — and a
-    /// backend that keeps the disk somewhere unreadable (a network block
-    /// device, a pool volume) answers `None` and says so rather than handing
-    /// out a path that opens to nothing.
+    /// On this trait and not derived by the agent, which has no business knowing
+    /// the layout of a backend.
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
         let _ = instance;
         None

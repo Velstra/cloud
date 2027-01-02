@@ -6,7 +6,6 @@ use std::{
 };
 
 use serde::Deserialize;
-use velstra_cloud_model::disk_id::FILE as ID_FILE;
 
 use crate::host::{HostError, Result};
 
@@ -68,10 +67,12 @@ impl Config {
             "-oConnectTimeout=10".into(),
         ]
     }
+    /// Copy the root disk of this guest, whose uid is `guest`, for the move `uid`.
     pub async fn copy(
         &self,
         node: &str,
         instance: &str,
+        guest: &str,
         uid: &str,
         source: &Path,
         timeout: u32,
@@ -82,21 +83,21 @@ impl Config {
             .ok_or_else(|| HostError::failed("destination has no configured disk-transfer peer"))?;
         let name = velstra_cloud_model::meta::ResourceName::parse(instance)
             .map_err(|e| HostError::failed(e.to_string()))?;
-        if name.collection() != "instances"
-            || !uid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        let is_uid = |uid: &str| {
+            !uid.is_empty() && uid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        if name.collection() != "instances" || !is_uid(uid) || !is_uid(guest) {
             return Err(HostError::failed("invalid disk transfer identity"));
         }
         let dir = peer.run_dir.join(crate::hostfs::slug(instance));
         let partial = dir.join(format!("{COPY_BEGINS}{uid}{COPY_ENDS}"));
-        let target = dir.join("root.raw");
+        let remote_dir = dir.display().to_string();
         let host = format!("{}@{}", peer.user, peer.host);
         let ssh = self.ssh();
         // Seen from there as well, it is one directory: the disk there is this one.
         let leaving = format!("{COPY_BEGINS}{uid}{LEAVES}");
         let _put = Put::beside(source, &leaving)?;
         let is_here = quote(&dir.join(&leaving).display().to_string());
-        let copied = dir.join(format!("{COPY_BEGINS}{uid}{IS_COPIED}"));
         let work = async {
             run(
                 "ssh",
@@ -106,7 +107,7 @@ impl Config {
                         host.clone(),
                         format!(
                             "mkdir -p -- {} && if [ -e {is_here} ]; then echo {} >&2; exit 1; fi",
-                            quote(&dir.display().to_string()),
+                            quote(&remote_dir),
                             quote(ONE_DIRECTORY)
                         ),
                     ])
@@ -139,19 +140,10 @@ impl Config {
                     .cloned()
                     .chain([
                         host,
-                        format!(
-                            // While the copy gets its name, no id says which disk it is.
-                            "sync -f {0} && rm -f -- {4} && : > {3} && mv -f -- {0} {1} && \
-                             printf '%s\\n' {6} > {5} && sync -f {5} && mv -f -- {5} {4} && \
-                             sync -f {2}",
-                            quote(&partial.display().to_string()),
-                            quote(&target.display().to_string()),
-                            quote(&dir.display().to_string()),
-                            quote(&copied.display().to_string()),
-                            quote(&dir.join(ID_FILE).display().to_string()),
-                            quote(&dir.join(crate::root_id::DRAFT).display().to_string()),
-                            quote(uid)
-                        ),
+                        // The login shell there need not be one that reads this.
+                        ["sh", "-c", GIVE_THE_NAME, "sh", &remote_dir, uid, guest]
+                            .map(quote)
+                            .join(" "),
                     ])
                     .collect(),
             )
@@ -170,9 +162,55 @@ impl Config {
     }
 }
 
+/// What is done there once the copy is whole, with the directory, the uid of the move and
+/// that of the guest: it becomes `root.raw`.
+///
+/// Another `root.raw` may be there. An old copy of this guest's disk is replaced. That is one
+/// whose id was given to this guest (`<guest>.<node>`), or is that of a move of which
+/// `root.<move>.copied` says that it was this guest's. Anything else gets another name and is
+/// kept, with its id, also when its id cannot be read.
+///
+/// The id of the copy is written while no `root.raw` is there, so that it is never beside
+/// another disk. Wherever this ends, doing it again sets nothing of this guest aside.
+const GIVE_THE_NAME: &str = r#"set -eu
+cd -- "$1"
+sync -f "root.$2.incoming"
+if [ -e root.raw ] || [ -L root.raw ]; then
+  id=$(head -c 300 root.id 2>/dev/null) || id=
+  by=${id%%.*}
+  is_old=
+  if [ -n "$by" ]; then
+    if [ "$by" = "$2" ] || [ "$by" = "$3" ]; then is_old=1; fi
+    of=$(cat "root.$by.copied" 2>/dev/null) || of=
+    if [ "$of" = "$3" ]; then is_old=1; fi
+  fi
+  if [ -n "$is_old" ]; then
+    rm -f -- root.raw
+  else
+    n=0
+    while [ -e "set-aside.$2.$n.raw" ] || [ -L "set-aside.$2.$n.raw" ]; do n=$((n+1)); done
+    if [ -e root.id ]; then cp -- root.id "set-aside.$2.$n.id"; fi
+    mv -- root.raw "set-aside.$2.$n.raw"
+  fi
+  sync -f .
+fi
+printf '%s\n' "$3" > "root.$2.copied"
+printf '%s\n' "$2" > root.id.new
+sync -f root.id.new
+mv -f -- root.id.new root.id
+sync -f .
+mv -f -- "root.$2.incoming" root.raw
+sync -f .
+"#;
+
+/// Whether this is the name of a disk, or of its id, that a copy did not replace.
+pub(crate) fn is_set_aside(file: &str) -> bool {
+    file.starts_with("set-aside.")
+}
+
 const COPY_BEGINS: &str = "root.";
 const COPY_ENDS: &str = ".incoming";
-/// Says beside a root disk that a move has copied it there.
+/// Says beside a root disk that a move has copied it there, and of which guest it was.
 const IS_COPIED: &str = ".copied";
 /// Says beside a root disk that a move has copied it from there, and the copy is whole.
 const IS_SENT: &str = ".sent";
@@ -276,5 +314,61 @@ async fn run(program: &str, args: Vec<String>) -> Result<()> {
             "{program} failed: {}",
             String::from_utf8_lossy(&result.stderr).trim()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The script, ended before this line if one is given. Whether it came to its end.
+    fn gives_the_name(dir: &Path, cut: Option<usize>) -> bool {
+        let mut lines: Vec<&str> = GIVE_THE_NAME.lines().collect();
+        if let Some(cut) = cut {
+            lines.insert(cut, "exit 1");
+        }
+        let script = lines.join("\n");
+        let there = dir.display().to_string();
+        let args = ["-c", &script, "sh", &there, "move", "guest"];
+        let done = std::process::Command::new("sh").args(args).status();
+        done.unwrap().success()
+    }
+
+    /// Cut off anywhere and done again, it ends as if nothing had happened, and no id is
+    /// beside a disk that is not its own in between.
+    #[test]
+    fn a_copy_that_was_cut_off_on_its_way_to_its_name_gets_it_with_the_next_try() {
+        for (id, is_kept) in [("guest.node-b", false), ("another.node-b", true)] {
+            for cut in 1..=GIVE_THE_NAME.lines().count() {
+                let root = tempfile::tempdir().unwrap();
+                let dir = root.path();
+                let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+                std::fs::write(dir.join("root.raw"), "old").unwrap();
+                std::fs::write(dir.join("root.id"), id).unwrap();
+                std::fs::write(dir.join("root.move.incoming"), "new").unwrap();
+                gives_the_name(dir, Some(cut));
+                let case = format!("{id}, cut off before line {cut}");
+                let said = read("root.id").expect("there is always an id");
+                match read("root.raw").as_deref() {
+                    Some("old") => assert_eq!(said, id, "{case}"),
+                    Some(_) => assert_eq!(said, "move\n", "{case}"),
+                    None => {}
+                }
+                // The next try copies it again.
+                std::fs::write(dir.join("root.move.incoming"), "new").unwrap();
+                assert!(gives_the_name(dir, None), "{case}");
+                assert_eq!(read("root.raw").as_deref(), Some("new"), "{case}");
+                assert_eq!(read("root.id").as_deref(), Some("move\n"), "{case}");
+                let kept: Vec<String> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|file| file.unwrap().file_name().into_string().unwrap())
+                    .filter(|file| is_set_aside(file) && file.ends_with(".raw"))
+                    .collect();
+                assert_eq!(kept.len(), usize::from(is_kept), "{case}: {kept:?}");
+                if let Some(kept) = kept.first() {
+                    assert_eq!(read(kept).as_deref(), Some("old"), "{case}");
+                }
+            }
+        }
     }
 }

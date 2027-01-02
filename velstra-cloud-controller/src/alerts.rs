@@ -550,7 +550,8 @@ pub fn evaluate(
                 "{} has a root disk of {} that is not known to be the one in use. If a move with \
                  a restart has left it there, the agent deletes it when the guest runs elsewhere, \
                  and logs why it cannot. If the guest is on this node, its condition HostActions \
-                 says what to do",
+                 says what to do. A file called set-aside was in the place of a disk that a move \
+                 has brought: look at it, and remove it from the node",
                 node.meta.name,
                 left.join(", ")
             ),

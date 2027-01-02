@@ -338,16 +338,15 @@ pub(super) fn has_let_go(conditions: &[Condition]) -> bool {
     said.is_some_and(|c| c.status == ConditionStatus::True)
 }
 
-/// `Released` of a guest that is being deleted and that this node cannot take away. `disk`
-/// is its root disk, and `only_files` says that no process and no port of it is left.
+/// `Released` of a guest that is being deleted and that this node cannot take away. `dir`
+/// is its directory, and `only_files` says that no process and no port of it is left.
 pub(super) fn not_let_go(
     node: &str,
-    disk: Option<&std::path::Path>,
+    dir: Option<&std::path::Path>,
     why: &str,
     only_files: bool,
     at_generation: u64,
 ) -> Condition {
-    let dir = disk.and_then(std::path::Path::parent);
     let place = dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
     let (reason, what) = match only_files {
         true => (DISK_NOT_DELETED, "what is left of this guest"),

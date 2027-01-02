@@ -34,6 +34,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -1803,6 +1804,7 @@ impl Agent {
         let held = mine.iter().chain(&left_alone);
         let held = held.map(|guest| guest.meta.name.to_string()).collect();
         self.other_disks.keep_only(&held);
+        self.forget_deleted_disks(cell).await;
 
         // Missing records can follow a store restore or a schema rollback.
         // Preserve the workloads and report them for operator reconciliation;
@@ -2428,13 +2430,8 @@ impl Agent {
             Err(why) if deleting && !has_let_go => {
                 let only_files = is_down && matches!(files, Files::Left(_));
                 let disk = self.vmm.disk_path(&name);
-                not_let_go(
-                    &self.config.node,
-                    disk.as_deref(),
-                    why,
-                    only_files,
-                    acted_on,
-                )
+                let dir = disk.as_deref().and_then(Path::parent);
+                not_let_go(&self.config.node, dir, why, only_files, acted_on)
             }
             _ => release_condition(has_let_go, deleting, acted_on),
         };
@@ -2967,20 +2964,13 @@ impl Agent {
                 .await;
         }
 
-        let Some(from) = self.vmm.disk_path(&capture.spec.instance) else {
-            self.say_about_capture(
-                capture,
-                ConditionStatus::False,
-                "NoDisk",
-                &format!(
-                    "{} has no disk this node can read. A guest whose root disk is a pool volume \
-                     is captured from the pool, not from here.",
-                    capture.spec.instance
-                ),
-                pass,
-            )
-            .await;
-            return;
+        let from = match self.disk_to_read(&capture.spec.instance).await {
+            Ok(from) => from,
+            Err(why) => {
+                return self
+                    .say_about_capture(capture, ConditionStatus::False, "NoDisk", &why, pass)
+                    .await;
+            }
         };
 
         // Written under a temporary name and hashed *there*. The final name

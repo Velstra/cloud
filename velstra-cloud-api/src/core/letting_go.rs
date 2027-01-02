@@ -1,6 +1,7 @@
 //! The forced delete of a guest or a port whose node never lets go of it: see
 //! [`velstra_cloud_model::letting_go`].
 
+use serde_json::{Value, json};
 use velstra_cloud_model::{
     audit::AuditKind,
     ha::NodeView,
@@ -18,6 +19,20 @@ use crate::{
 /// What a node lets go of by deleting or taking down something of its own. A volume that
 /// is open somewhere is not among them: nothing but the node, or its being off, ends that.
 const KINDS: [&str; 2] = ["instances", "ports"];
+
+/// The nodes an object names: the one that has it first, and the one it is meant for if that
+/// is another. Something of a guest can be on both, as while it is moved.
+fn nodes_of(stored: &Value) -> Vec<String> {
+    let on = |half: &str| stored[half]["node"].as_str().unwrap_or_default();
+    let mut nodes: Vec<String> = Vec::new();
+    for node in [on("status"), on("spec")] {
+        let node = node.trim_start_matches("nodes/");
+        if !node.is_empty() && !nodes.iter().any(|other| other == node) {
+            nodes.push(node.to_string());
+        }
+    }
+    nodes
+}
 
 impl Api {
     /// Whether the record of `name`, which can be read, may go without its node, and at
@@ -42,16 +57,11 @@ impl Api {
                  can take it away"
             ));
         }
-        let on = |half: &str| {
-            stored[half]["node"]
-                .as_str()
-                .filter(|node| !node.is_empty())
-        };
-        if let Some(node) = on("status").or(on("spec")) {
+        // The one that has it, before the one it was to go to.
+        if let Some(node) = nodes_of(&stored).first() {
             let conditions = stored["status"]["conditions"].clone();
             let conditions: Vec<Condition> = serde_json::from_value(conditions)
                 .map_err(|e| ApiError::internal(format!("the conditions of {name}: {e}")))?;
-            let node = node.trim_start_matches("nodes/");
             let view = self.view_of(node).await?;
             if let Err(why) = may_be_forced(&conditions, node, view.as_ref()) {
                 return refused(why);
@@ -106,19 +116,24 @@ impl Api {
             self.record(AuditKind::Changed, who, "force-delete", &object, said)
                 .await;
         }
-        let (resource, revision) = let_go?;
-        let is_gone = match kind.delete(&object, Some(revision)).await {
-            Ok(deleted) => return Ok(deleted),
+        let (mut resource, revision) = let_go?;
+        let left_on = nodes_of(&resource);
+        let gone = match kind.delete(&object, Some(revision)).await {
+            Ok(deleted) => {
+                resource = deleted.resource;
+                deleted.gone
+            }
             // Its controller has seen that nothing holds it any more, and was faster.
             Err(e) if e.code == Code::NotFound => true,
             // Somebody has written to it since. Its controller takes it away.
             Err(e) if e.code == Code::Aborted => false,
             Err(e) => return Err(e),
         };
+        resource["may_be_left_on"] = json!(left_on);
         Ok(Deleted {
             operation: None,
             resource,
-            gone: is_gone,
+            gone,
         })
     }
 }

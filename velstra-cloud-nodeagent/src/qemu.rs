@@ -50,6 +50,7 @@ use crate::{
     cephadm::CephAdmin,
     disk_image,
     disk_transfer::DiskHere,
+    file_calls::on_file_within,
     guest_cgroups::GuestCgroups,
     guest_failures::{Failures, with_reason},
     guest_sockets::{INCOMING_MONITOR, MIGRATE, MONITOR},
@@ -170,13 +171,17 @@ impl QemuVmm {
         };
         let dir = self.layout.dir(&request.instance);
         let source = dir.join("cloud-init");
-        std::fs::create_dir_all(&source)?;
-        std::fs::write(source.join("meta-data"), &seed.meta_data)?;
-        std::fs::write(source.join("user-data"), &seed.user_data)?;
-        std::fs::write(source.join("network-config"), &seed.network_config)?;
         let output = dir.join("seed.iso.new");
-        let final_path = dir.join("seed.iso");
-        let _ = std::fs::remove_file(&output);
+        let (files, to, old) = (seed.clone(), source.clone(), output.clone());
+        on_file_within(&dir, hostfs::LOOK_TAKES, move |_| {
+            std::fs::create_dir_all(&to)?;
+            std::fs::write(to.join("meta-data"), &files.meta_data)?;
+            std::fs::write(to.join("user-data"), &files.user_data)?;
+            std::fs::write(to.join("network-config"), &files.network_config)?;
+            let _ = std::fs::remove_file(old);
+            Ok(())
+        })
+        .await?;
         let result = tokio::process::Command::new("genisoimage")
             .args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"])
             .arg(&output)
@@ -190,8 +195,10 @@ impl QemuVmm {
                 String::from_utf8_lossy(&result.stderr).trim()
             )));
         }
-        std::fs::rename(output, final_path)?;
-        Ok(())
+        on_file_within(&dir, hostfs::LOOK_TAKES, move |dir| {
+            Ok(std::fs::rename(output, dir.join("seed.iso"))?)
+        })
+        .await
     }
 
     /// Whether no VMM of this guest is left in either of its units.
@@ -1006,6 +1013,18 @@ impl Vmm for QemuVmm {
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         hostfs::disk_here(&self.layout.dir(instance)).await
     }
+    async fn note_deleted(&self, id: &str) -> Result<()> {
+        crate::deleted_note::write(&self.layout.run_dir, id).await
+    }
+    async fn has_deleted(&self, id: &str) -> Result<bool> {
+        crate::deleted_note::is_there(&self.layout.run_dir, id).await
+    }
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()> {
+        crate::deleted_note::keep_only(&self.layout.run_dir, node, except).await
+    }
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        hostfs::set_aside(&self.layout.run_dir).await
+    }
 
     async fn state_dir_id(&self) -> Result<String> {
         crate::shared_state::id_of(&self.layout.run_dir).await
@@ -1049,13 +1068,12 @@ impl Vmm for QemuVmm {
     /// reads its console: "running" is what a VMM reports for a machine that
     /// loaded nothing, so the console is the only proof that it booted.
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
-        let path = self.layout().disk(instance);
-        path.exists().then_some(path)
+        Some(self.layout().disk(instance))
     }
 
     async fn start(&self, request: &VmRequest) -> Result<()> {
         let dir = self.layout.dir(&request.instance);
-        std::fs::create_dir_all(&dir)?;
+        hostfs::make_guest_dir(&dir).await?;
         self.write_cloud_init_seed(request).await?;
 
         if !self.make_way(&request.instance).await? {
@@ -1151,8 +1169,7 @@ impl Vmm for QemuVmm {
         // one. And before the disk goes: nothing may have it open by then.
         self.end(instance).await?;
         self.layout.forget_sockets(instance);
-        hostfs::delete_guest_dir(&self.layout.dir(instance))?;
-        Ok(())
+        hostfs::delete_guest_dir(&self.layout.dir(instance)).await
     }
 
     /// **Untested:** hot-plugs a volume into a running guest.
@@ -1266,14 +1283,14 @@ impl Vmm for QemuVmm {
             )));
         }
         let dir = self.layout.dir(&request.instance);
-        std::fs::create_dir_all(&dir)?;
+        hostfs::make_guest_dir(&dir).await?;
         self.layout.make_sockets_dir(&request.instance)?;
         self.write_cloud_init_seed(request).await?;
         // A guest booting from a volume keeps its root disk in a pool, not on
         // this filesystem, and the receiver opens it by the same place the
         // sender did — which is the arrangement that makes the move possible
         // without both machines sharing a filesystem.
-        if request.boot_disk.is_none() && !self.layout.disk(&request.instance).exists() {
+        if request.boot_disk.is_none() && self.root_disk_gib(&request.instance).await?.is_none() {
             // The guest resumes into its own root disk by the path its command
             // line names, and QEMU opens that disk at start — before anything
             // arrives. A receiver without one fails immediately.

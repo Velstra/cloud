@@ -71,6 +71,7 @@ pub mod cloud_hypervisor;
 pub mod console;
 pub mod console_address;
 pub mod datapath;
+pub(crate) mod deleted_note;
 pub mod devices;
 pub mod dhcp;
 pub mod directory_pool;

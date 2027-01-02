@@ -496,6 +496,10 @@ impl CellView {
         self.unread_instances.contains_key(name)
     }
 
+    pub fn has_unread_guests(&self) -> bool {
+        !self.unread_instances.is_empty()
+    }
+
     /// The images guests nobody could read are made from, or `None` when that
     /// cannot be told of all of them.
     pub fn images_of_unread_guests(&self) -> Option<Vec<&str>> {

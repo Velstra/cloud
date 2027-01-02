@@ -40,6 +40,8 @@ Check the target is listed and allowed. In the instance's **Migrate** menu selec
 
 The source retains ownership until the copy succeeds. A failed copy leaves the guest stopped on the source with the reported error. Inspect peer access and free space before deciding to retry or cancel. A restarted agent can repeat an unfinished copy from the stopped disk.
 
+If there is another `root.raw` in the guest's directory on the destination, an older copy of the same disk is replaced, and anything else is renamed and kept. See [when a disk was set aside](operating.md#when-a-disk-was-set-aside).
+
 Deleting the migration starts the guest on the source again. What was copied by then is deleted on the destination once the guest runs. A copy of a guest that is stopped stays until the guest was started once, because the copy may be the better one.
 
 If both nodes turn out to keep their guests in one directory, nothing is copied and the migration says so. Delete it, set `VELSTRA_SHARED_STATE=1` on both nodes and ask again.

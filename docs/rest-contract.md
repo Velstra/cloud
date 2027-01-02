@@ -531,8 +531,9 @@ object that can be read, or that a readable object still names. The answer names
 A guest or a port that can be read is deleted with `?force=true` only if it is being deleted
 already and its node will not let go of it: the node has said `DiskNotDeleted` in `Released`
 of the guest, or is confirmed to be switched off with `velstra.io/fenced-heartbeat`. What is
-left on the machine is not deleted by this. See *When a deleted guest does not go* in
-`operating.md`.
+left on the machine is not deleted by this. The answer names in `mayBeLeftOn` the nodes to
+look on, which are two if the guest was on its way from one to the other. See *When a deleted
+guest does not go* in `operating.md`.
 
 ### Narrowing a list by time
 
@@ -2499,7 +2500,8 @@ fine. While such a disk is there
 
 - the node lists its guest in `status.oldDisks`. Without the field it has not looked
   yet, or cannot tell. A guest of the node itself is in that list while the `root.raw` in
-  its directory is not known to be its root disk;
+  its directory is not known to be its root disk. An entry `<guest> (<file>)` is a file that
+  a move has found in the place of the disk and set aside; no migration waits for it;
 - the alert `old-disk-left` fires for the node;
 - a finished migration has the condition `OldDiskGone` with `False` and the reason
   `StillThere`; a deleted one has `CopyGone` with the same, and says `Cancelling`;

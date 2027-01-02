@@ -4,7 +4,7 @@
 //! beside it what was decided. A file that is not known to be the guest's is left as it is:
 //! no guest starts from it, no move copies it, and the delete of a guest does not reach it.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use velstra_cloud_model::{
     disk_id::{self, Found, Whose},
@@ -257,6 +257,36 @@ impl Agent {
         }
     }
 
+    /// The file with the root disk of this guest, if there is one.
+    async fn disk_file(&self, guest: &str) -> Result<Option<PathBuf>> {
+        let is_there = self.vmm.root_disk_gib(guest).await?.is_some();
+        Ok(self.vmm.disk_path(guest).filter(|_| is_there))
+    }
+
+    /// The same for a capture, which reads it. The project reads what this says, so why the
+    /// storage does not say is only in the log.
+    pub(super) async fn disk_to_read(&self, guest: &str) -> std::result::Result<PathBuf, String> {
+        match self.disk_file(guest).await {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(format!(
+                "{guest} has no disk this node can read. A guest whose root disk is a pool volume \
+                 is captured from the pool, not from here."
+            )),
+            Err(error) => {
+                tracing::warn!(instance = %guest, %error, "its root disk cannot be read for a capture");
+                Err(format!(
+                    "the root disk of {guest} cannot be read at the moment"
+                ))
+            }
+        }
+    }
+
+    /// The same for a move, which copies it.
+    pub(super) async fn disk_to_copy(&self, guest: &str) -> std::result::Result<PathBuf, String> {
+        let file = self.disk_file(guest).await.map_err(|e| e.to_string())?;
+        file.ok_or_else(|| "local root disk is missing".into())
+    }
+
     /// Make no disk before its id is written down: one that is there without it would not be
     /// known as the guest's if this agent stopped in between.
     pub(super) async fn is_to_get_a_disk(&self, guest: &Instance) -> Result<()> {
@@ -278,7 +308,7 @@ impl Agent {
         found: std::result::Result<Option<&InPlace>, String>,
     ) -> Result<Files> {
         let why = match found {
-            Ok(disk) => match self.delete_guest(stored, disk).await {
+            Ok(disk) => match self.delete_known(stored, disk).await {
                 Ok(()) => return Ok(Files::Deleted),
                 Err(e) => e.to_string(),
             },
@@ -286,6 +316,45 @@ impl Agent {
         };
         self.vmm.kill(&stored.meta.name.to_string()).await?;
         Ok(Files::Left(why))
+    }
+
+    /// A disk that is not there is deleted only if this node has written down that it deletes
+    /// it. Without that, its storage is not mounted or somebody has removed it.
+    async fn delete_known(&self, stored: &Instance, disk: Option<&InPlace>) -> Result<()> {
+        let id = disk_id::given_by(stored, &self.config.node);
+        let is_missing = matches!(disk, Some(InPlace::Nothing(_))) && guests_disk::was_made(stored);
+        if is_missing && !self.vmm.has_deleted(&id).await? {
+            return Err(HostError::failed(
+                "its root disk is not there, and this node has not deleted it: either the \
+                 storage with it is not mounted, or somebody has removed it by hand",
+            ));
+        }
+        if !matches!(disk, Some(InPlace::Its(..))) {
+            return self.delete_guest(stored, disk).await;
+        }
+        // On a full disk there is room for the note only afterwards, also after a delete that
+        // ended halfway: its disk goes first.
+        let noted = self.vmm.note_deleted(&id).await;
+        let deleted = self.delete_guest(stored, disk).await;
+        if noted.is_err()
+            && let Err(error) = self.vmm.note_deleted(&id).await
+        {
+            tracing::warn!(instance = %stored.meta.name, %error, "that this node deletes its root disk could not be written down");
+        }
+        deleted
+    }
+
+    /// The notes of guests that are gone from the cell have done their part.
+    pub(super) async fn forget_deleted_disks(&self, cell: &CellView) {
+        // Whose uid cannot be read may be one of them.
+        if cell.has_unread_guests() {
+            return;
+        }
+        let here = cell.instances.iter().map(|guest| guest.meta.uid.clone());
+        let forgot = self.vmm.forget_deleted(&self.config.node, here.collect());
+        if let Err(error) = forgot.await {
+            tracing::debug!(%error, "the notes about deleted disks could not be looked through");
+        }
     }
 
     /// End this guest and remove what it has here, except a file that may be another's.
@@ -339,5 +408,24 @@ mod tests {
         agent.is_to_get_a_disk(&guest).await.unwrap();
         let id = vmm.root_disk_id(name).await.unwrap();
         assert_eq!(id, Some(disk_id::given_by(&guest, "node-a")));
+    }
+
+    /// A project reads it at its capture: no directory, and nothing about the storage.
+    #[tokio::test]
+    async fn why_a_disk_is_not_captured_names_nothing_of_the_node() {
+        let vmm = FakeNetwork::new().host("node-a");
+        let config = AgentConfig::new("node-a", "eu", "cell-1");
+        let (store, wires) = (Arc::new(MemoryStore::new()), Arc::new(FakeDatapath::new()));
+        let agent = Agent::new(store, config, Arc::new(vmm.clone()), wires);
+        let name = "projects/p1/instances/i1";
+        let file = std::path::Path::new("/srv/guests/i1/root.raw");
+        vmm.with_disk_file(name, file.into());
+        vmm.has_a_copy(name, "a-move");
+        assert_eq!(agent.disk_to_read(name).await.unwrap(), file);
+
+        vmm.disk_answers(name, false);
+        let why = agent.disk_to_read(name).await.unwrap_err();
+        let said = "the root disk of projects/p1/instances/i1 cannot be read at the moment";
+        assert_eq!(why, said);
     }
 }

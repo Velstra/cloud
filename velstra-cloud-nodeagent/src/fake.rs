@@ -229,8 +229,14 @@ struct Machine {
     disk_ids: BTreeMap<String, String>,
     /// Guests beside whose root disk nothing can be read or written.
     stuck_ids: BTreeSet<String>,
+    /// The ids of the disks it has noted as deleted.
+    deleted: BTreeSet<String>,
+    /// Neither the disks nor what is noted beside them is there.
+    is_unmounted: bool,
     /// The disk has no room for another file.
     writes_no_ids: bool,
+    /// Guests whose next delete fails after it has removed the disk.
+    ends_halfway: BTreeSet<String>,
     /// Root disks that a move has copied from here: guest to move.
     sent: BTreeMap<String, String>,
 }
@@ -425,6 +431,9 @@ impl FakeVmm {
 
     /// How large the disk of this guest is, in whichever machine's hands it was made.
     fn disk_in_reach(&self, instance: &str) -> Option<u64> {
+        if self.machine.lock().unwrap().is_unmounted {
+            return None;
+        }
         let (network, id) = {
             let m = self.machine.lock().unwrap();
             if m.disks.contains(instance) {
@@ -437,6 +446,16 @@ impl FakeVmm {
             let size = || m.disk_gib.get(instance).copied().unwrap_or(0);
             m.disks.contains(instance).then(size)
         })
+    }
+
+    /// Whether the storage with the root disks is mounted here.
+    pub fn is_mounted(&self, is: bool) {
+        self.machine.lock().unwrap().is_unmounted = !is;
+    }
+
+    /// The disks this machine has noted as deleted.
+    pub fn noted_as_deleted(&self) -> BTreeSet<String> {
+        self.machine.lock().unwrap().deleted.clone()
     }
 
     /// The root disk of this guest is here, and a move has copied it.
@@ -477,6 +496,12 @@ impl FakeVmm {
     /// There is no room to write an id beside a root disk.
     pub fn cannot_write_ids(&self, is: bool) {
         self.machine.lock().unwrap().writes_no_ids = is;
+    }
+
+    /// The next delete of this guest makes room by removing its disk, and then fails.
+    pub fn delete_ends_halfway(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.ends_halfway.insert(instance.to_string());
     }
 
     /// A move has copied the root disk of this guest from here.
@@ -1649,6 +1674,40 @@ impl Vmm for FakeVmm {
         Ok(())
     }
 
+    async fn note_deleted(&self, id: &str) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        if m.writes_no_ids {
+            return Err(HostError::failed("no space left on device"));
+        }
+        m.deleted.insert(id.to_string());
+        Ok(())
+    }
+
+    async fn has_deleted(&self, id: &str) -> Result<bool> {
+        let m = self.machine.lock().unwrap();
+        Ok(!m.is_unmounted && m.deleted.contains(id))
+    }
+
+    async fn forget_deleted(&self, node: &str, except: BTreeSet<String>) -> Result<()> {
+        let mut m = self.machine.lock().unwrap();
+        m.deleted.retain(|id| {
+            id.split_once('.')
+                .is_none_or(|(guest, by)| by != node || except.contains(guest))
+        });
+        Ok(())
+    }
+
+    /// In the directories of the files it was given.
+    async fn set_aside(&self) -> Result<Vec<String>> {
+        let files = self.disks_on_disk.lock().unwrap().clone();
+        let dirs = files.values().filter_map(|file| file.parent()?.parent());
+        let mut found = Vec::new();
+        for dir in dirs.collect::<BTreeSet<_>>() {
+            found.extend(crate::hostfs::set_aside(dir).await?);
+        }
+        Ok(found)
+    }
+
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         let is_whole = self.root_disk_gib(instance).await?.is_some();
         let m = self.machine.lock().unwrap();
@@ -1697,6 +1756,12 @@ impl Vmm for FakeVmm {
     async fn delete(&self, instance: &str) -> Result<()> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Delete, instance)?;
+        if m.ends_halfway.remove(instance) {
+            m.disks.remove(instance);
+            m.disk_gib.remove(instance);
+            m.writes_no_ids = false;
+            return Err(HostError::failed("input/output error"));
+        }
         m.vms.remove(instance);
         m.let_go_of_disks(instance);
         let (network, id) = (m.network.clone(), m.state_dir_id.clone());

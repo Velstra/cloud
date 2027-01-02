@@ -205,8 +205,10 @@ comes to the node again. This happens
 - when `root.raw` was copied by hand, or the store was restored from a backup that is older
   than the last move of the guest.
 
-Move a file that you want to keep out of `/var/lib/velstra/instances`. One thing does replace
-it: a move that copies the disk of the guest to this node puts the copy in its place.
+A move that copies the disk of the guest to this node puts the copy in the place of
+`root.raw`. It replaces only an older copy of the disk of this very guest. Any other file is
+[set aside](#when-a-disk-was-set-aside) in the same directory. Move an older copy that you
+want to keep out of `/var/lib/velstra/instances`.
 
 An operator decides which file counts. **The node goes by what you write and checks nothing
 else.** If you choose an old copy, the guest starts with what was on it then. What it has
@@ -223,7 +225,7 @@ written since is not there, and the guest goes on from the old state.
    `HostActions` names:
 
    ```bash
-   stat -c '%y %n' root.*
+   stat -c '%y %n' root.* set-aside.*
    cat root.id
    ```
 
@@ -252,13 +254,29 @@ for the one it had.
 If `HostActions` says this of a guest that runs, do not stop or move the guest before you have
 looked. It runs from the file it was started with.
 
+## When a disk was set aside
+
+A move with `Reboot` brings a copy of the root disk to its destination. If there is a
+`root.raw` in the guest's directory that is not known to be an older copy of the same disk, it
+is renamed first: to `set-aside.<uid>.<n>.raw`, with the `meta.uid` of the migration, and its
+id, if it had one, to `set-aside.<uid>.<n>.id`. The move goes on, and the guest starts from its
+copy.
+
+The node names the file in `status.oldDisks` as `<guest> (<file>)` for as long as it is there,
+and with it the alert `old-disk-left`. That is also so after the guest was moved away or
+deleted: no agent deletes the file. The record of the move does not wait for it.
+
+Look at what is on it, for example attached read-only to a rescue guest, then move it out of
+`/var/lib/velstra/instances` or delete it. It takes as much space as before, so a destination
+has to have room for both.
+
 ## When a node keeps the disk of a guest that has moved
 
 The alert `old-disk-left` names a node that has a root disk of a guest that is not its
 own, after a migration with `Reboot`: the old one of a guest that has left, or a copy of
 one that did not come because the migration was deleted. It also names a node with a file that
-is [not known to be the disk of its guest](#when-a-root-disk-is-not-known-to-be-the-guests). To
-see them all:
+is [not known to be the disk of its guest](#when-a-root-disk-is-not-known-to-be-the-guests) or
+that was [set aside](#when-a-disk-was-set-aside). To see them all:
 
 ```bash
 velstra get nodes --json | jq -r '.[] | select(.status.oldDisks // [] | length > 0)
@@ -279,8 +297,9 @@ that it names the disk and leaves it, and its log says so. There are two reasons
   one the guest runs from. Set `VELSTRA_SHARED_STATE=1` on each of these nodes, restart
   their agents, and remove nothing.
 - The guest was moved before the node agents wrote this down. Make sure that the nodes do
-  not share the directory and that the guest runs on the other node, then delete the
-  guest's directory under `/var/lib/velstra/instances` on the node that is named.
+  not share the directory and that the guest runs on the other node, then delete what is
+  called `root.*` in the guest's directory under `/var/lib/velstra/instances` on the node
+  that is named.
 
 The record of the migration stays as long as the disk does. Before a node leaves the cell
 for good, look here first: once it is deleted, nothing says any more what is on it.
@@ -303,9 +322,14 @@ velstra --project p1 get instances db --json | jq '.status.conditions[] | select
 | `DiskNotDeleted` | Only its files. The guest has ended and its ports are gone. |
 
 Repair what the message names, usually a directory that is not writable or storage that does
-not answer. The guest goes by itself with one of the next passes. Do not put an empty
-directory in the place of storage that only does not answer: the node then finds nothing to
-delete and lets go, and the disk is still on that storage.
+not answer. The guest goes by itself with one of the next passes.
+
+**A disk that is not there is not taken for a deleted one.** If the guest had a root disk and
+the node does not find it, `DiskNotDeleted` says so. Either the storage with it is not
+mounted: mount it, and the node deletes the disk. Or somebody has removed the disk by hand:
+then end the wait by force as below. A node knows which disks it has deleted itself by a file
+`.deleted.<guest uid>.<node>` in `/var/lib/velstra/instances`, which it removes once the guest
+is gone from the cell.
 
 A `root.raw` that is [not known to be the disk of the
 guest](#when-a-root-disk-is-not-known-to-be-the-guests) is left where it is and does not hold
@@ -318,7 +342,8 @@ the guest back. The log of the node names it.
    loss](operations.md#recover-after-host-loss). That a node is silent is not enough: the
    guest may still run there.
 2. Write down the node and the directory. Afterwards nothing in the cell says any more that
-   a disk of this guest is there.
+   a disk of this guest is there. If `spec.node` and `status.node` of the guest differ, look
+   on both; the answer to the forced delete names them in `mayBeLeftOn`.
 3. Delete the guest once more, by force:
 
    ```bash
@@ -330,6 +355,11 @@ the guest back. The log of the node names it.
    The audit log has each as `force-delete`.
 4. Destroy the storage or the disks of the machine, or remove the directory before either
    is used again. Once no guest is left on a lost node, the node can be deleted.
+
+   If the storage did not answer and several nodes share it, reboot the node that `Released`
+   named before the storage answers again, or give no new guest the name of the deleted one.
+   A delete that this node has begun can otherwise still be carried out then, in the directory
+   that the new guest has under this name.
 
 A guest that is not being deleted cannot be forced: delete it first, so that its node can
 take it away.
