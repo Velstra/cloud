@@ -25,6 +25,7 @@ use crate::{
     meta::{ConditionStatus, Timestamp, condition},
     migration::Migration,
     resources::{Instance, Node},
+    unread::{Told, Unread},
 };
 
 /// How long the record of a move is kept once it is over.
@@ -54,6 +55,20 @@ pub fn runs_out_at(migration: &Migration, guest_exists: bool) -> Option<Timestam
     Some(Timestamp(over.saturating_add(KEPT_MS)))
 }
 
+/// Whether the guest of this move may not be deleted because of it. Until the move is
+/// over, both machines act on what the guest says. After that it is a record, which stays
+/// for its time whether there is such a guest or not.
+///
+/// One that is being deleted is not over for that: its machines may still be at it.
+pub fn holds_its_guest(migration: &Migration) -> bool {
+    migration.status.completed_at.is_none()
+}
+
+/// The same of one nobody can read. Only an end that it names is one.
+pub fn may_hold_its_guest(migration: &Unread) -> bool {
+    !matches!(migration.number("status/completed_at"), Told::Is(_))
+}
+
 /// The machine that has not said yet that nothing is left there of the disk of this
 /// guest, for a move that is over or is being deleted.
 ///
@@ -66,7 +81,10 @@ pub fn waits_for_a_disk<'a>(
     destination: Option<&Node>,
     now: Timestamp,
 ) -> Option<&'a str> {
-    let from_a_volume = instance.is_some_and(|i| !i.spec.boot_volume.is_empty());
+    // A guest that was made later only has the same name.
+    let from_a_volume = instance.is_some_and(|i| {
+        !i.spec.boot_volume.is_empty() && i.meta.created_at <= migration.meta.created_at
+    });
     if handover::is_transfer(migration) || from_a_volume {
         return None;
     }
@@ -197,9 +215,35 @@ mod tests {
 
     fn guest(on: &str) -> Instance {
         let mut guest = Instance::new(meta(GUEST), Default::default(), Default::default());
+        guest.meta.created_at = Timestamp(500);
         guest.spec.node = Some(on.into());
         guest.status.node = Some(on.into());
         guest
+    }
+
+    /// What it was moved from stays a tenant's data, whoever has its name by now.
+    #[test]
+    fn a_later_guest_of_the_same_name_answers_for_no_disk() {
+        let done = moved(MigrationMode::Reboot, Some(DELETED.0));
+        let (from, to) = (node("a", Some(&[GUEST])), node("b", Some(&[])));
+        let mut boots_from_a_volume = guest("b");
+        boots_from_a_volume.spec.boot_volume = "projects/p1/volumes/root".into();
+        for (made_at, waits) in [(500, false), (9_000, true)] {
+            boots_from_a_volume.meta.created_at = Timestamp(made_at);
+            let guest = Some(&boots_from_a_volume);
+            let on = waits_for_a_disk(&done, guest, Some(&from), Some(&to), SETTLED);
+            assert_eq!(on, waits.then_some("a"), "{made_at}");
+        }
+    }
+
+    #[test]
+    fn only_the_end_of_a_move_lets_go_of_its_guest() {
+        let mut live = moved(MigrationMode::Live, None);
+        assert!(holds_its_guest(&live) && holds_its_guest(&deleted(None)));
+        live.meta.deleted_at = Some(DELETED);
+        assert!(holds_its_guest(&live));
+        live.status.completed_at = Some(DELETED);
+        assert!(!holds_its_guest(&live));
     }
 
     #[test]

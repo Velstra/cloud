@@ -158,6 +158,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   controller deletes older records; export them before if you need them. Those of a
   `Reboot`, also deleted ones, wait for node agents with this version, so upgrade the
   agents first.
+- **A finished migration does not keep its guest from being deleted.** The record stays for
+  its seven days, also without the guest. A migration that is not finished keeps the guest
+  as before, also one that is being deleted. *Upgrading:* nothing to do.
 - **Emptying a node goes on when a destination refuses a guest.** The migration is deleted
   after ten minutes, if nothing has been sent, and the guest is offered to the other nodes.
   One that you created yourself stays.
