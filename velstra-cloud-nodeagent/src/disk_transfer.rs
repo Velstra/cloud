@@ -170,7 +170,8 @@ impl Config {
 /// `root.<move>.copied` says that it was this guest's. Anything else gets another name and is
 /// kept, with its id, also when its id cannot be read.
 ///
-/// While the copy gets its name, no id says which disk it is.
+/// The id of the copy is written while no `root.raw` is there, so that it is never beside
+/// another disk. Wherever this ends, doing it again sets nothing of this guest aside.
 const GIVE_THE_NAME: &str = r#"set -eu
 cd -- "$1"
 sync -f "root.$2.incoming"
@@ -183,20 +184,22 @@ if [ -e root.raw ] || [ -L root.raw ]; then
     of=$(cat "root.$by.copied" 2>/dev/null) || of=
     if [ "$of" = "$3" ]; then is_old=1; fi
   fi
-  if [ -z "$is_old" ]; then
+  if [ -n "$is_old" ]; then
+    rm -f -- root.raw
+  else
     n=0
     while [ -e "set-aside.$2.$n.raw" ] || [ -L "set-aside.$2.$n.raw" ]; do n=$((n+1)); done
     if [ -e root.id ]; then cp -- root.id "set-aside.$2.$n.id"; fi
     mv -- root.raw "set-aside.$2.$n.raw"
-    sync -f .
   fi
+  sync -f .
 fi
-rm -f -- root.id
 printf '%s\n' "$3" > "root.$2.copied"
-mv -f -- "root.$2.incoming" root.raw
 printf '%s\n' "$2" > root.id.new
 sync -f root.id.new
 mv -f -- root.id.new root.id
+sync -f .
+mv -f -- "root.$2.incoming" root.raw
 sync -f .
 "#;
 
@@ -311,5 +314,61 @@ async fn run(program: &str, args: Vec<String>) -> Result<()> {
             "{program} failed: {}",
             String::from_utf8_lossy(&result.stderr).trim()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The script, ended before this line if one is given. Whether it came to its end.
+    fn gives_the_name(dir: &Path, cut: Option<usize>) -> bool {
+        let mut lines: Vec<&str> = GIVE_THE_NAME.lines().collect();
+        if let Some(cut) = cut {
+            lines.insert(cut, "exit 1");
+        }
+        let script = lines.join("\n");
+        let there = dir.display().to_string();
+        let args = ["-c", &script, "sh", &there, "move", "guest"];
+        let done = std::process::Command::new("sh").args(args).status();
+        done.unwrap().success()
+    }
+
+    /// Cut off anywhere and done again, it ends as if nothing had happened, and no id is
+    /// beside a disk that is not its own in between.
+    #[test]
+    fn a_copy_that_was_cut_off_on_its_way_to_its_name_gets_it_with_the_next_try() {
+        for (id, is_kept) in [("guest.node-b", false), ("another.node-b", true)] {
+            for cut in 1..=GIVE_THE_NAME.lines().count() {
+                let root = tempfile::tempdir().unwrap();
+                let dir = root.path();
+                let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+                std::fs::write(dir.join("root.raw"), "old").unwrap();
+                std::fs::write(dir.join("root.id"), id).unwrap();
+                std::fs::write(dir.join("root.move.incoming"), "new").unwrap();
+                gives_the_name(dir, Some(cut));
+                let case = format!("{id}, cut off before line {cut}");
+                let said = read("root.id").expect("there is always an id");
+                match read("root.raw").as_deref() {
+                    Some("old") => assert_eq!(said, id, "{case}"),
+                    Some(_) => assert_eq!(said, "move\n", "{case}"),
+                    None => {}
+                }
+                // The next try copies it again.
+                std::fs::write(dir.join("root.move.incoming"), "new").unwrap();
+                assert!(gives_the_name(dir, None), "{case}");
+                assert_eq!(read("root.raw").as_deref(), Some("new"), "{case}");
+                assert_eq!(read("root.id").as_deref(), Some("move\n"), "{case}");
+                let kept: Vec<String> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|file| file.unwrap().file_name().into_string().unwrap())
+                    .filter(|file| is_set_aside(file) && file.ends_with(".raw"))
+                    .collect();
+                assert_eq!(kept.len(), usize::from(is_kept), "{case}: {kept:?}");
+                if let Some(kept) = kept.first() {
+                    assert_eq!(read(kept).as_deref(), Some("old"), "{case}");
+                }
+            }
+        }
     }
 }
