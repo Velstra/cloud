@@ -1065,6 +1065,10 @@ impl Vmm for QemuVmm {
         path.exists().then_some(path)
     }
 
+    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
+        Some(self.layout.dir(instance))
+    }
+
     async fn start(&self, request: &VmRequest) -> Result<()> {
         let dir = self.layout.dir(&request.instance);
         std::fs::create_dir_all(&dir)?;

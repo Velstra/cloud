@@ -1009,6 +1009,10 @@ impl Vmm for CloudHypervisorVmm {
         path.exists().then_some(path)
     }
 
+    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
+        Some(self.layout.dir(instance))
+    }
+
     async fn refuses_to_start(&self) -> Option<String> {
         let release = self.release.refusal().await;
         release.or_else(|| release_gate::boot_refusal(&self.layout.boot))

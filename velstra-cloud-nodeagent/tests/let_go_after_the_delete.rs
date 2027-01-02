@@ -111,6 +111,8 @@ async fn a_disk_that_cannot_be_looked_at_is_still_there() {
         let said = cell.says().await;
         assert_ne!(said.status, ConditionStatus::True, "{said:?}");
         assert!(said.message.contains("does not answer"), "{said:?}");
+        let at = cell.dir.path().display().to_string();
+        assert!(said.message.contains(&at), "{said:?}");
         // It is ended all the same, and what is left is only its files.
         assert!(!cell.vmm.is_running(GUEST));
         assert_eq!(said.reason, DISK_NOT_DELETED);

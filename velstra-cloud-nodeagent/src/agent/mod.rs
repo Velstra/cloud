@@ -2428,14 +2428,8 @@ impl Agent {
         let released = match &outcome {
             Err(why) if deleting && !has_let_go => {
                 let only_files = is_down && matches!(files, Files::Left(_));
-                let disk = self.vmm.disk_path(&name);
-                not_let_go(
-                    &self.config.node,
-                    disk.as_deref(),
-                    why,
-                    only_files,
-                    acted_on,
-                )
+                let dir = self.vmm.guest_dir(&name);
+                not_let_go(&self.config.node, dir.as_deref(), why, only_files, acted_on)
             }
             _ => release_condition(has_let_go, deleting, acted_on),
         };

@@ -1304,7 +1304,16 @@ fn count(machine: &mut Machine, what: Fault, target: &str) {
 #[async_trait]
 impl Vmm for FakeVmm {
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
-        self.disks_on_disk.lock().unwrap().get(instance).cloned()
+        let m = self.machine.lock().unwrap();
+        let does_not_say = m.is_unmounted || m.stuck_disks.contains(instance);
+        drop(m);
+        let disks = self.disks_on_disk.lock().unwrap();
+        disks.get(instance).filter(|_| !does_not_say).cloned()
+    }
+
+    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
+        let disks = self.disks_on_disk.lock().unwrap();
+        disks.get(instance)?.parent().map(Into::into)
     }
 
     async fn state_dir_id(&self) -> Result<String> {

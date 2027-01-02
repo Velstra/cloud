@@ -565,6 +565,13 @@ pub trait Vmm: Send + Sync + 'static {
         None
     }
 
+    /// The directory of this guest, for a sentence that names it. Asks the storage nothing,
+    /// which may be away or not answer.
+    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
+        let _ = instance;
+        None
+    }
+
     /// Why this backend starts no guest at the moment, if it does not.
     ///
     /// About the hypervisor on this machine and not about one guest, so the
