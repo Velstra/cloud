@@ -235,6 +235,8 @@ struct Machine {
     is_unmounted: bool,
     /// The disk has no room for another file.
     writes_no_ids: bool,
+    /// Guests whose next delete fails after it has removed the disk.
+    ends_halfway: BTreeSet<String>,
     /// Root disks that a move has copied from here: guest to move.
     sent: BTreeMap<String, String>,
 }
@@ -494,6 +496,12 @@ impl FakeVmm {
     /// There is no room to write an id beside a root disk.
     pub fn cannot_write_ids(&self, is: bool) {
         self.machine.lock().unwrap().writes_no_ids = is;
+    }
+
+    /// The next delete of this guest makes room by removing its disk, and then fails.
+    pub fn delete_ends_halfway(&self, instance: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.ends_halfway.insert(instance.to_string());
     }
 
     /// A move has copied the root disk of this guest from here.
@@ -1757,6 +1765,12 @@ impl Vmm for FakeVmm {
     async fn delete(&self, instance: &str) -> Result<()> {
         let mut m = self.machine.lock().unwrap();
         check(&mut m, Fault::Delete, instance)?;
+        if m.ends_halfway.remove(instance) {
+            m.disks.remove(instance);
+            m.disk_gib.remove(instance);
+            m.writes_no_ids = false;
+            return Err(HostError::failed("input/output error"));
+        }
         m.vms.remove(instance);
         m.let_go_of_disks(instance);
         let (network, id) = (m.network.clone(), m.state_dir_id.clone());

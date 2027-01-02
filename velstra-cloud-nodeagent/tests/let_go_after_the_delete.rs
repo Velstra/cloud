@@ -264,3 +264,17 @@ async fn a_full_disk_does_not_keep_the_guest() {
     cell.passes().await;
     assert!(cell.has_let_go().await);
 }
+
+/// Nor is a disk missing that went before its delete failed: there is room for the note then.
+#[tokio::test]
+async fn a_delete_that_ends_halfway_on_a_full_disk_is_known_later() {
+    let cell = Cell::new(false).await;
+    cell.vmm.cannot_write_ids(true);
+    cell.vmm.delete_ends_halfway(GUEST);
+    request_delete_instance(&cell.store, GUEST).await;
+    cell.agent.resync().await;
+    assert_eq!(cell.says().await.reason, DISK_NOT_DELETED);
+    assert_eq!(cell.vmm.root_disk_gib(GUEST).await.unwrap(), None);
+    cell.passes().await;
+    assert!(cell.has_let_go().await, "{:?}", cell.says().await);
+}

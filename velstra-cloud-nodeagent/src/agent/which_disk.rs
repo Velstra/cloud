@@ -302,15 +302,16 @@ impl Agent {
         if !matches!(disk, Some(InPlace::Its(..))) {
             return self.delete_guest(stored, disk).await;
         }
-        // On a full disk there is room for the note only afterwards.
+        // On a full disk there is room for the note only afterwards, also after a delete that
+        // ended halfway: its disk goes first.
         let noted = self.vmm.note_deleted(&id).await;
-        self.delete_guest(stored, disk).await?;
+        let deleted = self.delete_guest(stored, disk).await;
         if noted.is_err()
             && let Err(error) = self.vmm.note_deleted(&id).await
         {
-            tracing::warn!(instance = %stored.meta.name, %error, "its root disk is deleted, and that could not be written down");
+            tracing::warn!(instance = %stored.meta.name, %error, "that this node deletes its root disk could not be written down");
         }
-        Ok(())
+        deleted
     }
 
     /// The notes of guests that are gone from the cell have done their part.
