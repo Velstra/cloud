@@ -15,28 +15,51 @@ use crate::{
 pub const ROOT_DISK: &str = "RootDisk";
 
 /// The reason while none was made yet. Only then is one made.
-const NOT_MADE: &str = "NotMade";
+pub(crate) const NOT_MADE: &str = "NotMade";
 
-/// Note whether the root disk of this guest is where the guest is.
+/// The reason while the guest never had a disk, and a file is in its place that is not known
+/// to be one of it. Once that is gone, the guest gets its own.
+pub(crate) const LEFT_THERE: &str = "LeftThere";
+
+/// What a node sees of the root disk of a guest that is its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    Here,
+    /// It is not here, and the guest runs or may run: then there was one.
+    NotWhileItRuns,
+    /// It is not here, and a move has brought the guest.
+    NotAfterAMove,
+    Not,
+}
+
+/// Note what is seen of the root disk of this guest.
 ///
-/// One that a move has brought here (`has_arrived`) without a word about its disk comes
-/// from a node that says nothing of it. Then it counts as one that had a disk: an old
-/// agent that could not make one is rarer than one that left the disk behind.
+/// One that a move has brought without a word about its disk comes from a node that says
+/// nothing of it. Then it counts as one that had a disk: an old agent that could not make
+/// one is rarer than one that left the disk behind.
 ///
 /// Says nothing again that is noted already, as every change wakes who watches the guest.
-pub fn note(guest: &mut Instance, is_here: bool, has_arrived: bool) {
+pub fn note(guest: &mut Instance, seen: Seen) {
     let before = condition(&guest.status.conditions, ROOT_DISK);
-    let (status, reason) = match (is_here, before) {
-        (true, Some(before)) if before.status == ConditionStatus::True => return,
-        (true, _) => (ConditionStatus::True, "Made"),
-        (false, Some(_)) => return,
-        (false, None) if has_arrived => (ConditionStatus::False, "NotFound"),
-        (false, None) => (ConditionStatus::Unknown, NOT_MADE),
+    let (status, reason) = match (seen, before) {
+        (Seen::Here, Some(before)) if before.status == ConditionStatus::True => return,
+        (Seen::Here, _) => (ConditionStatus::True, "Made"),
+        (Seen::NotWhileItRuns, before)
+            if before.is_none_or(|c| [NOT_MADE, LEFT_THERE].contains(&c.reason.as_str())) =>
+        {
+            (ConditionStatus::False, "NotFound")
+        }
+        // What was in its place is gone.
+        (_, Some(before)) if before.reason == LEFT_THERE => (ConditionStatus::Unknown, NOT_MADE),
+        (_, Some(_)) => return,
+        (Seen::Not, None) => (ConditionStatus::Unknown, NOT_MADE),
+        (_, None) => (ConditionStatus::False, "NotFound"),
     };
     let said = Condition::new(ROOT_DISK, status, reason, "", guest.meta.generation);
     set_condition(&mut guest.status.conditions, said);
 }
 
+/// Or may have had one: what is in the place of its disk has to be decided on first.
 fn had_one(guest: &Instance) -> bool {
     condition(&guest.status.conditions, ROOT_DISK).is_some_and(|c| c.reason != NOT_MADE)
 }
@@ -44,6 +67,12 @@ fn had_one(guest: &Instance) -> bool {
 /// Whether this guest has a root disk, and it is not where the guest is.
 pub fn is_elsewhere(guest: &Instance, is_here: bool) -> bool {
     !is_here && guest.spec.boot_volume.is_empty() && had_one(guest)
+}
+
+/// Whether none was made for this guest yet, so that it can get one anywhere.
+pub fn has_none_yet(guest: &Instance) -> bool {
+    condition(&guest.status.conditions, ROOT_DISK)
+        .is_some_and(|c| [NOT_MADE, LEFT_THERE].contains(&c.reason.as_str()))
 }
 
 /// What the node says of such a guest. One that runs has the file open that was removed,
@@ -60,7 +89,8 @@ pub fn what_is_wrong(guest: &Instance, is_running: bool) -> String {
     format!(
         "the root disk of {name} is not on this node, and a guest that had one gets no new one \
          from its image. See that the storage with its disk is mounted here, or bring its \
-         root.raw to the directory of the guest; the guest starts once it is there",
+         root.raw, and root.id after it, to the directory of the guest; the guest starts once it \
+         is there",
         name = guest.meta.name
     )
 }
@@ -84,7 +114,7 @@ mod tests {
         let meta = Meta::new(name, Placement::new("eu", "cell-1"));
         let mut guest = Instance::new(meta, spec, InstanceStatus::default());
         if had_a_disk {
-            note(&mut guest, true, false);
+            note(&mut guest, Seen::Here);
         }
         guest
     }
@@ -157,8 +187,13 @@ mod tests {
         let mut noted = guest(true);
         let before = noted.clone();
         noted.meta.generation += 1;
-        for is_here in [true, false] {
-            note(&mut noted, is_here, false);
+        for seen in [
+            Seen::Here,
+            Seen::Not,
+            Seen::NotAfterAMove,
+            Seen::NotWhileItRuns,
+        ] {
+            note(&mut noted, seen);
             assert_eq!(noted.status, before.status);
         }
     }
@@ -166,25 +201,38 @@ mod tests {
     #[test]
     fn one_that_has_none_yet_gets_it_also_after_a_move() {
         let mut guest = guest(false);
-        note(&mut guest, false, false);
-        for has_arrived in [false, true] {
-            note(&mut guest, false, has_arrived);
+        note(&mut guest, Seen::Not);
+        for seen in [Seen::Not, Seen::NotAfterAMove] {
+            note(&mut guest, seen);
             assert!(!is_elsewhere(&guest, false));
         }
-        note(&mut guest, true, true);
+        note(&mut guest, Seen::Here);
         assert!(is_elsewhere(&guest, false));
+    }
+
+    /// Nobody starts one without a disk, whatever was noted of it before.
+    #[test]
+    fn one_that_runs_had_a_disk() {
+        for is_noted in [false, true] {
+            let mut guest = guest(false);
+            if is_noted {
+                note(&mut guest, Seen::Not);
+            }
+            note(&mut guest, Seen::NotWhileItRuns);
+            assert!(is_elsewhere(&guest, false), "{is_noted}");
+        }
     }
 
     /// The node it comes from has said nothing of the disk.
     #[test]
     fn one_that_a_move_brought_without_a_word_had_a_disk() {
         let mut guest = guest(false);
-        note(&mut guest, false, true);
+        note(&mut guest, Seen::NotAfterAMove);
         assert!(is_elsewhere(&guest, false));
         // And the record of the move may be gone by the next pass.
-        note(&mut guest, false, false);
+        note(&mut guest, Seen::Not);
         assert!(is_elsewhere(&guest, false));
-        note(&mut guest, true, false);
+        note(&mut guest, Seen::Here);
         let said = condition(&guest.status.conditions, ROOT_DISK).unwrap();
         assert_eq!(said.status, ConditionStatus::True);
     }

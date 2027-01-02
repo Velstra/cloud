@@ -111,6 +111,7 @@ pub mod qemu_release;
 pub mod ra;
 pub mod release_gate;
 pub(crate) mod reporting;
+pub(crate) mod root_id;
 mod shared_state;
 pub mod signals;
 pub mod sink;

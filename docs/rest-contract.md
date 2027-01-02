@@ -2491,7 +2491,8 @@ once the guest was started again on its own node, which shows that the disk ther
 fine. While such a disk is there
 
 - the node lists its guest in `status.oldDisks`. Without the field it has not looked
-  yet, or cannot tell;
+  yet, or cannot tell. A guest of the node itself is in that list while the `root.raw` in
+  its directory is not known to be its root disk;
 - the alert `old-disk-left` fires for the node;
 - a finished migration has the condition `OldDiskGone` with `False` and the reason
   `StillThere`; a deleted one has `CopyGone` with the same, and says `Cancelling`;
@@ -2829,9 +2830,11 @@ See `operations.md` for the fencing and reconciliation procedure.
 
 A node whose `fenceAfterS` is zero — the default — is **never recovered from**.
 
-A guest opts in with `spec.onNodeLoss: "restart"` (default `"leave"`). Only for
-one whose storage every node can reach: a guest whose root disk is only on the lost
-node gets no new one elsewhere. It stays down there, and `HostActions` says so.
+A guest opts in with `spec.onNodeLoss: "restart"` (default `"leave"`). It is recovered
+if its disk can be reached from elsewhere: it boots from a volume, or the lost node has
+`status.sharedState` true. One whose root disk is only on the lost node stays assigned to
+it (`RootDiskOutOfReach`) and is started there once the node is back. One that never got a
+root disk is recovered from any node.
 
 Why a guest has or has not come back is answered, never written onto it — the
 agent on its node owns that status, and two writers on one object is the thing
@@ -2844,7 +2847,8 @@ GET /api/v1/projects/p1/instances/i1:explainRecovery
 ```
 
 `why` is a stable token — `PolicyIsLeave`, `WaitingForFencing`,
-`NodeDoesNotFence`, `FenceNotConfirmed`, `HoldsDevices`, `DiskOutOfPlace`, `NotRunning`,
+`NodeDoesNotFence`, `FenceNotConfirmed`, `HoldsDevices`, `DiskOutOfPlace`,
+`RootDiskOutOfReach`, `NotRunning`,
 `NotPlaced`, `MayRunAtTheDestination`, `MigrationNotSettled`,
 `MigrationUnreadable`, `VolumeOutOfReach`, `VolumesUnreadable` — because the reasons are
 different afternoons for whoever reads them. A guest with a volume in a pool that only the

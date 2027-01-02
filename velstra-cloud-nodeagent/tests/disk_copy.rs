@@ -13,6 +13,7 @@ use common::{
     *,
 };
 use velstra_cloud_model::{
+    disk_id,
     handover::is_accepted,
     migration::{MigrationMode, MigrationStatus},
     reach::OnlyOn,
@@ -120,7 +121,20 @@ async fn a_guest_that_has_run_since_is_copied_again() {
         .collect();
     files.sort();
     let mark = mark.file_name().unwrap().to_str().unwrap();
-    assert_eq!(files, [mark, "root.raw"], "nothing else is left there");
+    assert_eq!(
+        files,
+        [mark, "root.id", "root.raw"],
+        "nothing else is left there"
+    );
+    let id = std::fs::read_to_string(copied.with_file_name("root.id")).unwrap();
+    assert_eq!(id.trim(), uid, "the copy has an id of its own");
+    let guest = read_instance(&store, GUEST).await;
+    let said = disk_id::said(&guest.status);
+    assert_eq!(
+        said,
+        disk_id::Said::Id(uid),
+        "the guest was let go with the copy"
+    );
 
     // A copy whose end the other side has not confirmed is not said to be one.
     let elsewhere = dir.path().join("elsewhere");

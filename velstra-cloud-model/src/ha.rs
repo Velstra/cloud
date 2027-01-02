@@ -182,6 +182,13 @@ pub enum NotRecoverable {
          recovered once its desired state is Stopped, and can be started then"
     )]
     DiskOutOfPlace { node: String },
+    /// Its node does not share the directory of its guests with any other.
+    #[error(
+        "its root disk is only on {node}, so it starts nowhere else. It is started there once \
+         that node is back. If {node} keeps its guests on storage that other nodes have as well, \
+         it has to say so with `VELSTRA_SHARED_STATE=1`"
+    )]
+    RootDiskOutOfReach { node: String },
     /// It is not running, so there is nothing to bring back.
     #[error("it is not running")]
     NotRunning,

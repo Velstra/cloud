@@ -547,8 +547,10 @@ pub fn evaluate(
             rule: "old-disk-left",
             subject: node.meta.name.to_string(),
             message: format!(
-                "{} still has a root disk of {}, which a move with a restart has left there. Its \
-                 agent deletes it when the guest runs elsewhere, and logs why it cannot",
+                "{} has a root disk of {} that is not known to be the one in use. If a move with \
+                 a restart has left it there, the agent deletes it when the guest runs elsewhere, \
+                 and logs why it cannot. If the guest is on this node, its condition HostActions \
+                 says what to do",
                 node.meta.name,
                 left.join(", ")
             ),

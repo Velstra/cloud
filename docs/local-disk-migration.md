@@ -1,6 +1,6 @@
 # Move a guest with a local root disk
 
-Use **Reboot** migration for a guest whose `root.raw` exists only on the source. The destination first says whether it has the memory for the guest and can set up its ports; until then the VM stays the source's and runs on. It does not look at its free disk space, so check that yourself. Then the VM stops, the source copies its closed root disk, and the destination starts the guest after ownership moves. Guest memory and separately attached data volumes are outside this transfer.
+Use **Reboot** migration for a guest whose `root.raw` exists only on the source. The destination first says whether it has the memory for the guest and can set up its ports; until then the VM stays the source's and runs on. It does not look at its free disk space, so check that yourself. Then the VM stops, the source copies its closed root disk, and the destination starts the guest after ownership moves. The copy has an id of its own in `root.id` beside it, and the guest starts only from the disk whose id it has; see *When a root disk is not known to be the guest's* in `operating.md`. Guest memory and separately attached data volumes are outside this transfer.
 
 ## Configure the transfer peer
 

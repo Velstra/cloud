@@ -5,6 +5,7 @@ use crate::{
     meta::{Condition, Meta, Placement, ResourceName},
     migration::{MigrationSpec, MigrationStatus},
     resources::{InstanceSpec, InstanceStatus, NodeSpec, NodeStatus, Resource},
+    root_disk,
 };
 
 const GUEST: &str = "projects/p1/instances/i1";
@@ -43,6 +44,7 @@ fn node() -> Node {
             ..Default::default()
         },
         NodeStatus {
+            shared_state: true,
             last_heartbeat: Timestamp(HEARD),
             ..Default::default()
         },
@@ -90,6 +92,51 @@ fn unreadable(name: &str, instance: Option<&str>) -> Migrations {
         unreadable: vec![Unread::document(name, seen)],
         ..Default::default()
     }
+}
+
+/// It would be started without its disk elsewhere, and so not at all. On its own node it
+/// starts again once that is back.
+#[test]
+fn a_guest_whose_root_disk_is_only_there_waits_for_its_node() {
+    let of = |guest: &Instance, is_shared: bool| {
+        let mut node = node();
+        node.status.shared_state = is_shared;
+        let none = Migrations::default();
+        may_recover(guest, &node, &none, &Ok(vec![]), LATER, 60)
+    };
+    let node = || "node-a".to_string();
+    let stays = Err(NotRecoverable::RootDiskOutOfReach { node: node() });
+    // Also when nobody has said anything of its disk.
+    assert_eq!(of(&instance(), false), stays);
+    assert_eq!(of(&instance(), true), Ok(()));
+    let mut guest = instance();
+    root_disk::note(&mut guest, root_disk::Seen::Here);
+    assert_eq!(of(&guest, false), stays);
+
+    let mut from_a_volume = instance();
+    from_a_volume.spec.boot_volume = "projects/p1/volumes/root".into();
+    assert_eq!(of(&from_a_volume, false), Ok(()));
+    let mut without_one = instance();
+    root_disk::note(&mut without_one, root_disk::Seen::Not);
+    assert_eq!(of(&without_one, false), Ok(()));
+}
+
+/// Where the guest is comes first: it may run at the destination.
+#[test]
+fn an_open_migration_is_named_before_the_root_disk() {
+    let mut node = node();
+    node.status.shared_state = false;
+    let open = readable(migration(
+        "projects/p1/migrations/m",
+        GUEST,
+        "node-a",
+        "node-b",
+    ));
+    let said = may_recover(&instance(), &node, &open, &Ok(vec![]), LATER, 60);
+    assert!(
+        matches!(said, Err(NotRecoverable::MayRunAtTheDestination { .. })),
+        "{said:?}"
+    );
 }
 
 #[test]

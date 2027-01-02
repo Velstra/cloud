@@ -88,6 +88,8 @@ pub(super) struct Moving {
     /// the status says nobody owns them — it must only report, once, that this
     /// node has let go.
     pub released: BTreeSet<String>,
+    /// The moves that have copied the disk of such a guest, by guest.
+    pub copied: BTreeMap<String, String>,
     /// Instances that are not on this machine while a migration of them is
     /// open, and that this node must therefore leave alone.
     ///
@@ -348,7 +350,11 @@ impl Agent {
             // one. That counts for one that is off as well, as long as this node has not let
             // it go. It is started here again then, if it is wanted running.
             if (running_here || is_ours) && !migration.meta.is_deleting() {
-                if let Err(why) = self.can_give_its_root_disk(migration, &current) {
+                let can_follow = match self.can_give_its_root_disk(migration, &current) {
+                    Ok(()) => self.still_has_its_root_disk(&current, host, cell).await,
+                    no => no,
+                };
+                if let Err(why) = can_follow {
                     self.forget_the_copy(migration);
                     self.handover_asked.lock().unwrap().remove(&name);
                     moving.trouble.insert(name, why);
@@ -476,7 +482,10 @@ impl Agent {
                     .is_some_and(|i| i.spec.boot_volume.is_empty())
             {
                 match self.copy_local_root(migration).await {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        let uid = migration.meta.uid.clone();
+                        moving.copied.insert(name.clone(), uid);
+                    }
                     Ok(false) => {
                         moving.progress.insert(
                             name.clone(),
@@ -1029,7 +1038,14 @@ impl Agent {
     /// is running on the destination, and every action an instance pass would
     /// otherwise take — starting it, claiming it back — would be a second copy
     /// of it.
-    pub(super) async fn release_instance(&self, stored: &Instance, pass: &mut Pass) {
+    pub(super) async fn release_instance(
+        &self,
+        stored: &Instance,
+        moving: &Moving,
+        host: &HostState,
+        cell: &super::CellView,
+        pass: &mut Pass,
+    ) {
         let mut next = stored.clone();
         // The one moment ownership is given up. A controller sees this and
         // moves `spec.node`; the destination claims it after that, and not one
@@ -1047,7 +1063,9 @@ impl Agent {
         next.status.devices = Vec::new();
         next.status.addresses = Vec::new();
         next.status.observed_generation = stored.meta.generation;
-        self.note_the_root_disk(&mut next).await;
+        let copied_by = moving.copied.get(&stored.meta.name.to_string());
+        self.note_the_root_disk(&mut next, copied_by, host, cell)
+            .await;
         set_condition(
             &mut next.status.conditions,
             host_condition(&Ok(()), stored.meta.generation),
@@ -1311,7 +1329,7 @@ impl Agent {
                 .filter(|i| velstra_cloud_model::migration::arrived(migration, i));
             if let Some(arrived) = arrived
                 && next.status.completed_at.is_none()
-                && self.has_it(arrived, &fresh).await
+                && self.has_it(arrived, &fresh, cell).await
             {
                 next.status.completed_at = Some(velstra_cloud_model::meta::Timestamp::now());
                 if transfer && !fresh.arrived.contains(&name) {

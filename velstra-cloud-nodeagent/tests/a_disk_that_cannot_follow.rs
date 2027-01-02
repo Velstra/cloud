@@ -14,7 +14,7 @@ use velstra_cloud_model::{
     Condition, ConditionStatus, Writer,
     handover::is_accepted,
     migration::{MigrationMode, MigrationStatus, migration_condition},
-    root_disk::{ROOT_DISK, note},
+    root_disk::{ROOT_DISK, Seen, note},
 };
 use velstra_cloud_nodeagent::{
     Agent, AgentConfig, FakeDatapath, FakeNetwork, FakeVmm, fake::Fault,
@@ -168,7 +168,7 @@ impl Cell {
             }
             guest.status.conditions.retain(|c| c.kind != ROOT_DISK);
             if said_before {
-                note(&mut guest, false, false);
+                note(&mut guest, Seen::Not);
             }
             let all = instances(&self.store);
             all.update(&guest, &Writer::agent(A)).await.unwrap();
@@ -298,11 +298,35 @@ async fn a_guest_is_not_handed_over_without_a_word_about_its_disk() {
 async fn a_disk_that_is_not_seen_at_the_end_was_there_all_the_same() {
     let cell = Cell::new(Told::Shares, Told::Shares).await;
     cell.asks(MigrationMode::Reboot).await;
+    cell.a.vmm.deafen(GUEST);
     cell.is_accepted().await;
+    cell.a.agent.resync().await;
+    // It is down for the move, and then its disk is gone.
     cell.a.vmm.start_detached_elsewhere(GUEST);
+    cell.a.vmm.vanish(GUEST);
     cell.is_let_go_by_an_agent_that_has_just_started(false)
         .await;
     let guest = read_instance(&cell.store, GUEST).await;
     let mut said = guest.status.conditions.iter();
     assert_eq!(said.find(|c| c.kind == ROOT_DISK), None);
+}
+
+/// Somebody has removed it, and the guest that runs has the only copy open. To stop it
+/// would be to lose that.
+#[tokio::test]
+async fn a_guest_whose_disk_was_removed_is_not_stopped_for_a_move() {
+    for told in [Told::CopiesTo(B), Told::Shares] {
+        let cell = Cell::new(told, told).await;
+        cell.asks(MigrationMode::Reboot).await;
+        cell.b.agent.resync().await;
+        cell.a.vmm.start_detached_elsewhere(GUEST);
+        for _ in 0..6 {
+            cell.both().await;
+            assert!(cell.a.vmm.is_running(GUEST), "{told:?}");
+        }
+        assert_eq!(cell.a.vmm.count(Fault::Stop, GUEST), 0, "{told:?}");
+        assert_eq!(cell.holder().await.as_deref(), Some(A), "{told:?}");
+        let said = cell.says().await;
+        assert!(said.message.contains("do not stop"), "{told:?}: {said:?}");
+    }
 }

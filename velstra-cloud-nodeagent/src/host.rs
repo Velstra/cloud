@@ -249,6 +249,12 @@ impl HostState {
                 vm.state == velstra_cloud_model::resources::InstanceState::Running
             })
     }
+
+    /// Whether it runs here as far as anybody can tell: also one whose hypervisor is there
+    /// and does not answer.
+    pub fn may_run(&self, instance: &str) -> bool {
+        self.unanswered.contains(instance) || self.runs(instance)
+    }
 }
 
 impl HostState {
@@ -426,6 +432,13 @@ pub trait Vmm: Send + Sync + 'static {
     /// nobody for a minute and a half. One that says nothing in time is an error
     /// and not a guest without a disk.
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>>;
+
+    /// The id that is written down beside this guest's root disk, if one can be made out.
+    /// See [`velstra_cloud_model::disk_id`].
+    async fn root_disk_id(&self, instance: &str) -> Result<Option<String>>;
+
+    /// Write it down, so that it is there after a power failure as well.
+    async fn write_root_disk_id(&self, instance: &str, id: &str) -> Result<()>;
 
     /// What is here of a root disk of this guest: the disk itself, or a copy that has not
     /// come to its end. Nobody has copied it, as long as nothing says so.

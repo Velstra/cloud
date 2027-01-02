@@ -188,6 +188,16 @@ const VOLUMES_FOLLOW: &str = "the machine it moves to does not have its volumes 
 /// Why the machine of an object did not do what is asked of it.
 const NOT_DONE: Phrases = &[
     (
+        " is not known to be its root disk: do not stop or move it ",
+        "its machine cannot tell whether it runs from its own root disk. Do not stop or move it \
+         before an operator has looked",
+    ),
+    (
+        " is not known to be the root disk of ",
+        "its machine has a disk for it and cannot tell whether that is its own, so it stays \
+         down. An operator has to decide",
+    ),
+    (
         ": do not stop or move it before ",
         "its root disk was removed from its machine while it runs. Save what is on it before it \
          is stopped or moved; it gets no new one",
@@ -589,6 +599,9 @@ pub(super) fn not_recoverable(why: &NotRecoverable) -> String {
              what is there first. It is recovered once its desired state is Stopped, and can be \
              started then"
         }
+        NotRecoverable::RootDiskOutOfReach { .. } => {
+            "its root disk is only on the machine it is on. It is started there once that is back"
+        }
         NotRecoverable::NotRunning => "it is not running",
         NotRecoverable::FenceNotConfirmed { .. } => {
             "the operators of this cell have not confirmed yet that its machine is off"
@@ -940,6 +953,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_guest_whose_disk_is_in_doubt_says_who_decides() {
+        use velstra_cloud_model::{
+            Condition, ConditionStatus, disk_id,
+            meta::{Meta, Placement, ResourceName},
+            resources::Instance,
+            root_disk::ROOT_DISK,
+        };
+
+        let name = ResourceName::parse("projects/p1/instances/web").unwrap();
+        let meta = Meta::new(name, Placement::new("", ""));
+        let mut guest = Instance::new(meta, Default::default(), Default::default());
+        let id = disk_id::given_by(&guest, "node-7");
+        for (may_run, expected) in [(false, "has to decide"), (true, "Do not stop or move")] {
+            let path = "/var/lib/velstra/root.raw";
+            let why = disk_id::what_is_wrong(&guest, "node-7", path, &id, may_run);
+            let (no, reason) = (ConditionStatus::False, "ActionFailed");
+            let said = told(&Condition::new("HostActions", no, reason, &why, 1));
+            assert!(said.contains(expected), "{said}");
+            assert!(
+                !said.contains("node-7") && !said.contains("root.raw"),
+                "{said}"
+            );
+        }
+        // The id names the machine that gave it.
+        disk_id::note(&mut guest, &id);
+        let said = velstra_cloud_model::meta::condition(&guest.status.conditions, ROOT_DISK);
+        assert_eq!(told(said.unwrap()), "");
+    }
+
     /// Written with the types of the model: a field that gets another name there does
     /// not build here, or is still in what is told.
     #[test]
@@ -1063,6 +1106,7 @@ mod tests {
             NotRecoverable::DiskOutOfPlace { node: node() },
             NotRecoverable::NotRunning,
             NotRecoverable::FenceNotConfirmed { node: node() },
+            NotRecoverable::RootDiskOutOfReach { node: node() },
             NotRecoverable::MayRunAtTheDestination {
                 migration: migration(),
                 destination: node(),

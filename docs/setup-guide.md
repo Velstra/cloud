@@ -45,7 +45,15 @@ A volume cannot grow while it has snapshots, unless it is in a thin pool. A thin
 
 ### Identifiers and shared storage
 
-The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host. [Storage operations](operations.md#ceph-pools-for-the-cell)
+The Velstra pool identifier used by `spec.pool` can differ from the RBD pool name. A remote guest using shared storage needs access to the same bytes on the destination host.
+
+If the directory of the guests, `/var/lib/velstra/instances`, is storage that several nodes have mounted, such as NFS or CephFS, say so on each of them: `VELSTRA_SHARED_STATE=1` in the node's seed, or `velstra.cloud.node.sharedState = true` on NixOS. Without it a guest is not handed over in a move, and a guest with `onNodeLoss: restart` is not recovered from a lost node unless it boots from a volume. Set it while the node is up: a lost node cannot say it any more. Check with:
+
+```sh
+velstra get nodes --json | jq -r '.[] | "\(.meta.name) \(.status.sharedState)"'
+```
+
+[Storage operations](operations.md#ceph-pools-for-the-cell)
 
 ## Change a machine's settings later
 

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
+    disk_id::Whose,
     handover::{self, TAKES_THE_GUEST},
     meta::{Condition, ConditionStatus, set_condition},
     migration::Migration,
@@ -89,7 +90,12 @@ impl Agent {
 
     /// Whether this machine has what the source may then give up: the guest running, or
     /// the disk of one that is wanted stopped.
-    pub(super) async fn has_it(&self, instance: &Instance, host: &HostState) -> bool {
+    pub(super) async fn has_it(
+        &self,
+        instance: &Instance,
+        host: &HostState,
+        cell: &CellView,
+    ) -> bool {
         let name = instance.meta.name.to_string();
         if instance.status.state == InstanceState::Running {
             return host.runs(&name);
@@ -98,7 +104,11 @@ impl Agent {
             return true;
         }
         match self.vmm.root_disk_gib(&name).await {
-            Ok(disk) => disk.is_some(),
+            Ok(None) => false,
+            Ok(Some(_)) => {
+                let whose = self.whose_disk(instance, host, cell).await;
+                matches!(whose, Ok(Whose::Its(_)))
+            }
             Err(error) => {
                 tracing::warn!(instance = %name, %error, "cannot tell whether the disk of a guest that was moved here is here");
                 false

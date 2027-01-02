@@ -13,7 +13,8 @@ use velstra_cloud_model::{
     root_disk as guests_disk,
 };
 
-use super::Agent;
+use super::{Agent, reading::CellView};
+use crate::host::HostState;
 
 /// Whether the source has written down that it sends, and so has read what it needs.
 fn is_said_to_be_sent(migration: &Migration, instance: &Instance) -> bool {
@@ -65,14 +66,26 @@ impl Agent {
         Err(giving_up::cannot_follow(migration, &self.config.node))
     }
 
-    /// The source: say of a guest that is let go that it has a root disk, if it is seen. If
-    /// not, nothing is said: the next node then makes none for a guest that has had one.
-    pub(super) async fn note_the_root_disk(&self, guest: &mut Instance) {
-        let name = guest.meta.name.to_string();
-        if guest.spec.boot_volume.is_empty()
-            && let Ok(Some(_)) = self.vmm.root_disk_gib(&name).await
-        {
-            guests_disk::note(guest, true, false);
+    /// The source: whether the root disk that is to follow is still here. One that runs has
+    /// the file open when that was removed, and would lose it if it were stopped for the
+    /// move.
+    pub(super) async fn still_has_its_root_disk(
+        &self,
+        guest: &Instance,
+        host: &HostState,
+        cell: &CellView,
+    ) -> Result<(), String> {
+        if !guest.spec.boot_volume.is_empty() {
+            return Ok(());
+        }
+        let is_running = host.runs(&guest.meta.name.to_string());
+        match self.vmm.root_disk_gib(&guest.meta.name.to_string()).await {
+            Ok(None) if is_running || guests_disk::is_elsewhere(guest, false) => {
+                Err(guests_disk::what_is_wrong(guest, is_running))
+            }
+            Ok(Some(_)) => self.is_its_disk(guest, host, cell).await,
+            Err(error) if is_running => Err(error.to_string()),
+            _ => Ok(()),
         }
     }
 

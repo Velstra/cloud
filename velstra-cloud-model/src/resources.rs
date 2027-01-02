@@ -1226,6 +1226,9 @@ pub struct NodeStatus {
     /// cold move: the old one of a guest that has left, or the copy of one that did not
     /// come. It is named until it is gone. See [`crate::migration_record`].
     ///
+    /// And the guests that are this node's, and have a file in the place of their root disk
+    /// that is not known to be it. See [`crate::disk_id`].
+    ///
     /// `None` from a node that has not looked yet, cannot tell, or is too old to: that is
     /// not "none are left".
     #[serde(default, skip_serializing_if = "Option::is_none")]

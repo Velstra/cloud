@@ -13,6 +13,7 @@ use crate::{
     migration::Migration,
     reach::Tied,
     resources::{DesiredState, Instance, InstanceState, Node},
+    root_disk,
     storage::DISKS_IN_PLACE,
     unread::{Told, Unread},
 };
@@ -87,6 +88,14 @@ pub fn may_recover(
         return Err(NotRecoverable::MayRunAtTheDestination {
             migration: migration.meta.name.to_string(),
             destination: migration.destination().to_string(),
+        });
+    }
+    if !node.status.shared_state
+        && instance.spec.boot_volume.is_empty()
+        && !root_disk::has_none_yet(instance)
+    {
+        return Err(NotRecoverable::RootDiskOutOfReach {
+            node: on.to_string(),
         });
     }
     // One that is only on a third node is no reason to wait for this one.

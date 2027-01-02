@@ -147,6 +147,22 @@ pub async fn read_migration(store: &Arc<dyn Store>, name: &str) -> Migration {
     migrations(store).get(name).await.unwrap().unwrap()
 }
 
+/// End the move as the control plane does when the destination has gone silent.
+pub async fn give_up(store: &Arc<dyn Store>, migration: &str, guest: &str) {
+    use velstra_cloud_model::{Writer, giving_up::GIVEN_UP_LABEL, meta::Timestamp};
+    let who = Writer::controller("test");
+    let mut ended = read_migration(store, migration).await;
+    let mut guest = read_instance(store, guest).await;
+    let uid = ended.meta.uid.clone();
+    guest.meta.labels.insert(GIVEN_UP_LABEL.into(), uid);
+    instances(store).update(&guest, &who).await.unwrap();
+    let at = Timestamp::now();
+    let labels = &mut ended.meta.labels;
+    labels.insert(GIVEN_UP_LABEL.into(), at.0.to_string());
+    ended.meta.deleted_at = Some(at);
+    migrations(store).update(&ended, &who).await.unwrap();
+}
+
 pub async fn request_delete_migration(store: &Arc<dyn Store>, name: &str) {
     let mut migration = read_migration(store, name).await;
     migration.meta.deleted_at = Some(Timestamp::now());

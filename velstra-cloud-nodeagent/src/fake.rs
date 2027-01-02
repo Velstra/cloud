@@ -225,6 +225,12 @@ struct Machine {
     expects: BTreeMap<String, String>,
     /// Root disks that a move has copied here: guest to move.
     copied: BTreeMap<String, String>,
+    /// The ids written beside root disks: guest to id.
+    disk_ids: BTreeMap<String, String>,
+    /// Guests beside whose root disk nothing can be read or written.
+    stuck_ids: BTreeSet<String>,
+    /// The disk has no room for another file.
+    writes_no_ids: bool,
     /// Root disks that a move has copied from here: guest to move.
     sent: BTreeMap<String, String>,
 }
@@ -409,8 +415,12 @@ impl FakeVmm {
             .iter()
             .flat_map(|host| host.lock().unwrap().disks.clone())
             .collect();
+        let of = |host: &Arc<Mutex<Machine>>| host.lock().unwrap().disk_ids.clone();
+        let ids: BTreeMap<String, String> = self.sharing().iter().flat_map(of).collect();
         self.loses_the_shared_storage();
-        self.machine.lock().unwrap().disks.extend(disks);
+        let mut m = self.machine.lock().unwrap();
+        m.disks.extend(disks);
+        m.disk_ids.extend(ids);
     }
 
     /// How large the disk of this guest is, in whichever machine's hands it was made.
@@ -434,6 +444,39 @@ impl FakeVmm {
         let mut m = self.machine.lock().unwrap();
         m.disks.insert(instance.to_string());
         m.copied.insert(instance.into(), migration.into());
+        m.disk_ids.insert(instance.into(), migration.into());
+    }
+
+    /// The same by an agent that gives no ids: what was beside the disk is still there.
+    pub fn has_a_copy_by_an_older_agent(&self, instance: &str, migration: &str) {
+        let mut m = self.machine.lock().unwrap();
+        m.disks.insert(instance.to_string());
+        m.copied.insert(instance.into(), migration.into());
+    }
+
+    /// What is beside the root disk of this guest, or nothing.
+    pub fn has_the_id(&self, instance: &str, id: Option<&str>) {
+        for host in self.sharing() {
+            host.lock().unwrap().disk_ids.remove(instance);
+        }
+        if let Some(id) = id {
+            let mut m = self.machine.lock().unwrap();
+            m.disk_ids.insert(instance.into(), id.into());
+        }
+    }
+
+    /// Nothing can be read or written beside the root disk of this guest.
+    pub fn has_a_stuck_id(&self, instance: &str, is: bool) {
+        let mut m = self.machine.lock().unwrap();
+        match is {
+            true => m.stuck_ids.insert(instance.to_string()),
+            false => m.stuck_ids.remove(instance),
+        };
+    }
+
+    /// There is no room to write an id beside a root disk.
+    pub fn cannot_write_ids(&self, is: bool) {
+        self.machine.lock().unwrap().writes_no_ids = is;
     }
 
     /// A move has copied the root disk of this guest from here.
@@ -1587,6 +1630,25 @@ impl Vmm for FakeVmm {
         Ok(self.disk_in_reach(instance))
     }
 
+    async fn root_disk_id(&self, instance: &str) -> Result<Option<String>> {
+        if self.machine.lock().unwrap().stuck_ids.contains(instance) {
+            return Err(HostError::failed("input/output error"));
+        }
+        let of = |host: &Arc<Mutex<Machine>>| host.lock().unwrap().disk_ids.get(instance).cloned();
+        Ok(of(&self.machine).or_else(|| self.sharing().iter().find_map(of)))
+    }
+
+    async fn write_root_disk_id(&self, instance: &str, id: &str) -> Result<()> {
+        if self.machine.lock().unwrap().stuck_ids.contains(instance) {
+            return Err(HostError::failed("input/output error"));
+        }
+        if self.machine.lock().unwrap().writes_no_ids {
+            return Err(HostError::failed("no space left on device"));
+        }
+        self.has_the_id(instance, Some(id));
+        Ok(())
+    }
+
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         let is_whole = self.root_disk_gib(instance).await?.is_some();
         let m = self.machine.lock().unwrap();
@@ -1642,9 +1704,12 @@ impl Vmm for FakeVmm {
         m.disk_gib.remove(instance);
         m.copied.remove(instance);
         m.sent.remove(instance);
+        m.disk_ids.remove(instance);
         drop(m);
         for host in network.sharing(&id) {
-            host.lock().unwrap().disks.remove(instance);
+            let mut host = host.lock().unwrap();
+            host.disks.remove(instance);
+            host.disk_ids.remove(instance);
         }
         Ok(())
     }

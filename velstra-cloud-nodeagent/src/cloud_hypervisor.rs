@@ -935,6 +935,12 @@ impl Vmm for CloudHypervisorVmm {
     async fn root_disk_gib(&self, instance: &str) -> Result<Option<u64>> {
         hostfs::root_disk_gib(&self.layout.disk(instance)).await
     }
+    async fn root_disk_id(&self, instance: &str) -> Result<Option<String>> {
+        crate::root_id::read(&self.layout.dir(instance)).await
+    }
+    async fn write_root_disk_id(&self, instance: &str, id: &str) -> Result<()> {
+        crate::root_id::write(&self.layout.dir(instance), id).await
+    }
     async fn disk_here(&self, instance: &str) -> Result<Option<DiskHere>> {
         hostfs::disk_here(&self.layout.dir(instance)).await
     }
