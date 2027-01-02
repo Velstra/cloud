@@ -13,7 +13,7 @@ rustix = { workspace = true }
 # `openssl`, so a machine without it still gets one — and so the fingerprint can
 # be printed from the same bytes that were written, rather than read back and
 # hoped to be the same file.
-rcgen = "0.13"
+rcgen = "0.14"
 sha2 = { workspace = true }
 # Ed25519 for the enrolment door: the machine proves it holds the key it
 # announced. Already in the tree under rustls and used by the model for image
