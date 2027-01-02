@@ -86,14 +86,39 @@ impl Api {
     ) -> ApiResult<Deleted> {
         let kind = self.collection(name.collection())?;
         let object = name.to_string();
-        let deleted = kind
-            .delete_without(&object, NODE_RELEASE_FINALIZER, judged)
-            .await?;
-        tracing::warn!(%object, by = %who.subject, "deleted by force: its node has not let go of it");
-        let said = "deleted it by force: its machine had not let go of it, and something of it \
-                    may be left there";
-        self.record(AuditKind::Changed, who, "force-delete", &object, said)
-            .await;
-        Ok(deleted)
+        let let_go = kind.let_go(&object, NODE_RELEASE_FINALIZER, judged).await;
+        // From here on nothing keeps the record, whatever becomes of the rest. So it is
+        // written down now, and also when nobody saw whether that write was made.
+        let said = match &let_go {
+            Ok(_) => {
+                "deleted it by force: its machine had not let go of it, and something of it may \
+                 be left there"
+            }
+            Err(e) if e.may_be_done => {
+                "asked to delete it by force although its machine had not let go of it, and the \
+                 state service did not answer: it may be gone, and something of it may be left \
+                 on the machine"
+            }
+            Err(_) => "",
+        };
+        if !said.is_empty() {
+            tracing::warn!(%object, by = %who.subject, "{said}");
+            self.record(AuditKind::Changed, who, "force-delete", &object, said)
+                .await;
+        }
+        let (resource, revision) = let_go?;
+        let is_gone = match kind.delete(&object, Some(revision)).await {
+            Ok(deleted) => return Ok(deleted),
+            // Its controller has seen that nothing holds it any more, and was faster.
+            Err(e) if e.code == Code::NotFound => true,
+            // Somebody has written to it since. Its controller takes it away.
+            Err(e) if e.code == Code::Aborted => false,
+            Err(e) => return Err(e),
+        };
+        Ok(Deleted {
+            operation: None,
+            resource,
+            gone: is_gone,
+        })
     }
 }

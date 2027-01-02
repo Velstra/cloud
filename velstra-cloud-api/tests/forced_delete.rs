@@ -1,20 +1,27 @@
 //! A guest whose node never lets go of it. Only an operator ends that, knowingly, and only
 //! when nothing of it can still run.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
+use async_trait::async_trait;
 use serde_json::json;
+use tokio::sync::mpsc;
 use velstra_cloud_api::{Api, ApiError, Code, Identity, StaticTokenVerifier, TokenVerifier};
 use velstra_cloud_model::{
     ha::FENCED_HEARTBEAT_LABEL,
     letting_go::{DISK_NOT_DELETED, NOT_TAKEN_DOWN},
-    meta::{Condition, ConditionStatus, Meta, Placement, ResourceName, Timestamp},
+    meta::{Condition, ConditionStatus, Meta, Placement, ResourceName, Revision, Timestamp},
     resources::{
         Instance, InstanceSpec, InstanceStatus, NODE_RELEASE_FINALIZER, Node, NodeSpec, NodeStatus,
         Port, PortSpec, PortStatus,
     },
 };
-use velstra_cloud_store::{Expect, MemoryStore, Store};
+use velstra_cloud_store::{
+    Admission, Entry, Event, Expect, MemoryStore, Page, Result as Stored, Store, StoreError,
+};
 
 const OPERATOR: &str = "ops";
 const ADA: &str = "ada";
@@ -33,14 +40,85 @@ fn meta(object: &str, is_deleting: bool) -> Meta {
     meta
 }
 
+const NOTHING: u8 = 0;
+/// Somebody else writes to the guest right after it.
+const IS_OVERTAKEN: u8 = 1;
+/// It is made, and the answer is lost.
+const IS_UNANSWERED: u8 = 2;
+/// It is not made.
+const IS_REFUSED: u8 = 3;
+
+/// What happens to the next write to the guest.
+#[derive(Default)]
+struct Disturbed {
+    inner: MemoryStore,
+    next: AtomicU8,
+}
+
+#[async_trait]
+impl Store for Disturbed {
+    async fn get(&self, key: &str) -> Stored<Option<Entry>> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Stored<Vec<Entry>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_at(&self, prefix: &str) -> Stored<(Vec<Entry>, Revision)> {
+        self.inner.list_at(prefix).await
+    }
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Stored<Page> {
+        self.inner.list_page(prefix, after, limit).await
+    }
+    async fn put(&self, key: &str, value: Vec<u8>, expect: Expect) -> Stored<Revision> {
+        let next = match key.ends_with(GUEST) {
+            true => self.next.swap(NOTHING, Ordering::Relaxed),
+            false => NOTHING,
+        };
+        let away = |may_be_done| StoreError::Unavailable {
+            may_be_done,
+            why: "no answer".into(),
+        };
+        if next == IS_REFUSED {
+            return Err(away(false));
+        }
+        let written = self.inner.put(key, value.clone(), expect).await?;
+        match next {
+            IS_OVERTAKEN => {
+                self.inner.put(key, value, Expect::Any).await?;
+            }
+            IS_UNANSWERED => return Err(away(true)),
+            _ => {}
+        }
+        Ok(written)
+    }
+    async fn put_admitted(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        expect: Expect,
+        admission: &Admission,
+    ) -> Stored<Revision> {
+        self.inner.put_admitted(key, value, expect, admission).await
+    }
+    async fn delete(&self, key: &str, expect: Expect) -> Stored<Revision> {
+        self.inner.delete(key, expect).await
+    }
+    fn watch(&self, prefix: &str, from: Option<Revision>) -> mpsc::Receiver<Event> {
+        self.inner.watch(prefix, from)
+    }
+    async fn revision(&self) -> Stored<Revision> {
+        self.inner.revision().await
+    }
+}
+
 struct Cell {
     api: Api,
-    store: Arc<dyn Store>,
+    store: Arc<Disturbed>,
 }
 
 impl Cell {
     async fn new() -> Self {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let store = Arc::new(Disturbed::default());
         let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticTokenVerifier::single("t"));
         let api = Api::new(store.clone(), "eu-central", "cell-1", verifier)
             .with_cell_admins(vec![OPERATOR.to_string()]);
@@ -114,6 +192,17 @@ impl Cell {
         let key = format!("/cell-1/{}/", name(object).collection());
         !self.store.list(&key).await.unwrap().is_empty()
     }
+
+    /// What the audit log has of forced deletes of the guest.
+    async fn audited(&self) -> Vec<String> {
+        let audit = self.store.list("/cell-1/audit/").await.unwrap();
+        let lines = audit
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.value).to_string());
+        lines
+            .filter(|line| line.contains("force-delete") && line.contains(GUEST))
+            .collect()
+    }
 }
 
 #[tokio::test]
@@ -125,12 +214,43 @@ async fn a_guest_of_which_only_files_are_left_can_be_let_go() {
     assert!(!cell.is_there(GUEST).await);
 
     // And it is written down who did that.
-    let audit = cell.store.list("/cell-1/audit/").await.unwrap();
-    let told = |entry: &velstra_cloud_store::Entry| {
-        let text = String::from_utf8_lossy(&entry.value).to_string();
-        text.contains("force-delete") && text.contains(GUEST) && !text.contains("node-a")
-    };
-    assert!(audit.iter().any(told));
+    let audited = cell.audited().await;
+    assert_eq!(audited.len(), 1);
+    assert!(!audited[0].contains("node-a"), "{audited:?}");
+}
+
+/// Once its guard is off it goes, whatever becomes of the rest of the request.
+#[tokio::test]
+async fn a_forced_delete_is_written_down_also_when_it_is_disturbed() {
+    for (next, says) in [
+        (IS_OVERTAKEN, "deleted it by force"),
+        (IS_UNANSWERED, "it may be gone"),
+    ] {
+        let cell = Cell::new().await;
+        cell.guest(true, DISK_NOT_DELETED).await;
+        cell.store.next.store(next, Ordering::Relaxed);
+        let forced = cell.force(GUEST, OPERATOR).await;
+        match next {
+            IS_OVERTAKEN => assert!(!forced.unwrap(), "its controller takes it away"),
+            _ => assert_eq!(forced.unwrap_err().code, Code::Unavailable),
+        }
+        let who = Identity::new(OPERATOR);
+        let left = cell.api.get(&name(GUEST), &who).await.unwrap();
+        assert_eq!(left["meta"]["finalizers"], json!([]));
+        let audited = cell.audited().await;
+        assert_eq!(audited.len(), 1);
+        assert!(audited[0].contains(says), "{audited:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_forced_delete_that_was_not_made_is_not_written_down() {
+    let cell = Cell::new().await;
+    cell.guest(true, DISK_NOT_DELETED).await;
+    cell.store.next.store(IS_REFUSED, Ordering::Relaxed);
+    assert!(cell.force(GUEST, OPERATOR).await.is_err());
+    assert!(cell.audited().await.is_empty());
+    assert!(cell.force(GUEST, OPERATOR).await.unwrap());
 }
 
 #[tokio::test]
