@@ -196,13 +196,17 @@ Each root disk has an id, in the file `root.id` beside `root.raw`, and the condi
 `RootDisk` of a guest says which one is its own. A guest starts only from that. If its node
 finds another `root.raw` in the guest's directory, the guest stays down. `HostActions` on it
 names the node, the file and the id it looks for, and the node lists the guest in
-`status.oldDisks`. The file is not changed, replaced or deleted, also not when the guest is
-deleted. This happens
+`status.oldDisks`. The node does not change or delete the file, also not when the guest is
+deleted. After that `status.oldDisks` does not name it any more, until a guest of that name
+comes to the node again. This happens
 
 - when a guest comes to a node that still has an old copy of its disk;
 - when a new guest has the name of an earlier one that left its disk there;
 - when `root.raw` was copied by hand, or the store was restored from a backup that is older
   than the last move of the guest.
+
+Move a file that you want to keep out of `/var/lib/velstra/instances`. One thing does replace
+it: a move that copies the disk of the guest to this node puts the copy in its place.
 
 An operator decides which file counts. **The node goes by what you write and checks nothing
 else.** If you choose an old copy, the guest starts with what was on it then. What it has

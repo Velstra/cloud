@@ -2308,8 +2308,8 @@ impl Agent {
             let mut undone = None;
             for action in &work {
                 let done = match action {
-                    Action::DeleteVm { instance } => {
-                        let deleted = self.delete_guest(instance, disk.as_ref()).await;
+                    Action::DeleteVm { .. } => {
+                        let deleted = self.delete_guest(stored, disk.as_ref()).await;
                         deleted.map_err(Undone::from)
                     }
                     _ => self.perform_instance(action, stored, &taps, cell).await,

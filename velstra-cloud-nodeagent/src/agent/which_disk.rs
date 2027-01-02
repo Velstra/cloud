@@ -263,8 +263,19 @@ impl Agent {
     }
 
     /// End this guest and remove what it has here, except a file that may be another's.
-    pub(super) async fn delete_guest(&self, guest: &str, disk: Option<&InPlace>) -> Result<()> {
-        if !matches!(disk, Some(InPlace::Another(_))) {
+    /// One that boots from a volume has never had a root disk of its own there.
+    pub(super) async fn delete_guest(
+        &self,
+        stored: &Instance,
+        disk: Option<&InPlace>,
+    ) -> Result<()> {
+        let guest = stored.meta.name.to_string();
+        let guest = guest.as_str();
+        let is_anothers = match stored.spec.boot_volume.is_empty() {
+            true => matches!(disk, Some(InPlace::Another(_))),
+            false => self.vmm.root_disk_gib(guest).await?.is_some(),
+        };
+        if !is_anothers {
             return self.vmm.delete(guest).await;
         }
         tracing::warn!(instance = %guest, path = ?self.vmm.disk_path(guest), "this guest is deleted, and the root.raw in its directory is left: it is not known to be its disk");

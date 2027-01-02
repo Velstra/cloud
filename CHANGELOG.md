@@ -108,7 +108,8 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   that copies the disk gives the copy a new one, and the guest gets it in the same write
   that lets it go. A node that finds another file in the place of the disk leaves it as it
   is and keeps the guest down until an operator decides; `HostActions` and
-  `status.oldDisks` name it. See *When a root disk is not known to be the guest's* in
+  `status.oldDisks` name it. It stays there when the guest is deleted, and a move that copies
+  the disk of the guest to that node replaces it. See *When a root disk is not known to be the guest's* in
   `docs/operating.md`. *Upgrading:* disks that are there get their id from the first pass
   of the new agent. Update the agents of all nodes and let each finish a pass before guests
   are moved. An older agent neither writes nor checks ids: it starts a guest from the

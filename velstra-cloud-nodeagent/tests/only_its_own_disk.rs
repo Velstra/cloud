@@ -253,6 +253,32 @@ async fn the_delete_of_a_guest_leaves_a_file_that_may_be_anothers() {
     assert!(!cell.a.has_a_disk().await);
 }
 
+/// Such a guest never has a root disk of its own in its directory.
+#[tokio::test]
+async fn the_delete_of_a_guest_that_boots_from_a_volume_leaves_a_disk_that_is_there() {
+    for (has_a_file, can_be_read) in [(true, true), (true, false), (false, true)] {
+        let case = format!("there: {has_a_file}, readable: {can_be_read}");
+        let cell = Cell::new().await;
+        let volume = "projects/p1/volumes/root";
+        edit_instance(&cell.store, GUEST, |s| s.boot_volume = volume.into()).await;
+        if has_a_file {
+            cell.a.has_a_file(Some("another-guest.node-a")).await;
+        }
+        cell.a.passes().await;
+        cell.a.vmm.disk_answers(GUEST, can_be_read);
+        request_delete_instance(&cell.store, GUEST).await;
+        cell.a.passes().await;
+        // Otherwise its directory goes.
+        let is_deleted = cell.a.vmm.count(Fault::Delete, GUEST) > 0;
+        assert_eq!(is_deleted, !has_a_file, "{case}");
+        cell.a.vmm.disk_answers(GUEST, true);
+        assert_eq!(cell.a.has_a_disk().await, has_a_file, "{case}");
+        let guest = cell.guest().await;
+        let said = condition(&guest.status.conditions, "Released");
+        assert_eq!(said.status, ConditionStatus::True, "{case}: {said:?}");
+    }
+}
+
 /// Storage that fails is no word about the disk.
 #[tokio::test]
 async fn an_id_that_cannot_be_read_now_is_read_again() {
