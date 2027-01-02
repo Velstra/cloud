@@ -531,8 +531,9 @@ object that can be read, or that a readable object still names. The answer names
 A guest or a port that can be read is deleted with `?force=true` only if it is being deleted
 already and its node will not let go of it: the node has said `DiskNotDeleted` in `Released`
 of the guest, or is confirmed to be switched off with `velstra.io/fenced-heartbeat`. What is
-left on the machine is not deleted by this. See *When a deleted guest does not go* in
-`operating.md`.
+left on the machine is not deleted by this. The answer names in `mayBeLeftOn` the nodes to
+look on, which are two if the guest was on its way from one to the other. See *When a deleted
+guest does not go* in `operating.md`.
 
 ### Narrowing a list by time
 

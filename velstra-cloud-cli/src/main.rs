@@ -305,6 +305,10 @@ async fn run(cli: Cli) -> Result<()> {
                 let other = other.as_str().unwrap_or_default();
                 println!("{other} cannot be read either and may still name it");
             }
+            for node in answer["mayBeLeftOn"].as_array().into_iter().flatten() {
+                let node = node.as_str().unwrap_or_default();
+                println!("something of it may be left on {node}");
+            }
             Ok(())
         }
         What::Explain {

@@ -325,3 +325,28 @@ async fn a_project_reads_that_it_waits_and_not_where() {
         }
     }
 }
+
+/// While it is moved, something of it can be on both. The operator has to look on each.
+#[tokio::test]
+async fn the_answer_names_every_node_that_may_have_something_of_it() {
+    for (meant_for, left_on) in [
+        ("node-a", json!(["node-a"])),
+        ("node-b", json!(["node-a", "node-b"])),
+    ] {
+        let cell = Cell::new().await;
+        cell.guest(true, DISK_NOT_DELETED).await;
+        let key = format!("/cell-1/instances/{GUEST}");
+        let stored = cell.store.get(&key).await.unwrap().unwrap();
+        let mut guest: Instance = serde_json::from_slice(&stored.value).unwrap();
+        guest.spec.node = Some(meant_for.into());
+        cell.put(GUEST, &guest).await;
+        let forced = cell
+            .api
+            .force_delete(&name(GUEST), &Identity::new(OPERATOR))
+            .await
+            .unwrap();
+        assert!(forced.gone);
+        assert_eq!(forced.resource["may_be_left_on"], left_on);
+        assert!(!cell.audited().await[0].contains("node-"));
+    }
+}
