@@ -460,7 +460,20 @@ condition without the place, and its attachment is `Ready=False` with the reason
 neither. If its node is lost, it is not recovered before its `spec.desiredState` is
 `Stopped`, and `:explainRecovery` says `DiskOutOfPlace`. Find out
 whose data is at the place, then stop the guest or detach the volume. The next start
-opens the volume's own place or nothing. Where the hypervisor does not say which
+opens the volume's own place or nothing.
+
+A guest that goes down with such a disk, because it crashed, was shut down from inside or its
+machine was restarted, is not started again by itself: its volume may not have what it wrote
+at the other place. It stays down, both conditions stay `False`, and the one of the node still
+names the place. To go on:
+
+1. Keep the file at the other place, for example as a copy outside the pool.
+2. Decide which of the two counts. If it is the other one and it is this guest's data, bring
+   it to the volume's own place while the guest is down.
+3. Release the guest: set `spec.desiredState` to `Stopped`, wait until its `DisksInPlace` is
+   `True`, and set it to `Running`. It starts from its volume.
+
+Where the hypervisor does not say which
 volume a disk was opened as, the message names the volumes of the guest that are
 open nowhere else.
 
@@ -471,8 +484,7 @@ it, stop the other one and take the volume off its `spec.volumes`, or delete its
 attachment if that was made by hand. Then check the file system on the volume.
 
 A hypervisor that does not answer says nothing about the disks of its guest. The
-condition and the alert stay as they were until it answers or the guest is started
-again.
+condition and the alert stay as they were until it answers or the guest is released.
 
 ## When two networks have one number
 

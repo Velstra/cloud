@@ -11,7 +11,7 @@ use common::*;
 use velstra_cloud_model::{
     Writer,
     meta::ConditionStatus,
-    resources::{NetworkSpec, NetworkStatus, PortSpec, Resource},
+    resources::{DesiredState, NetworkSpec, NetworkStatus, PortSpec, Resource},
 };
 use velstra_cloud_nodeagent::{Agent, FakeDatapath, FakeVmm, Fault, OpenDisk, hostfs::slug};
 use velstra_cloud_store::{Store, TypedStore};
@@ -58,6 +58,7 @@ both_ways!(
     a_guest_boots_from_its_own_volume_only,
     a_disk_that_is_open_at_another_place_is_left_and_said,
     a_disk_nobody_can_ask_about_is_not_called_right,
+    a_guest_that_had_such_a_disk_stays_down_with_its_machine,
     a_disk_at_another_place_goes_when_the_volume_is_detached,
     a_volume_is_not_released_while_the_hypervisor_does_not_answer,
     a_moved_attachment_stays_here_while_the_hypervisor_does_not_answer,
@@ -111,6 +112,14 @@ impl Cell {
     async fn settle(&self) {
         for _ in 0..3 {
             self.agent.resync().await;
+        }
+    }
+
+    /// As the handbook says: the guest is asked to stop, and then to run again.
+    async fn is_settled(&self) {
+        for state in [DesiredState::Stopped, DesiredState::Running] {
+            edit_instance(&self.store, GUEST, |s| s.desired_state = state).await;
+            self.settle().await;
         }
     }
 
@@ -246,9 +255,26 @@ async fn a_disk_that_is_open_at_another_place_is_left_and_said(way: Way) {
             assert!(said.message.contains(part), "{said:?}");
         }
 
-        // A guest that is started again has its own disk, and that is said too.
+        // It goes down by itself, and is not started without what it wrote there.
         cell.vmm.vanish(GUEST);
         cell.settle().await;
+        assert!(!cell.vmm.is_running(GUEST));
+        let (status, message) = cell.said_of_disks().await.unwrap();
+        assert_eq!(status, ConditionStatus::False);
+        assert!(message.contains("desiredState to Stopped"), "{message}");
+        assert!(!message.contains("/srv"), "{message}");
+        let guest = read_instance(&cell.store, GUEST).await;
+        let why = condition(&guest.status.conditions, "HostActions");
+        assert_eq!(why.status, ConditionStatus::False, "{why:?}");
+        let node = read_node(&cell.store, NODE).await;
+        let said = condition(&node.status.conditions, "DisksInPlace");
+        assert_eq!(said.status, ConditionStatus::False);
+        for part in [GUEST, VOLUME, &place(THEIRS)] {
+            assert!(said.message.contains(part), "{said:?}");
+        }
+
+        // Somebody has settled it. It has its own disk now, and that is said too.
+        cell.is_settled().await;
         assert!(cell.vmm.is_running(GUEST));
         assert_eq!(
             cell.said_of_disks().await.map(|(status, _)| status),
@@ -281,7 +307,37 @@ async fn a_disk_nobody_can_ask_about_is_not_called_right(way: Way) {
     cell.vmm.does_not_say_its_disks(GUEST, false);
     cell.vmm.vanish(GUEST);
     cell.settle().await;
+    assert_eq!(on_the_node().await, ConditionStatus::False);
+    cell.is_settled().await;
     assert_eq!(on_the_node().await, ConditionStatus::True);
+}
+
+/// An agent that starts after the machine did knows of it only what the cell says. The
+/// guest waits, one that is to start after it does not, and a delete is not held up.
+async fn a_guest_that_had_such_a_disk_stays_down_with_its_machine(way: Way) {
+    const LATER: &str = "projects/p1/instances/i2";
+    let cell = Cell::with_a_guest(way).await;
+    edit_instance(&cell.store, GUEST, |s| s.start_order = 1).await;
+    cell.vmm.has_open(GUEST, open(Some(VOLUME), place(THEIRS)));
+    cell.settle().await;
+    create_instance(&cell.store, LATER, Some(NODE), Some(NODE), &[]).await;
+    edit_instance(&cell.store, LATER, |s| s.start_order = 2).await;
+    cell.vmm.vanish(GUEST);
+
+    let next = node_agent(cell.store.clone(), NODE, &cell.vmm, &cell.datapath);
+    for _ in 0..3 {
+        next.resync().await;
+    }
+    assert!(!cell.vmm.is_running(GUEST));
+    assert!(cell.vmm.is_running(LATER));
+
+    request_delete_instance(&cell.store, GUEST).await;
+    for _ in 0..3 {
+        next.resync().await;
+    }
+    let guest = read_instance(&cell.store, GUEST).await;
+    let said = condition(&guest.status.conditions, "Released");
+    assert_eq!(said.status, ConditionStatus::True, "{said:?}");
 }
 
 async fn a_disk_at_another_place_goes_when_the_volume_is_detached(way: Way) {

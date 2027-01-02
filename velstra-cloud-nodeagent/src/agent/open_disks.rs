@@ -6,12 +6,16 @@
 //! left, and said: on the guest, on the attachment, and on the node, where the
 //! alert `disk-out-of-place` reads it. The operator decides. The guest is not
 //! started again with it and not sent to another node.
+//!
+//! Nor is it started without it by itself, after a crash or with the machine: from its
+//! volume it would run without what it wrote at the other place. It stays down until it
+//! is asked to be `Stopped`, which is how somebody says that this is settled.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use velstra_cloud_model::{
     meta::{Condition, ConditionStatus, ResourceName, condition, set_condition},
-    resources::{Attachment, Instance, InstanceState, Node},
+    resources::{Attachment, DesiredState, Instance, InstanceState, Node},
     storage::DISKS_IN_PLACE,
 };
 
@@ -43,7 +47,28 @@ pub(super) struct Misplaced {
     /// Guests with a disk nobody can tell anything of this time, or whose
     /// hypervisor does not answer. What was said of them stays.
     unsure: BTreeSet<String>,
+    /// Guests of this node that had such a disk, are down and are not started.
+    held: BTreeSet<String>,
 }
+
+/// Whether it had such a disk when its node last knew, and nobody has settled that since.
+fn is_open_question(guest: &Instance) -> bool {
+    let said = condition(&guest.status.conditions, DISKS_IN_PLACE);
+    said.is_some_and(|c| c.status == ConditionStatus::False)
+        && guest.spec.desired_state != DesiredState::Stopped
+        && !guest.meta.is_deleting()
+}
+
+/// Whether this guest is down and stays down for that.
+pub fn is_held_down(guest: &Instance, host: &HostState) -> bool {
+    is_open_question(guest) && !host.may_run(&guest.meta.name.to_string())
+}
+
+const HELD_DOWN: &str = "a disk of this guest was open at a place that is not its volume's own, \
+     and the guest is down. It is not started by itself, because its volume may not have what \
+     it wrote there. The operator of this cell knows the place: keep that file and decide which \
+     of the two counts. Then set desiredState to Stopped, and back to Running once \
+     DisksInPlace is True";
 
 /// Whether the hypervisor of this guest said what the guest has open, or the guest is
 /// not here. Without that a volume may be open whatever the list of them says.
@@ -116,10 +141,23 @@ impl Misplaced {
         ))
     }
 
+    /// Why this guest is not started now, if it had such a disk.
+    pub fn keeps_down(&self, guest: &Instance) -> Option<String> {
+        let has_one = self.wrong.contains_key(&guest.meta.name.to_string());
+        (has_one || is_open_question(guest)).then(|| HELD_DOWN.to_string())
+    }
+
+    pub fn is_held(&self, instance: &str) -> bool {
+        self.held.contains(instance)
+    }
+
     /// The same for a guest that is to go somewhere else. While nobody can say, what
     /// was said last holds.
     pub fn keeps_here(&self, guest: &Instance) -> Option<String> {
         let name = guest.meta.name.to_string();
+        if self.is_held(&name) {
+            return Some(HELD_DOWN.to_string());
+        }
         let said_last = || {
             let said = condition(&guest.status.conditions, DISKS_IN_PLACE)?;
             let is_wrong = said.status == ConditionStatus::False;
@@ -137,7 +175,8 @@ impl Misplaced {
             .conditions
             .iter()
             .any(|c| c.kind == DISKS_IN_PLACE);
-        let said = self.of(&name);
+        let held = || self.is_held(&name).then(|| HELD_DOWN.to_string());
+        let said = self.of(&name).or_else(held);
         if said.is_none() && (!said_before || self.unsure.contains(&name)) {
             return;
         }
@@ -152,6 +191,7 @@ impl Misplaced {
             .conditions
             .iter()
             .any(|c| c.kind == DISKS_IN_PLACE);
+        let held = self.held.iter().map(|guest| was_open(node, guest));
         let all: Vec<String> = self
             .wrong
             .iter()
@@ -164,6 +204,7 @@ impl Misplaced {
                     wrong.place
                 ),
             })
+            .chain(held)
             .collect();
         if all.is_empty() && (!said_before || !self.unsure.is_empty()) {
             return;
@@ -179,6 +220,18 @@ impl Misplaced {
         let condition = in_place(said, node.meta.generation);
         set_condition(&mut node.status.conditions, condition);
     }
+}
+
+/// What was said on the node of a guest that is down since. Its hypervisor is gone, so the
+/// place is nowhere else but in the log.
+fn was_open(node: &Node, guest: &str) -> String {
+    let said = condition(&node.status.conditions, DISKS_IN_PLACE);
+    let mut said = said.iter().flat_map(|c| c.message.split("; "));
+    let of_it = said.find(|one| one.starts_with(&format!("{guest} ha")));
+    of_it.map_or_else(
+        || format!("{guest} had a disk open at a place that is in the log of this node"),
+        str::to_string,
+    )
 }
 
 fn in_place(wrong: Option<String>, at_generation: u64) -> Condition {
@@ -210,6 +263,14 @@ fn its(instance: &str, guests: &[Instance], attachments: &[Attachment]) -> BTree
 }
 
 impl Agent {
+    fn held_down(&self, host: &HostState, guests: &[Instance]) -> BTreeSet<String> {
+        let node = Some(self.config.node.as_str());
+        let here = guests.iter().filter(|g| g.status.node.as_deref() == node);
+        here.filter(|guest| is_held_down(guest, host))
+            .map(|guest| guest.meta.name.to_string())
+            .collect()
+    }
+
     /// Every disk on this machine that is open at a place that is not its own.
     ///
     /// The attachments are read only where a hypervisor does not say which
@@ -234,6 +295,7 @@ impl Agent {
         };
         let mut misplaced = Misplaced {
             unsure: host.silent_on_disks.clone(),
+            held: self.held_down(host, guests),
             ..Default::default()
         };
         for (instance, disks) in &host.open_disks {
