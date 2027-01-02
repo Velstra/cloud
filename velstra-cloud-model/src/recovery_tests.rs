@@ -116,6 +116,10 @@ fn a_guest_whose_root_disk_is_only_there_waits_for_its_node() {
     let mut from_a_volume = instance();
     from_a_volume.spec.boot_volume = "projects/p1/volumes/root".into();
     assert_eq!(of(&from_a_volume, false), Ok(()));
+    // One that was made for it is there, whatever its spec says since.
+    guest.spec.boot_volume = "projects/p1/volumes/root".into();
+    assert_eq!(of(&guest, false), stays);
+    assert_eq!(of(&guest, true), Ok(()));
     let mut without_one = instance();
     root_disk::note(&mut without_one, root_disk::Seen::Not);
     assert_eq!(of(&without_one, false), Ok(()));
