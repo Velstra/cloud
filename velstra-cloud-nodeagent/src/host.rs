@@ -551,23 +551,13 @@ pub trait Vmm: Send + Sync + 'static {
     /// an image something references is never removed however old it is.
     async fn image_age_seconds(&self, stored_as: &str) -> Option<u64>;
 
-    /// Where this guest's root disk is on this machine, for something that has
-    /// to read the bytes rather than boot them.
+    /// The place of this guest's root disk on this machine, whether one is there
+    /// or not. Asks the storage nothing, which may be away or not answer: whether
+    /// there is one is what [`Self::root_disk_gib`] says.
     ///
-    /// Exactly one caller: making an image out of a guest somebody built by
-    /// hand. It is on this trait rather than derived by the agent because the
-    /// agent has no business knowing a backend's filesystem layout — and a
-    /// backend that keeps the disk somewhere unreadable (a network block
-    /// device, a pool volume) answers `None` and says so rather than handing
-    /// out a path that opens to nothing.
+    /// On this trait and not derived by the agent, which has no business knowing
+    /// the layout of a backend.
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
-        let _ = instance;
-        None
-    }
-
-    /// The directory of this guest, for a sentence that names it. Asks the storage nothing,
-    /// which may be away or not answer.
-    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
         let _ = instance;
         None
     }

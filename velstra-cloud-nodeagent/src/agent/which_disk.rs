@@ -4,7 +4,7 @@
 //! beside it what was decided. A file that is not known to be the guest's is left as it is:
 //! no guest starts from it, no move copies it, and the delete of a guest does not reach it.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use velstra_cloud_model::{
     disk_id::{self, Found, Whose},
@@ -255,6 +255,30 @@ impl Agent {
                 tracing::warn!(instance = %guest.meta.name, %error, "its root disk cannot be looked at");
             }
         }
+    }
+
+    /// The file with the root disk of this guest, if there is one.
+    async fn disk_file(&self, guest: &str) -> Result<Option<PathBuf>> {
+        let is_there = self.vmm.root_disk_gib(guest).await?.is_some();
+        Ok(self.vmm.disk_path(guest).filter(|_| is_there))
+    }
+
+    /// The same for a capture, which reads it.
+    pub(super) async fn disk_to_read(&self, guest: &str) -> std::result::Result<PathBuf, String> {
+        match self.disk_file(guest).await {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(format!(
+                "{guest} has no disk this node can read. A guest whose root disk is a pool volume \
+                 is captured from the pool, not from here."
+            )),
+            Err(error) => Err(format!("the root disk of {guest} cannot be read: {error}")),
+        }
+    }
+
+    /// The same for a move, which copies it.
+    pub(super) async fn disk_to_copy(&self, guest: &str) -> std::result::Result<PathBuf, String> {
+        let file = self.disk_file(guest).await.map_err(|e| e.to_string())?;
+        file.ok_or_else(|| "local root disk is missing".into())
     }
 
     /// Make no disk before its id is written down: one that is there without it would not be

@@ -231,6 +231,14 @@ impl Layout {
 /// How long a file may take to be looked at.
 pub(crate) const LOOK_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a change to the files of a guest may take that is no copy.
+const CHANGE_TAKES: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Make the directory of a guest, if it has none.
+pub(crate) async fn make_guest_dir(dir: &Path) -> Result<()> {
+    on_file_within(dir, LOOK_TAKES, |dir| Ok(std::fs::create_dir_all(dir)?)).await
+}
+
 /// How large a guest's disk file is, in whole gibibytes, or `None` when there is
 /// none. An error when its storage does not say.
 ///
@@ -714,21 +722,27 @@ async fn verify_and_publish(
 /// *bigger*, which is what a shrink would be, and which this refuses to do
 /// rather than destroying the filesystem living on it.
 pub async fn grow_disk(layout: &Layout, instance: &str, gib: u64) -> Result<()> {
-    let path = layout.disk(instance);
     let want = gib.saturating_mul(1024 * 1024 * 1024);
-    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
-    let now = file.metadata()?.len();
-    if now >= want {
-        return Ok(());
+    let dir = layout.dir(instance);
+    let grown_from = on_file_within(&dir, CHANGE_TAKES, move |dir| {
+        let path = dir.join(ROOT_DISK);
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let now = file.metadata()?.len();
+        if now >= want {
+            return Ok(None);
+        }
+        file.set_len(want)?;
+        file.sync_all()?;
+        Ok(Some(now))
+    });
+    if let Some(now) = grown_from.await? {
+        tracing::info!(
+            instance,
+            from_gib = now / (1024 * 1024 * 1024),
+            to_gib = gib,
+            "grew a root disk"
+        );
     }
-    file.set_len(want)?;
-    file.sync_all()?;
-    tracing::info!(
-        instance,
-        from_gib = now / (1024 * 1024 * 1024),
-        to_gib = gib,
-        "grew a root disk"
-    );
     Ok(())
 }
 
@@ -741,9 +755,9 @@ pub async fn create_disk(
     format: ImageFormat,
 ) -> Result<()> {
     let dir = layout.dir(instance);
-    std::fs::create_dir_all(&dir)?;
     let path = layout.disk(instance);
-    if path.exists() {
+    make_guest_dir(&dir).await?;
+    if root_disk_gib(&path).await?.is_some() {
         return Ok(());
     }
     // Written under a temporary name and renamed, so an interrupted creation
@@ -774,7 +788,7 @@ pub async fn create_disk(
                 path: image,
                 format,
             };
-            let _ = std::fs::remove_file(&partial);
+            let _ = tokio::fs::remove_file(&partial).await;
             match format {
                 ImageFormat::Qcow2 => {
                     let work = convert_image("qemu-img", image, Disk::raw(&partial));
@@ -789,7 +803,7 @@ pub async fn create_disk(
             }
         }
         None => {
-            std::fs::File::create(&partial)?;
+            tokio::fs::File::create(&partial).await?;
         }
     }
     let file = tokio::fs::OpenOptions::new()
@@ -803,10 +817,12 @@ pub async fn create_disk(
         file.set_len(wanted).await?;
     }
     file.sync_all().await?;
-    std::fs::rename(&partial, &path)?;
-    // And its name as well: once it is said that the guest has a disk, none is made again.
-    std::fs::File::open(&dir)?.sync_all()?;
-    Ok(())
+    on_file_within(&dir, CHANGE_TAKES, move |dir| {
+        std::fs::rename(&partial, &path)?;
+        // And its name as well: once it is said that the guest has a disk, none is made again.
+        Ok(std::fs::File::open(dir)?.sync_all()?)
+    })
+    .await
 }
 
 // ---- the filesystem ------------------------------------------------------
@@ -1460,7 +1476,14 @@ pub fn capacity(layout: &Layout) -> velstra_cloud_model::resources::Capacity {
 ///
 /// The root disk goes first: what says whose it is stays beside it until it is gone, so
 /// that a delete that ends halfway finds its disk again.
-pub(crate) fn delete_guest_dir(dir: &Path) -> std::io::Result<()> {
+///
+/// A large file can take a while on some filesystems. What takes longer goes on by itself,
+/// and until it has ended nothing else is done in this directory: see [`on_file_within`].
+pub async fn delete_guest_dir(dir: &Path) -> Result<()> {
+    on_file_within(dir, CHANGE_TAKES, |dir| Ok(remove_guest_dir(dir)?)).await
+}
+
+fn remove_guest_dir(dir: &Path) -> std::io::Result<()> {
     let unless_gone = |done: std::io::Result<()>| match done {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         done => done,
@@ -1509,15 +1532,15 @@ mod tests {
     fn the_directory_of_a_guest_goes_with_its_disk_first() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("guest");
-        super::delete_guest_dir(&dir).expect("nothing is there");
+        super::remove_guest_dir(&dir).expect("nothing is there");
         // A directory in its place is a root disk that cannot be unlinked.
         std::fs::create_dir_all(dir.join("root.raw")).unwrap();
         std::fs::write(dir.join("root.id"), "an id").unwrap();
-        assert!(super::delete_guest_dir(&dir).is_err());
+        assert!(super::remove_guest_dir(&dir).is_err());
         assert!(dir.join("root.id").exists());
         std::fs::remove_dir(dir.join("root.raw")).unwrap();
         std::fs::write(dir.join("root.raw"), "a disk").unwrap();
-        super::delete_guest_dir(&dir).unwrap();
+        super::remove_guest_dir(&dir).unwrap();
         assert!(!dir.exists());
         // What was set aside stays, and nothing else.
         std::fs::create_dir_all(dir.join("more")).unwrap();
@@ -1529,7 +1552,7 @@ mod tests {
         ] {
             std::fs::write(dir.join(file), "").unwrap();
         }
-        super::delete_guest_dir(&dir).unwrap();
+        super::remove_guest_dir(&dir).unwrap();
         let left = super::read_dir_names(&dir).unwrap();
         assert_eq!(
             Vec::from_iter(left),
@@ -1538,7 +1561,7 @@ mod tests {
         // What cannot be looked at is not gone.
         let file = root.path().join("file");
         std::fs::write(&file, "").unwrap();
-        assert!(super::delete_guest_dir(&file.join("guest")).is_err());
+        assert!(super::remove_guest_dir(&file.join("guest")).is_err());
     }
 
     /// A copy that never came to its end is somebody's data as much as a whole disk.

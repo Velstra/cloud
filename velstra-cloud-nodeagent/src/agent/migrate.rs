@@ -952,10 +952,7 @@ impl Agent {
         if !config.peers.contains_key(migration.destination()) {
             return Err("destination has no configured disk-transfer peer".into());
         }
-        let source = self
-            .vmm
-            .disk_path(migration.guest())
-            .ok_or("local root disk is missing")?;
+        let source = self.disk_to_copy(migration.guest()).await?;
         let (m, guest) = (migration.clone(), guest.meta.uid.clone());
         let task = tokio::spawn(async move {
             config

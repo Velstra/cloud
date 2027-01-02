@@ -132,6 +132,9 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   deletes the disk and the guest goes. In the other case an operator of the cell deletes it
   with `--force`, whose answer names in `mayBeLeftOn` the nodes to look on. *Upgrading:*
   upgrade the node agents.
+- **A guest whose storage does not answer does not stop its node agent.** Starting, growing
+  and deleting it are given up on and tried again with the next passes, and its
+  condition says why. *Upgrading:* nothing to do.
 - **A guest is recovered only if its root disk can be reached from elsewhere:** it boots from
   a volume, or the lost node has said that it shares the directory of its guests. Any other
   stays assigned to its node and is started there once that is back, and `:explainRecovery`

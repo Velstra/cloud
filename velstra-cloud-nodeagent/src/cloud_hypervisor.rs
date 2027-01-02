@@ -1005,12 +1005,7 @@ impl Vmm for CloudHypervisorVmm {
     /// reads its console: "running" is what a VMM reports for a machine that
     /// loaded nothing, so the console is the only proof that it booted.
     fn disk_path(&self, instance: &str) -> Option<std::path::PathBuf> {
-        let path = self.layout.disk(instance);
-        path.exists().then_some(path)
-    }
-
-    fn guest_dir(&self, instance: &str) -> Option<std::path::PathBuf> {
-        Some(self.layout.dir(instance))
+        Some(self.disk(instance))
     }
 
     async fn refuses_to_start(&self) -> Option<String> {
@@ -1052,9 +1047,9 @@ impl Vmm for CloudHypervisorVmm {
         self.failures.may_start(self.layout.scope, &unit).await?;
         // The one it arrived in, if it did and failed there.
         hostfs::forget_failure(self.layout.scope, &self.incoming_unit(&request.instance)).await;
-        old_errors::hear(&self.layout.root_of(request)).await?;
         let dir = self.dir(&request.instance);
-        std::fs::create_dir_all(&dir)?;
+        hostfs::make_guest_dir(&dir).await?;
+        old_errors::hear(&self.layout.root_of(request)).await?;
         // A socket left by a dead VMM would make the new one fail to bind.
         self.layout.forget_sockets(&request.instance);
         self.layout.make_sockets_dir(&request.instance)?;
@@ -1166,8 +1161,7 @@ impl Vmm for CloudHypervisorVmm {
         self.failures.forget(&[self.receive_unit(instance)]);
         self.end(instance).await?;
         self.layout.forget_sockets(instance);
-        hostfs::delete_guest_dir(&self.dir(instance))?;
-        Ok(())
+        hostfs::delete_guest_dir(&self.dir(instance)).await
     }
 
     /// **Untested:** hot-plugs a volume into a running guest.
@@ -1228,11 +1222,11 @@ impl Vmm for CloudHypervisorVmm {
             return Ok(receiver.url);
         }
         let dir = self.dir(&request.instance);
-        std::fs::create_dir_all(&dir)?;
+        hostfs::make_guest_dir(&dir).await?;
         self.layout.make_sockets_dir(&request.instance)?;
         // One that boots from a volume has no file here, and its receiver opens
         // the volume by the place the sender did.
-        if request.boot_disk.is_none() && !self.disk(&request.instance).exists() {
+        if request.boot_disk.is_none() && self.root_disk_gib(&request.instance).await?.is_none() {
             // The guest resumes into its own root disk, by the path its saved
             // configuration names. A receiver without one takes delivery of a
             // guest that cannot run.

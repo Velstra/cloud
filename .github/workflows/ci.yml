@@ -222,14 +222,14 @@ jobs:
           cargo test -p velstra-cloud-store --test etcd --locked
 
       # The firewall of a first-hop node, judged by packets between network
-      # namespaces, a guest's disk on a device that fails, and ports on the Fabric
+      # namespaces, a guest's disk on a device that fails or hangs, and ports on the Fabric
       # controller built above. As root, because the runner's user may make none of
       # it; without it these tests skip in the step above.
       - name: a guest's rules, its ports and its disk, with the real kernel
         run: |
           sudo apt-get install -y nftables dmsetup
           ci/test-as-root.sh local_filter guest_isolation node_networks balancer_members \
-            old_writes fabric_datapath
+            old_writes storage_that_hangs fabric_datapath
 
   console:
     name: browser suite
