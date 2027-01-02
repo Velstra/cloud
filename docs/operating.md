@@ -285,6 +285,55 @@ that it names the disk and leaves it, and its log says so. There are two reasons
 The record of the migration stays as long as the disk does. Before a node leaves the cell
 for good, look here first: once it is deleted, nothing says any more what is on it.
 
+## When a deleted guest does not go
+
+A deleted guest stays in the cell until its node has ended it, taken its ports down and
+deleted its directory with the root disk. If the node cannot do that, it tries again with
+every pass. The condition `Released` of the guest then names the node, the directory and the
+error, and after 15 minutes the alert `stuck` names the guest with `DeletionBlocked`:
+
+```bash
+velstra --project p1 get instances db --json | jq '.status.conditions[] | select(.kind == "Released")'
+```
+
+| Reason | What is left |
+| --- | --- |
+| `TearingDown` | The node is at it. If it stays, look whether the agent of the node runs. |
+| `NotTakenDown` | The guest or one of its ports. It may still run. |
+| `DiskNotDeleted` | Only its files. The guest has ended and its ports are gone. |
+
+Repair what the message names, usually a directory that is not writable or storage that does
+not answer. The guest goes by itself with one of the next passes. Do not put an empty
+directory in the place of storage that only does not answer: the node then finds nothing to
+delete and lets go, and the disk is still on that storage.
+
+A `root.raw` that is [not known to be the disk of the
+guest](#when-a-root-disk-is-not-known-to-be-the-guests) is left where it is and does not hold
+the guest back. The log of the node names it.
+
+**If the storage or the node is gone for good,** an operator of the cell ends the wait:
+
+1. For storage, `Released` has to say `DiskNotDeleted`. For a node that does not answer,
+   switch the machine off and record its last heartbeat, as in [Recover after host
+   loss](operations.md#recover-after-host-loss). That a node is silent is not enough: the
+   guest may still run there.
+2. Write down the node and the directory. Afterwards nothing in the cell says any more that
+   a disk of this guest is there.
+3. Delete the guest once more, by force:
+
+   ```bash
+   velstra --project p1 delete instances db --force
+   ```
+
+   Ports that are being deleted and that a switched-off node still holds go in the same way.
+   Its volumes are free as soon as the guest is gone and the node is confirmed to be off.
+   The audit log has each as `force-delete`.
+4. Destroy the storage or the disks of the machine, or remove the directory before either
+   is used again. Once no guest is left on a lost node, the node can be deleted.
+
+A guest that is not being deleted cannot be forced: delete it first, so that its node can
+take it away.
+
 ## When a subnet overlaps a network of the node
 
 On a node that is its guests' first hop, every subnet is a route in the node's own
@@ -469,7 +518,7 @@ one of the two first: with the migration gone, `fromNode` may start it again.
 | Backup to another target | Volume data after loss of the source pool | Restore or verify the backup from the target |
 | etcd snapshot | Cell objects, users, policies and metadata | Restore into an isolated etcd member and read the inventory |
 
-If a detached volume remains pending deletion, check the pool agent and its backend. A finalizer can mean disk cleanup is still outstanding. Removing the finalizer bypasses that work.
+If a guest remains pending deletion, see [When a deleted guest does not go](#when-a-deleted-guest-does-not-go). If a detached volume remains pending deletion, check the pool agent and its backend. A finalizer can mean disk cleanup is still outstanding. Removing the finalizer bypasses that work.
 
 A volume, snapshot or backup whose `Ready` condition says `NotHeldYet` has not been made, because no controller has put its finalizer on. Check that a controller runs and leads. It is made as soon as the finalizer is on.
 

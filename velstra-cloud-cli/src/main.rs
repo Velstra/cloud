@@ -134,7 +134,8 @@ enum What {
         #[arg(long, short = 'y')]
         yes: bool,
         /// Delete an object that cannot be read although others that cannot be
-        /// read may name it. For an operator of the cell.
+        /// read may name it, or a guest or port that is being deleted and whose
+        /// node or storage is gone for good. For an operator of the cell.
         #[arg(long)]
         force: bool,
     },

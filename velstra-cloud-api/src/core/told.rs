@@ -14,8 +14,13 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use velstra_cloud_model::{
-    assignment::Assignee, authz::Verb, ha::NotRecoverable, handover::is_kept_by_the_cell,
-    meta::ResourceName, reconcile::kind_of,
+    assignment::Assignee,
+    authz::Verb,
+    ha::NotRecoverable,
+    handover::is_kept_by_the_cell,
+    letting_go::{DISK_NOT_DELETED, NOT_TAKEN_DOWN},
+    meta::ResourceName,
+    reconcile::kind_of,
 };
 
 use super::{Api, Filter, governing_project, is_local_source, joined, ranges};
@@ -521,6 +526,10 @@ impl Reader {
             }
             ("instances", "OwnershipUnknown") => {
                 "its machine cannot tell at the moment whether it may run the guest"
+            }
+            ("instances", DISK_NOT_DELETED | NOT_TAKEN_DOWN) => {
+                "its machine could not delete it yet, and tries again by itself. If that lasts, \
+                 the operators of this cell can read why"
             }
             (_, "FetchingImage") => "the image is being fetched",
             (_, "CopyingDisk") => "the disk is being copied",

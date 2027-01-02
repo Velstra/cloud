@@ -1150,10 +1150,7 @@ impl Vmm for CloudHypervisorVmm {
         self.failures.forget(&[self.receive_unit(instance)]);
         self.end(instance).await?;
         self.layout.forget_sockets(instance);
-        let dir = self.dir(instance);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
+        hostfs::delete_guest_dir(&self.dir(instance))?;
         Ok(())
     }
 

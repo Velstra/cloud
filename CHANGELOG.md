@@ -115,6 +115,14 @@ themselves. LVM volumes and backups of 0.1.0 are not taken over.
   are moved. An older agent neither writes nor checks ids: it starts a guest from the
   `root.raw` it finds, and a guest that comes from it may stay down until an operator says
   which disk is its own. To copy a `root.raw` by hand, copy `root.id` after it.
+- **A deleted guest goes once its node has deleted its disk.** Until then it stays, its node
+  tries again, and the condition `Released` says what is left and why, with the reason
+  `DiskNotDeleted` or `NotTakenDown`. The alert `stuck` names it after 15 minutes. If the node
+  or its storage is gone for good, an operator of the cell ends the wait with
+  `velstra delete instances <name> --force`, which for a silent node needs the confirmation
+  that the machine is off. The same holds for a port of such a node. See *When a deleted
+  guest does not go* in `docs/operating.md`. *Upgrading:* upgrade the node agents. Guests that
+  are being deleted need nothing.
 - **A guest is recovered only if its root disk can be reached from elsewhere:** it boots from
   a volume, or the lost node has said that it shares the directory of its guests. Any other
   stays assigned to its node and is started there once that is back, and `:explainRecovery`

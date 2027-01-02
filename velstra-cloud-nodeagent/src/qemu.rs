@@ -1151,10 +1151,7 @@ impl Vmm for QemuVmm {
         // one. And before the disk goes: nothing may have it open by then.
         self.end(instance).await?;
         self.layout.forget_sockets(instance);
-        let dir = self.layout.dir(instance);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
+        hostfs::delete_guest_dir(&self.layout.dir(instance))?;
         Ok(())
     }
 

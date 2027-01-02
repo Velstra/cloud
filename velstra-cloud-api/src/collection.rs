@@ -212,6 +212,15 @@ pub trait Collection: Send + Sync {
     async fn patch(&self, name: &str, patch: &Patch, expect: Option<Revision>) -> ApiResult<Value>;
     async fn delete(&self, name: &str, expect: Option<Revision>) -> ApiResult<Deleted>;
 
+    /// Take this finalizer off without whoever holds the object by it. Answers what is
+    /// stored then, and its revision.
+    async fn let_go(
+        &self,
+        name: &str,
+        finalizer: &str,
+        expect: Revision,
+    ) -> ApiResult<(Value, Revision)>;
+
     /// Write only the `status` of an object, as `writer` — the one write a node
     /// agent makes, and the seam that makes `--api` mode a real trust boundary.
     ///
@@ -699,6 +708,23 @@ where
             }
         }
         Err(last.expect("a loop that fell through has an error"))
+    }
+
+    async fn let_go(
+        &self,
+        name: &str,
+        finalizer: &str,
+        expect: Revision,
+    ) -> ApiResult<(Value, Revision)> {
+        let mut resource = self.read(name).await?;
+        if resource.meta.revision != expect {
+            return Err(ApiError::conflict(resource.meta.revision));
+        }
+        resource.meta.remove_finalizer(finalizer);
+        let by = Writer::controller(API_WRITER);
+        let revision = self.store.update(&resource, &by).await?;
+        resource.meta.revision = revision;
+        Ok((Self::document(&resource)?, revision))
     }
 
     async fn report_status(
